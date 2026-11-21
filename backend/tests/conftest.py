@@ -21,6 +21,7 @@ DB 를 둔 것이 그걸 가능하게 하려는 것이다.
 from __future__ import annotations
 
 import asyncio.proactor_events
+import os
 import socket
 import uuid
 from urllib.parse import urlsplit
@@ -71,6 +72,33 @@ import backend.db as db
 # 백엔드는 쓰지 않는다), 그리고 curl 에서 URL 은 로컬인데 프록시 옵션으로
 # 바깥에 붙는 경우.
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0", ""}
+
+
+def _configured_db_host(environ) -> str:
+    """설정된 DB 호스트 — `backend.db._dsn()` 과 같은 우선순위.
+    DATABASE_URL 이 있으면 그 URL 의 호스트, 없으면 DB_HOST. 둘 다 없으면 ""."""
+    url = (environ.get("DATABASE_URL") or "").strip()
+    if url:
+        try:
+            return (urlsplit(url).hostname or "").lower()
+        except ValueError:
+            return ""
+    return (environ.get("DB_HOST") or "").strip().lower()
+
+
+# 실DB 가 원격(Neon 개발 브랜치)일 수 있게 됐다. 설정된 DB 호스트는 **파이썬
+# 소켓 가드에서만** 연다 — curl·asyncio 로 DB 에 붙을 일은 없다.
+#
+# 다만 이 허용이 psycopg2 를 통과시키는 것은 아니다. 실측했다: libpq 는 C 에서
+# 자기 소켓을 열어 `socket.socket.connect` 를 아예 지나지 않는다 (가드를 건
+# 채로 192.0.2.1 에 psycopg2.connect 를 걸면 거부가 아니라 타임아웃이 난다).
+# 즉 이 가드는 DB 연결을 막은 적이 없고, 막을 수도 없다. 그래서 **DB 쪽
+# 안전장치는 이 가드가 아니라 아래 `decide_db_target` 이다** — 원격이면 개발
+# 표식이 있을 때만 진행한다. 여기서 호스트를 여는 것은 파이썬 소켓으로 그
+# 호스트를 찌르는 경로(포트 확인 등)까지 같은 규칙을 따르게 하려는 것이다.
+# `backend.db` 를 위에서 import 했으므로 backend/.env 는 이미 환경에 올라와 있다.
+_DB_HOST = _configured_db_host(os.environ)
+_SOCKET_ALLOWED = _LOCAL_HOSTS | ({_DB_HOST} if _DB_HOST else set())
 
 
 class OutboundBlocked(RuntimeError):
@@ -127,14 +155,14 @@ _real_proactor_sock_connect = asyncio.proactor_events.BaseProactorEventLoop.sock
 
 def _guard(self, address, *args, **kwargs):
     host = _host_of(address)
-    if host not in _LOCAL_HOSTS:
+    if host.lower() not in _SOCKET_ALLOWED:
         raise _refuse("socket", host)
     return _real_connect(self, address, *args, **kwargs)
 
 
 def _guard_ex(self, address, *args, **kwargs):
     host = _host_of(address)
-    if host not in _LOCAL_HOSTS:
+    if host.lower() not in _SOCKET_ALLOWED:
         raise _refuse("socket", host)
     return _real_connect_ex(self, address, *args, **kwargs)
 
@@ -231,6 +259,18 @@ def refused_outbound():
 
 
 @pytest.fixture(autouse=True)
+def _no_fmp_key_by_default(monkeypatch):
+    """FMP 키를 지운 채로 테스트한다 — 미국 시세 경로가 yfinance 로 돈다.
+
+    backend/.env 에 실제 FMP_API_KEY 가 있으면 `backend.db` import 가 그것을
+    환경에 올린다. 그대로 두면 미국 티커를 쓰는 기존 테스트가 전부 FMP 로 나가려
+    한다 (위 네트워크 가드에 막힌다). FMP 경로를 재는 테스트는 직접
+    `monkeypatch.setenv("FMP_API_KEY", ...)` 하고 `fmp.get` 을 대역으로 바꾼다.
+    """
+    monkeypatch.delenv("FMP_API_KEY", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _outbound_attempt_fails_the_test():
     start = len(_ATTEMPTS)
     yield
@@ -278,9 +318,79 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
             "module- or session-scoped fixture, or in a leftover thread -- the session is "
             "marked failed because no single test reported them.", red=True)
 
-# 원격이면 아무것도 하지 않는다. Neon 에는 실사용자 데이터가 있고
-# (users 12 · holdings 30 · reports 46) 역할 창이 붙을 곳이 아니다.
-_ALLOWED_HOSTS = {"localhost", "127.0.0.1", "::1", "", None}
+# ── 붙은 DB 가 테스트해도 되는 곳인가 ─────────────────────────────────────────
+#
+# 두 종류의 DB 가 허용된다.
+#
+#   로컬 도커 postgres   호스트가 근거다. 이 머신 안이라 운영 데이터가 없다.
+#                        이름만 본다 — `postgres` 는 모든 창이 복제해 온 원본
+#                        템플릿이라 거절, `pfp_*` 가 아니면 이 프로젝트 DB 가
+#                        아니라 거절.
+#   Neon 개발 브랜치     표식이 근거다. 브랜치는 운영과 호스트 모양(ep-….neon.tech)도
+#                        DB 이름도 같아 연결 정보로는 구별이 안 된다. 그래서
+#                        브랜치에만 site_settings 에 `db_role = "dev"` 를 써 두고
+#                        (backend/scripts/mark_dev_db.py — 운영 호스트면 거부한다)
+#                        그 행이 있을 때만 진행한다. 운영에는 그 행이 없다.
+#
+# 운영(Neon 본 브랜치)에는 실사용자 데이터가 있다 (users 12 · holdings 30 ·
+# reports 46). 거기에 테스트 행을 쓰는 것이 이 가드가 막는 사고다. 표식이
+# 없으면 '모름' 이고, 모름은 거절이다 — 실패하면 닫는다 (§1.3(c)).
+_LOCAL_DB_HOSTS = {"localhost", "127.0.0.1", "::1", "", None}
+DEV_MARKER = "dev"
+
+
+def decide_db_target(host, dbname, marker) -> tuple[bool, str]:
+    """붙은 DB 에 테스트 행을 써도 되는가. 순수 함수 — 연결 없이 판단한다.
+
+    host    우리가 다이얼한 클라이언트 쪽 호스트 (`conn.info.host`). None/"" 은
+            유닉스 소켓, 즉 로컬.
+    dbname  `current_database()`.
+    marker  `site_settings.db_role` 의 값. 행이 없으면 None.
+
+    (ok, reason) 을 돌려준다. reason 은 거절일 때 그대로 실패 메시지가 되고,
+    허용일 때는 어디에 붙었는지 한 줄 설명이다. 결정을 한 곳에 모아 둔 이유는
+    가짜 입력으로 다섯 경우를 전부 재볼 수 있게 하려는 것이다
+    (test_db_target_guard.py) — 실제로 붙어야만 검사되는 가드는 운영에 붙는
+    바로 그 순간에만 검사된다.
+    """
+    h = (host or "").strip().lower()
+    name = dbname or ""
+
+    if h in _LOCAL_DB_HOSTS:
+        if name == "postgres":
+            return False, (
+                "connected to 'postgres', the template every window was cloned from -- "
+                "test rows here are inherited by every window created later. "
+                "Point backend/.env DB_NAME at this worktree's own database. "
+                "(원본 템플릿이다. 여기에 쓰면 격리가 무의미해진다.)"
+            )
+        if not name.startswith("pfp_"):
+            return False, (
+                f"connected to '{name}', which is not one of this project's "
+                "per-window databases (pfp_*). Check backend/.env DB_NAME. "
+                "(이 프로젝트의 창 전용 DB 가 아니다.)"
+            )
+        return True, f"local database '{name}' on {h or 'unix socket'} (로컬 창 전용 DB)"
+
+    if marker == DEV_MARKER:
+        return True, f"remote database '{name}' on {h} marked db_role=dev (개발 브랜치 표식 확인)"
+    if marker is None:
+        return False, (
+            f"connected to a remote database (host={h}, db={name}) that carries no "
+            "db_role marker -- this is what production looks like, so refusing. "
+            "Tests run against a remote database only when its site_settings has "
+            "db_role = \"dev\"; mark a Neon dev branch with "
+            "`python -m backend.scripts.mark_dev_db` (it refuses the production host), "
+            "and check that DATABASE_URL in backend/.env points at that branch. "
+            "(원격 DB 에 개발 표식이 없다 — 운영일 수 있으므로 거절한다. "
+            "backend/.env 의 DATABASE_URL 이 Neon 개발 브랜치인지 확인하고 "
+            "mark_dev_db 로 표식을 쓰라.)"
+        )
+    return False, (
+        f"connected to a remote database (host={h}, db={name}) marked "
+        f"db_role={marker!r}, not \"dev\" -- refusing. "
+        "(원격 DB 의 표식이 'dev' 가 아니다.)"
+    )
 
 
 @pytest.fixture(scope="module")
@@ -300,14 +410,22 @@ def live_db():
     previous = db._pool
     if previous is None and not db.init_pool(minconn=2, maxconn=10):
         pytest.fail(
-            "cannot reach the database -- this test measures a real advisory "
-            "lock and has no mocked equivalent. "
-            "(로컬 도커 postgres(5433)를 띄우고 backend/.env 의 DB_NAME 이 "
-            "이 워크트리 전용 DB 인지 확인하라.)"
+            "cannot reach the database -- this test needs a real PostgreSQL and has "
+            f"no mocked equivalent (configured target: {db._dsn_label()}). "
+            "Either point backend/.env DATABASE_URL at the Neon dev branch "
+            "(./setup.sh writes it from the DATABASE_URL_DEV secret; the branch "
+            "must be marked with `python -m backend.scripts.mark_dev_db`), or "
+            "run the local docker postgres and set DB_NAME to this worktree's own "
+            "pfp_* database. "
+            "(DB 에 붙지 못했다 — backend/.env 의 DATABASE_URL 을 Neon 개발 "
+            "브랜치로 두거나, 로컬 도커 postgres(5433)를 띄우고 DB_NAME 을 이 "
+            "워크트리 전용 DB 로 맞춰라.)"
         )
     try:
-        target = _assert_safe_target()
+        target, is_local = _assert_safe_target()
         _ensure_schema(target)
+        if is_local:
+            _mark_local_as_dev(target)
         yield target
     finally:
         if previous is None:
@@ -333,9 +451,9 @@ def _ensure_schema(dbname: str) -> None:
 
     **진짜 위험은 "테스트가 DDL 을 돈다" 가 아니라 "그 DDL 이 엉뚱한 DB 에
     간다" 이다.** `postgres` 템플릿에 걸면 이후 만들어지는 모든 창이
-    물려받고, Neon 은 실데이터다. 그래서 `_assert_safe_target()` 를 통과한
-    뒤에만 부른다 — 호스트가 로컬이고 이름이 `pfp_*` 이며 `postgres` 가
-    아닐 때만.
+    물려받고, Neon 본 브랜치는 실데이터다. 그래서 `_assert_safe_target()` 를
+    통과한 뒤에만 부른다 — 로컬이면 이름이 `pfp_*` 이며 `postgres` 가 아닐
+    때, 원격이면 `db_role = "dev"` 표식이 있을 때만 (`decide_db_target`).
 
     실패하면 **조용히 건너뛰지 않는다.** 건너뛰면 "스키마가 안 맞는데
     테스트는 돈다" 가 되어 이 함수가 없던 상태로 되돌아간다.
@@ -363,41 +481,63 @@ def _ensure_schema(dbname: str) -> None:
     _schema_applied.add(dbname)
 
 
-def _assert_safe_target() -> str:
-    """붙은 DB 가 이 창의 전용 DB 가 맞는지 확인한다. 아니면 즉시 멈춘다.
+def _assert_safe_target() -> tuple[str, bool]:
+    """붙은 DB 가 테스트해도 되는 곳인지 확인한다. 아니면 즉시 멈춘다.
+    (dbname, 로컬 여부) 를 돌려준다. 판단 자체는 `decide_db_target` 에 있다.
 
     `postgres` 거부가 특히 중요하다. 그건 다섯 창이 복제해 온 **원본 템플릿**이라
     테스트 행이 섞이면 이후 만들어지는 모든 창이 그걸 물려받는다. 실제로 한 번
     걸렸다 — 병합 후 메인에서 게이트를 돌렸더니 `backend/.env` 가 아직
     `DB_NAME=postgres` 였고, 이 가드가 없었으면 조용히 오염됐을 것이다.
-    """
-    with db.get_conn() as conn:
-        # 서버가 스스로 말하는 주소(inet_server_addr)를 보면 안 된다 — 도커 포트
-        # 매핑을 거치면 컨테이너 내부 IP(172.17.x.x)가 나와서 로컬인데도 원격으로
-        # 읽힌다. 우리가 실제로 다이얼한 클라이언트 쪽 호스트를 본다.
-        host = (conn.info.host or "").lower()
-        with conn.cursor() as cur:
-            cur.execute("SELECT current_database()")
-            dbname = cur.fetchone()[0]
 
-    if host not in _ALLOWED_HOSTS:
+    원격이면 표식을 읽는다. 표식 조회가 **실패**하면(권한·네트워크) 그것도
+    거절이다 — '없음' 과 '못 읽음' 을 같은 None 으로 만들지 않는다.
+    """
+    try:
+        with db.get_conn() as conn:
+            # 서버가 스스로 말하는 주소(inet_server_addr)를 보면 안 된다 — 도커 포트
+            # 매핑을 거치면 컨테이너 내부 IP(172.17.x.x)가 나와서 로컬인데도 원격으로
+            # 읽힌다. 우리가 실제로 다이얼한 클라이언트 쪽 호스트를 본다.
+            host = (conn.info.host or "").lower()
+            with conn.cursor() as cur:
+                cur.execute("SELECT current_database()")
+                dbname = cur.fetchone()[0]
+            marker = None if host in _LOCAL_DB_HOSTS else db.db_role(conn)
+    except Exception as e:
         pytest.fail(
-            f"connected to a remote database (host={host}) -- local only. "
-            "(원격 DB 에 붙었다.)"
+            f"could not identify the connected database ({db._dsn_label()}): {e} -- "
+            "refusing to run live-database tests against a target that cannot be "
+            "verified. (붙은 DB 가 어디인지 확인하지 못했다 — 모르면 거절한다.)"
         )
-    if dbname == "postgres":
+
+    ok, reason = decide_db_target(host, dbname, marker)
+    if not ok:
+        pytest.fail(reason)
+    return dbname, host in _LOCAL_DB_HOSTS
+
+
+_marked_local: set[str] = set()
+
+
+def _mark_local_as_dev(dbname: str) -> None:
+    """로컬 창 DB 에 `db_role = "dev"` 표식을 써 둔다 — **스키마를 맞춘 뒤에만**
+    (site_settings 가 그 DDL 에 있다).
+
+    로컬은 호스트로 이미 안전이 확인된 곳이라 표식은 판단 근거가 아니다. 그래도
+    써 두는 이유는 표식을 보는 다른 도구(시드 스크립트 등)가 로컬과 Neon 브랜치를
+    같은 규칙으로 다루게 하려는 것이다. 멱등이고, 실패하면 숨기지 않는다.
+    """
+    if dbname in _marked_local:
+        return
+    try:
+        with db.get_conn() as conn:
+            db.set_db_role(conn, DEV_MARKER, updated_by="pytest conftest")
+    except Exception as e:
         pytest.fail(
-            "connected to 'postgres', the template every window was cloned from -- "
-            "test rows here are inherited by every window created later. "
-            "Point backend/.env DB_NAME at this worktree's own database. "
-            "(원본 템플릿이다. 여기에 쓰면 격리가 무의미해진다.)"
+            f"could not write the db_role marker to local database '{dbname}': {e} "
+            "(로컬 창 DB 에 개발 표식을 쓰지 못했다.)"
         )
-    if not dbname.startswith("pfp_"):
-        pytest.fail(
-            f"connected to '{dbname}', which is not one of this project's "
-            "per-window databases (pfp_*). Check backend/.env DB_NAME."
-        )
-    return dbname
+    _marked_local.add(dbname)
 
 
 @pytest.fixture

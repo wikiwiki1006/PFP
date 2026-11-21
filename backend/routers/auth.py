@@ -699,10 +699,17 @@ def _resolve_login_id(raw: str) -> str:
 # 실서비스 계정과 같은 공간에 쌓인다. 대신 이 계정 하나만 미리 만들어 두고
 # 로컬 테스트는 항상 이걸로 한다 (backend/scripts/seed_test_user.py).
 #
+# 이 계정은 **인증 에뮬레이터에만** 있다 — 시드 스크립트가 에뮬레이터 없이는
+# 돌지 않는다. 예전 주소(test@gmail.com)는 비밀번호가 dev.sh 머리에 평문으로
+# 적혀 있었고, Firebase 프로젝트가 로컬·운영 공용이라 그 계정이 운영에 생기는
+# 순간 공개 리포의 비밀번호로 운영 계정에 들어갈 수 있었다 (ISSUES S-1).
+# 비밀번호는 Secret Manager(TEST_USER_PASSWORD)에만 있다. 도메인이 .local 이라
+# 메일이 오갈 수 없는 것도 관리자 계정과 같은 이유로 안전하다.
+#
 # 예약어로 둬서 아무도 이 주소로 가입하지 못하게 한다. 그래야 운영에서
 # 누가 같은 주소로 가입을 시도해도 _reconcile_account 가 이 인증 계정을
 # 지워버리지 않는다 — 지워지면 로컬 로그인이 조용히 망가진다.
-LOCAL_TEST_EMAIL = "test@gmail.com"
+LOCAL_TEST_EMAIL = "dev@pfp.local"
 
 
 def _is_reserved(email: str) -> bool:

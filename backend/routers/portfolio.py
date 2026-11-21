@@ -10,10 +10,10 @@ from datetime import datetime
 from typing import Optional
 
 import pandas as pd
-from backend.routers._errors import hidden_http_error, log_hidden
+from backend.routers._errors import hidden_http_error
 from backend.services.auth import current_user
 from backend.services.markets import market_param
-from fastapi import Depends, APIRouter, HTTPException, Header
+from fastapi import Depends, APIRouter, HTTPException
 from pydantic import BaseModel
 
 from backend.db.portfolio_repo import (
@@ -94,12 +94,18 @@ def _portfolio_close_df(
 
 
 def _period_covering_first_trade(trade_log: list, minimum: str = "2y") -> str:
-    """첫 거래일(입금 포함)까지 포함하는 최소 가격 기간을 고른다.
+    """첫 거래일(입금 포함)까지 포함하는 최소 가격 기간을 고른다 — 최대 "5y".
 
     period 를 "2y" 로 고정하면 그보다 오래된 계좌는 그래프 왼쪽이 잘려
     "최초 입금일부터" 보이지 않는다. 첫 거래일까지의 경과 연수를 보고
-    yfinance 가 지원하는 구간 중 이를 덮는 가장 짧은 것을 고른다
-    (필요 이상으로 길게 받으면 조회·계산 비용만 늘어난다).
+    이를 덮는 가장 짧은 구간을 고른다 (길게 받으면 조회·계산 비용만 는다).
+
+    **상한은 5년이다.** 일봉 DB 는 최근 5년만 둔다(price_source.RETENTION_YEARS)
+    — "10y"/"max" 를 달라고 해도 DB 에는 그 앞이 없고, FMP 도 보관 기간 앞은
+    요청하지 않는다. 첫 거래가 5년보다 오래된 계좌는 곡선이 보관 범위 첫날에서
+    시작한다: build_equity_curve 는 그 앞의 거래를 첫 날짜에 몰아서 재생하므로
+    (searchsorted side="left") 첫 점의 보유·현금은 맞고, 누적 수익률은 그 날을
+    기준(0%)으로 잰다.
     """
     from datetime import date
     dates = []
@@ -118,10 +124,7 @@ def _period_covering_first_trade(trade_log: list, minimum: str = "2y") -> str:
     _MIN_YEARS = {"1y": 1, "2y": 2, "5y": 5, "10y": 10}.get(minimum, 2)
     # 첫 거래일을 확실히 덮도록 여유를 두되, 최소 기간보다 짧아지지 않게 한다.
     need = max(years + 0.05, _MIN_YEARS)
-    for span, yrs in (("2y", 2), ("5y", 5), ("10y", 10)):
-        if need <= yrs:
-            return span
-    return "max"
+    return "2y" if need <= 2 else "5y"      # 5y 가 보관 상한 (docstring)
 
 
 # ── Holdings ───────────────────────────────────────────────────────────────────
@@ -930,6 +933,22 @@ def ticker_exists(ticker: str = "", market: str = Depends(market_param)):
     if known is not None:
         return {"ticker": sym, "exists": True, "name": known.get("name", "")}
 
+    from backend.services.price_source import fmp_symbol
+    fsym = fmp_symbol(sym)
+
+    def _check_fmp():
+        """FMP quote 로 확인. 없는 심볼이면 빈 응답 → False.
+
+        조회 자체가 실패하면 None — 캐시에 남지 않고(_cached 는 None 을 다시
+        계산한다) 이번 응답은 '없음' 으로 닫힌다 (§2.3: 확인 불가는 통과가 아니다).
+        """
+        from backend.services import fmp
+        try:
+            return fmp.quote(fsym) is not None
+        except fmp.FMPError as e:
+            logger.warning(f"[ticker-exists] {sym} FMP 확인 실패: {e}")
+            return None
+
     def _check_yfinance() -> bool:
         try:
             import yfinance as yf
@@ -941,7 +960,8 @@ def ticker_exists(ticker: str = "", market: str = Depends(market_param)):
             logger.warning(f"[ticker-exists] {sym} yfinance 확인 실패: {e}")
             return False
 
-    exists = _cached(f"ticker_exists::{sym}", 3600, _check_yfinance)
+    exists = _cached(f"ticker_exists::{sym}", 3600,
+                     _check_fmp if fsym is not None else _check_yfinance)
     return {"ticker": sym, "exists": bool(exists), "name": None}
 
 
@@ -1000,6 +1020,27 @@ def get_ticker_price(ticker: str, _auth: dict = Depends(current_user), market: s
         }
 
     # 상장은 돼 있는데 시세만 못 받은 경우 — 마지막으로 직접 조회한다.
+    from backend.services.price_source import fmp_symbol
+    fsym = fmp_symbol(sym)
+    if fsym is not None:
+        from backend.services import fmp
+        try:
+            fq = fmp.quote(fsym)
+        except fmp.FMPError as e:
+            raise hidden_http_error(logger, f"현재가 직접 조회 ({sym}, {market}, FMP)", e, status_code=404,
+                                    message=f"{sym} 시세를 받아오지 못했습니다. 잠시 후 다시 시도해 주세요.")
+        try:
+            px = float((fq or {}).get("price"))
+        except (TypeError, ValueError):
+            px = None
+        if px is None or not (px > 0):
+            raise HTTPException(status_code=404, detail=f"티커 {sym}의 시세가 없습니다")
+        return {
+            "ticker":   sym,
+            "price":    round(px, 4),
+            "name":     known.get("name", ""),
+            "currency": currency,
+        }
     try:
         import yfinance as yf
         hist = yf.Ticker(sym).history(period="5d")
@@ -1376,29 +1417,3 @@ def setup_portfolio(body: PortfolioSetupRequest, _auth: dict = Depends(current_u
 # GET /users (전체 사용자 목록)와 POST /users/{id} (임의 계정 생성)는 삭제했다.
 # 전자는 모든 가입자의 ID·이메일을 인증 없이 노출했고, 후자는 아무나 계정을
 # 만들 수 있게 했다. 계정 수명주기는 이제 Firebase Auth 와 /api/auth 가 맡는다.
-
-
-# ── 개인 데이터 새로고침 ────────────────────────────────────────────────────────
-
-@router.post("/refresh")
-def refresh_portfolio(_auth: dict = Depends(current_user), market: str = Depends(market_param)):
-    """
-    사용자 포트폴리오 종목의 최신 가격 강제 수집.
-    새로고침 버튼 클릭 시 프론트엔드에서 호출.
-    """
-    uid = _auth["uid"]
-    holdings = get_holdings(uid, market=market)
-    tickers = [t for t in holdings if t != "CASH"]
-    if not tickers:
-        return {"ok": True, "tickers": [], "message": "보유 종목 없음"}
-
-    try:
-        from backend.db.scheduler import refresh_user_prices
-        refresh_user_prices(tickers)
-        return {"ok": True, "tickers": tickers, "message": f"{len(tickers)}개 종목 가격 갱신 완료"}
-    except Exception as e:
-        # 예전에는 로그 없이 str(e) 만 응답에 실었다 — 서버에는 실패 흔적이 없고
-        # 사용자에게는 내부 문구가 갔다. 응답 모양(ok=False)은 그대로 둔다.
-        log_hidden(logger, f"보유 종목 가격 갱신 ({market}, {len(tickers)}종목)", e)
-        return {"ok": False, "tickers": tickers,
-                "message": "가격 갱신에 실패했습니다. 잠시 후 다시 시도해 주세요."}

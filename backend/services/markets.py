@@ -13,8 +13,11 @@ services/markets.py
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Literal, Optional
+
+logger = logging.getLogger(__name__)
 
 MarketCode = Literal["US", "KR"]
 DEFAULT_MARKET: MarketCode = "US"
@@ -277,8 +280,11 @@ def name_map_for(tickers, market: str | None = None) -> dict[str, str]:
                 n = names.get(t) or names.get(t.upper())
                 if n:
                     out[t] = n
-        except Exception:
-            pass
+        except Exception as e:
+            # 사전이 죽으면 아래 폴백이 채우지만, 폴백도 비면 화면에 종목코드만
+            # 남는다 (ISSUES C). 어디서 빠졌는지 알 수 있게 남긴다.
+            logger.warning("한국 종목명 사전 조회 실패 (%d개) — 종목코드가 그대로 보일 수 있다: %s",
+                           len(kr), e)
         # 이름 사전에 없으면 상장 목록에서 하나씩 채운다.
         for t in kr:
             if t not in out:

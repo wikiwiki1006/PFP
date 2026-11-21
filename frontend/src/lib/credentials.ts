@@ -8,26 +8,8 @@
  * 한쪽을 바꾸면 다른 쪽도 함께 바꿔야 한다.
  */
 
-const USERNAME_RE = /^[a-z][a-z0-9_-]{3,19}$/
-
-const RESERVED = new Set([
-  'admin', 'administrator', 'root', 'system', 'support', 'help', 'official',
-  'pfp', 'api', 'auth', 'login', 'signup', 'user', 'users', 'me', 'null',
-  'undefined', 'test', 'guest', 'anonymous', 'master', 'manager', 'staff',
-])
-
 export function normalizeUsername(raw: string): string {
   return (raw ?? '').normalize('NFKC').trim().toLowerCase()
-}
-
-/** 통과하면 빈 문자열, 아니면 사용자에게 보여줄 사유. */
-export function checkUsername(raw: string): string {
-  const u = normalizeUsername(raw)
-  if (!u) return '아이디를 입력해 주세요.'
-  if (u.length < 4 || u.length > 20) return '아이디는 4~20자여야 합니다.'
-  if (!USERNAME_RE.test(u)) return '영문 소문자로 시작하고, 영문·숫자·밑줄(_)·하이픈(-)만 쓸 수 있습니다.'
-  if (RESERVED.has(u)) return '사용할 수 없는 아이디입니다.'
-  return ''
 }
 
 export interface PasswordCheck {

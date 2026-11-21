@@ -6,8 +6,8 @@ AI-powered Black-Litterman portfolio optimization.
 Pipeline (모든 IO 병렬 실행):
   ⓪ 저장된 종목별 AI 뷰 조회 (backend.db.ai_view_cache — 시장·투자기간·종목,
      다음 '장 마감 + 30분' 까지 모든 사용자가 공유)
-  ① yfinance prices  ‖  Perplexity news  ‖  yfinance Ticker.info (fundamentals)
-     (뉴스는 저장된 뷰가 없는 종목만 — 전부 있으면 부르지 않는다)
+  ① 시세 DB prices  ‖  Perplexity news  ‖  fundamentals (미국 FMP · 그 밖 yfinance)
+     (뉴스·펀더멘털은 저장된 뷰가 없는 종목만 — 전부 있으면 부르지 않는다)
   ② AI views (Perplexity sonar-pro) — 밸류에이션·성장·애널리스트·모멘텀 종합
      → forward-looking 예상수익. 저장된 뷰가 없는 종목만 묻고, 받은 뷰만 저장한다
   ③ Ledoit-Wolf cov  →  Black-Litterman (Idzorek confidence)
@@ -71,20 +71,22 @@ def _pct(v, digits: int = 1) -> Optional[float]:
 def _select_data_period(holding_period_years: float) -> str:
     """투자기간 기반 역사 데이터 기간 자동 선택.
 
-    규칙: 투자기간 × ~3배 (최소 2년) — 비즈니스 사이클을 충분히 포착.
-    yfinance 최대 ~10년, Ledoit-Wolf 안정성을 위해 최소 120거래일 필요.
+    규칙: 투자기간 × ~3배, **최소 2년 · 최대 5년**. Ledoit-Wolf 안정성을 위해
+    최소 120거래일이 필요하다.
+
+    상한이 5년인 이유: 시세 DB(market_prices)는 최근 5년만 보관한다
+    (`price_source.RETENTION_YEARS`). 예전에는 투자기간 5년 이하에 7y, 그 위에 10y
+    를 골랐는데, 이제 그 기간을 요청해도 DB 에는 5년치뿐이라 **결과는 5년 데이터
+    인데 응답의 `data_period` 는 7y·10y 라고 말하게 된다.** 받을 수 없는 기간을
+    고르지 않는다.
     """
     y = float(holding_period_years)
     if y <= 0.5:
         return "2y"    # 단기: 최근성 중시, 계절성 포착
     elif y <= 1.0:
         return "3y"    # 1년: 완전한 연간 사이클
-    elif y <= 2.0:
-        return "5y"    # 2년: 비즈니스 사이클 포함
-    elif y <= 5.0:
-        return "7y"    # 5년: 여러 경제 사이클
     else:
-        return "10y"   # 장기: 전체 시장 사이클
+        return "5y"    # 2년 이상: 비즈니스 사이클 포함 (DB 보관 한도)
 
 
 def _compute_extended_metrics(
@@ -278,6 +280,18 @@ def _fetch_prices(tickers: list[str], period: str = "1y") -> pd.DataFrame:
     return df[valid]
 
 
+def _fetch_benchmark(bench_ticker: str, period: str) -> Optional[pd.Series]:
+    """기준 지수 종가 (베타·알파용). 시세 DB 를 거친다 — 예전에는 캐시 없이
+    `yf.download` 를 매번 불렀다. 없으면 None."""
+    from backend.services.market_data import get_close_df
+    df = get_close_df([bench_ticker], period=period, ttl=300, include_market=False)
+    if df is None or df.empty or bench_ticker not in df.columns:
+        logger.warning("벤치마크 %s 종가가 비어 있다 (period=%s)", bench_ticker, period)
+        return None
+    s = df[bench_ticker].dropna()
+    return s if not s.empty else None
+
+
 def _compute_price_stats(prices: pd.DataFrame) -> dict:
     """다기간 수익률 + 52주 고/저 + 변동성 산출."""
     stats = {}
@@ -310,75 +324,132 @@ def _compute_price_stats(prices: pd.DataFrame) -> dict:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 2. 펀더멘털 (yfinance Ticker.info) — 병렬 수집
+# 2. 펀더멘털 (미국 FMP · 그 밖 yfinance Ticker.info) — 병렬 수집
 # ─────────────────────────────────────────────────────────────────────────────
 
+# FMP 펀더멘털은 종목당 7회 호출이고 분당 한도를 나눠 쓴다. TTM 지표·컨센서스는
+# 하루 안에 크게 바뀌지 않으므로 종목별로 12시간 공용 캐시에 둔다 (사용자별이
+# 아니다 — 공개 정보다). 키에 출처를 넣는다: 같은 티커라도 yfinance 경로와
+# 단위 변환 규칙이 다르다.
+_FUND_CACHE_KEY = "opt_fundamentals:fmp:{ticker}"
+_FUND_CACHE_TTL = 12 * 3600
+# 엔드포인트 일부가 실패한 결과는 짧게만 둔다 — 12시간 동안 빈칸으로 굳히지 않는다.
+_FUND_CACHE_TTL_PARTIAL = 30 * 60
+
+
+def _fundamentals_from_info(info: dict) -> dict:
+    """yfinance `info` 모양의 사전(FMP 는 `report_writer.fmp_fundamentals` 가 같은
+    키·같은 단위로 만든다) → 최적화 프롬프트용 지표."""
+    cur  = info.get("currentPrice") or info.get("regularMarketPrice") or 0
+    tgt  = info.get("targetMeanPrice") or info.get("targetMedianPrice")
+    analyst_upside = round((tgt / cur - 1) * 100, 2) if (tgt and cur) else None
+    return {
+        # ── 밸류에이션 ──────────────────────────────────
+        "pe_forward":       _round_or_none(info.get("forwardPE")),
+        "pe_trailing":      _round_or_none(info.get("trailingPE")),
+        "pb_ratio":         _round_or_none(info.get("priceToBook")),
+        "peg_ratio":        _round_or_none(info.get("pegRatio")),
+        "ev_ebitda":        _round_or_none(info.get("enterpriseToEbitda")),
+        "price_to_sales":   _round_or_none(info.get("priceToSalesTrailing12Months")),
+        # yfinance 의 dividendYield 는 **이미 퍼센트**다. 실측:
+        #   AAPL 0.34 · 005930.KS 0.56
+        # `_pct` 로 또 100 을 곱하면 34%·56% 가 됐다. 크기로 단위를
+        # 추측하지 않는다 — 같은 info dict 안에서 필드마다 단위가 다르고
+        # (payoutRatio 0.1204·profitMargins 0.276 은 분수), 크기 휴리스틱은
+        # 저수익률 종목에서 틀린다. FMP 의 분수(0.0217)는 fmp_fundamentals 가
+        # 경계에서 퍼센트로 바꿔 넘긴다.
+        "div_yield_pct":    _round_or_none(info.get("dividendYield"), 2),
+        # 0 으로 채우지 않는다 — 시가총액·FCF 를 모르는 것과 0 인 것은 다르다 (§2.3).
+        "market_cap_b":     _round_or_none(info["marketCap"] / 1e9, 1)
+                            if info.get("marketCap") is not None else None,
+        # ── 성장 & 수익성 ────────────────────────────────
+        "rev_growth_yoy":   _pct(info.get("revenueGrowth")),
+        "earnings_growth":  _pct(info.get("earningsGrowth")),
+        "roe":              _pct(info.get("returnOnEquity")),
+        "roa":              _pct(info.get("returnOnAssets")),
+        "profit_margin":    _pct(info.get("profitMargins")),
+        "gross_margin":     _pct(info.get("grossMargins")),
+        "ebitda_margin":    _pct(info.get("ebitdaMargins")),
+        "revenue_per_share":_round_or_none(info.get("revenuePerShare")),
+        "eps_trailing":     _round_or_none(info.get("trailingEps")),
+        "eps_forward":      _round_or_none(info.get("forwardEps")),
+        # ── 재무 건전성 ──────────────────────────────────
+        # debtToEquity 도 퍼센트다 (실측: AAPL 78.445 = 0.78배,
+        # 005930.KS 3.868 = 0.039배). 값은 그대로 두고 프롬프트에서
+        # 단위를 붙인다 — `_build_ticker_section` 참고. FMP 의 배수(1.11)는
+        # fmp_fundamentals 가 퍼센트(111)로 바꿔 넘긴다.
+        "debt_to_equity":   _round_or_none(info.get("debtToEquity")),
+        "current_ratio":    _round_or_none(info.get("currentRatio")),
+        "quick_ratio":      _round_or_none(info.get("quickRatio")),
+        "free_cashflow_b":  _round_or_none(info["freeCashflow"] / 1e9, 1)
+                            if info.get("freeCashflow") is not None else None,
+        # ── 시장 리스크 ──────────────────────────────────
+        # 공매도 지표(shortRatio·shortPercentOfFloat)는 받지 않는다. FMP 에는 공매도
+        # 데이터가 아예 없고, 한쪽 시장에만 있는 지표로 판정 규칙을 두지 않기로 했다.
+        "beta":             _round_or_none(info.get("beta")),
+        # ── 애널리스트 컨센서스 ──────────────────────────
+        "analyst_target":       _round_or_none(tgt),
+        "analyst_upside_pct":   analyst_upside,
+        "analyst_rating_mean":  _round_or_none(info.get("recommendationMean")),  # 1=strong buy, 5=sell
+        "analyst_rating_key":   info.get("recommendationKey") or "",
+        "analyst_count":        info.get("numberOfAnalystOpinions"),
+        # FMP 는 애널리스트 수가 아니라 투자의견 **건수**를 준다 (AAPL 112건) —
+        # 프롬프트가 "N명 커버" 로 적지 않게 무엇을 센 값인지 같이 싣는다.
+        "analyst_count_kind":   "grades" if info.get("gradeCounts") else "analysts",
+        # ── 메타 ─────────────────────────────────────────
+        "sector":   info.get("sector") or "",
+        "industry": info.get("industry") or "",
+        "country":  info.get("country") or "",
+    }
+
+
+def _fmp_fundamentals_cached(t: str) -> dict:
+    """FMP 펀더멘털 (공용 캐시 12시간). 실패는 예외로 올린다."""
+    from backend.db.market_cache import get_common, save_common
+    from backend.services.report_writer import fmp_fundamentals
+
+    key = _FUND_CACHE_KEY.format(ticker=t.strip().upper())
+    hit = get_common(key)
+    if isinstance(hit, dict) and hit:
+        return hit
+    info = fmp_fundamentals(t, annual=False)
+    data = _fundamentals_from_info(info)
+    missing = info.get("_missing") or []
+    ttl = _FUND_CACHE_TTL_PARTIAL if missing else _FUND_CACHE_TTL
+    if missing:
+        logger.warning("펀더멘털 일부 미수집 (%s: %s) — %d분만 캐시한다",
+                       t, missing, ttl // 60)
+    save_common(key, data, ttl_seconds=ttl)
+    return data
+
+
 def _gather_fundamentals(tickers: list[str]) -> dict:
-    """각 티커에 대해 밸류에이션·성장·수익성·애널리스트·리스크 지표 병렬 수집."""
+    """각 티커에 대해 밸류에이션·성장·수익성·애널리스트·리스크 지표 병렬 수집.
+
+    미국 종목(`price_source.route` 가 'fmp')은 FMP(12시간 공용 캐시), 그 밖(한국·
+    FMP 키 없음)은 예전처럼 yfinance `info`.
+    """
     import yfinance as yf
+    from backend.services.price_source import route
 
     def _fetch_one(t: str) -> tuple[str, dict]:
+        if route(t)[0] == "fmp":
+            try:
+                return t, _fmp_fundamentals_cached(t)
+            except Exception:
+                logger.warning("FMP 펀더멘털 수집 실패 (%s) — 그 종목은 값 없이 진행", t,
+                               exc_info=True)
+                return t, {}
         try:
             info = yf.Ticker(t).info or {}
-            cur  = info.get("currentPrice") or info.get("regularMarketPrice") or 0
-            tgt  = info.get("targetMeanPrice") or info.get("targetMedianPrice")
-            analyst_upside = round((tgt / cur - 1) * 100, 2) if (tgt and cur) else None
-
-            return t, {
-                # ── 밸류에이션 ──────────────────────────────────
-                "pe_forward":       _round_or_none(info.get("forwardPE")),
-                "pe_trailing":      _round_or_none(info.get("trailingPE")),
-                "pb_ratio":         _round_or_none(info.get("priceToBook")),
-                "peg_ratio":        _round_or_none(info.get("pegRatio")),
-                "ev_ebitda":        _round_or_none(info.get("enterpriseToEbitda")),
-                "price_to_sales":   _round_or_none(info.get("priceToSalesTrailing12Months")),
-                # yfinance 의 dividendYield 는 **이미 퍼센트**다. 실측:
-                #   AAPL 0.34 · 005930.KS 0.56
-                # `_pct` 로 또 100 을 곱하면 34%·56% 가 됐다. 크기로 단위를
-                # 추측하지 않는다 — 같은 info dict 안에서 필드마다 단위가 다르고
-                # (payoutRatio 0.1204·profitMargins 0.276 은 분수), 크기 휴리스틱은
-                # 저수익률 종목에서 틀린다.
-                "div_yield_pct":    _round_or_none(info.get("dividendYield"), 2),
-                "market_cap_b":     _round_or_none((info.get("marketCap") or 0) / 1e9, 1),
-                # ── 성장 & 수익성 ────────────────────────────────
-                "rev_growth_yoy":   _pct(info.get("revenueGrowth")),
-                "earnings_growth":  _pct(info.get("earningsGrowth")),
-                "roe":              _pct(info.get("returnOnEquity")),
-                "roa":              _pct(info.get("returnOnAssets")),
-                "profit_margin":    _pct(info.get("profitMargins")),
-                "gross_margin":     _pct(info.get("grossMargins")),
-                "ebitda_margin":    _pct(info.get("ebitdaMargins")),
-                "revenue_per_share":_round_or_none(info.get("revenuePerShare")),
-                "eps_trailing":     _round_or_none(info.get("trailingEps")),
-                "eps_forward":      _round_or_none(info.get("forwardEps")),
-                # ── 재무 건전성 ──────────────────────────────────
-                # debtToEquity 도 퍼센트다 (실측: AAPL 78.445 = 0.78배,
-                # 005930.KS 3.868 = 0.039배). 값은 그대로 두고 프롬프트에서
-                # 단위를 붙인다 — `_build_ticker_section` 참고.
-                "debt_to_equity":   _round_or_none(info.get("debtToEquity")),
-                "current_ratio":    _round_or_none(info.get("currentRatio")),
-                "quick_ratio":      _round_or_none(info.get("quickRatio")),
-                "free_cashflow_b":  _round_or_none((info.get("freeCashflow") or 0) / 1e9, 1),
-                # ── 시장 리스크 ──────────────────────────────────
-                "beta":             _round_or_none(info.get("beta")),
-                "short_ratio":      _round_or_none(info.get("shortRatio")),  # 공매도 청산 소요일
-                "short_pct_float":  _pct(info.get("shortPercentOfFloat")),
-                # ── 애널리스트 컨센서스 ──────────────────────────
-                "analyst_target":       _round_or_none(tgt),
-                "analyst_upside_pct":   analyst_upside,
-                "analyst_rating_mean":  _round_or_none(info.get("recommendationMean")),  # 1=strong buy, 5=sell
-                "analyst_rating_key":   info.get("recommendationKey", ""),
-                "analyst_count":        info.get("numberOfAnalystOpinions"),
-                # ── 메타 ─────────────────────────────────────────
-                "sector":   info.get("sector", ""),
-                "industry": info.get("industry", ""),
-                "country":  info.get("country", ""),
-            }
+            return t, _fundamentals_from_info(info)
         except Exception as e:
             logger.warning("펀더멘털 수집 실패 (%s) — 그 종목은 값 없이 진행", t,
                            exc_info=True)
             return t, {}
 
+    if not tickers:
+        return {}
     with ThreadPoolExecutor(max_workers=min(len(tickers), 8)) as ex:
         futures = {ex.submit(_fetch_one, t): t for t in tickers}
         result = {}
@@ -500,7 +571,8 @@ def _build_ticker_section(t: str, ps: dict, f: dict, market: str) -> str:
         # 레버리지" 로 서술된다.
         fin.append(f"D/E {f['debt_to_equity']:.1f}%")
     if f.get("current_ratio") is not None:  fin.append(f"유동비율 {f['current_ratio']:.1f}x")
-    if f.get("short_pct_float") is not None: fin.append(f"공매도 {f['short_pct_float']:.1f}%")
+    # 공매도 비율 줄은 없앴다 — FMP 에 공매도 데이터가 없어 미국 종목에서 늘 비고,
+    # 한쪽 시장에서만 나오는 지표를 판정 규칙(옛 지침 6번)에 걸지 않기로 했다.
     if f.get("beta") is not None:            fin.append(f"베타 {f['beta']:.2f}")
     if fin:
         lines.append(f"  리스크지표: {' | '.join(fin)}")
@@ -520,7 +592,11 @@ def _build_ticker_section(t: str, ps: dict, f: dict, market: str) -> str:
         if rating:
             parts.append(rating)
         if f.get("analyst_count") is not None:
-            parts.append(f"{f['analyst_count']}명 커버")
+            # FMP 는 투자의견 건수(AAPL 112건)라 '명' 으로 적으면 커버리지가 부풀려진다.
+            if f.get("analyst_count_kind") == "grades":
+                parts.append(f"투자의견 {f['analyst_count']}건")
+            else:
+                parts.append(f"{f['analyst_count']}명 커버")
         lines.append(f"  애널리스트: {' | '.join(parts)}")
 
     return "\n".join(lines)
@@ -571,11 +647,10 @@ def _generate_ai_views(
 3. 애널리스트 목표가는 구조적으로 30% 과낙관이므로 그대로 사용 금지. 실제 괴리율의 절반 이하로 할인해 반영
 4. 52주 고점 −5% 이내 → 추가 상승 여력 제한, expected_return 하향
 5. 베타 > 1.5 → 고위험, macro 불확실성에 취약 → confidence 하향 + expected_return 보수적 조정
-6. 공매도 비율 > 15% → 하락 압력 실재, 반드시 Bearish/음수 반영
-7. D/E 높고 금리 상승 환경 → 이자 부담 증가, 하락 위험 반영
-8. 이익성장·매출성장 < 0 또는 가이던스 하향 → 반드시 음수 expected_return 부여
-9. 뉴스에 실적 서프라이즈·가이던스 변화가 있으면 상향/하향 방향 모두 그대로 반영
-10. 고평가(Fwd P/E > 40, P/S > 15) + 성장 둔화 → 음수 expected_return 필수 검토
+6. D/E 높고 금리 상승 환경 → 이자 부담 증가, 하락 위험 반영
+7. 이익성장·매출성장 < 0 또는 가이던스 하향 → 반드시 음수 expected_return 부여
+8. 뉴스에 실적 서프라이즈·가이던스 변화가 있으면 상향/하향 방향 모두 그대로 반영
+9. 고평가(Fwd P/E > 40, P/S > 15) + 성장 둔화 → 음수 expected_return 필수 검토
 
 ━━━ 편향 방지 ━━━
 - 주식시장 장기 평균 수익률은 연 8~10%. 개별 종목은 이보다 훨씬 낮거나 높을 수 있다.
@@ -1019,7 +1094,8 @@ def run_ai_optimization(
     """
     Full pipeline — 모든 IO 병렬:
       저장된 AI 뷰 조회(ai_view_cache)
-      → prices(yfinance) ‖ news(perplexity, 저장된 뷰가 없는 종목만) ‖ fundamentals(yfinance)
+      → prices(시세 DB) ‖ news(perplexity, 저장된 뷰가 없는 종목만)
+        ‖ fundamentals(미국 FMP · 그 밖 yfinance, 저장된 뷰가 없는 종목만) ‖ benchmark(시세 DB)
       → AI views(perplexity, 저장된 뷰가 없는 종목만) → BL + EfficientFrontier → result
 
     AI 뷰는 (시장, 투자기간, 종목) 단위로 공유된다 — 이번 주기(다음 '장 마감 +
@@ -1076,7 +1152,11 @@ def run_ai_optimization(
         return _fetch_news(news_tickers, market)
 
     def _get_fundamentals():
-        return _gather_fundamentals(tickers)
+        # 펀더멘털은 AI 뷰 프롬프트에만 들어간다 (`_generate_ai_views`). 저장된 뷰가
+        # 있는 종목은 AI 에게 다시 묻지 않으므로 그 종목의 펀더멘털은 쓰이지 않는다 —
+        # 예전에는 요청 전체를 받아 버렸다 (FMP 는 종목당 7회 호출). 뉴스와 같은
+        # 목록이다: AI 에게 물을 종목(to_analyze)은 언제나 이 목록의 부분집합이다.
+        return _gather_fundamentals(news_tickers)
 
     # 베타의 비교 대상은 **그 시장의 기준 지수**다. `SPY` 로 고정돼 있어서,
     # `/terminal` 이 "베타 (코스피 대비) 1.22" 를 보여주는 동안 `/optimizer` 의
@@ -1089,12 +1169,7 @@ def run_ai_optimization(
 
     def _get_benchmark():
         try:
-            import yfinance as yf
-            bm = yf.download(
-                bench_ticker, period=auto_period, progress=False, auto_adjust=True
-            )
-            col = "Close" if "Close" in bm.columns else bm.columns[0]
-            return bm[col].squeeze()
+            return _fetch_benchmark(bench_ticker, auto_period)
         except Exception:
             # 벤치마크가 없으면 `_compute_extended_metrics` 가 베타를 비운다.
             # 그쪽이 `beta_reason="no_benchmark"` 를 함께 실으므로, 화면의
@@ -1107,11 +1182,11 @@ def run_ai_optimization(
         f_prices    = ex.submit(_get_prices)
         # 전 종목이 저장된 뷰면 뉴스를 부르지 않는다 — 쓸 곳이 없는 Perplexity 호출이다.
         f_news      = ex.submit(_get_news) if news_tickers else None
-        f_fund      = ex.submit(_get_fundamentals)
+        f_fund      = ex.submit(_get_fundamentals) if news_tickers else None
         f_benchmark = ex.submit(_get_benchmark)
         prices       = f_prices.result()
         news_ctx     = f_news.result() if f_news is not None else ""
-        fundamentals = f_fund.result()
+        fundamentals = f_fund.result() if f_fund is not None else {}
         benchmark    = f_benchmark.result()
 
     if prices.empty:
@@ -1196,7 +1271,9 @@ def run_ai_optimization(
         # 대체 뷰는 예전에는 key_driver 문구로만 구별됐다.
         "ai_view_source":         ai_view_source,
         "price_stats":            price_stats,
-        "fundamentals":           {t: fundamentals.get(t, {}) for t in valid},
+        # 이번 요청에서 받은 종목만 싣는다. 저장된 뷰를 재사용한 종목은 펀더멘털을
+        # 받지 않았다 — `{}` 를 채워 넣으면 '값 없음' 과 '안 받음' 이 같은 모양이 된다.
+        "fundamentals":           {t: fundamentals[t] for t in valid if t in fundamentals},
         "optimizations":          opt["optimizations"],
         "effective_target_return": opt["effective_target_return"],
         "posterior_returns":      opt["posterior_returns"],

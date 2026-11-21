@@ -2,39 +2,31 @@
  * TickerDetailModal
  * 종목 검색 후 표시되는 전체화면 상세 분석 모달
  * 차트: 캔들스틱 + 이평선(MA) + 볼린저밴드(BB) + 거래량 + 스토케스틱
- * 우측 상단: Quant Scoreboard / Optimizer / Panic (placeholder)
- * 우측 하단: VaR 히스토그램 (CVaR 제외)
- * 하단: 펀드 정보 / 성과 / 리스크
+ *   — 미국 보통주는 TradingView 위젯, 그 밖은 lightweight-charts (lib/chartProvider.ts).
+ *   확대·이동은 둘 다 차트가 스스로 한다. 예전의 recharts 자체 차트와 그 줌·팬
+ *   코드는 2026-11 에 지웠다 — 되돌려야 하면 git 이력에서 꺼낸다.
+ * 우측: 종목 정보 / 성과 / 리스크·기술적 지표
+ * 하단: 퀀트 스코어보드 / 시장 국면·포트폴리오 내 위치 / 패닉 / VaR 히스토그램
  */
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import {
-  ComposedChart, BarChart, LineChart,
-  Bar, Line, Area, XAxis, YAxis, CartesianGrid, Tooltip,
-  ResponsiveContainer, ReferenceLine, Cell, Customized,
+  BarChart, Bar, XAxis, YAxis, ResponsiveContainer, ReferenceLine, Cell,
 } from 'recharts'
-import { X, Search, TrendingUp, TrendingDown, Minus } from 'lucide-react'
+import { X, Search, TrendingUp, TrendingDown } from 'lucide-react'
 import { getTickerDetail, searchTickers } from '@/api'
-import type { TickerDetail, OHLCVPoint, TickerDetailQuant } from '@/types'
+import type { TickerDetail, TickerDetailQuant } from '@/types'
 import { useTheme } from '@/lib/ThemeContext'
 import { useIsMobile } from '@/lib/useIsMobile'
-import { formatAxisPrice, formatPrice } from '@/lib/market'
+import { formatPrice } from '@/lib/market'
 import { useMarket } from '@/lib/useMarket'
 import { useTickerNames } from '@/lib/useTickerNames'
 import { pickOnEnter, moveHighlight, selectionLabel, type Suggestion } from '@/lib/suggestions'
 import SuggestionList from './SuggestionList'
-import { zoomAround, plotRatio } from './chartZoom'
 import TradingViewChart from './TradingViewChart'
-import { tradingViewSymbol, lightweightChartFor, priceMarketOf,
+import { tradingViewSymbol, priceMarketOf,
          MA_PERIODS, NO_OVERLAYS, type ChartOverlays, type MaPeriod } from '@/lib/chartProvider'
 import LightweightDailyChart, { type DailyChartPalette } from './LightweightDailyChart'
-
-// 캔들 차트 JSX 에 준 margin/축 크기와 반드시 같아야 한다(아래 렌더 부분 참조).
-// 확대 기준점(커서 x → 플롯 비율)과 볼린저밴드 안/밖 판정이 이 값으로 플롯
-// 경계를 잡는다. 거래량·스토캐스틱 차트도 같은 Y축 폭·오른쪽 여백을 쓴다.
-const CANDLE_MARGIN = { top: 8, right: 12, bottom: 0 }
-const CANDLE_Y_AXIS_WIDTH  = 60
-const CANDLE_X_AXIS_HEIGHT = 20
 
 // ── 색상 팔레트 ──────────────────────────────────────────────────────────────
 /**
@@ -56,7 +48,6 @@ const DARK = {
   ma200:  '#a855f7',
   bbUpper:'#64748b',
   bbLower:'#64748b',
-  bbFill: 'rgba(100,116,139,0.08)',
   stochK: '#f59e0b',
   stochD: '#3b82f6',
   vol:    '#1e3a5f',
@@ -93,7 +84,6 @@ const LIGHT: typeof DARK = {
   ma200:  '#9333ea',
   bbUpper:'#94a3b8',
   bbLower:'#94a3b8',
-  bbFill: 'rgba(100,116,139,0.10)',
   stochK: '#d97706',
   stochD: '#2563eb',
   vol:    '#c7d7ea',
@@ -137,7 +127,9 @@ const fp = (v: number | null | undefined, d = 2) =>
   v == null ? 'N/A' : `${v >= 0 ? '+' : ''}${v.toFixed(d)}%`
 const fn = (v: number | null | undefined, d = 2) =>
   v == null ? 'N/A' : v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d })
-const fvol = (v: number) => {
+// 거래량이 없는 계열(국채 금리 등)은 서버가 null 을 준다 — 0 으로 그리지 않는다.
+const fvol = (v: number | null | undefined) => {
+  if (v == null || !Number.isFinite(v)) return 'N/A'
   if (v >= 1e9) return `${(v / 1e9).toFixed(1)}B`
   if (v >= 1e6) return `${(v / 1e6).toFixed(1)}M`
   if (v >= 1e3) return `${(v / 1e3).toFixed(0)}K`
@@ -145,43 +137,6 @@ const fvol = (v: number) => {
 }
 const perfColor = (v: number | null | undefined, C: Palette) =>
   v == null ? C.muted : v >= 0 ? C.up : C.down
-
-// ── 캔들스틱 SVG 레이어 (offset 기반 직접 픽셀 계산 — recharts 내부 scale 의존 없음) ──
-function makeCandleRenderer(visData: OHLCVPoint[], priceDomain: [number, number], C: Palette) {
-  return function CandlestickLayer({ offset }: any) {
-    if (!offset || !visData?.length) return null
-    const { left, top, width, height } = offset
-    const [yMin, yMax] = priceDomain
-    const N = visData.length
-    const bw = Math.max(2, (width / N) * 0.7)
-
-    const yPx = (v: number) =>
-      Number.isFinite(v) ? top + (yMax - v) / (yMax - yMin) * height : top
-
-    return (
-      <g>
-        {visData.map((d, i) => {
-          const cx = left + (i + 0.5) * (width / N)
-          const isUp = d.close >= d.open
-          const color = isUp ? C.up : C.down
-          const yH = yPx(d.high)
-          const yL = yPx(d.low)
-          const yO = yPx(d.open)
-          const yC = yPx(d.close)
-          const bodyTop = Math.min(yO, yC)
-          const bodyH   = Math.max(1, Math.abs(yC - yO))
-          return (
-            <g key={i}>
-              <line x1={cx} y1={yH} x2={cx} y2={yL} stroke={color} strokeWidth={1} />
-              <rect x={cx - bw / 2} y={bodyTop} width={bw} height={bodyH}
-                fill={color} stroke={color} strokeWidth={0.5} opacity={0.9} />
-            </g>
-          )
-        })}
-      </g>
-    )
-  }
-}
 
 // ── Quant 게이지 (반원 SVG) ───────────────────────────────────────────────────
 // score 가 null 이면 바늘을 그리지 않는다. 예전에는 호출부가 `?? 0` 으로
@@ -347,43 +302,6 @@ const VarChart = ({ dist, var95 }: { dist: { x: number; count: number }[]; var95
   )
 }
 
-// ── 커스텀 툴팁 ───────────────────────────────────────────────────────────────
-const CandleTooltip = ({ active, payload, label }: any) => {
-  const C = usePalette()
-  if (!active || !payload?.length) return null
-  const d = payload[0]?.payload as OHLCVPoint
-  if (!d) return null
-  const isUp = d.close >= d.open
-
-  return (
-    <div style={{
-      background: C.inputBg, border: `1px solid ${C.border}`, borderRadius: 6,
-      padding: '8px 12px', fontSize: 11, color: C.text, minWidth: 160,
-    }}>
-      <div style={{ color: C.muted, marginBottom: 4 }}>{label}</div>
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '2px 12px' }}>
-        {[
-          ['O', d.open], ['H', d.high], ['L', d.low],
-          ['C', d.close],
-        ].map(([k, v]) => (
-          <div key={k as string} style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span style={{ color: C.muted }}>{k}</span>
-            <span style={{ color: isUp ? C.up : C.down, fontFamily: 'monospace' }}>
-              {formatPrice(v as number)}
-            </span>
-          </div>
-        ))}
-      </div>
-      <div style={{ borderTop: `1px solid ${C.border}`, marginTop: 4, paddingTop: 4, display: 'flex', justifyContent: 'space-between' }}>
-        <span style={{ color: C.muted }}>Vol</span>
-        <span style={{ fontFamily: 'monospace' }}>{fvol(d.volume)}</span>
-      </div>
-      {d.ma20 && <div style={{ color: C.ma20, fontSize: 10 }}>MA20: {formatPrice(d.ma20)}</div>}
-      {d.ma50 && <div style={{ color: C.ma50, fontSize: 10 }}>MA50: {formatPrice(d.ma50)}</div>}
-    </div>
-  )
-}
-
 // ── 메인 모달 ─────────────────────────────────────────────────────────────────
 interface Props {
   initialTicker?: string
@@ -415,11 +333,10 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
   const [showSug,  setShowSug]  = useState(false)
   const [sugIdx,   setSugIdx]   = useState(-1)
   const searchRef = useRef<HTMLInputElement>(null)
+  const sugTimer  = useRef<ReturnType<typeof setTimeout> | null>(null)   // 자동완성 디바운스
   const shownQuery = query ?? selectionLabel(market, ticker, names[ticker])
-  // null 이면 기존 자체 차트 (한국 종목·지수 등, 또는 VITE_TICKER_CHART=legacy).
+  // null 이면 lightweight-charts (한국 종목·지수·암호화폐 등). 세 번째 경로는 없다 — lib/chartProvider.ts.
   const tvSymbol = data ? tradingViewSymbol(data.ticker) : null
-  // 위젯이 못 그리는 종목(한국 등)은 lightweight-charts 로. false 면 기존 recharts 차트.
-  const lwc = data ? lightweightChartFor(data.ticker) : false
   // 차트가 매 렌더마다 새로 만들어지지 않게 팔레트 객체를 고정한다.
   const lwcPalette = useMemo<DailyChartPalette>(() => ({
     bg: C.bg, grid: C.grid, text: C.text, muted: C.muted, border: C.border,
@@ -433,66 +350,18 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
   // flex-basis 가 **높이**로 읽힌다 — 320px 을 그대로 두면 칸마다 아래가 텅 비었다.
   const cellFlex = isMobile ? '0 0 auto' : '1 1 320px'
 
-  // ── zoom/pan state ─────────────────────────────────────────────────────
-  const [viewStart, setViewStart] = useState(0)
-  const [viewEnd,   setViewEnd]   = useState(0)
-  const chartRef  = useRef<HTMLDivElement>(null)
-  const candleWrapRef = useRef<HTMLDivElement>(null)  // 캔들 서브차트만 — BB 안/밖 판정용
-  const panRef    = useRef<{ x: number; start: number; end: number } | null>(null)
-  const isPanning = useRef(false)
-  const sugTimer  = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // 볼린저밴드 안/밖 판정 함수의 최신 버전을 담아 둔다. 판정 함수는 visData·
-  // priceDomain(아래에서 정의)에 의존하는데, 그걸 팬/핀치 리스너 effect 의
-  // 의존성에 넣으면 뷰가 바뀔 때마다(팬 중 매 프레임) 리스너를 뗐다 다시
-  // 달게 돼 그 자체가 버벅임의 원인이 된다. ref 로 우회한다.
-  const hitTestRef = useRef<((x: number, y: number) => boolean) | null>(null)
-  // 터치로 차트를 짚으면 뜨는 툴팁 — recharts 는 mouseleave 로 지우는데 터치엔
-  // 그에 대응하는 이벤트가 없어 손을 떼도 안 사라진다. 포인터업에서 강제로 숨긴다.
-  const [touchTooltipHidden, setTouchTooltipHidden] = useState(false)
-
-  // 드래그로 팬(좌우 이동)할 때 매 pointermove 마다 setState 로 바로 반영하면
-  // 터치 샘플링 주기(최대 120Hz)마다 캔들·거래량·스토캐스틱 3개 차트가 전부
-  // 다시 그려져 저사양 기기에서 버벅인다. viewRef 를 실제 진행 중인 값의
-  // 기준으로 두고, 화면에 반영(=setState, 리렌더)은 rAF 로 프레임당 한 번만 한다.
-  const viewRef = useRef({ start: 0, end: 0 })
-  const rafRef  = useRef<number | null>(null)
-
-  const scheduleView = useCallback((start: number, end: number) => {
-    viewRef.current = { start, end }
-    if (rafRef.current == null) {
-      rafRef.current = requestAnimationFrame(() => {
-        rafRef.current = null
-        setViewStart(viewRef.current.start)
-        setViewEnd(viewRef.current.end)
-      })
-    }
-  }, [])
-
-  // 버튼 클릭 · 초기 로드처럼 드문 조작은 프레임을 기다리지 않고 바로 반영한다.
-  const commitView = useCallback((start: number, end: number) => {
-    if (rafRef.current != null) { cancelAnimationFrame(rafRef.current); rafRef.current = null }
-    viewRef.current = { start, end }
-    setViewStart(start)
-    setViewEnd(end)
-  }, [])
-
-  // 언마운트 시 예약돼 있던 프레임이 뒤늦게 실행되며 setState 하는 것을 막는다.
-  useEffect(() => () => { if (rafRef.current != null) cancelAnimationFrame(rafRef.current) }, [])
-
   // ── 데이터 로드 ──────────────────────────────────────────────────────────
   const load = useCallback(async (sym: string, p: Period) => {
     if (!sym.trim()) return
     setLoading(true); setError(null)
     try {
-      const d = await getTickerDetail(sym, p)
-      setData(d)
-      commitView(0, d.ohlcv.length)
+      setData(await getTickerDetail(sym, p))
     } catch (e: any) {
       setError(e?.response?.data?.detail || '데이터 로드 실패')
     } finally {
       setLoading(false)
     }
-  }, [commitView])
+  }, [])
 
   // TradingView 위젯 종목은 기간 버튼을 숨긴다(위젯에 자체 기간 막대가 있다). 그런데
   // 기간은 차트 범위만이 아니라 오른쪽 성과·VaR·변동성·퀀트 계산의 데이터 범위이기도
@@ -500,158 +369,6 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
   // 계산된 그럴듯한 오답이 됐다(§1.3b). 위젯 종목은 항상 기본 기간(1Y)으로 받는다.
   const reqPeriod: Period = tradingViewSymbol(ticker) ? '1y' : period
   useEffect(() => { if (ticker) load(ticker, reqPeriod) }, [ticker, reqPeriod, load])
-
-  // ── 줌 · 팬 ────────────────────────────────────────────────────────────
-  // 예전에는 mousedown/mousemove 만 붙어 있어 휴대폰에서는 차트가 아예
-  // 움직이지 않았다. 포인터 이벤트는 마우스와 터치를 같은 방식으로 주므로
-  // 하나로 둘 다 처리한다.
-  // 확대/축소는 휠(데스크탑) · 버튼(모바일) · 두 손가락 핀치로 한다. 핀치는
-  // 예전에 뺐다가 다시 넣었다 — 이번엔 zoomBy 와 마찬가지로 scheduleView(rAF
-  // 배칭)로 넣어서, 터치 샘플링 주기마다 리렌더하던 예전의 버벅임을 없앴다.
-  // 터치 한 손가락일 때는 시작 지점이 볼린저밴드 채널 '안'이면 스크럽(값 표시,
-  // 뷰는 안 움직임), '밖'이면 팬(좌우 이동)으로 나뉜다 — hitTestRef 참고.
-  // data 에만 의존하도록 viewStart/viewEnd 는 state 대신 viewRef 에서 읽는다 —
-  // 그래야 이 함수의 참조가 팬 중에도(매 프레임) 안 바뀌고, 아래 포인터
-  // 이벤트를 붙이는 effect 도 그때마다 리스너를 떼었다 다시 달지 않는다.
-  //
-  // 확대 기준점: 휠은 커서, 핀치는 두 손가락의 중점, +/− 버튼은 가운데(0.5).
-  // 예전에는 전부 가운데였다 — 차트 왼쪽 끝 캔들 위에서 휠을 굴리면 그 캔들이
-  // 화면 밖으로 밀려났다. 계산은 chartZoom.ts 의 순수 함수가 한다.
-  const zoomBy = useCallback((factor: number, anchorRatio = 0.5) => {
-    if (!data) return
-    const total = data.ohlcv.length
-    const cur = viewRef.current
-    const next = zoomAround(cur, total, factor, anchorRatio, { minSpan: 10 })
-    if (next.start !== cur.start || next.end !== cur.end) scheduleView(next.start, next.end)
-  }, [data, scheduleView])
-
-  /** 화면 x → 캔들 플롯에서의 비율 (0 = 첫 캔들 쪽 끝, 1 = 마지막 캔들 쪽 끝). */
-  const ratioAtX = useCallback((clientX: number): number => {
-    const box = (candleWrapRef.current ?? chartRef.current)?.getBoundingClientRect()
-    if (!box) return 0.5
-    return plotRatio(clientX, box.left, box.width, CANDLE_Y_AXIS_WIDTH, CANDLE_MARGIN.right)
-  }, [])
-
-  const resetZoom = useCallback(() => {
-    if (!data) return
-    commitView(0, data.ohlcv.length)
-  }, [data, commitView])
-
-  useEffect(() => {
-    const el = chartRef.current
-    // 위젯(iframe)·lightweight-charts 는 확대/이동을 스스로 처리한다. 여기서
-    // 휠·포인터를 가로채면 같은 조작이 두 번 먹는다 (캔버스는 같은 DOM 이라
-    // 이벤트가 이 컬럼까지 올라온다).
-    if (!el || !data || tvSymbol || lwc) return
-    const total = data.ohlcv.length
-
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault()
-      // 커서 아래 캔들이 확대 후에도 커서 아래 남는다.
-      zoomBy(e.deltaY > 0 ? 1.15 : 0.85, ratioAtX(e.clientX))
-    }
-
-    // 화면에 닿아 있는 포인터들. 두 개가 되면 핀치로 본다.
-    const pts = new Map<number, { x: number; y: number }>()
-    let pinchStart: { dist: number; start: number; end: number; ratio: number } | null = null
-
-    const spread = () => {
-      const v = [...pts.values()]
-      return Math.hypot(v[0].x - v[1].x, v[0].y - v[1].y)
-    }
-    const midX = () => {
-      const v = [...pts.values()]
-      return (v[0].x + v[1].x) / 2
-    }
-
-    const onDown = (e: PointerEvent) => {
-      if (e.pointerType === 'touch') setTouchTooltipHidden(false)
-      pts.set(e.pointerId, { x: e.clientX, y: e.clientY })
-
-      if (pts.size === 2) {
-        // 두 번째 손가락 → 핀치로 전환. 진행 중이던 팬/스크럽은 취소.
-        // 기준점은 **처음 짚은 두 손가락의 중점**이다.
-        pinchStart = { dist: spread(), start: viewRef.current.start, end: viewRef.current.end,
-                       ratio: ratioAtX(midX()) }
-        isPanning.current = false
-        panRef.current = null
-      } else if (pts.size === 1) {
-        pinchStart = null
-        // 볼린저밴드 채널 '안'에서 시작한 터치는 스크럽(값 표시)만 하고 뷰는
-        // 그대로 둔다 — recharts 자체 터치 추적이 손가락을 따라 툴팁을 보여준다.
-        // '밖'(또는 마우스)이면 기존처럼 좌우 팬.
-        const startsInsideBB = e.pointerType === 'touch' && (hitTestRef.current?.(e.clientX, e.clientY) ?? false)
-        if (!startsInsideBB) {
-          isPanning.current = true
-          panRef.current = { x: e.clientX, start: viewRef.current.start, end: viewRef.current.end }
-          el.style.cursor = 'grabbing'
-        }
-      }
-    }
-
-    const onMove = (e: PointerEvent) => {
-      if (!pts.has(e.pointerId)) return
-      pts.set(e.pointerId, { x: e.clientX, y: e.clientY })
-
-      if (pts.size === 2 && pinchStart) {
-        const d = spread()
-        if (d > 0 && pinchStart.dist > 0) {
-          // 핀치 시작 때의 구간에서 매번 다시 계산한다(누적 오차가 없다).
-          // 처음 중점 아래 있던 캔들이 **지금** 중점을 따라간다 — 손가락을 함께
-          // 옮기면 확대하면서 끌어 옮기는 것이 된다.
-          const next = zoomAround(
-            { start: pinchStart.start, end: pinchStart.end }, total,
-            pinchStart.dist / d, pinchStart.ratio,
-            { minSpan: 10, toRatio: ratioAtX(midX()) },
-          )
-          const cur = viewRef.current
-          // 확대도 팬과 똑같이 rAF 로 묶는다 — 예전 핀치가 버벅였던 건 손가락
-          // 움직임마다(최대 120Hz) 바로 setState 해 매번 캔들·거래량·스토캐스틱
-          // 3개 차트를 다시 그렸기 때문이다. 프레임당 한 번만 반영한다.
-          if (next.start !== cur.start || next.end !== cur.end) scheduleView(next.start, next.end)
-        }
-        e.preventDefault()
-        return
-      }
-
-      if (!isPanning.current || !panRef.current) return
-      const range = panRef.current.end - panRef.current.start
-      const dx = panRef.current.x - e.clientX
-      // 손가락이 살짝 흔들린 정도로는 반응하지 않게 한다 — 세로 스크롤과 겹친다.
-      if (Math.abs(dx) < 4) return
-      const shift = Math.round(dx / el.offsetWidth * range)
-      const ns = Math.max(0, Math.min(total - range, panRef.current.start + shift))
-      // setState 를 바로 부르지 않고 rAF 로 묶는다 — 프레임당 한 번만 리렌더.
-      scheduleView(ns, ns + range)
-    }
-
-    const onUp = (e: PointerEvent) => {
-      pts.delete(e.pointerId)
-      if (pts.size < 2) pinchStart = null
-      if (pts.size === 0) {
-        isPanning.current = false
-        panRef.current = null
-        el.style.cursor = 'default'
-        if (e.pointerType === 'touch') setTouchTooltipHidden(true)
-      }
-    }
-
-    el.addEventListener('wheel', onWheel, { passive: false })
-    el.addEventListener('pointerdown', onDown)
-    window.addEventListener('pointermove', onMove, { passive: false })
-    window.addEventListener('pointerup', onUp)
-    window.addEventListener('pointercancel', onUp)
-    return () => {
-      el.removeEventListener('wheel', onWheel)
-      el.removeEventListener('pointerdown', onDown)
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-      window.removeEventListener('pointercancel', onUp)
-    }
-    // viewStart/viewEnd 를 의도적으로 뺐다 — 팬 중 매 프레임 좌표는 viewRef 로
-    // 읽으므로, 이 리스너들을 매번 떼었다 다시 달 필요가 없다(그 자체도 비용이다).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, zoomBy, scheduleView, ratioAtX, tvSymbol, lwc])
 
   // ── 자동완성 ─────────────────────────────────────────────────────────────
   const onQueryChange = (v: string) => {
@@ -680,65 +397,6 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
     if (!sym) return
     setQuery(null); setTicker(sym); setSuggests([]); setShowSug(false); setSugIdx(-1)
   }
-
-  // ── 가시 데이터 슬라이스 ─────────────────────────────────────────────────
-  const visData = useMemo(() =>
-    data ? data.ohlcv.slice(viewStart, viewEnd) : [],
-    [data, viewStart, viewEnd]
-  )
-
-  // ── Y축 도메인 계산 ──────────────────────────────────────────────────────
-  const priceDomain = useMemo<[number, number]>(() => {
-    if (!visData.length) return [0, 100]
-    let lo = Infinity, hi = -Infinity
-    visData.forEach(d => {
-      // 그리지 않는 선으로 축을 넓히지 않는다 — BB 는 기본이 꺼짐이다.
-      lo = Math.min(lo, d.low,  overlays.bb ? (d.bb_lower ?? d.low)  : d.low)
-      hi = Math.max(hi, d.high, overlays.bb ? (d.bb_upper ?? d.high) : d.high)
-      if (overlays.ma[20]  && d.ma20)  { lo = Math.min(lo, d.ma20);  hi = Math.max(hi, d.ma20) }
-      if (overlays.ma[50]  && d.ma50)  { lo = Math.min(lo, d.ma50);  hi = Math.max(hi, d.ma50) }
-      if (overlays.ma[200] && d.ma200) { lo = Math.min(lo, d.ma200); hi = Math.max(hi, d.ma200) }
-    })
-    const pad = (hi - lo) * 0.05
-    return [Math.max(0, lo - pad), hi + pad]
-  }, [visData, overlays])
-
-  /** 터치 시작 지점이 캔들 차트의 볼린저밴드 채널(상단~하단) 안인지 판정.
-      팬/핀치 리스너가 매 프레임 다시 붙지 않도록, 이 함수 자체가 아니라
-      hitTestRef.current 를 통해 호출된다(아래 effect 에서 최신 버전을 넣어준다). */
-  const isInsideBollingerBand = useCallback((clientX: number, clientY: number): boolean => {
-    const el = candleWrapRef.current
-    if (!el || !showBB || !visData.length) return false
-    const rect = el.getBoundingClientRect()
-    const plotLeft   = rect.left + CANDLE_Y_AXIS_WIDTH
-    const plotRight  = rect.right - CANDLE_MARGIN.right
-    const plotTop    = rect.top + CANDLE_MARGIN.top
-    const plotBottom = rect.bottom - CANDLE_X_AXIS_HEIGHT - CANDLE_MARGIN.bottom
-    if (plotRight <= plotLeft || plotBottom <= plotTop) return false
-    if (clientX < plotLeft || clientX > plotRight || clientY < plotTop || clientY > plotBottom) return false
-
-    const relX = (clientX - plotLeft) / (plotRight - plotLeft)
-    const idx  = Math.max(0, Math.min(visData.length - 1, Math.round(relX * (visData.length - 1))))
-    const point = visData[idx]
-    const bbU = point?.bb_upper, bbL = point?.bb_lower
-    if (bbU == null || bbL == null) return false
-
-    const relY = (clientY - plotTop) / (plotBottom - plotTop)
-    const [dMin, dMax] = priceDomain
-    const price = dMax - relY * (dMax - dMin)
-    return price >= bbL && price <= bbU
-  }, [showBB, visData, priceDomain])
-
-  useEffect(() => { hitTestRef.current = isInsideBollingerBand }, [isInsideBollingerBand])
-
-  // 캔들스틱 레이어: priceDomain이 바뀔 때마다 재생성 (클로저로 최신 데이터 캡처)
-  const CandleLayer = useMemo(() => makeCandleRenderer(visData, priceDomain, C), [visData, priceDomain, C])
-
-  // ── 날짜 라벨 (밀집도에 따라 자동 조절) ─────────────────────────────────
-  const xInterval = Math.max(1, Math.floor(visData.length / 6))
-
-  // ── 공통 축 스타일 ────────────────────────────────────────────────────────
-  const axisStyle = { fill: C.muted, fontSize: 10 }
 
   // ── 렌더 ─────────────────────────────────────────────────────────────────
   return (
@@ -947,19 +605,18 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
             }}>
 
               {/* ─── 차트 컬럼 (70%) ──────────────────────────────────────── */}
-              <div ref={chartRef} style={{
+              <div style={{
                 flex: isMobile ? '0 0 auto' : '0 0 70%',
                 width: isMobile ? '100%' : undefined,
                 display: 'flex', flexDirection: 'column',
                 borderRight: isMobile ? 'none' : `1px solid ${C.border}`,
                 borderBottom: isMobile ? `1px solid ${C.border}` : 'none',
-                // 세로 스크롤은 브라우저에 맡기고 가로 드래그만 우리가 받는다.
+                // 세로 스크롤은 브라우저에 맡기고 가로 드래그는 차트(위젯·lightweight-charts)가 받는다.
                 touchAction: 'pan-y',
               }}>
 
                 {tvSymbol ? (
-                  // TradingView 위젯 (미국 종목). 기존 차트는 아래 분기에 그대로 있다 —
-                  // 되돌리려면 lib/chartProvider.ts 참고.
+                  // TradingView 위젯 (미국 보통주). 규칙은 lib/chartProvider.ts 에 있다.
                   <div style={{ flex: isMobile ? '0 0 auto' : 1, height: isMobile ? 460 : undefined, minHeight: 0 }}>
                     <TradingViewChart
                       symbol={tvSymbol}
@@ -969,9 +626,8 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                       overlays={overlays}
                     />
                   </div>
-                ) : lwc ? (
-                  // 한국 종목 등 — 같은 일봉 데이터를 lightweight-charts 로.
-                  // 기존 recharts 차트는 아래 분기에 그대로 있다 (lib/chartProvider.ts).
+                ) : (
+                  // 그 밖의 전부(한국 종목·지수 등) — 우리가 받은 일봉을 lightweight-charts 로.
                   <div style={{ flex: isMobile ? '0 0 auto' : 1, height: isMobile ? 460 : undefined, minHeight: 0 }}>
                     <LightweightDailyChart
                       ohlcv={data.ohlcv}
@@ -982,146 +638,10 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                       stale={data.bars_refresh?.ok === false}
                     />
                   </div>
-                ) : (<>
-                {/* 메인 캔들 차트 */}
-                <div ref={candleWrapRef} style={{ flex: isMobile ? '0 0 auto' : '0 0 55%', height: isMobile ? 300 : undefined, borderBottom: `1px solid ${C.border}` }}>
-                  <ResponsiveContainer width="100%" height="100%">
-                    <ComposedChart
-                      data={visData}
-                      margin={{ top: 8, right: 12, left: 0, bottom: 0 }}
-                    >
-                      <CartesianGrid strokeDasharray="3 3" stroke={C.grid} opacity={0.5} />
-                      <XAxis dataKey="date" tick={axisStyle} interval={xInterval} height={20}
-                        tickFormatter={v => v?.slice(5)} />
-                      <YAxis domain={priceDomain} tick={axisStyle} width={60}
-                        tickFormatter={v => formatAxisPrice(v)} />
-                      <Tooltip active={touchTooltipHidden ? false : undefined} content={<CandleTooltip />} />
-
-                      {/* 볼린저밴드 — recharts <Area> 는 기본적으로 선 아래를 축 바닥까지
-                          전부 채운다. bb_upper 만 회색으로 채우면 bb_lower 밑까지 다 회색이
-                          돼버려서(실제로 그렇게 보였다), bb_lower 를 모달 배경색으로 '덧칠'해
-                          그 아래를 지운다 — 남는 건 두 밴드 사이뿐이다. */}
-                      {showBB && (
-                        <>
-                          <Area dataKey="bb_upper" fill={C.bbFill} stroke={C.bbUpper}
-                            strokeWidth={1} strokeDasharray="4 2"
-                            dot={false} activeDot={false} legendType="none" isAnimationActive={false} />
-                          <Line dataKey="bb_mid" stroke={C.bbUpper} strokeWidth={1}
-                            dot={false} activeDot={false} strokeDasharray="2 2" isAnimationActive={false} />
-                          <Area dataKey="bb_lower" fill={C.bg} fillOpacity={1} stroke={C.bbUpper}
-                            strokeWidth={1} strokeDasharray="4 2"
-                            dot={false} activeDot={false} legendType="none" isAnimationActive={false} />
-                        </>
-                      )}
-
-                      {/* 이평선 */}
-                      {overlays.ma[20] && <Line dataKey="ma20"  stroke={C.ma20}  strokeWidth={1.5}
-                        dot={false} activeDot={false} isAnimationActive={false} connectNulls />}
-                      {overlays.ma[50] && <Line dataKey="ma50"  stroke={C.ma50}  strokeWidth={1.5}
-                        dot={false} activeDot={false} isAnimationActive={false} connectNulls />}
-                      {overlays.ma[200] && <Line dataKey="ma200" stroke={C.ma200} strokeWidth={1.5}
-                        dot={false} activeDot={false} isAnimationActive={false} connectNulls />}
-
-                      {/* dummy bar to set X scale; Customized layer draws real candles */}
-                      <Bar dataKey="close" fill="transparent" isAnimationActive={false} />
-                      <Customized component={CandleLayer} />
-                    </ComposedChart>
-                  </ResponsiveContainer>
-                </div>
-
-                {/* MA 범례 — 줄 자체는 항상 둔다. 모바일 확대/축소 버튼이 이 줄에 있어서,
-                    이평선을 모두 끈 기본 화면에서 줄을 숨기면 버튼도 같이 사라진다. */}
-                {(
-                  <div style={{
-                    padding: '2px 12px', display: 'flex', gap: 14,
-                    // MA 범례 넷 + 확대 버튼 셋이 390px 에 한 줄로 안 들어간다.
-                    // 줄바꿈을 허용하지 않으면 버튼이 화면 밖으로 밀려 눌리지 않는다.
-                    flexWrap: 'wrap', rowGap: 6, alignItems: 'center',
-                    borderBottom: `1px solid ${C.border}`,
-                  }}>
-                    {([[20, C.ma20], [50, C.ma50], [200, C.ma200]] as const).filter(([n]) => overlays.ma[n]).map(([n, c]) => ['MA' + n, c]).map(([l, c]) => (
-                      <div key={l} style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10 }}>
-                        <div style={{ width: 20, height: 2, background: c as string, borderRadius: 1 }} />
-                        <span style={{ color: C.muted }}>{l}</span>
-                      </div>
-                    ))}
-                    {showBB && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10 }}>
-                        <div style={{ width: 20, height: 2, background: C.bbUpper, borderRadius: 1, borderTop: '1px dashed' }} />
-                        <span style={{ color: C.muted }}>BB(20,2)</span>
-                      </div>
-                    )}
-                    {/* 휴대폰에는 스크롤 휠이 없다. 이 버튼 또는 두 손가락 핀치로 확대/축소한다.
-                        볼린저밴드 안쪽을 한 손가락으로 짚으면 값 스크럽, 바깥쪽이면 좌우 이동(팬). */}
-                    {isMobile ? (
-                      <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexShrink: 0 }}>
-                        {([['−', () => zoomBy(1.3), '축소'],
-                           ['+', () => zoomBy(0.7), '확대'],
-                           ['⤢', resetZoom, '전체 보기']] as const).map(([label, fn, aria]) => (
-                          <button key={aria} onClick={fn} aria-label={aria}
-                            style={{
-                              minWidth: 34, minHeight: 30, borderRadius: 6,
-                              background: C.inputBg, border: `1px solid ${C.border}`,
-                              color: C.text, fontSize: 14, lineHeight: 1, cursor: 'pointer',
-                            }}>{label}</button>
-                        ))}
-                      </div>
-                    ) : (
-                      <div style={{ marginLeft: 'auto', fontSize: 9, color: C.muted }}>
-                        스크롤로 확대/축소 · 드래그로 이동
-                      </div>
-                    )}
-                  </div>
                 )}
-
-                {/* 거래량 */}
-                <div style={{ flex: isMobile ? '0 0 auto' : '0 0 22%', height: isMobile ? 130 : undefined, borderBottom: `1px solid ${C.border}` }}>
-                  <div style={{ padding: '2px 6px', fontSize: 10, color: C.muted }}>Volume</div>
-                  <ResponsiveContainer width="100%" height="80%">
-                    <BarChart data={visData} margin={{ top: 0, right: 12, left: 0, bottom: 0 }}>
-                      <XAxis dataKey="date" hide />
-                      <YAxis tick={axisStyle} width={60} tickFormatter={fvol} />
-                      <Bar dataKey="volume" isAnimationActive={false}>
-                        {visData.map((d, i) => (
-                          <Cell key={i} fill={d.close >= d.open ? C.volUp : C.volDn} fillOpacity={0.7} />
-                        ))}
-                      </Bar>
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-
-                {/* 스토케스틱 */}
-                <div style={{ flex: isMobile ? '0 0 auto' : 1, height: isMobile ? 130 : undefined, minHeight: 0 }}>
-                  <div style={{ padding: '2px 6px', fontSize: 10, color: C.muted }}>Stochastic(14,3,3)</div>
-                  <ResponsiveContainer width="100%" height="80%">
-                    <LineChart data={visData} margin={{ top: 0, right: 12, left: 0, bottom: 0 }}>
-                      <CartesianGrid strokeDasharray="3 3" stroke={C.grid} opacity={0.3} />
-                      <XAxis dataKey="date" tick={axisStyle} interval={xInterval} tickFormatter={v => v?.slice(5)} />
-                      <YAxis domain={[0, 100]} tick={axisStyle} width={60} />
-                      <ReferenceLine y={80} stroke={C.down} strokeDasharray="3 2" strokeWidth={0.8} />
-                      <ReferenceLine y={20} stroke={C.up} strokeDasharray="3 2" strokeWidth={0.8} />
-                      <Line dataKey="stoch_k" stroke={C.stochK} strokeWidth={1.5}
-                        dot={false} isAnimationActive={false} connectNulls />
-                      <Line dataKey="stoch_d" stroke={C.stochD} strokeWidth={1.5}
-                        dot={false} isAnimationActive={false} connectNulls strokeDasharray="4 2" />
-                      <Tooltip active={touchTooltipHidden ? false : undefined}
-                        formatter={(v: any) => [typeof v === 'number' ? v.toFixed(1) : v, '']}
-                        contentStyle={{ background: C.inputBg, border: `1px solid ${C.border}`, color: C.text, fontSize: 10 }} />
-                    </LineChart>
-                  </ResponsiveContainer>
-                  <div style={{ padding: '0 6px', display: 'flex', gap: 10, fontSize: 9 }}>
-                    {[['%K', C.stochK], ['%D', C.stochD]].map(([l, c]) => (
-                      <div key={l} style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
-                        <div style={{ width: 14, height: 2, background: c as string }} />
-                        <span style={{ color: C.muted }}>{l}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                </>)}
               </div>
 
-              {/* ─── 우측 패널 (30%) — 펀드 정보 · 성과 · 리스크/기술적 지표 ─────
+              {/* ─── 우측 패널 (30%) — 종목 정보 · 성과 · 리스크/기술적 지표 ─────
                   예전에는 이 자리에 퀀트·시장 국면·패닉·VaR 가 있었고 이 셋이
                   아래 바에 있었다. 사용자 요청으로 자리를 맞바꿨다 (2026-10). */}
               <div style={{
@@ -1131,10 +651,10 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                 overflowY: isMobile ? 'visible' : 'auto',
               }}>
 
-                {/* 펀드 정보 */}
+                {/* 종목 정보 */}
                 <div style={{ padding: '10px 14px', borderBottom: `1px solid ${C.border}` }}>
                   <div style={{ fontSize: 10, color: C.muted, fontWeight: 700, letterSpacing: 1, textTransform: 'uppercase', marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span>ℹ</span> 펀드 정보
+                    <span>ℹ</span> 종목 정보
                   </div>
                   {[
                     // 한국은 코드 줄을 빼고 이름만 둔다 (제목과 같은 사전 이름).
@@ -1311,8 +831,13 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                       <div style={{ fontSize: 10, color: C.muted, marginBottom: 3 }}>
                         Beta 익스포저: <span style={{ color: C.text }}>{n(o.beta_exposure, 'x')}</span>
                       </div>
+                      {/* note 는 위 네 값이 '—' 인 이유다 — 비로그인 안내 · 보유 없음 · 가격 이력
+                          없음(note_level 'info'), 그리고 드물게 진짜 실패('error'). 예전에는 전부
+                          경고색으로 칠해 비로그인 안내가 장애처럼 보였다 (ISSUES B-1). 색은 서버가
+                          주는 note_level 로 고른다 — 문장을 대조하면 문구가 바뀔 때 조용히 틀린다.
+                          level 이 없는 옛 응답은 안내로 본다. */}
                       {o.note && (
-                        <div style={{ fontSize: 9, color: C.warn, marginTop: 4 }}>{o.note}</div>
+                        <div style={{ fontSize: 9, color: o.note_level === 'error' ? C.warn : C.muted, marginTop: 4 }}>{o.note}</div>
                       )}
                     </>
                   )

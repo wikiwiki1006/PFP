@@ -13,9 +13,8 @@ backend/tests/test_pairs_spread.py
 """
 import numpy as np
 import pandas as pd
-import pytest
 
-from backend.services.trading_signals import pairs_auto_detail, pairs_trading_signal
+from backend.services.trading_signals import pairs_auto_detail
 
 N = 400
 IDX = pd.bdate_range("2023-01-01", periods=N)
@@ -96,11 +95,10 @@ def test_minimum_history_length_does_not_crash():
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# 자동 탐색이 고른 페어를 게이트가 거부하지 않는다
+# 자동 탐색은 수익률 상관을 **부호 그대로** 정렬한다
 #
-# `pairs_auto_detail` 이 고른 1위는 곧바로 `pairs_trading_signal` 로 들어간다.
-# 그런데 탐색은 **변동성 유사도**로, 그것도 `abs()` 로 정렬하고 게이트는
-# **수익률 상관**을 부호 그대로 본다(`>= 0.70`). 두 값이 다르니 시스템이
+# 예전 탐색은 **변동성 유사도**를 `abs()` 로 정렬했다. 그 뒤에 있던 게이트
+# (`/signals/pairs`, 수익률 상관 >= 0.70)는 부호를 그대로 봤기 때문에, 시스템이
 # 자기가 고른 1위 페어에 자기가 `낮은 상관계수 경고` 를 띄웠다.
 #
 #   실측 (프로덕션 60종목 풀)
@@ -108,45 +106,10 @@ def test_minimum_history_length_does_not_crash():
 #     상위 5 에 음수 섞임     4/60 → 0/60
 #     AAPL 기존 1위 AMAT     변동성 +0.638 / 수익률 -0.125
 #
-# 두 값이 **다시 갈라지는 것**이 원래 결함이므로, 아래 첫 테스트가 그 동등성
-# 자체를 고정한다. 지금 두 곳이 각자 계산하고 공유 함수가 없어서, "같은 함수를
-# 쓴다" 를 단언하면 코드가 하지 않는 약속을 적는 꼴이 된다 — 대신 **같은
-# 입력에 같은 값이 나오는지**를 잰다.
+# 그 게이트 경로는 호출부가 없어 지웠지만(프론트는 /pairs-auto 만 쓴다), 탐색이
+# 부호 있는 수익률 상관으로 정렬한다는 성질은 그대로 지킨다 — 역상관 페어가
+# 1위로 올라오면 사용자는 "유사 종목" 이라며 반대로 움직이는 짝을 받는다.
 # ══════════════════════════════════════════════════════════════════════════════
-
-def _pair_frame(rho: float, n: int = 300, seed: int = 11) -> pd.DataFrame:
-    """A 와 지정한 수익률 상관을 갖는 B 를 만든다.
-
-    `rho` 가 음수면 역상관 페어다 — 게이트가 반드시 거부하는 종류.
-    """
-    rng = np.random.default_rng(seed)
-    idx = pd.bdate_range("2023-01-01", periods=n)
-    ra = rng.normal(0.0003, 0.012, n)
-    noise = rng.normal(0.0003, 0.012, n)
-    rb = rho * ra + np.sqrt(max(0.0, 1.0 - rho * rho)) * noise
-    return pd.DataFrame(
-        {"A": 100.0 * np.cumprod(1.0 + ra), "B": 100.0 * np.cumprod(1.0 + rb)},
-        index=idx,
-    )
-
-
-def test_the_reported_correlation_is_the_one_the_gate_will_use():
-    """탐색이 보고하는 상관과 게이트가 재는 상관이 같아야 한다.
-
-    이 둘이 갈라지는 것이 원래 결함이다. 값이 조금이라도 다르면 경계선
-    (0.70) 근처에서 탐색은 통과라 보고 게이트는 거부하는 페어가 생긴다.
-    """
-    close = _pair_frame(0.85)
-    auto = pairs_auto_detail("A", close, ["B"], threshold_pct=5.0, top_n=5)
-    gate = pairs_trading_signal(close["A"], close["B"])
-
-    assert auto["best"]["correlation"] == pytest.approx(gate["correlation"], abs=1e-4), (
-        f"auto detection reports {auto['best']['correlation']} while the gate "
-        f"measures {gate['correlation']} -- the search must rank by the value "
-        "the gate will judge, or it hands over pairs the gate then rejects. "
-        "(두 값이 갈라지면 시스템이 자기가 고른 페어를 자기가 거부한다.)"
-    )
-
 
 def test_an_inversely_correlated_pair_is_not_ranked_first():
     """역상관 페어가 1위로 올라오면 안 된다.
@@ -213,37 +176,3 @@ def test_a_well_correlated_pair_is_ranked_first():
     result = pairs_auto_detail("A", close, ["LOOSE", "TIGHT"], top_n=5)
 
     assert result["best"]["ticker"] == "TIGHT", result["matches"]
-
-
-def test_the_top_pick_passes_the_gate_when_such_a_pair_exists():
-    """게이트를 통과할 페어가 후보에 있으면 1위가 그것이어야 한다.
-
-    이게 사용자가 겪는 성질이다 — 자동 탐색이 골라 준 페어를 열었더니
-    "낮은 상관계수 경고" 가 떠 있는 상태를 막는다.
-    """
-    rng = np.random.default_rng(13)
-    idx = pd.bdate_range("2023-01-01", periods=300)
-    ra = rng.normal(0.0003, 0.012, 300)
-    noise = rng.normal(0.0003, 0.012, 300)
-
-    def series(rho):
-        rb = rho * ra + np.sqrt(max(0.0, 1.0 - rho * rho)) * noise
-        return 100.0 * np.cumprod(1.0 + rb)
-
-    # 거부될 후보의 **절대값을 더 크게** 둔다. 그래야 `abs()` 정렬로
-    # 되돌아갔을 때 이 테스트가 실제로 갈린다 — 처음에는 통과 후보의 절대값이
-    # 더 커서, abs 정렬에서도 같은 답이 나와 아무것도 못 잡았다.
-    close = pd.DataFrame({
-        "A": 100.0 * np.cumprod(1.0 + ra),
-        "PASSES": series(0.80),
-        "FAILS":  series(-0.95),
-    }, index=idx)
-
-    best = pairs_auto_detail("A", close, ["FAILS", "PASSES"], top_n=5)["best"]
-    signal = pairs_trading_signal(close["A"], close[best["ticker"]])
-
-    assert signal["lock_message"] is None, (
-        f"auto detection picked {best['ticker']} and the gate immediately "
-        f"warned about it: {signal['lock_message']} -- a gate-passing "
-        "candidate was available. (시스템이 자기가 고른 페어를 자기가 경고한다.)"
-    )

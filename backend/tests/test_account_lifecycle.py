@@ -191,20 +191,99 @@ def test_local_run_never_deletes_an_auth_account(env, monkeypatch):
 # ── 로컬 고정 테스트 계정 ────────────────────────────────────────────────────
 
 def test_local_test_account_is_reserved():
-    """test@gmail.com 은 회원가입으로 만들 수도, 가로챌 수도 없어야 한다.
+    """로컬 테스트 계정은 회원가입으로 만들 수도, 가로챌 수도 없어야 한다.
 
     로컬 개발이 항상 이 계정으로 들어가므로, 운영에서 누가 같은 주소로
     가입을 시도해 정리 로직이 인증 계정을 지워버리면 로컬 로그인이 조용히
     망가진다. 예약어로 막아 그 경로 자체를 없앤다.
+
+    주소는 메일이 오갈 수 없는 .local 도메인이어야 한다. 예전 주소
+    (test@gmail.com)는 실제 메일함이 있을 수 있는 주소였고, 비밀번호가 리포에
+    평문으로 있어 운영 Firebase 에 그 계정이 생기면 누구나 들어갈 수 있었다
+    (ISSUES S-1).
     """
+    assert auth_mod.LOCAL_TEST_EMAIL.endswith("@pfp.local")
     assert auth_mod._is_reserved(auth_mod.LOCAL_TEST_EMAIL)
-    assert auth_mod._is_reserved("  TEST@Gmail.com  ")      # 공백·대소문자 무관
+    assert auth_mod._is_reserved("  DEV@PFP.local  ")        # 공백·대소문자 무관
     assert not auth_mod._is_reserved("someone-else@gmail.com")
 
 
-def test_seed_script_refuses_to_run_in_production(monkeypatch):
+# ── 시드 스크립트의 거부 경로 ────────────────────────────────────────────────
+#
+# 전부 DB·에뮬레이터에 **닿기 전에** 거부해야 한다. 그래서 거부 조건 하나만
+# 남기고 나머지는 통과하는 환경을 만든 뒤, DB 접속 함수는 "불리면 실패" 로 둔다.
+
+@pytest.fixture
+def seed(monkeypatch):
+    import backend.scripts.seed_test_user as mod
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.delenv("GAE_ENV", raising=False)
+    monkeypatch.setenv("FIREBASE_AUTH_EMULATOR_HOST", "127.0.0.1:9099")
+    monkeypatch.setenv("TEST_USER_PASSWORD", "not-a-real-password-1")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("DB_HOST", "localhost")
+    monkeypatch.delenv("PFP_PROD_DB_HOST", raising=False)
+    monkeypatch.setattr(mod, "is_available", lambda: False)
+    monkeypatch.setattr(mod, "init_pool",
+                        lambda *a, **k: pytest.fail("거부 전에 DB 에 접속하려 했다"))
+    monkeypatch.setattr(mod, "init_firebase",
+                        lambda: pytest.fail("거부 전에 Firebase 를 초기화하려 했다"))
+    return mod
+
+
+def test_seed_script_refuses_to_run_in_production(seed, monkeypatch):
     """이 계정은 로컬 전용이다 — 운영 DB 에 만들어지면 안 된다."""
-    import importlib
     monkeypatch.setenv("K_SERVICE", "pfp-backend")
-    mod = importlib.import_module("backend.scripts.seed_test_user")
-    assert mod.main() == 1
+    assert seed.main() == 1
+
+
+def test_seed_script_refuses_without_auth_emulator(seed, monkeypatch, capsys):
+    """에뮬레이터가 없으면 공유 Firebase 프로젝트에 계정이 생긴다 — 그게 곧 운영 계정이다."""
+    monkeypatch.delenv("FIREBASE_AUTH_EMULATOR_HOST", raising=False)
+    assert seed.main() == 1
+    assert "FIREBASE_AUTH_EMULATOR_HOST" in capsys.readouterr().err
+
+
+def test_seed_script_refuses_without_password(seed, monkeypatch, capsys):
+    """비밀번호 기본값이 코드에 없다. 어디서 받는지는 알려 준다."""
+    monkeypatch.delenv("TEST_USER_PASSWORD", raising=False)
+    assert seed.main() == 1
+    assert "seed-test-user.sh" in capsys.readouterr().err
+
+
+def test_seed_script_refuses_production_db_host_before_connecting(seed, monkeypatch, capsys):
+    """설정상의 호스트가 운영이면 **연결조차** 하지 않는다 (fixture 의 init_pool 이 보증)."""
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@ep-prod-1.ap.aws.neon.tech/neondb")
+    monkeypatch.setenv("PFP_PROD_DB_HOST", "ep-prod-1.ap.aws.neon.tech")
+    assert seed.main() == 1
+    assert "운영 DB" in capsys.readouterr().err
+
+
+def test_seed_script_reads_production_host_from_env_file_without_connecting(seed, tmp_path):
+    """backend/.env 의 CONNECTION_STRING 은 호스트를 **파싱만** 한다."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "CONNECTION_STRING=postgresql://user:p%40ss@ep-x.region.aws.neon.tech:5432/neondb"
+        "?sslmode=require&channel_binding=require\n", encoding="utf-8")
+    hosts = seed._production_db_hosts({}, env_file=env_file)
+    assert hosts == {"ep-x.region.aws.neon.tech"}
+
+
+@pytest.mark.parametrize("dsn, host", [
+    ("postgresql://u:p@db.example.com:5432/x?sslmode=require", "db.example.com"),
+    ("postgresql://u:p@ss@word@DB.Example.com/x", "db.example.com"),      # 비밀번호에 '@'
+    ("postgres://u@[::1]:5433/x", "::1"),                                  # IPv6
+    ("host=127.0.0.1 port=5433 dbname=pfp_test user=u", "127.0.0.1"),      # 키=값 형
+    ("", None),
+])
+def test_seed_script_host_parsing(seed, dsn, host):
+    assert seed._host_of(dsn) == host
+
+
+@pytest.mark.parametrize("value, ok", [
+    ("dev", True), ('"dev"', True), ("prod", False), ('"prod"', False),
+    (None, False), (True, False), ("", False),
+])
+def test_seed_script_dev_marker(seed, value, ok):
+    """표식은 정확히 "dev" 일 때만 통과한다 — 모르는 값은 '표식 없음' 이다."""
+    assert seed._db_role_is_dev(value) is ok

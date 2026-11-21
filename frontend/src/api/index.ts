@@ -5,10 +5,9 @@ import type {
   PortfolioMetrics, EquityCurvePoint, HoldingsMap, HoldingDetail,
   SectorWeights, Trade, TradeForm, MarketSnapshot, SectorData,
   MacroData, NewsItem, EarningsEvent,
-  ScanResult, PairsSignal, MeanReversionSignal, MomentumSignal,
   MarketRegime,
   MacroModes, MacroAnalysisResult, AnalystFeedback,
-  ReportFile, Industry, EquityReportResult, IndustryReportResult,
+  ReportFile, Industry,
   SignalScanResult, SignalScoreResult, TechnicalChartResult, PairsAutoResult,
   TickerDetail, AIOptimizationResult,
 } from '@/types'
@@ -167,21 +166,6 @@ export const getIndexPrices = async (ticker: string, period = '2y'): Promise<{ d
 }
 
 // ── Signals ────────────────────────────────────────────────────────────────────
-export const runSignalScan = async (topN = 10): Promise<ScanResult> =>
-  (await api.post(`/api/signals/scan?top_n=${topN}`)).data
-
-export const getCachedScan = async (): Promise<ScanResult> =>
-  (await api.get('/api/signals/scan/cached')).data
-
-export const getPairsSignal = async (tickerA: string, tickerB: string, period = '1y'): Promise<PairsSignal> =>
-  (await api.get('/api/signals/pairs', { params: { ticker_a: tickerA, ticker_b: tickerB, period } })).data
-
-export const getMeanReversionSignal = async (ticker: string, period = '6mo'): Promise<MeanReversionSignal> =>
-  (await api.get('/api/signals/mean-reversion', { params: { ticker, period } })).data
-
-export const getMomentumSignal = async (ticker: string): Promise<MomentumSignal> =>
-  (await api.get('/api/signals/momentum', { params: { ticker } })).data
-
 export const getMarketRegime = async (ticker = '^GSPC', years = 1): Promise<MarketRegime> =>
   (await api.get('/api/signals/regime', { params: { ticker, years } })).data
 
@@ -209,21 +193,7 @@ export const getPairsAuto = async (ticker: string, thresholdPct = 5, topN = 5): 
   (await api.get('/api/signals/pairs-auto', { params: { ticker, threshold_pct: thresholdPct, top_n: topN } })).data
 
 // ── Optimizer ──────────────────────────────────────────────────────────────────
-// `/api/optimizer/max-sharpe` · `/black-litterman` 의 래퍼가 여기 있었다.
-// 호출부가 0곳이었다 — 화면은 `/ai-optimize-job` 으로만 돈다.
-//
-// **엔드포인트는 살아 있다.** 여기서 지운 것은 프론트의 래퍼뿐이다.
-// 죽은 래퍼를 남기면 다음 사람이 그걸 보고 "이 경로는 쓰인다" 로 읽는다.
-export const runAIOptimize = async (body: {
-  tickers?: string[]
-  period?: string
-  target_return?: number
-  risk_free_rate?: number
-  holding_period_years?: number
-  weight_bounds?: [number, number]
-}): Promise<AIOptimizationResult> =>
-  (await api.post('/api/optimizer/ai-optimize', body)).data
-
+// 화면은 잡 경로(/ai-optimize-job)만 쓴다. 동기 /ai-optimize 는 서버에서도 지웠다.
 export const startAIOptimizeJob = async (body: {
   tickers?: string[]
   period?: string
@@ -316,12 +286,6 @@ export const getDailyBriefFile = async (filename: string): Promise<{ content: st
 
 export const listIndustries = async (): Promise<Industry[]> =>
   (await api.get('/api/reports/industries')).data
-
-export const generateEquityReport = async (ticker: string, company_name: string): Promise<EquityReportResult> =>
-  (await api.post('/api/reports/equity-research', { ticker, company_name })).data
-
-export const generateIndustryReport = async (industry_id: string): Promise<IndustryReportResult> =>
-  (await api.post('/api/reports/industry-research', { industry_id })).data
 
 export const getReportHistory = async (): Promise<(ReportFile & { created_at?: string })[]> =>
   (await api.get('/api/reports/history')).data

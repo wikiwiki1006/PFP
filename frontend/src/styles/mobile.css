@@ -142,6 +142,22 @@
   }
   main .metric-pill-value { font-size: 15px !important; }
 
+  /* 지표 띠는 옆으로 밀어 보는 줄이다(위 알약 규칙). 그런데 오른쪽 끝이 칼로 자른
+     듯 끊겨 '잘려 넘어간' 것처럼 보였다 (B-7). 더 있다는 뜻으로 가장자리를 흐리게
+     지우고, 스크롤바는 숨긴다 — 59px 띠에 스크롤바가 끼면 알약 값이 세로로 잘린다. */
+  main [data-tour="metrics"] .overflow-x-auto {
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+  }
+  main [data-tour="metrics"] .overflow-x-auto::-webkit-scrollbar { display: none; }
+
+  /* 검색 바 ───────────────────────────────────────────────────────────────
+     버튼은 위 규칙으로 36px 이 되는데 입력칸은 33px 이라, 붙어 있는 두 칸의
+     높이가 3px 어긋난다. 버튼이 한 줄이 된 뒤에는 그게 바로 보인다 (B-7). */
+  main [data-tour="search"] input { min-height: 36px; }
+
   /* 탭 줄 ─────────────────────────────────────────────────────────────────
      탭은 절대 여러 줄로 접히면 안 된다. 접히는 순간 "주식 리포트 / 산업 리포트 /
      과거 레포트" 아래에 "매크로 링크"만 덩그러니 남아 고장난 것처럼 보이고,

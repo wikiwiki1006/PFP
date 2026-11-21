@@ -77,7 +77,7 @@ Rules — follow strictly:
 2. Start each section with `## <section title>`. Never merge or skip sections.
 3. Tables must be markdown (`| h | h |\n| --- | --- |\n| v | v |`).
 4. Tag every figure with [A] (disclosed) or [E] (estimated).
-5. Quote the provided yfinance figures verbatim; tag only your own estimates with [E].
+5. Quote the provided market-data figures verbatim; tag only your own estimates with [E].
 6. Finish through the last section. If tokens run short, shorten the content but keep every section.
 """
 
@@ -90,7 +90,7 @@ Rules — follow strictly:
 2. Start each section with `## <section title>`. Never merge or skip sections.
 3. Tables must be markdown (`| h | h |\n| --- | --- |\n| v | v |`).
 4. Tag every figure with [A] (disclosed) or [E] (estimated).
-5. Quote the provided yfinance figures verbatim; tag only your own estimates with [E].
+5. Quote the provided market-data figures verbatim; tag only your own estimates with [E].
 6. Finish through the last section. If tokens run short, shorten the content but keep every section.
 """
 
@@ -238,7 +238,10 @@ def _call_claude(
         except JobCancelled:
             raise
         except Exception:
-            pass
+            # 꼬리를 못 이으면 리포트가 문장 중간에서 끝난다. 본문은 그대로
+            # 돌려주되 왜 끊겼는지 남긴다 (ISSUES C).
+            logger.warning("리포트 꼬리 이어붙이기 실패 (model=%s) — 끊긴 문장으로 남는다",
+                           model, exc_info=True)
 
     return text
 
@@ -255,7 +258,7 @@ def _call_sonnet(prompt: str, system: str = "", max_tokens: int = 4096,
 
 
 
-# ── yfinance 데이터 수집 ──────────────────────────────────────────────────────────
+# ── 시장 데이터 수집 (FMP · yfinance) ──────────────────────────────────────────────────────────
 
 # 뉴스 수집이 실패했을 때 프롬프트에 넣는 문구.
 #
@@ -385,9 +388,306 @@ def _fmt_price(value, currency: str) -> str:
     return f"${v:,.2f}"
 
 
+# ── FMP 재무 (미국 종목) ─────────────────────────────────────────────────────────
+#
+# 미국 종목(`price_source.route()` 가 'fmp' 를 주는 티커)의 재무·컨센서스는 FMP 에서
+# 받는다. 이 함수가 FMP 응답을 **yfinance `info` 와 같은 이름·같은 단위**로 옮기는
+# 유일한 자리다 — 리포트(`gather_equity_yfinance`·`gather_industry_yfinance`)와
+# 최적화(`portfolio_optimizer._gather_fundamentals`)가 같이 쓴다. 단위 변환이
+# 두 곳에 있으면 한 곳만 고쳐진다 (§2.4 의 `$333605.94B` 가 그렇게 살아남았다).
+#
+# 단위 (2026-11-22 실측, 같은 날 같은 종목을 yfinance 와 대조):
+#
+#   필드                     FMP               yfinance        변환
+#   dividendYieldTTM         0.02165 (KO)      2.19 (KO)       ×100 — yfinance 는 퍼센트
+#                            0.00312 (AAPL)    0.34 (AAPL)
+#   debtToEquityRatioTTM     1.1136 (KO)       107.449 (KO)    ×100 — yfinance 는 퍼센트
+#   grossProfitMarginTTM     0.6232 (KO)       0.6232 (KO)     그대로 (둘 다 분수)
+#   netProfitMarginTTM       0.2865 (KO)       0.2865 (KO)     그대로
+#   returnOnEquityTTM        0.4200 (KO)       0.4059 (KO)     그대로 (분수)
+#   priceToEarningsRatioTTM  28.53 (KO)        28.61 (KO)      그대로 (배수)
+#   estimates epsAvg FY2027  3.529 (KO)        forwardEps 3.534 → forwardPE = 가격 ÷ 그 값
+#   분기 매출 YoY            13.380B÷12.455B   revenueGrowth 0.074 → 분기 재무제표로 계산
+#
+# **통화가 둘이다.** TSM(ADR)은 profile.currency 가 USD, 재무제표 reportedCurrency 가
+# TWD 이고, 주당 값(netIncomePerShareTTM 491.33 · epsAvg 733)은 **보통주 1주 · TWD** 다.
+# 배수(P/E 20.35 ≈ yfinance 20.66)·비율(배당 1.2%)은 FMP 가 맞춰 준다. 그래서
+#   - 주가·시가총액·목표주가·52주   → profile.currency
+#   - 매출·이익·EPS                 → reportedCurrency (yfinance `financialCurrency` 자리)
+#   - Forward P/E                   → 두 통화가 같을 때만 계산한다. 다르면 환율과
+#                                      ADR 비율을 모르는 채로 나누게 되므로 비운다.
+#
+# 엔드포인트 하나가 실패해도 나머지는 쓴다. 실패한 엔드포인트는 `_missing` 에 남고
+# 그 필드는 None 이다 (0 으로 채우지 않는다 — §2.3). profile 이 실패하면 예외를
+# 올린다 — 이름·가격·통화가 없으면 나머지를 해석할 기준이 없다.
+
+_FMP_FORWARD_MIN_DAYS = 182
+
+
+def _num(v) -> Optional[float]:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _times100(v) -> Optional[float]:
+    f = _num(v)
+    return f * 100 if f is not None else None
+
+
+def _parse_range(rng) -> tuple[Optional[float], Optional[float]]:
+    """profile.range "67.27-100.56" → (저, 고)."""
+    m = re.match(r"^\s*([0-9]*\.?[0-9]+)\s*-\s*([0-9]*\.?[0-9]+)\s*$", str(rng or ""))
+    if not m:
+        return None, None
+    return _num(m.group(1)), _num(m.group(2))
+
+
+def _yoy_from_quarters(quarters: list[dict], field: str) -> tuple[Optional[float], Optional[str]]:
+    """가장 최근 분기와 **1년 전 같은 분기**의 증가율(분수)과 그 분기 라벨.
+
+    yfinance `revenueGrowth`/`earningsGrowth` 와 같은 정의다 (KO 2026 Q3 13.380B ÷
+    2025 Q3 12.455B − 1 = 0.0743, yfinance 0.074). 같은 분기를 못 찾거나 1년 전 값이
+    0 이하이면 None — 적자에서 흑자로 간 증가율은 숫자로 말이 안 된다.
+    """
+    if not quarters:
+        return None, None
+    q0 = quarters[0]
+    try:
+        fy0 = int(q0.get("fiscalYear"))
+    except (TypeError, ValueError):
+        return None, None
+    period = q0.get("period")
+    prev = next((q for q in quarters[1:]
+                 if q.get("period") == period and str(q.get("fiscalYear")) == str(fy0 - 1)), None)
+    label = f"FY{fy0} {period}" if period else None
+    if prev is None:
+        return None, label
+    cur_v, prev_v = _num(q0.get(field)), _num(prev.get(field))
+    if cur_v is None or prev_v is None or prev_v <= 0:
+        return None, label
+    return cur_v / prev_v - 1, label
+
+
+def _ttm_sum(quarters: list[dict], field: str) -> Optional[float]:
+    """최근 4개 분기 합. 4개가 연속(첫 분기와 넷째 분기 사이 300일 이내)이 아니면 None."""
+    if len(quarters) < 4:
+        return None
+    four = quarters[:4]
+    try:
+        d0 = datetime.strptime(str(four[0].get("date"))[:10], "%Y-%m-%d")
+        d3 = datetime.strptime(str(four[3].get("date"))[:10], "%Y-%m-%d")
+    except ValueError:
+        return None
+    if (d0 - d3).days > 300:
+        return None
+    vals = [_num(q.get(field)) for q in four]
+    return sum(vals) if all(v is not None for v in vals) else None
+
+
+def _forward_estimate(estimates: list[dict], today: Optional[datetime] = None) -> Optional[dict]:
+    """Forward EPS 로 쓸 연간 추정치 — 회계연도 말이 오늘부터 6개월 넘게 남은 첫 해.
+
+    yfinance `forwardEps` 와 맞춘 기준이다. 2026-11-22 에 KO(12월 결산)는 FY2027
+    (epsAvg 3.529, yfinance 3.534), AAPL(9월 결산)은 FY2027(2027-09) 이다. '오늘 이후
+    첫 해' 로 고르면 KO 는 한 달 남은 FY2026 이 되어 사실상 trailing 이다.
+    """
+    now = today or datetime.now()
+    rows = []
+    for e in estimates or []:
+        try:
+            d = datetime.strptime(str(e.get("date"))[:10], "%Y-%m-%d")
+        except ValueError:
+            continue
+        if _num(e.get("epsAvg")) is not None:
+            rows.append((d, e))
+    rows.sort(key=lambda x: x[0])
+    for d, e in rows:
+        if (d - now).days > _FMP_FORWARD_MIN_DAYS:
+            return {"eps": _num(e["epsAvg"]), "fiscal_year": d.year,
+                    "analysts": e.get("numAnalystsEps")}
+    return None
+
+
+_FMP_GRADE_KEYS = (("strongBuy", "Strong Buy"), ("buy", "Buy"), ("hold", "Hold"),
+                   ("sell", "Sell"), ("strongSell", "Strong Sell"))
+
+
+def fmp_fundamentals(ticker: str, *, annual: bool = False, analysts: bool = True,
+                     metrics: bool = True) -> dict:
+    """FMP → yfinance `info` 와 같은 키·같은 단위의 사전 (위 주석의 표).
+
+    호출 수: profile · ratios-ttm · income-statement(분기) 3회가 기본이고
+    `metrics`(key-metrics-ttm) 1회, `analysts`(목표가·투자의견·추정치) 3회,
+    `annual`(연간 재무제표) 1회가 더해진다.
+
+    yfinance 에 없는 키:
+      _source              "FMP"
+      _missing             실패한 엔드포인트 이름 목록 (전부 성공이면 [])
+      growthQuarter        매출·이익 성장률이 비교한 분기 ("FY2026 Q3")
+      forwardEpsFiscalYear Forward EPS 의 회계연도
+      gradeCounts          {"Strong Buy": n, ...}. numberOfAnalystOpinions 는 그 합이다 —
+                           FMP 투자의견 **건수**이지 애널리스트 수가 아니다
+                           (AAPL 112건, yfinance 애널리스트 수는 40명 안팎).
+      annual_data          annual=True 일 때 {연도: {total_revenue, …}}
+    """
+    from backend.services import fmp
+    from backend.services.price_source import route
+
+    r = route(ticker)
+    if r[0] != "fmp":
+        raise ValueError(f"{ticker} 는 FMP 경로가 아니다 ({r[0]})")
+    sym = r[1]
+
+    missing: list[str] = []
+
+    def _try(name: str, fn, *a, **kw):
+        try:
+            return fn(*a, **kw)
+        except fmp.FMPError as e:
+            missing.append(name)
+            logger.warning("FMP %s 조회 실패 (%s) — 그 항목 없이 진행: %s", name, ticker, e)
+            return None
+
+    prof = fmp.profile(sym)          # 실패는 호출자에게 — 해석할 기준이 없다
+    if not prof:
+        raise fmp.FMPError(f"FMP profile({sym}) 이 비어 있다")
+    ratios   = _try("ratios-ttm", fmp.ratios_ttm, sym) or {}
+    quarters = _try("income-statement(quarter)", fmp.income_statement, sym, "quarter", 5) or []
+    km       = (_try("key-metrics-ttm", fmp.key_metrics_ttm, sym) or {}) if metrics else {}
+    ptc: dict = {}
+    grades: dict = {}
+    estimates: list[dict] = []
+    if analysts:
+        ptc       = _try("price-target-consensus", fmp.price_target_consensus, sym) or {}
+        grades    = _try("grades-consensus", fmp.grades_consensus, sym) or {}
+        estimates = _try("analyst-estimates", fmp.analyst_estimates, sym, "annual", 10) or []
+    annual_rows = (_try("income-statement(annual)", fmp.income_statement, sym, "annual", 3) or []) \
+        if annual else []
+
+    cur = prof.get("currency") or None
+    fin_cur = next((q.get("reportedCurrency") for q in list(quarters) + list(annual_rows)
+                    if q.get("reportedCurrency")), None) or cur
+    price = _num(prof.get("price"))
+    mcap = _num(prof.get("marketCap"))
+    lo52, hi52 = _parse_range(prof.get("range"))
+
+    rev_g, g_label = _yoy_from_quarters(quarters, "revenue")
+    earn_g, _ = _yoy_from_quarters(quarters, "netIncome")
+
+    fwd = _forward_estimate(estimates) if analysts else None
+    forward_eps = fwd["eps"] if fwd else None
+    forward_pe = None
+    if forward_eps and price and forward_eps > 0:
+        if cur and fin_cur and cur != fin_cur:
+            logger.info("Forward P/E 생략 (%s) — 주가 통화 %s 와 추정 EPS 통화 %s 가 다르다",
+                        ticker, cur, fin_cur)
+        else:
+            forward_pe = price / forward_eps
+
+    # P/FCF 는 통화가 맞춰진 배수라, profile 시가총액(거래 통화)을 나누면 FCF 가
+    # 거래 통화로 나온다. key-metrics 의 FCF 수익률 × 시가총액과 같은 값이다
+    # (KO 417.24B ÷ 29.21 = 14.28B = 0.03423 × 417.24B).
+    p_fcf = _num(ratios.get("priceToFreeCashFlowRatioTTM"))
+    fcf = mcap / p_fcf if (mcap and p_fcf) else None
+
+    grade_counts: Optional[dict] = None
+    n_ops = None
+    rec_key = None
+    rec_mean = None
+    if grades:
+        counts = {label: int(_num(grades.get(k)) or 0) for k, label in _FMP_GRADE_KEYS}
+        n_ops = sum(counts.values()) or None
+        if n_ops:
+            grade_counts = counts
+            # yfinance recommendationMean 과 같은 척도(1=Strong Buy … 5=Strong Sell)
+            rec_mean = sum((i + 1) * counts[label]
+                           for i, (_, label) in enumerate(_FMP_GRADE_KEYS)) / n_ops
+        if grades.get("consensus"):
+            # yfinance recommendationKey 와 같은 모양 — "Strong Buy" → "strong_buy"
+            rec_key = str(grades["consensus"]).strip().lower().replace(" ", "_")
+
+    emp = _num(prof.get("fullTimeEmployees"))
+    # FMP 는 ETF 에도 섹터·산업을 붙인다 (SPY → "Financial Services",
+    # 2026-11-22 실측). 운용사의 업종이라 프롬프트에 실으면 S&P500 ETF 가 금융주로
+    # 읽힌다. yfinance 는 ETF 에 섹터를 주지 않았다 — 같게 비운다.
+    is_fund = bool(prof.get("isEtf") or prof.get("isFund"))
+
+    annual_data: dict = {}
+    for row in annual_rows:
+        year = str(row.get("fiscalYear") or str(row.get("date") or "")[:4])
+        if not year:
+            continue
+        annual_data[year] = {
+            "total_revenue":    _num(row.get("revenue")),
+            "gross_profit":     _num(row.get("grossProfit")),
+            "operating_income": _num(row.get("operatingIncome")),
+            "net_income":       _num(row.get("netIncome")),
+        }
+
+    return {
+        "_source":                      "FMP",
+        "_missing":                     missing,
+        "longName":                     prof.get("companyName"),
+        "shortName":                    prof.get("companyName"),
+        "currency":                     cur,
+        "financialCurrency":            fin_cur,
+        "currentPrice":                 price,
+        "marketCap":                    mcap,
+        "trailingPE":                   _num(ratios.get("priceToEarningsRatioTTM")),
+        "forwardPE":                    forward_pe,
+        "forwardEps":                   forward_eps,
+        "forwardEpsFiscalYear":         fwd["fiscal_year"] if fwd else None,
+        # 보통주 1주 · 재무제표 통화 (TSM 491.33 TWD — 분기 EPS 4개 합과 같다)
+        "trailingEps":                  _num(ratios.get("netIncomePerShareTTM")),
+        "totalRevenue":                 _ttm_sum(quarters, "revenue"),
+        "revenueGrowth":                rev_g,
+        "earningsGrowth":               earn_g,
+        "growthQuarter":                g_label,
+        "grossMargins":                 _num(ratios.get("grossProfitMarginTTM")),
+        "operatingMargins":             _num(ratios.get("operatingProfitMarginTTM")),
+        "profitMargins":                _num(ratios.get("netProfitMarginTTM")),
+        "ebitdaMargins":                _num(ratios.get("ebitdaMarginTTM")),
+        "returnOnEquity":               _num(km.get("returnOnEquityTTM")),
+        "returnOnAssets":               _num(km.get("returnOnAssetsTTM")),
+        "enterpriseToEbitda":           _num(km.get("evToEBITDATTM")),
+        "beta":                         _num(prof.get("beta")),
+        "fiftyTwoWeekHigh":             hi52,
+        "fiftyTwoWeekLow":              lo52,
+        "dividendYield":                _times100(ratios.get("dividendYieldTTM")),     # → 퍼센트
+        "debtToEquity":                 _times100(ratios.get("debtToEquityRatioTTM")),  # → 퍼센트
+        "currentRatio":                 _num(ratios.get("currentRatioTTM")),
+        "quickRatio":                   _num(ratios.get("quickRatioTTM")),
+        "priceToBook":                  _num(ratios.get("priceToBookRatioTTM")),
+        "pegRatio":                     _num(ratios.get("priceToEarningsGrowthRatioTTM")),
+        "priceToSalesTrailing12Months": _num(ratios.get("priceToSalesRatioTTM")),
+        "revenuePerShare":              _num(ratios.get("revenuePerShareTTM")),
+        "freeCashflow":                 fcf,
+        "sector":                       None if is_fund else (prof.get("sector") or None),
+        "industry":                     None if is_fund else (prof.get("industry") or None),
+        "exchange":                     prof.get("exchange") or None,
+        "country":                      prof.get("country") or None,
+        "fullTimeEmployees":            int(emp) if emp else None,
+        "targetMeanPrice":              _num(ptc.get("targetConsensus")),
+        "targetMedianPrice":            _num(ptc.get("targetMedian")),
+        "targetHighPrice":              _num(ptc.get("targetHigh")),
+        "targetLowPrice":               _num(ptc.get("targetLow")),
+        "numberOfAnalystOpinions":      n_ops,
+        "gradeCounts":                  grade_counts,
+        "recommendationKey":            rec_key,
+        "recommendationMean":           rec_mean,
+        "annual_data":                  annual_data,
+    }
+
+
 def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, dict]:
-    """yfinance로 종목 데이터 수집.
+    """종목 데이터 수집 — 미국(FMP 경로)은 `fmp_fundamentals`, 그 밖은 yfinance.
     Returns (company_name, formatted_text, raw_dict).
+
+    이름은 호출부(테스트 포함)가 쓰고 있어 그대로 둔다. 두 경로는 같은 키·같은
+    단위의 사전을 만들고, 아래 포매팅은 그 사전만 본다.
     """
     from backend.services.markets import get_market as _get_market
     # 통화는 시장이 정한다. 한국 종목에 $ 를 붙이면 25만원짜리 주식이
@@ -395,9 +695,26 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
     spec = _get_market(market)
     cur = spec.currency
 
+    # 미국 종목은 FMP, 나머지(한국·키 없음)는 예전처럼 yfinance. FMP 가 실패하면
+    # yfinance 로 한 번 더 받는다 — 리포트는 유료 생성물이라 데이터 없는 리포트보다
+    # 낫다. 어느 쪽으로 받았는지는 데이터 블록 머리에 적힌다.
+    from backend.services.price_source import route as _route
+    src = "FMP" if _route(ticker)[0] == "fmp" else "yfinance"
+
     try:
-        t = yf.Ticker(ticker)
-        info = t.info
+        t = None
+        info: dict = {}
+        if src == "FMP":
+            from backend.services import fmp as _fmp
+            try:
+                # key-metrics(ROE·EV/EBITDA)는 이 블록에 안 쓴다 — 7회 호출
+                info = fmp_fundamentals(ticker, annual=True, metrics=False)
+            except _fmp.FMPError as e:
+                logger.warning("FMP 종목 데이터 수집 실패 (%s) — yfinance 로 받는다: %s", ticker, e)
+                src = "yfinance"
+        if src == "yfinance":
+            t = yf.Ticker(ticker)
+            info = t.info
 
         # 시세와 재무제표의 통화는 다를 수 있다(해외 상장·ADR). yfinance 가
         # 알려 주면 그 값을 쓰고, 없을 때만 시장 기본 통화로 돌아간다.
@@ -414,8 +731,9 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
                 kr_row = _kr(ticker)
                 if kr_row and kr_row.get("name"):
                     company_name = kr_row["name"]
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("한국 회사명 조회 실패 (%s) — 영문명 '%s' 으로 리포트를 쓴다: %s",
+                               ticker, company_name, e)
 
         raw_dict: dict = {
             "company_name":             company_name,
@@ -443,12 +761,24 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
             "targetLowPrice":           info.get("targetLowPrice"),
             "numberOfAnalystOpinions":  info.get("numberOfAnalystOpinions"),
             "recommendationKey":        info.get("recommendationKey"),
+            # 출처와 통화를 값과 함께 싣는다 — 응답(`market_data`)만 보고도 이
+            # 숫자가 어디서 왔고 무슨 통화인지 알 수 있어야 한다.
+            "source":                   src,
+            "currency":                 cur,
+            "financialCurrency":        fin_cur,
         }
+        if src == "FMP":
+            raw_dict.update({
+                "forwardEpsFiscalYear": info.get("forwardEpsFiscalYear"),
+                "growthQuarter":        info.get("growthQuarter"),
+                "gradeCounts":          info.get("gradeCounts"),
+                "missing":              info.get("_missing") or [],
+            })
 
-        # 3개년 연간 실적
-        annual_data: dict = {}
+        # 3개년 연간 실적 — FMP 는 위에서 같이 받았다 (income-statement annual 3)
+        annual_data: dict = dict(info.get("annual_data") or {}) if src == "FMP" else {}
         try:
-            fin = t.financials
+            fin = t.financials if t is not None else None
             if fin is not None and not fin.empty:
                 for col in list(fin.columns)[:3]:
                     year = str(col.year) if hasattr(col, "year") else str(col)[:4]
@@ -463,11 +793,13 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
                         "operating_income":_safe_get("Operating Income"),
                         "net_income":      _safe_get("Net Income"),
                     }
-        except Exception:
-            pass
+        except Exception as e:
+            # 재무제표가 빠지면 리포트가 얇아지는데 어디서 빠졌는지 알 길이
+            # 없었다 (ISSUES C). 리포트는 계속 쓰되 남긴다.
+            logger.warning("연간 재무제표 조회 실패 (%s) — 실적 표 없이 리포트를 쓴다: %s", ticker, e)
 
         # 텍스트 포매팅
-        lines = [f"【{company_name} ({ticker}) yfinance 실제 데이터】  기준: {_as_of(market)}"]
+        lines = [f"【{company_name} ({ticker}) {src} 실제 데이터】  기준: {_as_of(market)}"]
 
         price = raw_dict["currentPrice"]
         if price:
@@ -480,9 +812,18 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
         if raw_dict["trailingPE"]:
             lines.append(f"Trailing P/E: {float(raw_dict['trailingPE']):.1f}x [A]")
         if raw_dict["forwardPE"]:
-            lines.append(f"Forward P/E: {float(raw_dict['forwardPE']):.1f}x [E]")
+            # FMP 는 연간 추정치에서 직접 계산한다 — 어느 회계연도의 EPS 인지 적는다.
+            fy = raw_dict.get("forwardEpsFiscalYear")
+            basis = f" (FY{fy} 컨센서스 EPS 기준)" if fy else ""
+            lines.append(f"Forward P/E{basis}: {float(raw_dict['forwardPE']):.1f}x [E]")
         if raw_dict["trailingEps"]:
-            lines.append(f"EPS (TTM): {_fmt_price(raw_dict['trailingEps'], cur)} [A]")
+            if src == "FMP":
+                # FMP 의 주당 값은 **재무제표 통화 · 보통주 1주** 기준이다 (TSM: TWD,
+                # ADR 1주가 아니다). 거래 통화로 적으면 491 TWD 가 $491 로 읽힌다.
+                eps_label = "EPS (TTM)" if fin_cur == cur else "EPS (TTM, 보통주 1주 · 재무제표 통화)"
+                lines.append(f"{eps_label}: {_fmt_price(raw_dict['trailingEps'], fin_cur)} [A]")
+            else:
+                lines.append(f"EPS (TTM): {_fmt_price(raw_dict['trailingEps'], cur)} [A]")
         if raw_dict["totalRevenue"]:
             # 매출은 재무제표 수치라 `financialCurrency` 다. `cur`(거래 통화)로
             # 적으면 TSMC 처럼 둘이 다른 종목에서 통화가 바뀐다 — 바로 아래
@@ -493,7 +834,11 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
         # 아무 표시가 없으면, 한 블록에 나란히 있는 이상 모델은 같은 기간으로
         # 읽는다. 다르다는 표시가 없는 쪽이 같다고 읽히는 것이다.
         if raw_dict["revenueGrowth"] is not None:
-            lines.append(f"매출성장률 (최근 분기 YoY): {float(raw_dict['revenueGrowth'])*100:.1f}% [A]")
+            # FMP 경로는 분기 재무제표에서 직접 계산한다 (최근 분기 ÷ 1년 전 같은
+            # 분기). 어느 분기인지 같이 적는다.
+            gq = raw_dict.get("growthQuarter")
+            g_label = f"최근 분기 YoY, {gq}" if gq else "최근 분기 YoY"
+            lines.append(f"매출성장률 ({g_label}): {float(raw_dict['revenueGrowth'])*100:.1f}% [A]")
         if raw_dict["grossMargins"] is not None:
             lines.append(f"매출총이익률 (TTM): {float(raw_dict['grossMargins'])*100:.1f}% [A]")
         if raw_dict["operatingMargins"] is not None:
@@ -531,14 +876,19 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
             lines.append(f"애널리스트 최고목표주가: {_fmt_price(raw_dict['targetHighPrice'], cur)} [E]")
         if raw_dict["targetLowPrice"]:
             lines.append(f"애널리스트 최저목표주가: {_fmt_price(raw_dict['targetLowPrice'], cur)} [E]")
-        if raw_dict["numberOfAnalystOpinions"]:
+        if raw_dict.get("gradeCounts"):
+            # FMP 의 투자의견 **건수**다. 애널리스트 수로 적으면 AAPL 이 '112명' 이
+            # 된다(yfinance 기준 40명 안팎). 세는 대상이 다르니 이름도 다르게 적는다.
+            dist = " · ".join(f"{k} {v}" for k, v in raw_dict["gradeCounts"].items())
+            lines.append(f"투자의견 분포 (FMP 집계 {raw_dict['numberOfAnalystOpinions']}건): {dist}")
+        elif raw_dict["numberOfAnalystOpinions"]:
             lines.append(f"커버리지 애널리스트: {raw_dict['numberOfAnalystOpinions']}명")
         if raw_dict["recommendationKey"]:
             lines.append(f"컨센서스 의견: {str(raw_dict['recommendationKey']).upper()}")
 
         if annual_data:
             lines.append("")
-            lines.append(f"【연간 실적 (최근 3개년, yfinance) · 표기 통화 {fin_cur}】")
+            lines.append(f"【연간 실적 (최근 3개년, {src}) · 표기 통화 {fin_cur}】")
             for year, data in sorted(annual_data.items(), reverse=True):
                 parts = [f"  {year}년:"]
                 if data.get("total_revenue"):
@@ -551,22 +901,35 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
                     parts.append(f"순이익 {_fmt_amount(data['net_income'], fin_cur)}")
                 lines.append(" | ".join(parts))
 
+        if raw_dict.get("missing"):
+            # 받지 못한 항목을 적는다. 줄이 빠지기만 하면 모델은 '해당 없음' 으로
+            # 읽거나 기억으로 채운다 (§2.3).
+            lines.append("")
+            lines.append(f"(수집 실패 항목: {', '.join(raw_dict['missing'])} — 해당 수치는 "
+                         "제공되지 않았으니 추정하지 말고 미확보라고 밝히세요)")
+
         raw_dict["annual_data"] = annual_data
         return company_name, "\n".join(lines), raw_dict
 
     except Exception as exc:
         # 프롬프트에는 이미 실패가 적혀 나간다(아래 반환값). 로그가 없으면
         # 그 리포트가 왜 얇은지 나중에 알 수 없다.
-        logger.warning("yfinance 종목 데이터 수집 실패 (%s, market=%s)",
-                       ticker, market, exc_info=True)
-        return ticker, f"(yfinance 데이터 수집 오류: {exc})", {}
+        logger.warning("%s 종목 데이터 수집 실패 (%s, market=%s)",
+                       src, ticker, market, exc_info=True)
+        return ticker, f"({src} 데이터 수집 오류: {exc})", {}
 
 
 def gather_industry_yfinance(meta: dict, market: str = "US") -> tuple[str, dict]:
-    """산업 ETF + 커버리지 종목 yfinance 데이터 수집.
+    """산업 ETF + 커버리지 종목 데이터 수집.
     Returns (formatted_text, raw_dict).
+
+    벤치마크 1년 수익률은 시세 DB(`market_data.get_close_df`)에서, 커버리지 종목은
+    미국이면 FMP(`fmp_fundamentals`), 그 밖은 yfinance 에서 받는다. 실제로 쓴 출처를
+    블록 머리에 적는다.
     """
-    lines = [f"【{meta['name_kr']} 산업 yfinance 실제 데이터】  기준: {_as_of(market)}"]
+    from backend.services.price_source import route as _route
+    sources: list[str] = []
+    lines = [""]          # 머리줄은 출처가 정해진 뒤 맨 끝에 채운다
     raw: dict = {}
 
     # 벤치마크 ETF 1년 수익률
@@ -593,17 +956,27 @@ def gather_industry_yfinance(meta: dict, market: str = "US") -> tuple[str, dict]
 
     lines.append("")
     lines.append("【벤치마크 ETF 1년 수익률】")
-    for etf in etf_tickers[:2]:
-        try:
-            hist = yf.Ticker(etf).history(period="1y")
-            if not hist.empty and len(hist) > 1:
-                start_px = float(hist["Close"].iloc[0])
-                end_px   = float(hist["Close"].iloc[-1])
-                ret_1y   = (end_px / start_px - 1) * 100
-                raw[f"{etf}_1y_return"] = ret_1y
-                lines.append(f"  {etf}: {ret_1y:+.1f}% (최근 1년) [A]")
-        except Exception:
+    bench = etf_tickers[:2]
+    closes = None
+    try:
+        # 시세는 DB 가 단일 출처다 (미국은 FMP 수정주가, 한국은 yfinance 로 채워진다).
+        from backend.services.market_data import get_close_df
+        closes = get_close_df(bench, period="1y", include_market=False)
+    except Exception:
+        logger.warning("벤치마크 시세 조회 실패 (%s, market=%s) — 1년 수익률 없이 쓴다",
+                       bench, market, exc_info=True)
+    for etf in bench:
+        s = closes[etf].dropna() if closes is not None and etf in closes.columns else None
+        if s is None or len(s) < 2:
+            # 예전에는 빈 응답이면 줄 자체가 빠졌다 — 모델은 그 ETF 를 '없는 것' 으로
+            # 읽는다. 못 받았다고 적는다.
+            if closes is not None:
+                logger.warning("벤치마크 %s 시세가 비어 있다 (market=%s)", etf, market)
             lines.append(f"  {etf}: 데이터 없음")
+            continue
+        ret_1y = (float(s.iloc[-1]) / float(s.iloc[0]) - 1) * 100
+        raw[f"{etf}_1y_return"] = ret_1y
+        lines.append(f"  {etf}: {ret_1y:+.1f}% (최근 1년) [A]")
 
     # 커버리지 종목
     coverage_str = meta.get("coverage", "")
@@ -619,7 +992,19 @@ def gather_industry_yfinance(meta: dict, market: str = "US") -> tuple[str, dict]
     coverage_data: dict = {}
     for ct in coverage_tickers:
         try:
-            info = yf.Ticker(ct).info
+            info = None
+            if _route(ct)[0] == "fmp":
+                # 커버리지 표에는 이름·주가·시총·P/E·매출성장만 쓴다 — profile·ratios·
+                # 분기 재무제표 3회로 충분하다.
+                from backend.services import fmp as _fmp
+                try:
+                    info = fmp_fundamentals(ct, analysts=False, metrics=False)
+                    sources.append("FMP")
+                except _fmp.FMPError as e:
+                    logger.warning("FMP 커버리지 종목 조회 실패 (%s) — yfinance 로 받는다: %s", ct, e)
+            if info is None:
+                info = yf.Ticker(ct).info
+                sources.append("yfinance")
             # 주가·시가총액은 거래 통화(`currency`) 기준이다. 재무제표 통화
             # (`financialCurrency`)와 다를 수 있으나 여기서는 쓰지 않는다.
             cur        = info.get("currency") or market_cur
@@ -664,6 +1049,9 @@ def gather_industry_yfinance(meta: dict, market: str = "US") -> tuple[str, dict]
             lines.append(f"  {ct}: 데이터 없음")
 
     raw["coverage_data"] = coverage_data
+    src = "·".join(dict.fromkeys(sources)) or "시세 DB"
+    lines[0] = f"【{meta['name_kr']} 산업 {src} 실제 데이터】  기준: {_as_of(market)}"
+    raw["source"] = src
     return "\n".join(lines), raw
 
 
@@ -746,7 +1134,7 @@ def _equity_prompt(ticker: str, company_name: str, market: str = "US") -> str:
     today = datetime.now().strftime("%Y년 %m월 %d일")
     return f"""{_market_stance(market)}
 오늘은 {today}입니다. {company_name} ({ticker}) 종목 리서치 레포트를 아래 10개 섹션 순서대로 빠짐없이 작성하세요.
-yfinance 수치는 그대로 인용[A], 추정치는 [E] 표시. 마지막 섹션(X)까지 반드시 완성하세요.
+제공된 시장 데이터 수치는 그대로 인용[A], 추정치는 [E] 표시. 마지막 섹션(X)까지 반드시 완성하세요.
 
 ## HEADER
 투자의견: [BUY/HOLD/SELL]
@@ -881,7 +1269,7 @@ def _equity_prompt_part2(ticker: str, company_name: str, market: str = "US") -> 
 아래 5개 블록을 모두 완성해야 합니다. 섹션 I~V는 이미 작성됐으므로 반복하지 마세요.
 
 ## VI. 재무제표 & KPI 분석 (Financials)
-[yfinance 연간 실적 3개년 테이블 + 분기 실적 테이블 + 업종 KPI 6개]
+[제공된 연간 실적 3개년 테이블 + 분기 실적 테이블 + 업종 KPI 6개]
 
 ## VII. 동종업체 비교 분석 (Peer Analysis)
 [핵심 지표 비교 테이블 + 밸류에이션 멀티플 테이블]
@@ -926,7 +1314,7 @@ def _industry_prompt(meta: dict, market: str = "US") -> str:
     today = datetime.now().strftime("%Y년 %m월 %d일")
     return f"""{_market_stance(market)}
 오늘은 {today}입니다. **{meta['name_kr']} ({meta['name_en']})** 산업 레포트를 아래 9개 섹션 순서대로 빠짐없이 작성하세요.
-yfinance 수치는 그대로 인용[A], 추정치는 [E] 표시. 마지막 섹션(IX)까지 반드시 완성하세요.
+제공된 시장 데이터 수치는 그대로 인용[A], 추정치는 [E] 표시. 마지막 섹션(IX)까지 반드시 완성하세요.
 
 ## HEADER
 의견: [OVERWEIGHT/NEUTRAL/UNDERWEIGHT]
@@ -1092,7 +1480,7 @@ def write_equity_report(
     # 않으므로 원본만 전달한다.
     from backend.services.perplexity import window_notice
     context_deep = (
-        f"[Market data — yfinance]\n{yf_text}\n\n"
+        f"[Market data — {raw_dict.get('source') or 'yfinance'}]\n{yf_text}\n\n"
         f"[Recent news & analyst view — Perplexity]\n"
         # 요청 범위는 `gather_equity_perplexity` 의 "last 30 days".
         f"{window_notice('30일') + chr(10) + news_text if news_text else NO_NEWS_NOTICE}"
@@ -1159,7 +1547,7 @@ def write_industry_report(
 
     from backend.services.perplexity import window_notice
     context = (
-        f"【yfinance 실제 데이터】\n{yf_text}\n\n"
+        f"【시장 실제 데이터 — {raw_dict.get('source') or 'yfinance'}】\n{yf_text}\n\n"
         f"【최신 뉴스·트렌드·규제 (Perplexity)】\n"
         # 요청 범위는 `gather_industry_perplexity` 의 "last 30 days".
         f"{window_notice('30일') + chr(10) + news_text if news_text else NO_NEWS_NOTICE}"

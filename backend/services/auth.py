@@ -40,25 +40,17 @@ _init_error: Optional[str] = None
 # 7개가 False. 로컬에서 첫 로그인이 503 → 재시도 200 으로 드러났다.
 _init_lock = threading.Lock()
 
-# 개발 편의 스위치 — 인증 없이 로컬에서 돌려볼 때만 사용한다.
-# 켜면 토큰 없이 X-User-Id 를 그대로 신뢰한다. 즉 헤더 한 줄로 아무 계정이나
-# 사칭할 수 있다는 뜻이라, 운영에서 켜지면 그 순간 전 계정이 열린다.
-#
-# "켜지 말자"는 약속에 기대지 않고, 운영 환경에서는 값과 무관하게 무시한다.
-# Cloud Run 은 K_SERVICE 를, App Engine 은 GAE_ENV 를 자동으로 넣어주므로
-# 이 변수들의 존재만으로 "여기는 운영"이라고 판단할 수 있다.
+# 운영 판별. Cloud Run 은 K_SERVICE 를, App Engine 은 GAE_ENV 를 자동으로
+# 넣어주므로 이 변수들의 존재만으로 "여기는 운영"이라고 판단할 수 있다.
+# 정리 로직(routers/auth.py)이 "DB 와 인증 저장소가 짝인가" 를 가르는 데 쓴다.
 _IS_MANAGED_RUNTIME = bool(os.getenv("K_SERVICE") or os.getenv("GAE_ENV"))
 
-ALLOW_INSECURE_DEV_AUTH = (
-    not _IS_MANAGED_RUNTIME
-    and os.getenv("ALLOW_INSECURE_DEV_AUTH", "false").lower() in ("1", "true", "yes")
-)
-
-if _IS_MANAGED_RUNTIME and os.getenv("ALLOW_INSECURE_DEV_AUTH", "").lower() in ("1", "true", "yes"):
-    logger.error(
-        "ALLOW_INSECURE_DEV_AUTH 가 운영 환경에 설정돼 있어 무시했습니다. "
-        "이 변수는 로컬 전용입니다 — 배포 설정에서 제거하세요."
-    )
+# 인증 우회 스위치(ALLOW_INSECURE_DEV_AUTH)는 **없앴다.** 켜면 토큰 없이
+# X-User-Id 헤더를 그대로 믿었다 — 헤더 한 줄로 아무 계정이나 사칭할 수 있어,
+# 운영에 그 변수 하나만 새면 전 계정이 열리는 구조였다. 로컬 개발은 인증
+# 에뮬레이터(§7.8)로 하면 되므로 우회 경로를 둘 이유가 없다. 되살리지 마라.
+# main.py 의 기동 가드가 운영에서 이 변수가 참이면 기동 자체를 거부한다 —
+# 코드가 더는 읽지 않아도, 배포 설정에 남아 있다는 것은 설정이 낡았다는 뜻이다.
 
 
 # 에뮬레이터를 쓰면 인증도 로컬에만 있으므로, 운영 계정을 건드릴 위험이 없다.
@@ -202,7 +194,6 @@ def is_registered(uid: str) -> bool:
 
 def verified_user(
     authorization: Optional[str] = Header(default=None),
-    x_user_id: Optional[str] = Header(default=None),
 ) -> dict:
     """토큰만 검증한다 — **가입 여부는 보지 않는다**.
 
@@ -219,10 +210,8 @@ def verified_user(
     token = _bearer(authorization)
 
     if not token:
-        # 개발 모드에서만 헤더 신뢰 (기본 꺼짐)
-        if ALLOW_INSECURE_DEV_AUTH and x_user_id:
-            return {"uid": x_user_id.strip(), "email": None, "name": None,
-                    "provider": "dev", "email_verified": False, "_insecure": True}
+        # 토큰이 없으면 끝이다. 헤더로 주장하는 신원을 믿는 경로는 없다
+        # (모듈 상단의 ALLOW_INSECURE_DEV_AUTH 주석 참고).
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="로그인이 필요합니다.",
@@ -275,7 +264,6 @@ def current_user(user: dict = Depends(verified_user)) -> dict:
 
 def optional_user(
     authorization: Optional[str] = Header(default=None),
-    x_user_id: Optional[str] = Header(default=None),
 ) -> Optional[dict]:
     """인증 선택 의존성 — 비로그인 접근이 허용된 엔드포인트용.
 
@@ -283,7 +271,7 @@ def optional_user(
     (401·403 을 던지지 않는다).
     """
     try:
-        user = verified_user(authorization, x_user_id)
+        user = verified_user(authorization)
     except HTTPException:
         return None
     return user if is_registered(user["uid"]) else None
@@ -315,21 +303,34 @@ def _flag(key: str) -> bool:
     return bool(get_flag(key))
 
 
+AI_DISABLED_DETAIL = "AI 분석 기능이 일시적으로 중지되었습니다. 잠시 후 다시 시도해 주세요."
+
+
+def ai_enabled_for(user: Optional[dict]) -> bool:
+    """이 호출자에게 AI 기능(리포트·시나리오·최적화)이 열려 있는가.
+
+    관리자는 `ai_enabled` 스위치와 무관하게 True — 스위치를 내린 뒤 상태를 확인할
+    방법이 있어야 한다. 그 밖(로그인 사용자·비로그인)은 스위치를 따른다.
+    비로그인 경로(optimizer)도 이걸 거친다 — 예전에는 `ai_feature_user` 가
+    `current_user` 에 묶여 있어 비로그인 엔드포인트는 관리자 스위치를 지나치지
+    않았고, 비용을 멈추려고 스위치를 내려도 그 경로는 계속 돌았다 (ISSUES S-2).
+    """
+    if user:
+        from backend.db.users_repo import is_admin as _is_admin
+
+        if _is_admin(user["uid"]):
+            return True
+    return _flag("ai_enabled")
+
+
 def ai_feature_user(user: dict = Depends(current_user)) -> dict:
     """AI 기능(리포트·시나리오 생성) 접근 의존성.
 
     관리자가 ai_enabled 를 내리면 일반 사용자는 막히고 관리자만 계속 쓸 수 있다.
     관리자까지 막으면 스위치를 내린 뒤 상태를 확인할 방법이 없어진다.
     """
-    from backend.db.users_repo import is_admin as _is_admin
-
-    if _is_admin(user["uid"]):
-        return user
-    if not _flag("ai_enabled"):
-        raise HTTPException(
-            status_code=503,
-            detail="AI 분석 기능이 일시적으로 중지되었습니다. 잠시 후 다시 시도해 주세요.",
-        )
+    if not ai_enabled_for(user):
+        raise HTTPException(status_code=503, detail=AI_DISABLED_DETAIL)
     return user
 
 

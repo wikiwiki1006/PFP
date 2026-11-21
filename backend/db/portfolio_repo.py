@@ -101,7 +101,15 @@ def user_write_lock(user_id: "str | None" = None):
     두 매수가 같은 수량을 읽고 같은 값을 써서 한 건이 통째로 사라진다
     (제출 버튼 더블클릭만으로 재현). 핸들러 전체를 사용자 단위로 직렬화한다.
 
-    락은 세션 단위이므로 획득·해제를 같은 커넥션에서 해야 한다.
+    락은 **트랜잭션 단위**(pg_advisory_xact_lock)다. 커넥션 하나를 빌려 트랜잭션을
+    연 채로 블록 동안 쥐고 있다가, 끝나면 롤백해 놓는다(이 커넥션에는 쓴 것이
+    없다). 예전에는 autocommit 세션 락(pg_advisory_lock)이었는데, 운영 DB 주소가
+    Neon **pooler**(PgBouncer 트랜잭션 모드)라서 문장 하나가 끝나면 서버 쪽 연결이
+    풀로 돌아가 **락이 이 요청에 붙어 있지 않았다.** dev 브랜치에서 실측했다:
+    pooler 주소로는 동시 PUT 두 건이 입금을 두 번 기록했고(test_holdings_write_race),
+    관찰자 세션에 락이 보이지 않았다(test_lock_survives_pool_reset). 직결 주소에서는
+    통과했다. 열린 트랜잭션 동안은 PgBouncer 가 서버 연결을 고정하므로 트랜잭션
+    락은 두 주소에서 똑같이 동작한다.
     DB 미연결이면 아무것도 하지 않는다 — 직렬화할 쓰기 자체가 없다. 이 블록
     안의 쓰기 함수가 전부 그 상태에서 예외를 올리기 때문이다.
 
@@ -129,9 +137,11 @@ def user_write_lock(user_id: "str | None" = None):
     conn = None
     try:
         conn = pool.getconn()
-        conn.autocommit = True
+        if conn.autocommit:
+            conn.autocommit = False
         with conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_lock(hashtext(%s))", (key,))
+            # 트랜잭션이 열린 채로 남는다 — 그게 락을 쥐고 있는 방법이다.
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (key,))
     except Exception as e:
         from backend.db import WriteLockUnavailable
         logger.error(f"user_write_lock({user_id}) 획득 실패, 요청을 거절한다: {e}")
@@ -150,8 +160,8 @@ def user_write_lock(user_id: "str | None" = None):
     finally:
         if conn is not None:
             try:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT pg_advisory_unlock(hashtext(%s))", (key,))
+                # 롤백이 곧 해제다 (트랜잭션 락). 이 커넥션에서는 아무것도 쓰지 않았다.
+                conn.rollback()
             except Exception as e:
                 # 커넥션이 끊겼으면 락도 이미 풀렸다. 다만 조용히 넘기지 않는다 —
                 # 이 줄이 곧 "직렬화가 언제 끊겼는가" 의 유일한 단서다.

@@ -89,3 +89,10 @@ Chrome 이 없는 머신이면 `channel: 'msedge'` 로 바꾼다.
 ```
 
 `E2E_BASE_URL` / `E2E_API_URL` 로 주소를 바꿀 수 있다.
+
+로그인 검사는 에뮬레이터 계정 `dev@pfp.local` 을 쓴다 (`./seed-test-user.sh` 로 시드).
+비밀번호는 리포에 없다 — `E2E_PASSWORD` 가 없으면 `login()` 이 바로 실패한다:
+
+```bash
+export E2E_PASSWORD="$(gcloud secrets versions access latest --secret=TEST_USER_PASSWORD --project=personalfinancialplatform)"
+```

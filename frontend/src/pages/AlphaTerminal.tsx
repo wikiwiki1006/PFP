@@ -307,11 +307,14 @@ function IndexBar({ snapshot }: { snapshot: any }) {
   return (
     // 좁은 화면에서는 고정 지수 줄과 마퀴 줄을 나눈다 — 한 줄에 두면 고정 둘이 폭을
     // 거의 다 써서 마퀴가 40px 남짓만 남았다.
-    <div className="bg-[#070d18] border-b border-[#1e2d40] select-none flex flex-col md:flex-row md:items-stretch">
+    // 바깥은 flex-shrink-0 — 위아래(지표 바·검색 바)와 같다. 세로 flex 안에서 이
+    // 줄만 줄어들 수 있으면 두 줄이 서로 위로 겹친다 (B-7). 마퀴 줄은 overflow-hidden
+    // 으로 제 칸 밖으로 나가지 않게 한다.
+    <div className="flex-shrink-0 bg-[#070d18] border-b border-[#1e2d40] select-none flex flex-col md:flex-row md:items-stretch">
       <div className="flex-shrink-0 flex py-1 border-b border-[#1e2d40] md:border-b-0">
         {fixed}
       </div>
-      <div className="flex-1 min-w-0 flex items-center">
+      <div className="flex-1 min-w-0 min-h-0 overflow-hidden flex items-center">
         <Marquee snapshot={snapshot} exclude={FIXED_INDICES[market].map(f => f.ticker)} />
       </div>
     </div>
@@ -2961,7 +2964,10 @@ export default function AlphaTerminal() {
 
       {/* ── 종목 검색 바 (Marquee 아래) ── */}
       <div data-tour="search" className="flex-shrink-0 bg-[#060b14] border-b border-[#1e2d40] px-4 py-2" style={{ position: 'relative' }}>
-        <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+        {/* 좁은 화면(390px)에서는 입력칸이 남은 폭을 받고 버튼은 줄지 않는다(B-7).
+            예전에는 inline-flex + 입력 280px 고정이라 버튼이 눌려 '검 / 색' 두 줄로
+            꺾였다. sm 이상은 예전 그대로 — inline-flex 에 입력 280px. */}
+        <div className="relative flex sm:inline-flex flex-nowrap items-center w-full sm:w-auto">
           <input
             ref={searchInputRef}
             value={searchQuery}
@@ -2993,7 +2999,7 @@ export default function AlphaTerminal() {
             onBlur={() => setTimeout(() => { setShowTopSugs(false); setSearchIdx(-1) }, 150)}
             placeholder="종목 검색 (티커·이름)…"
             autoComplete="off"
-            className="bg-[#0b1220] border border-[#1e2d40] text-[#e2e8f0] rounded-l text-[12px] focus:outline-none focus:border-[#10b981]"
+            className="flex-1 sm:flex-none min-w-0 bg-[#0b1220] border border-[#1e2d40] text-[#e2e8f0] rounded-l text-[12px] focus:outline-none focus:border-[#10b981]"
             style={{ padding: '5px 10px', width: 280 }}
           />
           <button
@@ -3001,10 +3007,10 @@ export default function AlphaTerminal() {
             // 타이머와 클릭이 경쟁해, 같은 입력이 Enter 와 다르게 처리될 수 있다.
             onMouseDown={e => e.preventDefault()}
             onClick={submitSearch}
-            className="bg-[#10b981] hover:bg-[#059669] border border-[#10b981] rounded-r flex items-center gap-1.5 transition-colors"
+            className="bg-[#10b981] hover:bg-[#059669] border border-[#10b981] rounded-r flex flex-nowrap shrink-0 items-center gap-1.5 whitespace-nowrap transition-colors"
             style={{ padding: '5px 12px' }}>
             <Search size={13} color="#fff" />
-            <span className="text-white text-[11px] font-bold">검색</span>
+            <span className="text-white text-[11px] font-bold whitespace-nowrap">검색</span>
           </button>
           <SuggestionList
             anchorRef={searchInputRef}

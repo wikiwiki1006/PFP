@@ -275,7 +275,7 @@ def gather_yfinance_market_data(market: str = "US") -> str:
         all_sector_tickers = [t for t, _ in SECTOR_TICKERS]
         all_tickers = all_price_tickers + all_sector_tickers
 
-        lines = [f"[Current market data — yfinance] as of {_today()}"]
+        lines = [f"[Current market data — market-data DB] as of {_today()}"]
         cur_price:  dict[str, float] = {}
         prev_price: dict[str, float] = {}
         data_source = ""
@@ -319,21 +319,19 @@ def gather_yfinance_market_data(market: str = "US") -> str:
             # "(market price data unavailable …)" 이 적힌다. 그래서 계속 가되
             # 조용히 가지는 않는다 — 캐시가 상시 죽어 있어도 ②가 매번 받아내면
             # 지표는 나오고 비용과 지연만 늘어난다. 그 상태가 로그에 안 남는다.
-            logger.warning("시장 지표 DB 캐시 조회 실패 — yfinance 직접 조회로 진행",
+            logger.warning("시장 지표 DB 캐시 조회 실패 — 직접 조회로 진행",
                            exc_info=True)
 
-        # 2) 직접 yfinance 다운로드 (핵심 지수 누락 시)
+        # 2) 직접 다운로드 (핵심 지수 누락 시). 출처는 티커마다 price_source 가
+        #    고른다 — 미국 지수·ETF·환율·금·BTC 는 FMP, 한국·WTI·DXY 등은 yfinance.
+        #    DB 를 거치지 않는다 (①이 DB 였고, 여기는 그게 실패했을 때다).
         core_ok = all(t in cur_price for t in ("^GSPC", "^IXIC", "^KS11"))
         if not core_ok:
             try:
-                import yfinance as yf
-                raw = yf.download(
-                    all_tickers, period="5d", auto_adjust=True,
-                    progress=False, threads=True,
-                )
-                if raw is not None and not raw.empty and "Close" in raw.columns:
-                    closes = raw["Close"]
-                    # 주말(토·일) 행 제거 — yfinance가 NaN 행을 반환하거나 ffill 시 0% 변동률 오류 방지
+                from backend.services.price_source import download_close
+                closes = download_close(all_tickers, "5d")
+                if closes is not None and not closes.empty:
+                    # 주말(토·일) 행 제거 — NaN 행이나 ffill 값이 0% 변동률로 읽히지 않게
                     closes = closes[closes.index.dayofweek < 5]
                     if not closes.empty:
                         # ①과 같은 이유로 티커별 실제 관측치에서 고른다. 행
@@ -348,11 +346,18 @@ def gather_yfinance_market_data(market: str = "US") -> str:
                             if len(s) >= 2:
                                 prev_price[t] = float(s.iloc[-2])
                         if cur_price:
-                            data_source = "yfinance 직접"
+                            data_source = "직접 조회"
+                        missing_direct = [t for t in all_tickers if t not in closes.columns]
+                        if missing_direct:
+                            logger.warning("시장 지표 직접 조회에서 %d종목을 못 받았다: %s",
+                                           len(missing_direct), missing_direct[:10])
+                else:
+                    logger.warning("시장 지표 직접 조회가 빈 프레임을 돌려줬다 (%d종목)",
+                                   len(all_tickers))
             except Exception:
                 # ②까지 실패하면 아래 `if not cur_price:` 가 프롬프트에 못 받았다고
                 # 적는다. 모델에게는 그걸로 충분하지만 원인은 여기에만 있다.
-                logger.warning("yfinance 시장 지표 직접 조회 실패", exc_info=True)
+                logger.warning("시장 지표 직접 조회 실패", exc_info=True)
 
         if not cur_price:
             lines.append("  (market price data unavailable — network error or DB not ready)")
@@ -510,7 +515,7 @@ _CLAUDE_SYSTEM = (
     "Spread the length evenly across sections so the last one also ends in a complete sentence.\n"
     "IMPORTANT: the user's event is a HYPOTHETICAL scenario, not a reported fact. "
     "Analyze it conditionally (\"if this were to happen\"). "
-    "For real market figures (index levels, rates), use the provided yfinance data."
+    "For real market figures (index levels, rates), use the provided market data."
 )
 
 

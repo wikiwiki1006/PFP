@@ -60,10 +60,6 @@ export function hasStoredMarket(): boolean {
   }
 }
 
-export function getMarketSpec(): MarketSpec {
-  return MARKETS[current]
-}
-
 const listeners = new Set<(m: Market) => void>()
 
 export function setMarket(m: Market): void {

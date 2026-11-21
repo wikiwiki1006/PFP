@@ -172,15 +172,82 @@ def _yf_download_ohlcv_batched(
     return close_df, vol_df
 
 
+# DB 는 최근 5년만 보관한다 (price_source.RETENTION_YEARS, 수집기가 매일 지운다).
+# 그래서 5년보다 긴 기간은 전부 '보관된 전체' 와 같다.
+#
+# 예전에는 3y·7y·10y·max 가 이 표에 없어 기본값 800일로 떨어졌다. 최적화(3~10년),
+# 자산곡선(max), 기술 차트(3y)가 긴 기간을 **요청해 놓고 830일만 읽고** 있었다 —
+# 받기는 깊게 받고 읽기는 짧게 읽어 화면이 조용히 짧은 데이터로 계산됐다.
 _PERIOD_DAYS: dict[str, int] = {
     "1d": 2, "5d": 10, "1mo": 40, "3mo": 100,
-    "6mo": 200, "1y": 400, "2y": 800, "5y": 2000,
+    "6mo": 200, "1y": 400, "2y": 800, "3y": 1170, "5y": 2000,
+    "7y": 2000, "10y": 2000, "max": 2000,
 }
 _STALE_HOURS = 12   # 가격 이력 재수집 기준 (시간)
 
 
 def period_to_days(period: str) -> int:
     return _PERIOD_DAYS.get(period, 800)
+
+
+def get_price_bounds(tickers: list[str], recent_days: int = 20) -> Optional[dict[str, dict]]:
+    """티커별 보관 범위와 최근 종가 — 증분 수집이 '어디서부터 받을지' 정하는 근거.
+
+    {ticker: {"first": date, "last": date, "rows": n, "vol_rows": n, "recent": {date: close}}}.
+    rows·vol_rows 는 보관된 전체 행 수와 그중 거래량이 있는 행 수다. DB 에 없는
+    티커는 키가 없다. 조회 실패는 None (빈 dict 와 구별한다 — '없음' 이면 전체를
+    받고, '모름' 이면 호출자가 판단한다).
+    """
+    if not is_available() or not tickers:
+        return None
+    since = date.today() - timedelta(days=recent_days)
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT ticker, MIN(price_date), MAX(price_date),
+                              COUNT(*), COUNT(volume)
+                       FROM market_prices WHERE ticker = ANY(%s) GROUP BY ticker""",
+                    (tickers,),
+                )
+                bounds = cur.fetchall()
+                cur.execute(
+                    """SELECT ticker, price_date, close_price FROM market_prices
+                       WHERE ticker = ANY(%s) AND price_date >= %s""",
+                    (tickers, since),
+                )
+                recent = cur.fetchall()
+        out: dict[str, dict] = {t: {"first": f, "last": l, "rows": n, "vol_rows": v, "recent": {}}
+                                for t, f, l, n, v in bounds}
+        for t, d, c in recent:
+            if t in out and c is not None:
+                out[t]["recent"][d] = float(c)
+        return out
+    except Exception as e:
+        logger.warning(f"DB get_price_bounds 실패: {e}")
+        return None
+
+
+def purge_old_prices(cutoff: date) -> Optional[int]:
+    """cutoff 보다 오래된 market_prices 행을 지운다. 지운 행 수, 실패면 None.
+
+    보관 기간(5년)을 넘긴 일봉은 어디에도 쓰지 않는다 — 화면·계산이 요청하는
+    가장 긴 기간이 5년이다. 남겨 두면 표만 커지고 조회가 느려진다.
+    """
+    if not is_available():
+        logger.warning("DB 미연결 — 오래된 일봉 정리를 건너뛴다")
+        return None
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM market_prices WHERE price_date < %s", (cutoff,))
+                n = cur.rowcount
+        if n:
+            logger.info("market_prices 보관 기간 정리: %s 이전 %d행 삭제", cutoff, n)
+        return n
+    except Exception as e:
+        logger.warning(f"DB purge_old_prices 실패: {e}")
+        return None
 
 
 # ── market_prices (일별 종가) ──────────────────────────────────────────────────
@@ -267,7 +334,8 @@ def get_volume_from_db(
         return None
 
 
-def save_prices_to_db(df: pd.DataFrame, volume_df: Optional[pd.DataFrame] = None) -> int:
+def save_prices_to_db(df: pd.DataFrame, volume_df: Optional[pd.DataFrame] = None,
+                      replace_tickers: Optional[list[str]] = None) -> int:
     """close_df (DatetimeIndex × tickers) → market_prices upsert.
 
     캘린더 가드: 각 티커가 따르는 증시 캘린더에 대해
@@ -287,8 +355,19 @@ def save_prices_to_db(df: pd.DataFrame, volume_df: Optional[pd.DataFrame] = None
     동일한 캘린더 가드를 통과한 행만 저장된다. 종가만 넘어온 호출은 기존 거래량을
     지우지 않는다 (COALESCE) — 그래서 거래량 없는 경로(_yf_download_batched)가
     같은 행을 덮어써도 손실이 없다.
+
+    replace_tickers 를 주면 그 티커들의 **기존 행을 같은 트랜잭션에서 지운 뒤**
+    넣는다. 배당·분할로 수정주가 전체가 바뀌었을 때 쓴다 — upsert 만 하면 새
+    응답에 없는 옛 날짜(보관 기간 경계 등)가 옛 기준 가격으로 남아 한 계열 안에
+    두 기준이 섞인다. 넣을 행이 하나도 없으면 지우지 않는다.
     """
-    if not is_available() or df is None or df.empty:
+    if df is None or df.empty:
+        return 0
+    if not is_available():
+        # 조용히 0 을 돌려주면 "수집이 돌았는데 아무것도 안 남는" 상태가 된다
+        # (ISSUES C). 호출마다 한 번 남긴다 — 수집 루프가 이걸 수백 번 부르면
+        # 수백 줄이 찍히지만, 그게 곧 '한 건도 저장되지 않았다' 는 크기다.
+        logger.warning("DB 미연결 — market_prices %d행×%d열 저장 안 됨", len(df), len(df.columns))
         return 0
     try:
         from psycopg2.extras import execute_values
@@ -352,6 +431,10 @@ def save_prices_to_db(df: pd.DataFrame, volume_df: Optional[pd.DataFrame] = None
         batch = 5000
         with get_conn() as conn:
             with conn.cursor() as cur:
+                if replace_tickers:
+                    keep = sorted({r[0] for r in rows} & {str(t) for t in replace_tickers})
+                    if keep:
+                        cur.execute("DELETE FROM market_prices WHERE ticker = ANY(%s)", (keep,))
                 for i in range(0, len(rows), batch):
                     execute_values(
                         cur,

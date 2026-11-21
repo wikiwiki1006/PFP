@@ -51,6 +51,7 @@ ln -s "$MAIN/venv"                  "$DEST/venv"
 ln -s "$MAIN/frontend/node_modules" "$DEST/frontend/node_modules"
 # .env 는 링크가 아니라 복사한다. 에이전트가 키를 바꿔 실험하다 메인의
 # 파일을 덮어쓰면 다른 창 넷이 같이 죽는다. 대신 키를 회전하면 전부 고쳐야 한다.
+# backend/.env 의 DATABASE_URL(Neon 개발 브랜치)도 이 복사본에 딸려 간다 — 브랜치를 바꾸면 메인 + 워크트리 전부를 고쳐야 한다.
 cp "$MAIN/backend/.env" "$DEST/backend/.env"
 if [ -f "$MAIN/frontend/.env.local" ]; then
   cp "$MAIN/frontend/.env.local" "$DEST/frontend/.env.local"

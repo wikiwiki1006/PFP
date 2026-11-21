@@ -180,7 +180,7 @@ export interface TradeForm {
 }
 
 // Market Types
-export interface TickerSnapshot {
+interface TickerSnapshot {
   price: number
   change_1d: number
   change_1d_pct: number
@@ -235,61 +235,14 @@ export interface EarningsEvent {
 }
 
 // Signals Types
-export interface SignalPick {
-  ticker: string
-  method: string
-  score: number
-  entry: number
-  target: number
-  stop: number
-  upside: number | null
-  downside: number | null
-  reason: string
-}
-
-export interface ScanResult {
-  long_picks: SignalPick[]
-  short_picks: SignalPick[]
-  scanned: number
-}
-
-export interface PairsSignal {
-  current_z: number
-  current_signal: string | null
-  beta: number
-  correlation: number
-  is_valid_pair: boolean
-  lock_message?: string
-}
-
-export interface MeanReversionSignal {
-  current_signal: string | null
-  current_price: number
-  upper_band: number
-  lower_band: number
-  mid_band: number
-  pct_b: number
-  current_z: number
-}
-
-export interface MomentumSignal {
-  current_signal: string | null
-  current_price: number
-  resistance: number | null
-  is_breakout_today: boolean | null   // 거래량 미확인이면 null (판정 불가)
-  volume_surge: boolean | null
-  volume_ratio: number | null
-  volume_known: boolean
-}
-
-export interface RegimeChartPoint {
+interface RegimeChartPoint {
   date: string
   price: number
   regime: string
 }
 
 /** 카우프만 ER 기반 3국면. */
-export type RegimeLabel = 'Bull' | 'Sideways' | 'Bear' | 'Unknown'
+type RegimeLabel = 'Bull' | 'Sideways' | 'Bear' | 'Unknown'
 
 export interface MarketRegime {
   ticker: string
@@ -379,7 +332,7 @@ export interface TechnicalChartPoint {
   resistance: number | null
 }
 
-export interface TechnicalChartKeyPoint {
+interface TechnicalChartKeyPoint {
   date: string
   price: number
   type: 'BAND_BREAK_UP' | 'BAND_BREAK_DOWN' | 'RESISTANCE_BREAK'
@@ -394,20 +347,20 @@ export interface TechnicalChartResult {
   bias: 'LONG' | 'SHORT' | 'NEUTRAL'
 }
 
-export interface PairsAutoMatch {
+interface PairsAutoMatch {
   ticker: string
   correlation: number
   sector?: string
 }
 
-export interface PairsAutoChartPoint {
+interface PairsAutoChartPoint {
   date: string
   a: number
   b: number
   spread: number
 }
 
-export interface PairsAutoBreach {
+interface PairsAutoBreach {
   date: string
   spread: number
 }
@@ -431,13 +384,13 @@ export interface PairsAutoResult {
 // 부르는 화면이 없다 — 최적화 화면은 `AIOptimizationResult`(아래)를 쓰는
 // `/ai-optimize-job` 으로만 돈다.
 //
-// **엔드포인트는 살아 있다.** 그쪽 응답 계약은 백엔드에 남는다. 여기 두면
-// 아무도 검증하지 않는 선언이 되고, 검증되지 않는 선언은 조용히 낡는다 —
+// 그 두 엔드포인트도 2026-11 에 백엔드에서 지웠다(호출부 0곳). 쓰이지 않는
+// 선언을 두면 아무도 검증하지 않는 선언이 되고, 검증되지 않는 선언은 조용히 낡는다 —
 // 실제로 `equal_weight_*` 셋이 서버는 null 을 낼 수 있게 바뀐 뒤에도
 // `number` 로 남아 있었고, 쓰는 곳이 없어서 아무도 몰랐다.
 
 // AI Portfolio Optimization Types
-export interface AIView {
+interface AIView {
   expected_return: number
   confidence: number
   sentiment: 'Bullish' | 'Neutral' | 'Bearish'
@@ -450,9 +403,9 @@ export interface AIView {
  *  fresh    — 이번 요청에서 AI 가 분석했다
  *  reused   — 같은 주기에 앞선 요청이 분석해 둔 뷰를 꺼냈다
  *  fallback — AI 뷰를 받지 못해 **과거 수익률로 만든 대체 뷰**다 (AI 판단이 아니다) */
-export type AIViewSource = 'fresh' | 'reused' | 'fallback'
+type AIViewSource = 'fresh' | 'reused' | 'fallback'
 
-export interface PriceStats {
+interface PriceStats {
   current_price: number
   // multi-period returns (%)
   ret_1m: number | null
@@ -581,21 +534,6 @@ export interface Industry {
   icon: string
 }
 
-export interface EquityReportResult {
-  ticker: string
-  company_name: string
-  sections: { [key: string]: string }
-  raw: string
-  file_path: string
-}
-
-export interface IndustryReportResult {
-  industry_id: string
-  sections: { [key: string]: string }
-  raw: string
-  file_path: string
-}
-
 // Ticker Detail Types
 export interface OHLCVPoint {
   date: string
@@ -614,7 +552,7 @@ export interface OHLCVPoint {
   stoch_d: number | null
 }
 
-export interface TickerDetailInfo {
+interface TickerDetailInfo {
   name: string
   sector: string
   industry: string
@@ -624,7 +562,7 @@ export interface TickerDetailInfo {
   div_yield: number | null
 }
 
-export interface TickerDetailPerformance {
+interface TickerDetailPerformance {
   '1w': number | null
   '1m': number | null
   '6m': number | null
@@ -635,16 +573,17 @@ export interface TickerDetailPerformance {
   s52w_low: number
 }
 
-export interface TickerDetailRisk {
-  beta: number
+interface TickerDetailRisk {
+  /** 없으면 null — 예전에는 서버가 1.0 으로 채웠다 (시장과 같이 움직인다는 거짓 주장). */
+  beta: number | null
   volatility: number | null
-  avg_volume: number
+  avg_volume: number | null
   rsi14: number | null
   current_price: number
   change_pct: number
 }
 
-export interface TickerDetailVar {
+interface TickerDetailVar {
   var95: number | null
   return_dist: { x: number; count: number }[]
 }
@@ -679,6 +618,9 @@ export interface TickerDetailQuant {
     beta_exposure: number | null
     in_portfolio?: boolean
     note?: string | null
+    /** note 의 종류 — 'info' 는 안내(비로그인·보유 없음·이력 없음), 'error' 는
+     *  진짜 실패. 화면은 이 값으로 색을 고르고 문장을 대조하지 않는다. */
+    note_level?: 'info' | 'error' | null
   }
   panic_score: number | null
   panic_status: string

@@ -45,8 +45,14 @@ export async function requireApp() {
   }
 }
 
-export const TEST_EMAIL = process.env.E2E_EMAIL ?? 'test@gmail.com'
-export const TEST_PASSWORD = process.env.E2E_PASSWORD ?? '10october@'
+export const TEST_EMAIL = process.env.E2E_EMAIL ?? 'dev@pfp.local'
+/**
+ * 기본값이 **없다.** 비밀번호는 리포에 두지 않는다 — 예전에는 여기에 평문이
+ * 있었고, 그 계정이 운영 Firebase 에 생기는 순간 공개 리포의 비밀번호로
+ * 운영에 들어갈 수 있었다 (ISSUES S-1). Secret Manager 의 TEST_USER_PASSWORD
+ * 를 E2E_PASSWORD 로 넘긴다. 없으면 `login()` 이 어떻게 받는지 알려 주며 실패한다.
+ */
+export const TEST_PASSWORD = process.env.E2E_PASSWORD
 
 /**
  * 앱의 **자기 로그인 폼**으로 들어간다.
@@ -60,6 +66,14 @@ export const TEST_PASSWORD = process.env.E2E_PASSWORD ?? '10october@'
  * 아니면 로그인을 시도하지 않고 실패한다.
  */
 export async function login(page) {
+  if (!TEST_PASSWORD) {
+    throw new Error(
+      'E2E_PASSWORD is not set -- the test account password lives only in ' +
+      'Secret Manager (never in the repo). Export it for this shell:\n' +
+      '  export E2E_PASSWORD="$(gcloud secrets versions access latest ' +
+      '--secret=TEST_USER_PASSWORD --project=personalfinancialplatform)"\n' +
+      '  (the same secret ./seed-test-user.sh uses to seed the emulator)')
+  }
   const emulatorCalls = []
   page.on('request', (r) => {
     if (r.url().includes('9099')) emulatorCalls.push(r.url())

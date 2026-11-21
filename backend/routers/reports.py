@@ -7,19 +7,17 @@ routers/reports.py
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 import threading
 import uuid
 from datetime import datetime
-from typing import Optional
 
-from backend.routers._errors import hidden_http_error, log_hidden, user_sentence
+from backend.routers._errors import log_hidden, user_sentence
 from backend.services.markets import market_param
 from backend.services.auth import (ai_feature_user, current_user,
                                    enforce_deep_limit, resolve_model_tier)
-from fastapi import Depends, APIRouter, HTTPException, Header
+from fastapi import Depends, APIRouter, HTTPException
 from pydantic import BaseModel
 
 from backend.services.job_store import JobCancelled, JobStore
@@ -121,51 +119,6 @@ def _job_get(job_id: str, owner: str | None = None) -> dict | None:
 
 # ── 데일리 브리프 ─────────────────────────────────────────────────────────────────
 
-@router.post("/daily-brief")
-async def daily_brief(_auth: dict = Depends(ai_feature_user), market: str = Depends(market_param)):
-    """한 요청으로 만들어 돌려주는 옛 경로. 화면은 `/daily-brief/start` 를 쓴다.
-
-    배포 직후 옛 번들을 연 탭이 부를 수 있어 남겨 둔다. 운영에서는 60초에 끊길 수
-    있다 (`daily_brief_start` docstring).
-    """
-    uid = _auth["uid"]
-    holdings = get_holdings(uid, market=market)
-    if not holdings:
-        raise HTTPException(status_code=400, detail="보유 종목 없음")
-
-    logs: list[str] = []
-    try:
-        report, price_data = await asyncio.to_thread(
-            generate_daily_report, holdings, logs.append, market
-        )
-    except Exception as e:
-        # 브리프를 **만들지 않기로 한** 사유는 서비스가 사용자용 문장으로 올린다
-        # (가격을 못 받음 · 기준일 종가가 아직 없음). 그 문장은 그대로 보여 준다 —
-        # 기다리면 되는지 알려 주는 유일한 신호다. 그 밖(API 키 없음 · 모델 호출
-        # 실패 · DB 오류)은 내부 사정이라 로그로만 남기고 일반 안내를 보낸다.
-        reason = user_sentence(e, _BRIEF_USER_REASONS) if isinstance(e, RuntimeError) else None
-        if reason is not None:
-            logger.warning("데일리 브리프를 만들지 않았다 (%s): %s", market, reason)
-            raise HTTPException(status_code=500, detail=reason)
-        raise hidden_http_error(
-            logger, f"데일리 브리프 생성 ({market})", e, status_code=500,
-            message="브리핑을 만드는 중 서버 오류가 났습니다. 잠시 후 다시 시도해 주세요. "
-                    "계속되면 관리자에게 알려 주세요.",
-        )
-
-    date_str = datetime.now().strftime("%Y%m%d_%H%M")
-    filename = f"daily_brief_{date_str}.md"
-    save_report(filename, report, report_type="daily_brief",
-                metadata={"user_id": uid}, user_id=uid, market=market)
-
-    return {
-        "report":     report,
-        "price_data": {k: v for k, v in price_data.items() if not k.startswith("__")},
-        "file_path":  filename,
-        "logs":       logs,
-    }
-
-
 # 잡 경로의 일반 실패 문장 (원인은 로그로만).
 _BRIEF_FAILED = ("브리핑을 만드는 중 서버 오류가 났습니다. 잠시 후 다시 시도해 주세요. "
                  "계속되면 관리자에게 알려 주세요.")
@@ -248,50 +201,7 @@ def get_daily_brief_file(filename: str, _auth: dict = Depends(current_user), mar
 
 # ── LENS 종목 레포트 (기존 동기 엔드포인트 유지) ─────────────────────────────────
 
-class EquityReportRequest(BaseModel):
-    ticker: str
-    company_name: str = ""   # 하위 호환 유지용 — 내부적으로 무시됨
-
-
-@router.post("/equity-research")
-async def equity_research(
-    req: EquityReportRequest,
-    _auth: dict = Depends(ai_feature_user),
-    market: str = Depends(market_param),
-):
-    uid = _auth["uid"]
-    ticker = req.ticker.upper()
-    try:
-        write_result = await asyncio.to_thread(write_equity_report, ticker, "basic", None, market)
-    except Exception as e:
-        raise hidden_http_error(logger, f"종목 리포트 생성 ({ticker}, {market})", e,
-                                status_code=500, message=_REPORT_FAILED)
-
-    company_name = write_result.get("company_name", req.company_name or ticker)
-    raw          = write_result.get("raw", "")
-    sections     = write_result.get("sections", {})
-
-    date_str = datetime.now().strftime("%Y%m%d_%H%M")
-    filename = f"lens_{ticker}_{date_str}.md"
-    save_report(filename, raw, report_type="equity_research",
-                metadata={"ticker": ticker, "company": company_name,
-                          "sections": sections, "model_tier": "basic"},
-                user_id=uid, scope="shared", subject_key=ticker, market=market)
-
-    return {
-        "ticker":        ticker,
-        "company_name":  company_name,
-        "sections":      sections,
-        "raw":           raw,
-        "file_path":     filename,
-    }
-
-
-# ── 산업 레포트 (기존 동기 엔드포인트 유지) ──────────────────────────────────────
-
-class IndustryReportRequest(BaseModel):
-    industry_id: str
-
+# ── 산업 목록 ──────────────────────────────────────
 
 @router.get("/industries")
 def list_industries(market: str = Depends(market_param)):
@@ -309,41 +219,6 @@ def list_industries(market: str = Depends(market_param)):
         }
         for k, v in industries_for(market).items()
     ]
-
-
-@router.post("/industry-research")
-async def industry_research(
-    req: IndustryReportRequest,
-    _auth: dict = Depends(ai_feature_user),
-    market: str = Depends(market_param),
-):
-    uid = _auth["uid"]
-    if industry_meta(req.industry_id) is None:
-        raise HTTPException(status_code=400, detail=f"지원하지 않는 산업: {req.industry_id}")
-
-    try:
-        write_result = await asyncio.to_thread(write_industry_report, req.industry_id, "basic", None, market)
-    except Exception as e:
-        raise hidden_http_error(logger, f"산업 리포트 생성 ({req.industry_id}, {market})", e,
-                                status_code=500, message=_REPORT_FAILED)
-
-    raw      = write_result.get("raw", "")
-    sections = write_result.get("sections", {})
-
-    date_str = datetime.now().strftime("%Y%m%d_%H%M")
-    ind_name = industry_meta(req.industry_id)["name_en"].replace(" ", "_")
-    filename = f"lens_industry_{ind_name}_{date_str}.md"
-    save_report(filename, raw, report_type="industry_research",
-                metadata={"industry_id": req.industry_id, "sections": sections,
-                          "model_tier": "basic"},
-                user_id=uid, scope="shared", subject_key=req.industry_id, market=market)
-
-    return {
-        "industry_id":   req.industry_id,
-        "sections":      sections,
-        "raw":           raw,
-        "file_path":     filename,
-    }
 
 
 # ── 백그라운드 잡: 종목 레포트 ────────────────────────────────────────────────────

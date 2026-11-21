@@ -123,7 +123,6 @@ def _held_tickers(market: str) -> list[str]:
         207940.KS  삼성바이오로직스  최신 09-09   ← 유니버스에서 밀려남
         AB                          최신 09-03
         CIFR                        최신 08-25   ← 17일
-    새로고침 버튼(refresh_user_prices)은 사용자가 누를 때만 돈다.
 
     조회가 실패하면 빈 목록을 준다 — 유니버스 수집까지 막을 이유가 없다.
     다만 조용히 넘어가지 않는다(§1.3).
@@ -279,8 +278,10 @@ def _sync_universe():
             with conn.cursor() as cur:
                 cur.execute("SELECT DISTINCT ticker FROM holdings WHERE ticker <> 'CASH'")
                 hot |= {r[0] for r in cur.fetchall()}
-    except Exception:
-        pass
+    except Exception as e:
+        # 조용히 넘기면 사용자 보유 종목이 1분 갱신 대상에서 빠진 채로 돌아간다
+        # (ISSUES C). 티어 설정은 계속하되 빠졌다는 사실을 남긴다.
+        logger.warning("보유 종목 티어 조회 실패 — 사용자 보유 종목이 1분 갱신 대상에서 빠진다: %s", e)
     set_tiers(tier1=hot)
     logger.info(f"티어1(1분 갱신) 대상: {len(hot)}종목")
 
@@ -530,9 +531,12 @@ def _update_daily_prices(max_tickers: int | None = None, market: str = "US") -> 
     """
     import logging as _logging
     from backend.db.market_cache import (
-        get_stale_tickers, get_volume_stale_tickers,
-        _yf_download_ohlcv_batched, save_prices_to_db, save_common,
+        get_stale_tickers, get_volume_stale_tickers, save_common,
     )
+    from backend.services.price_source import refresh_prices, purge_expired_once_a_day
+
+    # 보관 기간(5년)을 넘긴 일봉 정리 — 하루 한 번만 실제로 돈다.
+    _run_safe("purge_expired_prices", purge_expired_once_a_day)
 
     # 미국 키는 예전 이름을 유지한다. 이미 쌓인 값이 있어 이름을 바꾸면
     # 수집이 한 번 더 처음부터 도는 것처럼 보인다.
@@ -582,14 +586,14 @@ def _update_daily_prices(max_tickers: int | None = None, market: str = "US") -> 
     _prev = _yf_log.level
     _yf_log.setLevel(_logging.CRITICAL)
     try:
-        close_df, volume_df = _yf_download_ohlcv_batched(
-            stale, period="2y", inter_batch_sleep=2.0
-        )
+        # 출처는 티커마다 다르다 — 미국은 FMP(증분, 수정주가 변경 시 5년치 교체),
+        # 한국·FMP 가 막은 심볼은 yfinance (services/price_source.py).
+        res = refresh_prices(stale, period="2y", with_volume=True, inter_batch_sleep=2.0)
     finally:
         _yf_log.setLevel(_prev)
 
-    if close_df.empty:
-        logger.warning(f"[{market}] 가격 수집: yfinance 빈 응답")
+    if not res["fetched"]:
+        logger.warning(f"[{market}] 가격 수집: 출처가 빈 응답 (실패 {len(res['failed'])}종목)")
         return {"stale": total_stale, "processed": 0,
                 "remaining": total_stale, "scan_refreshed": False}
 
@@ -598,7 +602,7 @@ def _update_daily_prices(max_tickers: int | None = None, market: str = "US") -> 
     # 넘긴 열 수를 그대로 성공 개수로 보고했다 — 운영자는 HTTP 응답의
     # `processed` 에서 있지 않은 진척을 봤고, 그 아래 타임스탬프까지 찍혀
     # `_sp500_update_due()` 가 '최신' 으로 판정했다.
-    written = save_prices_to_db(close_df.dropna(axis=1, how="all"), volume_df)
+    written = res["written"]
     if written:
         save_common(
             stamp_key,
@@ -610,7 +614,7 @@ def _update_daily_prices(max_tickers: int | None = None, market: str = "US") -> 
         # 다음 주기가 그 값을 보고 이미 최신이라고 판단한다.
         logger.warning(
             "[%s] 가격 수집: %d종목을 받았지만 **한 행도 저장되지 않았다** — "
-            "캘린더 가드가 전부 거부했거나 DB 기록이 실패했다", market, close_df.shape[1])
+            "캘린더 가드가 전부 거부했거나 DB 기록이 실패했다", market, res["fetched"])
     processed = written
     remaining = max(0, total_stale - len(stale))
     logger.info(f"[{market}] 가격+거래량 수집 완료: {processed}개 셀 저장 (남은 stale {remaining})")
@@ -703,78 +707,3 @@ def _update_signal_scan(market: str = "US"):
         f"신호 스캔[{market}] 갱신 완료: {result.get('scanned', 0)}개 스캔 · "
         f"매수 {len(result.get('long_picks', []))} / 매도 {len(result.get('short_picks', []))}{relax_note}"
     )
-
-
-# ── 사용자 개인 데이터 즉시 갱신 (API 요청 시 호출) ───────────────────────────
-
-def refresh_user_prices(tickers: list[str]):
-    """
-    사용자가 새로고침 버튼을 눌렀을 때 개인 포트폴리오 티커의 최신 가격 강제 수집.
-    """
-    import yfinance as yf
-    from backend.db.market_cache import save_prices_to_db, save_snapshot, _yf_sem
-    from backend.services.market_data import _cache   # in-memory 캐시 무효화용
-    from backend.services.price_series import daily_change
-
-    if not tickers:
-        return
-    try:
-        import math
-        from backend.services.market_data import canonical_period
-        with _yf_sem:
-            # 5d 로 받아 저장하면 updated_at 만 새로 찍혀 '신선' 판정이 나고,
-            # 그 티커는 깊은 이력 백필을 영영 못 받는다 → 항상 표준 깊이로 수집.
-            data = yf.download(
-                tickers, period=canonical_period("5d"),
-                progress=False, auto_adjust=True, threads=False,
-            )
-        if data.empty:
-            # 사용자가 새로고침을 눌렀는데 아무 일도 안 일어난 경우다.
-            # 로그가 없으면 그 사실을 알 단서가 어디에도 없다 (§1.3).
-            logger.warning("사용자 시세 새로고침: yfinance 빈 응답 (%d종목) — 갱신 없음",
-                           len(tickers))
-            return
-        close_raw = (
-            data["Close"]
-            if hasattr(data.columns, "levels")
-            else data
-        )
-        close_for_db = close_raw.dropna(how="all")
-        if not close_for_db.empty:
-            save_prices_to_db(close_for_db)
-
-        # 스냅샷 — `_update_snapshot` 과 **같은 primitive** 를 쓴다.
-        #
-        # 예전에는 여기서 직접 계산하면서 관측치가 1개면 `p_f = c_f` 로 두었다.
-        # 그러면 전일 종가를 모르는 종목이 **변동률 0.0% = 보합**으로 나간다.
-        # `if p_f else 0.0` 도 같은 위장이다 (전일가가 0이면 0% 를 지어낸다).
-        # 사용자가 새로고침 버튼을 눌러서 도는 경로라 그 값이 바로 화면에 뜬다.
-        #
-        # 같은 파일 250줄 위(`_update_snapshot`)에 옳은 형태가 이미 있었다 —
-        # 한쪽만 고쳐져 있었다. 값을 못 구하면 건너뛴다: 스냅샷에 없으면
-        # 화면이 '—' 를 그리고, 0.0 은 '보합' 이라는 관측이 된다 (§1.3a).
-        snap = {}
-        skipped = []
-        for t in close_raw.columns:
-            dc = daily_change(close_raw, str(t))
-            if dc is None or not math.isfinite(dc.price):
-                skipped.append(str(t))
-                continue
-            snap[str(t)] = {
-                "price":         round(dc.price, 4),
-                "change_1d":     round(dc.chg_val, 4),
-                "change_1d_pct": round(dc.chg_pct, 4),
-            }
-        if skipped:
-            logger.warning("사용자 시세 새로고침: 변동률을 못 구해 건너뜀 %d종목 (%s)",
-                           len(skipped), ", ".join(skipped[:5]))
-        if snap:
-            save_snapshot(snap)
-
-        # in-memory 캐시 무효화 (해당 티커 포함 키 제거)
-        keys_to_del = [k for k in list(_cache.keys()) if any(t in k for t in tickers)]
-        for k in keys_to_del:
-            _cache.pop(k, None)
-        logger.info(f"사용자 개인 데이터 갱신 완료: {tickers}")
-    except Exception as e:
-        logger.warning(f"refresh_user_prices 실패: {e}")

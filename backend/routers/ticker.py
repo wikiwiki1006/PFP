@@ -7,14 +7,16 @@ from __future__ import annotations
 
 import logging
 import math
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 import numpy as np
 import pandas as pd
 import yfinance as yf
-from fastapi import Depends, APIRouter, Header, HTTPException, Query
+from fastapi import Depends, APIRouter, HTTPException, Query
 
 from backend.routers._errors import hidden_http_error
+from backend.services import fmp, price_source
 from backend.services.auth import optional_user
 from backend.services.markets import market_param
 
@@ -64,19 +66,78 @@ _PERIOD_MAP = {
     "1y": "1y", "2y": "2y", "5y": "5y",
 }
 
+# price_source(FMP) 경로의 차트 시작일. yfinance 의 period 문자열과 같은 뜻이다
+# ("1y" = 오늘로부터 1년 전 그날부터).
+_PERIOD_OFFSET = {
+    "1m": pd.DateOffset(months=1), "3m": pd.DateOffset(months=3), "6m": pd.DateOffset(months=6),
+    "1y": pd.DateOffset(years=1), "2y": pd.DateOffset(years=2), "5y": pd.DateOffset(years=5),
+}
+
+
+# ── 출처 ──────────────────────────────────────────────────────────────────────
+#
+# 일봉의 출처는 `price_source.route()` 하나가 정한다. 미국 주식·ETF·Starter 가
+# 허용하는 지수는 FMP, 한국 종목·FMP 키가 없을 때(테스트·키 없는 로컬)는
+# yfinance 다. 이 파일은 그 판정을 다시 구현하지 않는다.
+
+def _via_price_source(sym: str) -> bool:
+    """일봉을 price_source(FMP·국채 금리)로 받는가. False 면 yfinance 그대로."""
+    return price_source.route(sym)[0] != "yf"
+
+
+def _fmp_equity_symbol(sym: str) -> Optional[str]:
+    """FMP 로 재무(profile·ratios)를 받을 종목이면 FMP 심볼, 아니면 None.
+
+    배당 반영 수정주가로 받는 경로(`adjusted=True`) = 미국 주식·ETF 다. 지수·
+    암호화폐·환율·원자재는 FMP 에 회사 프로필이 없으므로 yfinance info 를 쓴다
+    (이름 정도만 나오는 자리라 예전과 같게 둔다).
+    """
+    r = price_source.route(sym)
+    return r[1] if r[0] == "fmp" and r[2] else None
+
+
+def _chart_history(sym: str, period: str) -> pd.DataFrame:
+    """차트 기간의 일봉 (Open/High/Low/Close/Volume, 날짜 인덱스). 실패는 예외로 올린다."""
+    if not _via_price_source(sym):
+        return yf.Ticker(sym).history(period=_PERIOD_MAP.get(period, "1y"), auto_adjust=True)
+    start = (pd.Timestamp(date.today()) - _PERIOD_OFFSET.get(period, pd.DateOffset(years=1))).date()
+    return price_source.ohlcv(sym, start)
+
+
+def _avg_volume(hist: pd.DataFrame) -> Optional[int]:
+    """최근 20일 평균 거래량. 거래량 열이 없거나 전부 비었으면 None (0 으로 위장하지 않는다)."""
+    if "Volume" not in hist.columns:
+        return None
+    v = hist["Volume"].tail(20).mean()
+    return int(v) if pd.notna(v) else None
+
 
 # ── 엔드포인트 ────────────────────────────────────────────────────────────────
 
 
-def _build_optimizer_block(sym: str, uid: str, closes=None, market: str = "US") -> dict:
+def _build_optimizer_block(sym: str, uid: "str | None", closes=None, market: str = "US") -> dict:
     """포트폴리오 맥락 — 사용자 보유 종목에 의존하므로 공용 캐시에 넣지 않는다.
 
     네트워크 호출은 get_close_df(대부분 캐시 적중) 뿐이라 매 요청 계산해도 가볍다.
     closes=None 이면(공용 본문이 캐시 적중한 경로) 가격 캐시에서 종가를 얻는다.
     """
+    # note_level 은 화면이 note 의 색을 고르는 근거다 — "info" 는 안내(비로그인·
+    # 보유 없음), "error" 는 실패. 문구에 '실패' 가 들었는지로 가르면 문구를
+    # 다듬는 순간 색이 바뀐다. 값이 없으면(quant_metrics 가 적은 note) 화면은
+    # 종전대로 그린다.
     optimizer = {"current_weight": None, "risk_contribution": None,
                  "correlation": None, "correlation_label": None, "beta_exposure": None,
-                 "in_portfolio": False, "note": None}
+                 "in_portfolio": False, "note": None, "note_level": None}
+
+    # 비로그인은 **실패가 아니라 계산 대상이 아님**이다. 예전에는 uid=None 을
+    # 그대로 get_holdings 에 넘겨 require_uid 가 던진 예외를 아래 except 가 받아
+    # "포트폴리오 맥락 계산 실패" 로 적었다 — 삼성전자 상세를 비로그인으로 열면
+    # 빨간 실패 문구가 떴다. 멀쩡한 동작을 장애로 보고한 것이라 §1.3 의 반대
+    # 방향 위장이다. 보유 조회를 시도하지 않고 안내만 적는다.
+    if not uid:
+        optimizer["note"] = "로그인하면 보유 종목과의 상관·비중을 보여 줍니다"
+        optimizer["note_level"] = "info"
+        return optimizer
 
     # 보유 종목이 바뀌지 않는 한 결과가 같으므로 짧게 캐싱한다.
     # (공용 본문이 DB 캐시에 적중해도 여기서 매번 공분산을 다시 계산하면
@@ -102,22 +163,33 @@ def _build_optimizer_block(sym: str, uid: str, closes=None, market: str = "US") 
         stock = [t for t in holdings if t != "CASH"]
         if not stock:
             optimizer["note"] = "보유 종목이 없어 포트폴리오 맥락을 계산할 수 없습니다"
+            optimizer["note_level"] = "info"
             _cp(_ok, optimizer)
             return optimizer
-        close_df = get_close_df(sorted(set(stock) | {sym}) + ["^GSPC"],
+        # 베타의 비교 지수는 그 시장의 기준 지수다 (§2.1). `^GSPC` 하드코딩이라
+        # 한국 종목의 베타가 S&P500 대비로 나갔다 — compute_optimizer_context 는
+        # market 을 받아 benchmark_for 로 고르는데 여기서 그 지수를 안 넣었다.
+        from backend.services.markets import benchmark_for
+        bench = benchmark_for(market)
+        close_df = get_close_df(sorted(set(stock) | {sym}) + [bench],
                                 period="1y", ttl=1800, include_market=False)
         if closes is None:
             if sym not in close_df.columns:
                 optimizer["note"] = "가격 이력이 없어 포트폴리오 맥락을 계산할 수 없습니다"
+                optimizer["note_level"] = "info"
                 _cp(_ok, optimizer)
                 return optimizer
             closes = close_df[sym].dropna()
-        res = compute_optimizer_context(sym, holdings, close_df, closes)
+        res = compute_optimizer_context(sym, holdings, close_df, closes, market=market)
         _cp(_ok, res)
         return res
     except Exception as e:
-        logger.warning(f"포트폴리오 맥락 계산 실패 (ticker={sym}): {e}")
-        optimizer["note"] = "포트폴리오 맥락 계산 실패"
+        # 여기는 진짜 예외만 온다 (비로그인은 위에서 돌아갔다). 실패를 캐시하지
+        # 않는다 — 다음 요청이 다시 시도한다.
+        logger.warning("포트폴리오 맥락 계산 실패 (ticker=%s, uid=%s, market=%s): %s",
+                       sym, uid, market, e, exc_info=True)
+        optimizer["note"] = "포트폴리오 맥락을 계산하지 못했습니다 — 잠시 후 다시 열어 주세요"
+        optimizer["note_level"] = "error"
         return optimizer
 
 
@@ -190,11 +262,14 @@ def _build_quant_block(sym: str, uid: str, closes, hist, info: dict) -> dict:
 
 _PERF_SPAN_DAYS = 5 * 366 + 20     # 5년 + 여유 (5년 전 그날이 휴장일이어도 직전 거래일이 들어오게)
 _PERF_TTL = 6 * 3600               # 과거 종가는 거의 안 바뀐다. 최근 봉은 아래서 덮어쓴다.
+_EDGE_SLACK_DAYS = 7               # 5년 창 가장자리 허용폭 (_performance._perf 주석)
 
 
 def _long_closes(sym: str) -> "pd.Series | None":
-    """약 5년치 종가 (날짜 인덱스, tz 없음). 실패하면 None — 화면은 N/A 로 남는다."""
-    from datetime import date, timedelta
+    """약 5년치 종가 (날짜 인덱스, tz 없음). 실패하면 None — 화면은 N/A 로 남는다.
+
+    FMP 경로는 price_source.ohlcv (배당 반영 수정주가 — yfinance auto_adjust 와 같은 뜻).
+    """
     from backend.services.market_data import _cache_get, _cache_put
     from backend.db.market_cache import _yf_sem
 
@@ -202,10 +277,13 @@ def _long_closes(sym: str) -> "pd.Series | None":
     hit = _cache_get(key, _PERF_TTL)
     if hit is not None:
         return hit
+    start = date.today() - timedelta(days=_PERF_SPAN_DAYS)
     try:
-        with _yf_sem:
-            h = yf.Ticker(sym).history(start=date.today() - timedelta(days=_PERF_SPAN_DAYS),
-                                       auto_adjust=True)
+        if _via_price_source(sym):
+            h = price_source.ohlcv(sym, start)
+        else:
+            with _yf_sem:
+                h = yf.Ticker(sym).history(start=start, auto_adjust=True)
         c = h["Close"].dropna() if h is not None and not h.empty else None
     except Exception:
         logger.warning("성과표용 장기 종가 조회 실패 (%s) — 차트 기간 종가로 계산한다", sym, exc_info=True)
@@ -241,11 +319,22 @@ def _performance(period_closes: "pd.Series", long: "pd.Series | None") -> dict:
     # **달력 기준**으로 잰다 — N거래일 전이 아니라 'N개월 전 그날(없으면 직전 거래일)'.
     # 거래일로 세면 시장마다 뜻이 달라진다: 한국은 연 거래일이 약 245일이라 252거래일
     # 전이 1년보다 길고, 5년치(1260거래일)를 채우지 못해 5Y 가 비었다.
+    #
+    # 창의 가장자리: DB 와 FMP 는 최근 5년만 준다 (price_source.RETENTION_YEARS).
+    # 5년 전 그날이 휴장일이면 '직전 거래일' 은 창 밖이라, 엄격하게 재면 5Y 가
+    # 데이터가 있는데도 None 이 된다. 첫 시세가 목표일 뒤 `_EDGE_SLACK_DAYS` 안에
+    # 있으면 그 첫 시세(목표일 **직후** 거래일)를 기준으로 쓴다 — 기간이 최대 며칠
+    # 짧아질 뿐 수익률의 뜻은 같다. 그보다 멀면(상장한 지 5년이 안 된 종목 등)
+    # 여전히 None 이다. 0 으로 채우지 않는다.
     def _perf(offset: "pd.DateOffset") -> Optional[float]:
         target = last - offset
-        if closes.index[0] > target:
-            return None          # 그만큼 오래된 시세가 없다 — 지어내지 않는다
-        base = float(closes[closes.index <= target].iloc[-1])
+        first_day = closes.index[0]
+        if first_day > target:
+            if first_day - target > pd.Timedelta(days=_EDGE_SLACK_DAYS):
+                return None      # 그만큼 오래된 시세가 없다 — 지어내지 않는다
+            base = float(closes.iloc[0])
+        else:
+            base = float(closes[closes.index <= target].iloc[-1])
         return round((current / base - 1) * 100, 2)
 
     # YTD: 올해 첫 거래일 대비 (예전 정의 그대로). 데이터가 연초를 덮지 못하면 None —
@@ -279,6 +368,7 @@ def _performance(period_closes: "pd.Series", long: "pd.Series | None") -> dict:
 # 본문 전체를 다시 계산하지 않고 **최근 5일 일봉만** 따로 받아 덮어쓴다.
 # 야후 일봉은 장중에도 오늘 행의 Close 를 현재가로 채워 준다 (CLAUDE.md §1.5)
 # — 분봉 없이 '오늘 봉' 하나를 얻는 가장 싼 방법이다.
+# FMP 경로(미국)는 일봉 + quote 다 — quote 가 당일 시가·고저·현재가를 함께 준다.
 #
 # 이 값은 응답에만 싣고 캐시·market_prices 에는 쓰지 않는다. 장중 부분 봉을
 # 저장하면 위조 종가가 남는다 (§1.6 — 저장 가드는 save_prices_to_db 에 있다).
@@ -322,7 +412,6 @@ def _bar_from_meta(sym: str, t: "yf.Ticker", meta: dict) -> "dict | None":
     시가를 못 구하면 봉을 만들지 않는다. 전일 종가나 현재가로 채우면 그럴듯한
     가짜 캔들이 그려진다 (CLAUDE.md §1.3(b)).
     """
-    from datetime import datetime
     from zoneinfo import ZoneInfo
 
     price, hi, lo = (_safe(meta.get(k)) for k in
@@ -360,20 +449,24 @@ def _bar_from_meta(sym: str, t: "yf.Ticker", meta: dict) -> "dict | None":
     }
 
 
-def _recent_bars(sym: str) -> "list[dict] | None":
-    """최근 며칠의 일봉 [{date, open, high, low, close, volume}]. 실패하면 None.
+def _bars_from_frame(df: "pd.DataFrame | None") -> dict[str, dict]:
+    """일봉 프레임 → {날짜: 봉}. OHLC 가 빈 행은 건너뛴다 (한국의 마지막 날 — 메타로 채운다)."""
+    bars: dict[str, dict] = {}
+    for dt, r in (df.iterrows() if df is not None else []):
+        if any(pd.isna(r[c]) for c in ("Open", "High", "Low", "Close")):
+            continue
+        d = dt.strftime("%Y-%m-%d")
+        vol = r["Volume"] if "Volume" in r.index else None
+        bars[d] = {"date": d,
+                   "open": round(float(r["Open"]), 4), "high": round(float(r["High"]), 4),
+                   "low": round(float(r["Low"]), 4), "close": round(float(r["Close"]), 4),
+                   "volume": int(vol) if vol is not None and pd.notna(vol) else 0}
+    return bars
 
-    빈 목록과 실패를 구별한다 (§1.3) — 실패하면 화면이 '최신 시세를 받지 못함' 을 적는다.
-    """
-    from backend.services.market_calendar import price_can_move
-    from backend.services.market_data import _cache_get, _cache_put
+
+def _recent_bars_yf(sym: str) -> "dict[str, dict] | None":
+    """yfinance 경로 (한국 종목 등). 실패하면 None."""
     from backend.db.market_cache import _yf_sem
-
-    key = f"ticker_recent_bars_{sym}"
-    ttl = _RECENT_TTL_OPEN if price_can_move(sym) else _RECENT_TTL_CLOSED
-    hit = _cache_get(key, ttl)
-    if hit is not None:
-        return hit
     try:
         t = yf.Ticker(sym)
         with _yf_sem:
@@ -383,20 +476,11 @@ def _recent_bars(sym: str) -> "list[dict] | None":
         logger.warning("최근 일봉 조회 실패 (%s) — 캐시된 차트를 그대로 준다", sym, exc_info=True)
         return None
 
-    bars: dict[str, dict] = {}
-    for dt, r in (df.iterrows() if df is not None else []):
-        if any(pd.isna(r[c]) for c in ("Open", "High", "Low", "Close")):
-            continue          # 한국의 마지막 날처럼 OHLC 가 빈 행 — 아래 메타로 채운다
-        d = dt.strftime("%Y-%m-%d")
-        bars[d] = {"date": d,
-                   "open": round(float(r["Open"]), 4), "high": round(float(r["High"]), 4),
-                   "low": round(float(r["Low"]), 4), "close": round(float(r["Close"]), 4),
-                   "volume": int(r["Volume"]) if pd.notna(r["Volume"]) else 0}
+    bars = _bars_from_frame(df)
 
     # 일봉에 마지막 세션이 없을 때만 메타로 만든다 (요청이 하나 더 나가므로).
     ts = meta.get("regularMarketTime")
     if ts:
-        from datetime import datetime
         from zoneinfo import ZoneInfo
         try:
             tz = ZoneInfo(meta.get("exchangeTimezoneName") or "UTC")
@@ -406,7 +490,89 @@ def _recent_bars(sym: str) -> "list[dict] | None":
             b = _bar_from_meta(sym, t, meta)
             if b is not None:
                 bars[b["date"]] = b
+    return bars
 
+
+# 최근 일봉을 받을 달력 일수. yfinance period="5d"(5거래일) 자리라 주말·연휴를 넘게 잡는다.
+_RECENT_SPAN_DAYS = 10
+_US_REGULAR_OPEN = (9, 30)
+
+
+def _bar_from_quote(sym: str, fsym: str) -> "dict | None":
+    """FMP quote 로 마지막 정규장 세션의 일봉을 만든다. 못 만들면 None.
+
+    quote 가 open·dayHigh·dayLow·price·volume·timestamp(초) 를 한 번에 준다 —
+    yfinance 경로처럼 시가를 찾으려고 5분봉을 따로 받을 필요가 없다.
+    시가·고저 중 하나라도 없으면(또는 0 이면) 봉을 만들지 않는다. 전일 종가나
+    현재가로 채우면 그럴듯한 가짜 캔들이 그려진다 (§2.3).
+    """
+    from zoneinfo import ZoneInfo
+    from backend.services.market_calendar import now_et
+    try:
+        q = fmp.quote(fsym)
+    except fmp.FMPError as e:
+        logger.warning("FMP 시세 조회 실패 (%s) — 오늘 봉을 붙이지 않는다: %s", sym, e)
+        return None
+    if not q:
+        logger.warning("FMP 시세가 비어 있다 (%s) — 오늘 봉을 붙이지 않는다", sym)
+        return None
+    price, open_, hi, lo = (_safe(q.get(k)) for k in ("price", "open", "dayHigh", "dayLow"))
+    ts = q.get("timestamp")
+    if None in (price, open_, hi, lo) or not ts or min(price, open_, hi, lo) <= 0:
+        logger.warning("FMP 시세에 당일 시가·고저가 없다 (%s) — 오늘 봉을 붙이지 않는다", sym)
+        return None
+    now = now_et()
+    day = datetime.fromtimestamp(int(ts), ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    if day == now.strftime("%Y-%m-%d") and (now.hour, now.minute) < _US_REGULAR_OPEN:
+        # 프리마켓 체결 시각이 찍힌 quote 다. 정규장 봉(시가·고저)은 아직 없다.
+        return None
+    vol = _safe(q.get("volume"))
+    return {
+        "date": day, "open": round(open_, 4),
+        "high": round(max(hi, open_, price), 4), "low": round(min(lo, open_, price), 4),
+        "close": round(price, 4), "volume": int(vol) if vol is not None else 0,
+    }
+
+
+def _recent_bars_price_source(sym: str) -> "dict[str, dict] | None":
+    """FMP(price_source) 경로. 일봉 + quote 로 만든 마지막 세션 봉. 일봉이 실패하면 None."""
+    from backend.services.market_calendar import uses_us_session_calendar
+    try:
+        df = price_source.ohlcv(sym, date.today() - timedelta(days=_RECENT_SPAN_DAYS))
+    except Exception:
+        logger.warning("최근 일봉 조회 실패 (%s) — 캐시된 차트를 그대로 준다", sym, exc_info=True)
+        return None
+    bars = _bars_from_frame(df)
+
+    r = price_source.route(sym)
+    # quote 봉은 미국 정규장 세션을 따르는 종목만 (주식·ETF·미국 지수). 암호화폐·
+    # 환율의 quote 'open' 은 정규장 시가가 아니라 일봉 날짜 칸과 뜻이 다르다.
+    if r[0] == "fmp" and uses_us_session_calendar(sym):
+        b = _bar_from_quote(sym, r[1])
+        # 일봉에 그날이 없거나(장중·마감 직후 아직 일봉 미반영), 오늘 봉이면 quote 가
+        # 더 새 값이다. 지난 날짜의 확정 일봉은 quote 로 덮지 않는다.
+        if b is not None and (b["date"] not in bars or b["date"] == _exchange_today(sym)):
+            bars[b["date"]] = b
+    return bars
+
+
+def _recent_bars(sym: str) -> "list[dict] | None":
+    """최근 며칠의 일봉 [{date, open, high, low, close, volume}]. 실패하면 None.
+
+    빈 목록과 실패를 구별한다 (§1.3) — 실패하면 화면이 '최신 시세를 받지 못함' 을 적는다.
+    """
+    from backend.services.market_calendar import price_can_move
+    from backend.services.market_data import _cache_get, _cache_put
+
+    key = f"ticker_recent_bars_{sym}"
+    ttl = _RECENT_TTL_OPEN if price_can_move(sym) else _RECENT_TTL_CLOSED
+    hit = _cache_get(key, ttl)
+    if hit is not None:
+        return hit
+
+    bars = _recent_bars_price_source(sym) if _via_price_source(sym) else _recent_bars_yf(sym)
+    if bars is None:
+        return None
     if not bars:
         # yfinance 는 실패해도 예외 대신 빈 프레임을 주는 일이 잦다. 캐시하지 않는다.
         logger.warning("최근 일봉이 비어 있다 (%s) — 캐시된 차트를 그대로 준다", sym)
@@ -480,21 +646,179 @@ def _overlay_recent_bars(body: dict, sym: str) -> dict:
     return {**body, "ohlcv": out_rows, "performance": perf, "risk": risk,
             "bars_refresh": {"ok": True, "last_date": last, "live": live}}
 
+# ── 펀더멘털 ──────────────────────────────────────────────────────────────────
+#
+# 응답·퀀트 스코어는 **yfinance `info` 의 키와 단위**를 계약으로 쓴다
+# (longName·sector·industry·marketCap·currency·trailingPE·dividendYield(퍼센트)·
+# beta·returnOnEquity·profitMargins(분수)·pegRatio·forwardPE). FMP 경로는 경계인
+# `_fmp_info()` 에서 그 모양·단위로 바꾼다 — 아래쪽 코드와 화면은 출처를 모른다.
+#
+# 단위 대조 (2026-11-22 실측, 같은 날 같은 종목을 두 출처에 물었다):
+#                       FMP                                  yfinance info
+#   배당수익률  AAPL    ratios.dividendYieldTTM 0.00312      dividendYield 0.32  → FMP 는 분수, x100
+#               TSM     0.0120                               1.18
+#   ROE         AAPL    key-metrics.returnOnEquityTTM 1.276  returnOnEquity 1.42 → 둘 다 분수
+#   순이익률    AAPL    ratios.netProfitMarginTTM 0.27604    profitMargins 0.27604 → 둘 다 분수
+#   P/E         AAPL    ratios.priceToEarningsRatioTTM 38.02 trailingPE 38.15
+#   베타        AAPL    profile.beta 1.089                   beta 1.089
+#   시가총액    TSM     profile.marketCap 1.653e12 (USD)     marketCap 1.653e12 (currency USD)
+#                       key-metrics.marketCap 5.19e13 ← TWD 다. 쓰지 않는다.
+#   ETF(SPY)            ratios·key-metrics 가 빈 응답,       sector None · beta None
+#                       profile.sector 'Financial Services' (운용사의 섹터)
+
+_FUND_TTL = 12 * 3600
+
+
+def _fmp_forward_pe(fsym: str, prof: dict) -> "tuple[Optional[float], bool]":
+    """(Forward P/E, 성공 여부). yfinance 와 같은 정의: 현재가 / **다음** 회계연도 EPS 추정.
+
+    실측 AAPL(2026-11-22): 추정치 날짜가 회계연도 말(…-09-26)이고, 미래 첫 항목은
+    진행 중인 FY2027, 둘째가 FY2028(10.513). 342.56 / 10.513 = 32.58 ↔ yfinance 32.40.
+
+    미국 본사 보통주만 낸다. ADR·외국 회사는 추정 EPS 가 재무 통화(TSM 은 TWD,
+    보통주 기준)라 달러 주가로 나누면 단위가 섞인다.
+    """
+    if (prof.get("isAdr") or prof.get("isEtf") or prof.get("isFund")
+            or (prof.get("country") or "").upper() != "US"):
+        return None, True
+    px = _safe(prof.get("price"))
+    if px is None or px <= 0:
+        return None, True
+    try:
+        rows = fmp.analyst_estimates(fsym, period="annual", limit=10)
+    except fmp.FMPError as e:
+        logger.warning("FMP 추정치 조회 실패 (%s) — Forward P/E 를 비운다: %s", fsym, e)
+        return None, False
+    today = date.today().isoformat()
+    future = sorted((r for r in rows if str(r.get("date") or "") > today),
+                    key=lambda r: str(r.get("date")))
+    if len(future) < 2:
+        return None, True
+    eps = _safe(future[1].get("epsAvg"))
+    if eps is None or eps <= 0:
+        return None, True
+    return round(px / eps, 4), True
+
+
+def _fmp_info(prof: dict, ratios: dict, km: dict) -> dict:
+    """FMP profile·ratios-ttm·key-metrics-ttm → yfinance info 모양 (위 표의 단위)."""
+    fund = bool(prof.get("isEtf") or prof.get("isFund"))
+
+    # 배당수익률: 분수 → 퍼센트. ETF 는 ratios 가 비어 있어 profile 의 연간 배당
+    # (lastDividend — AAPL 1.07 = ratios.dividendPerShareTTM 1.07, 즉 TTM 합계)을
+    # 가격으로 나눈다. FMP 가 0 을 주면 무배당이다(관측값) — 필드가 없을 때만 None.
+    dy = _safe(ratios.get("dividendYieldTTM"))
+    if dy is not None:
+        dy = round(dy * 100, 4)
+    else:
+        last_div, px = _safe(prof.get("lastDividend")), _safe(prof.get("price"))
+        dy = round(last_div / px * 100, 4) if last_div is not None and px and px > 0 else None
+
+    # P/E: yfinance 는 이익이 음수면 trailingPE 를 주지 않는다(화면 N/A). FMP 는 음수
+    # P/E 를 그대로 준다 — 같은 뜻이 되도록 0 이하는 None.
+    pe = _safe(ratios.get("priceToEarningsRatioTTM"))
+
+    return {
+        "longName":       prof.get("companyName") or None,
+        # ETF 에 FMP 는 운용사의 섹터('Financial Services' / 'Asset Management')를 준다.
+        # 펀드 자신의 섹터가 아니다 — yfinance 처럼 비운다.
+        "sector":         None if fund else (prof.get("sector") or None),
+        "industry":       None if fund else (prof.get("industry") or None),
+        # 시가총액은 profile 값(거래 통화). key-metrics 의 marketCap 은 재무 통화다.
+        "marketCap":      _safe(prof.get("marketCap")),
+        "currency":       prof.get("currency") or None,
+        "trailingPE":     pe if pe is not None and pe > 0 else None,
+        "dividendYield":  dy,
+        "beta":           _safe(prof.get("beta")),
+        "returnOnEquity": _safe(km.get("returnOnEquityTTM")),
+        "profitMargins":  _safe(ratios.get("netProfitMarginTTM")),
+        # yfinance 의 pegRatio(애널리스트 성장 추정 기준, AAPL 2.82)와 정의가 다르다 —
+        # FMP 는 과거 EPS 성장 기준(AAPL 1.86). 같은 숫자를 내는 필드가 없어 단위(배수)가
+        # 같은 trailing PEG 를 쓴다. 밸류 팩터 점수가 예전과 달라질 수 있다.
+        # 이익이 음수면(P/E 없음) PEG 는 뜻이 없다 — 실측 INTC 0.0041 (음수 P/E ÷ 음수
+        # 성장). 그대로 두면 적자 기업이 밸류 만점을 받는다. yfinance 도 이때 비운다.
+        "pegRatio":       _safe(ratios.get("priceToEarningsGrowthRatioTTM")) if pe is not None and pe > 0 else None,
+        "forwardPE":      None,
+    }
+
+
+def _fmp_fundamentals(sym: str, fsym: str) -> "tuple[dict, bool]":
+    """(info, 성공 여부). 메모리 → common_cache(12h) → FMP. 실패한 결과는 캐시하지 않는다.
+
+    키는 FMP 심볼이다 — 미국 종목 심볼이라 시장이 심볼에 들어 있다 (§2.1).
+    """
+    from backend.db.market_cache import get_common, save_common
+    from backend.services.market_data import _cache_get, _cache_put
+
+    key = f"fmp_fundamentals:v1:{fsym}"
+    hit = _cache_get(key, _FUND_TTL)
+    if hit is None:
+        hit = get_common(key)
+        if isinstance(hit, dict):
+            _cache_put(key, hit)
+    if isinstance(hit, dict):
+        return hit, True
+
+    try:
+        prof = fmp.profile(fsym)
+    except fmp.FMPError as e:
+        logger.warning("FMP 프로필 조회 실패 (%s) — 섹터·시총·P/E·배당이 N/A 로 나간다: %s", sym, e)
+        return {}, False
+    if not prof:
+        logger.warning("FMP 프로필이 비어 있다 (%s) — 섹터·시총·P/E·배당이 N/A 로 나간다", sym)
+        return {}, False
+
+    ok = True
+    parts: dict = {}
+    for name, fn in (("ratios-ttm", fmp.ratios_ttm), ("key-metrics-ttm", fmp.key_metrics_ttm)):
+        try:
+            parts[name] = fn(fsym) or {}       # ETF 는 빈 응답 — 실패가 아니다
+        except fmp.FMPError as e:
+            ok = False
+            parts[name] = {}
+            logger.warning("FMP %s 조회 실패 (%s) — 해당 항목이 N/A 로 나간다: %s", name, sym, e)
+
+    info = _fmp_info(prof, parts["ratios-ttm"], parts["key-metrics-ttm"])
+    # 밸류 팩터는 PEG 를 먼저 쓰고, 없을 때만 Forward P/E 를 본다 (quant_metrics).
+    # 추정치는 그때만 받는다 — 종목당 호출 하나를 아낀다.
+    peg = info.get("pegRatio")
+    if peg is None or peg <= 0:
+        info["forwardPE"], fpe_ok = _fmp_forward_pe(fsym, prof)
+        ok = ok and fpe_ok
+
+    if ok:
+        _cache_put(key, info)
+        save_common(key, info, ttl_seconds=_FUND_TTL)
+    return info, ok
+
+
+def _fundamentals(sym: str) -> "tuple[dict, bool]":
+    """(yfinance info 모양의 dict, 성공 여부). 실패해도 예외를 올리지 않는다 — 로그를 남긴다."""
+    fsym = _fmp_equity_symbol(sym)
+    if fsym is not None:
+        return _fmp_fundamentals(sym, fsym)
+    try:
+        return (yf.Ticker(sym).info or {}), True
+    except Exception as e:
+        logger.warning("펀더멘털(info) 조회 실패 (%s) — 섹터·시총·P/E·배당이 N/A 로 나간다: %s",
+                       sym, e, exc_info=True)
+        return {}, False
+
+
 @router.get("/{ticker}/detail")
 def get_ticker_detail(
     ticker: str,
-    period: str = Query("1y", regex="^(1m|3m|6m|1y|2y|5y)$"),
+    period: str = Query("1y", pattern="^(1m|3m|6m|1y|2y|5y)$"),
     _auth: Optional[dict] = Depends(optional_user),
     market: str = Depends(market_param),
 ):
     """종목 상세: OHLCV + 이평선/BB/스토케스틱 + 펀더멘털 + 성과 + 리스크 + VaR
 
-    yfinance history + info 를 매 요청마다 받으면 1초 가까이 걸린다.
+    일봉(FMP 또는 yfinance) + 펀더멘털을 매 요청마다 받으면 1초 가까이 걸린다.
     같은 종목·기간 요청은 대부분 반복 조회(모달 재오픈·탭 전환)이므로
     결과 전체를 메모리 캐시에 올린다. 장중에는 짧게, 장외에는 길게 유지한다.
     """
     sym = ticker.upper()
-    yf_period = _PERIOD_MAP.get(period, "1y")
 
     from backend.services.market_data import _cache_get, _cache_put
 
@@ -522,8 +846,7 @@ def get_ticker_detail(
         return out
 
     try:
-        t = yf.Ticker(sym)
-        hist = t.history(period=yf_period, auto_adjust=True)
+        hist = _chart_history(sym, period)
     except Exception as e:
         # 종목 상세 모달이 detail 을 그대로 보여 준다. 라이브러리 예외 문구(접속
         # 주소·HTTP 오류 원문)는 로그로만 남긴다.
@@ -565,7 +888,8 @@ def get_ticker_detail(
             "high":     round(float(row["High"]),   4),
             "low":      round(float(row["Low"]),    4),
             "close":    round(float(row["Close"]),  4),
-            "volume":   int(row["Volume"]),
+            # 거래량이 없는 계열(국채 금리)은 0 — yfinance 도 금리 지수에 0 을 줬다.
+            "volume":   int(row["Volume"]) if pd.notna(row["Volume"]) else 0,
             "ma20":     _fv(ma20,  i),
             "ma50":     _fv(ma50,  i),
             "ma200":    _fv(ma200, i),
@@ -577,11 +901,12 @@ def get_ticker_detail(
         })
 
     # ── 펀더멘털 ────────────────────────────────────────────────────────────
-    info: dict = {}
-    try:
-        info = t.info or {}
-    except Exception:
-        pass
+    # 조회가 실패하면 섹터·시총·P/E·배당이 전부 N/A 로 나간다. 화면은 None 을
+    # 이미 N/A 로 그리므로 응답 모양은 그대로 두되, 실패를 삼키지 않는다 —
+    # 예전에는 `except: pass` 라 "데이터 없음" 과 "조회 실패" 가 구별되지 않았고
+    # (ISSUES C), 그 빈 본문이 ticker_analytics 에 24시간 박혔다. 실패한 본문은
+    # DB 캐시에 넣지 않는다 (아래 `info_ok`) — 메모리 캐시(15분)만 타고 곧 다시 받는다.
+    info, info_ok = _fundamentals(sym)
 
     def _fmt_cap(v) -> str:
         """시가총액. 통화는 **응답에서** 읽는다 (§1.4).
@@ -593,6 +918,11 @@ def get_ticker_detail(
         시장이 아니라 응답에서 읽는 이유는 해외 상장·ADR 때문이다. 시장이
         KR 이어도 통화가 USD 인 종목이 있다.
 
+        **거래 통화(currency)가 먼저다.** marketCap 은 주가 x 주식 수라 거래
+        통화로 나온다. financialCurrency(재무제표 통화)를 먼저 봤더니 TSM(ADR)
+        시가총액 1.65조 달러가 TWD 로 표시됐다 (yfinance 도 FMP profile 도
+        marketCap 은 USD 이고 financialCurrency 만 TWD 다).
+
         구간·자릿수를 여기서 다시 구현하지 않는다. report_writer._fmt_amount
         가 단일 출처이고, 원화를 조·억으로 끊는 규칙도 거기 있다 — 'B'(십억)
         는 원화에 쓰지 않는 단위라 숫자가 맞아도 달러로 오해된다.
@@ -600,8 +930,8 @@ def get_ticker_detail(
         if not v:
             return "N/A"
         from backend.services.report_writer import _fmt_amount
-        currency = (info.get("financialCurrency")
-                    or info.get("currency")
+        currency = (info.get("currency")
+                    or info.get("financialCurrency")
                     or "USD")
         return _fmt_amount(v, currency)
 
@@ -612,7 +942,9 @@ def get_ticker_detail(
     returns = closes.pct_change().dropna()
     vol_ann = round(float(returns.std() * math.sqrt(252) * 100), 1) if len(returns) >= 10 else None
     rsi14   = _calc_rsi(closes)
-    beta    = _safe(info.get("beta"), 1.0)
+    # 베타가 없으면 None(화면 N/A)이다. 1.0 은 '시장과 똑같이 움직인다' 는 측정값이라
+    # 모르는 것을 그렇게 채우면 근거 있는 결론으로 읽힌다 (§2.3). ETF·신규 상장이 해당.
+    beta    = _safe(info.get("beta"))
 
     # ── VaR (Historical Simulation, 95%) ────────────────────────────────────
     ret_1y = returns.tail(252)
@@ -657,7 +989,7 @@ def get_ticker_detail(
         "risk": {
             "beta":         beta,
             "volatility":   vol_ann,
-            "avg_volume":   int(hist["Volume"].tail(20).mean()),
+            "avg_volume":   _avg_volume(hist),
             "rsi14":        rsi14,
             "current_price": round(current, 2),
             "change_pct":   round((current / prev - 1) * 100, 2),
@@ -672,7 +1004,10 @@ def get_ticker_detail(
 
     # 공용 본문을 메모리 + DB 양쪽에 저장 (다음 호출자는 즉시 사용)
     _cache_put(mem_key, result)
-    ta_repo.save(sym, period, result)
+    if info_ok:
+        ta_repo.save(sym, period, result)
+    else:
+        logger.warning("펀더멘털이 빠진 본문이라 DB 캐시(24h)에 넣지 않는다 (%s, %s)", sym, period)
 
     # 사용자별 optimizer 는 캐시에 넣지 않고 응답에만 덧붙인다.
     # 방금 받은 시세라 덧씌울 것이 없다 — 마지막 봉의 성격만 적는다.

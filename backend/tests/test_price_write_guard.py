@@ -178,7 +178,11 @@ def test_a_failed_write_is_logged_and_swallowed(fixed_calendar, caplog):
     종목이 통째로 날아간다. 다만 조용히 넘기면 "수집은 돌았는데 아무것도
     안 들어온" 상태를 설명할 단서가 없다.
     """
-    with mock.patch.object(mc, "get_conn", side_effect=RuntimeError("db gone")), \
+    # is_available 도 True 로 고정한다. DB 없는 머신에서는 그 검사가 먼저
+    # 걸려 get_conn 에 닿지 못하고, 이 테스트가 재려는 "쓰기 실패" 경로가 아예
+    # 돌지 않는다 (ISSUES T-2). 재는 것은 get_conn 이 터졌을 때다.
+    with mock.patch.object(mc, "is_available", return_value=True), \
+         mock.patch.object(mc, "get_conn", side_effect=RuntimeError("db gone")), \
          caplog.at_level(logging.WARNING):
         _save(_US, [_US_LAST])               # 예외가 새면 여기서 실패한다
 

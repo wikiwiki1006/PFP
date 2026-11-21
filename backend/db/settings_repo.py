@@ -153,12 +153,6 @@ def get_settings(force: bool = False) -> dict[str, Any]:
     return dict(merged)
 
 
-def is_degraded() -> bool:
-    """마지막 조회가 실패해 옛 값(또는 임시값)을 서빙 중인가."""
-    with _lock:
-        return _degraded
-
-
 def get_flag(key: str) -> Any:
     return get_settings().get(key, DEFAULTS.get(key))
 

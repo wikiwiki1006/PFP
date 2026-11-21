@@ -15,7 +15,7 @@
 ## 가로채는 곳
 
 바깥을 보는 네 곳 — `perplexity.search`(뉴스·AI 뷰가 같은 함수, `label` 로 구별),
-`_fetch_prices` · `_gather_fundamentals` · `yfinance.download`(벤치마크). 한국이면
+`_fetch_prices` · `_gather_fundamentals` · `_fetch_benchmark`(벤치마크). 한국이면
 `markets.name_map_for` 도(뉴스 프롬프트의 회사명). 공용 캐시는 **실DB** 다 —
 대문자 키·시장·정수 개월·만료가 전부 그 모듈에 있어서, 대역으로 바꾸면 그 규칙을
 여기서 다시 적게 된다. `save_ai_views` 에는 인자를 기록하는 얇은 감시만 붙이고
@@ -98,7 +98,7 @@ class _Pipeline:
         monkeypatch.setattr(po, "_fetch_prices",
                             lambda tickers, period="1y": self.frame[[t for t in tickers if t in self.frame]])
         monkeypatch.setattr(po, "_gather_fundamentals", lambda tickers: {t: {} for t in tickers})
-        monkeypatch.setattr("yfinance.download", lambda *a, **kw: bench)
+        monkeypatch.setattr(po, "_fetch_benchmark", lambda ticker, period: bench["Close"])
         monkeypatch.setattr("backend.services.markets.name_map_for",
                             lambda tickers, market=None: {t: t for t in tickers})
         monkeypatch.setattr(avc, "save_ai_views", watched_save)

@@ -4,8 +4,11 @@ services/quant_metrics.py
 종목 상세 화면의 퀀트 지표 — 퀀트 스코어 / 패닉 점수 / 포트폴리오 최적화 맥락.
 
 설계 원칙
-  · 추가 데이터 소스 없이 이미 받아온 OHLCV + yfinance info 로만 계산한다
+  · 추가 데이터 소스 없이 이미 받아온 OHLCV + 펀더멘털 info 로만 계산한다
     (종목 상세는 이미 두 값을 받으므로 네트워크 호출이 늘지 않는다).
+    info 는 **yfinance `info` 의 키와 단위**다 — returnOnEquity·profitMargins 는
+    분수, pegRatio·forwardPE 는 배수. 미국 종목은 FMP 에서 오지만 변환은
+    `routers/ticker.py` 의 `_fmp_info()` 가 경계에서 끝낸다. 이 모듈은 출처를 모른다.
   · 모든 점수는 **구성 요소를 함께 반환**한다. 합성 점수만 보여주면 실제보다
     정밀해 보이므로, 화면에서 근거를 펼쳐볼 수 있어야 한다.
   · 가중치는 학술적으로 확립된 팩터(모멘텀·퀄리티·밸류·추세)를 쓰되,
@@ -259,10 +262,9 @@ def compute_optimizer_context(
     보유 종목이 없으면 맥락이 성립하지 않으므로 None 필드로 반환한다.
 
     `market` — 베타의 비교 대상을 그 시장의 기준 지수로 고른다
-    (`markets.benchmark_for`). **이 인자만으로는 아직 안 바뀐다**:
-    호출부(`routers/ticker.py`)가 `close_df` 에 `^GSPC` 를 시장과 무관하게
-    넣고 있어서, 그쪽이 같은 지수를 받아 넣어야 한국 종목의 베타가 코스피
-    대비가 된다. 기본값 `"US"` 는 지금 동작을 그대로 유지한다.
+    (`markets.benchmark_for`). 호출부(`routers/ticker.py`
+    `_build_optimizer_block`)가 같은 지수를 `close_df` 에 넣고 market 을
+    넘긴다. 기준 지수가 `close_df` 에 없으면 베타는 None 이다.
     """
     empty = {
         "current_weight": None, "risk_contribution": None,

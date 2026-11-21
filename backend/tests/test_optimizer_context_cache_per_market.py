@@ -51,7 +51,7 @@ def stub_holdings(monkeypatch):
         return holdings_by_market[market]
 
     # 실제 최적화 계산 대신 어느 시장에서 불렸는지만 남긴다.
-    def fake_context(sym, holdings, close_df, closes):
+    def fake_context(sym, holdings, close_df, closes, market="US"):
         return {"in_portfolio": sym in holdings, "tickers": sorted(holdings)}
 
     import backend.services.quant_metrics as qm

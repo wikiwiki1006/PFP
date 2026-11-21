@@ -10,7 +10,14 @@ services/sector_lookup.py
 투자자문이 된다. 섹터는 종목의 공개 속성이므로 개인 데이터에서 읽을 이유가
 없다 — 이 모듈이 그 자리를 대신한다.
 
-캐시는 `common_cache` 의 `ticker_sectors:{market}` 한 곳이다 (사용자별이 아니다).
+캐시는 `common_cache` 에 두 가지다 (둘 다 사용자별이 아니다):
+  `ticker_sectors:{market}`  `sector_map()` 의 일괄 표 (30일)
+  `ticker_sector:{TICKER}`   단건 조회 `_fetch_one()` (7일) — 보유 등록·매수 때마다
+                             부르는 `routers/portfolio._fetch_sector` 가 이 경로다.
+
+출처: 미국 종목(`price_source.route` 가 'fmp')은 FMP profile, 그 밖(한국·FMP 키
+없음)은 yfinance `info`. FMP 의 섹터 이름은 야후와 같은 체계다 (2026-11-22 실측:
+KO "Consumer Defensive", AAPL·TSM "Technology") — 아래 GICS 접기를 그대로 지난다.
 """
 from __future__ import annotations
 
@@ -45,7 +52,13 @@ _GICS = {
 _CACHE_KEY = "ticker_sectors:{market}"
 _CACHE_TTL = 30 * 86400        # 섹터는 거의 바뀌지 않는다
 
+# 단건 조회 캐시. 찾은 섹터만 둔다 — 못 찾은 것(None)을 넣으면 일시 장애가
+# 7일 동안 '미분류' 로 굳는다.
+_ONE_CACHE_KEY = "ticker_sector:{ticker}"
+_ONE_CACHE_TTL = 7 * 86400
+
 # 한 요청에서 새로 조회할 티커 수 상한. yfinance `.info` 는 종목당 0.5~1초라
+# (FMP profile 은 그보다 빠르지만 분당 한도를 다른 경로와 나눠 쓴다)
 # 500종목을 한 번에 채우면 그대로 타임아웃이다. 조금씩 채우고, 아직 모르는
 # 것은 **모른다고** 돌려준다 (0 이나 'Other' 로 위장하지 않는다 — §1.3).
 _MAX_FETCH_PER_CALL = 40
@@ -69,12 +82,45 @@ def _fetch_sector(ticker: str) -> str:
 
 
 def _fetch_one(ticker: str) -> str | None:
-    """yfinance 단건 조회. 못 구하면 None.
+    """단건 조회 (캐시 7일 → 미국 FMP profile / 그 밖 yfinance). 못 구하면 None.
 
     실패를 삼키되 **로그는 남긴다.** 예전에는 `except Exception: return "Other"`
     라 레이트리밋에 걸려 전 종목이 'Other' 가 되어도 화면에는 '기타 섹터'
     라는 정상값으로 보였다 (§1.3(b)).
     """
+    from backend.db.market_cache import get_common, save_common
+
+    key = _ONE_CACHE_KEY.format(ticker=str(ticker).strip().upper())
+    hit = get_common(key)
+    if isinstance(hit, str) and hit:
+        return hit
+
+    sector = _fetch_one_uncached(ticker)
+    if sector:
+        save_common(key, sector, ttl_seconds=_ONE_CACHE_TTL)
+    return sector
+
+
+def _fetch_one_uncached(ticker: str) -> str | None:
+    from backend.services.price_source import route
+    if route(ticker)[0] == "fmp":
+        try:
+            from backend.services import fmp
+            sym = route(ticker)[1]
+            prof = fmp.profile(sym) or {}
+            if prof.get("isEtf") or prof.get("isFund"):
+                # FMP 는 ETF 에도 섹터를 붙인다 — SPY 가 "Financial Services" 다
+                # (2026-11-22 실측). 운용사의 업종이지 담긴 종목의 섹터가 아니다.
+                # yfinance 는 ETF 에 섹터를 주지 않았고(→ 미분류), 그 동작을 지킨다.
+                logger.info("ETF·펀드는 섹터로 분류하지 않는다 (%s)", ticker)
+                return None
+            sector = normalize_sector(prof.get("sector"))
+            if sector is None:
+                logger.info("FMP profile 에 섹터가 없다 (%s)", ticker)
+            return sector
+        except Exception:
+            logger.warning("섹터 조회 실패 (FMP, %s) — 미분류로 남긴다", ticker, exc_info=True)
+            return None
     try:
         import yfinance as yf
         info = yf.Ticker(ticker).info or {}

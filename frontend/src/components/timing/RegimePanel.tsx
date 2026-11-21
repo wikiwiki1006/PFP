@@ -12,6 +12,7 @@ import { useMarket } from '@/lib/useMarket'
 import type { HoldingsMap } from '@/types'
 import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
 import { tickerByExactName } from '@/lib/suggestions'
+import { indexDisplayName } from '@/lib/indexNames'
 
 const YEAR_OPTIONS = [1, 2, 3, 5] as const
 
@@ -34,6 +35,56 @@ const fmtLevel = (v: number, index: boolean) =>
 // 축은 자리가 좁다 — 종목은 formatAxisPrice(₩71,900 / 100만 이상 '만' 축약), 지수는 정수.
 const fmtAxis = (v: number, index: boolean) =>
   index ? Math.round(v).toLocaleString('en-US') : formatAxisPrice(v)
+
+// 제목에 쓸 이름. 지수는 심볼 사전(^KS11 → 코스피), 종목은 시장별 이름 사전.
+// 둘 다 모르면 티커 그대로 — 빈 칸으로 두면 무슨 종목인지 알 수 없다.
+const labelFor = (t: string, names: Record<string, string>) => {
+  const idx = indexDisplayName(t)
+  return idx !== t ? idx : displayTicker(t, names)
+}
+
+// 세로축 도메인은 **그려지는 종가**에서 직접 잰다 (ISSUES B-6).
+// recharts 의 ['auto','auto'] 는 데이터 범위를 5개의 '보기 좋은' 눈금으로
+// 늘리는데, 코스피 1년 차트가 2,000~10,000 으로 그려져 선이 가운데 띠에
+// 눌렸다. 실제 runtime(recharts-scale.getNiceTickValues)에 물어보면 깨끗한
+// 범위(예: 3,800~5,200)는 3,600~5,200 로 나온다 — 2,000~10,000 은 범위가
+// 약 2,400~9,000 일 때만 나오므로, 그때는 시리즈에 튀는 값이 섞여 있었다는
+// 뜻이다. 어느 쪽이든 축은 종가의 최소·최대에 3% 여유만 두고 고정한다.
+// 평평한 시리즈(최소=최대)는 높이 0 도메인이 되지 않게 값의 3%(값이 0 이면
+// 1)를 양쪽에 준다. 데이터가 없으면 undefined — 빈 차트는 축이 의미 없다.
+function closeDomain(values: number[]): [number, number] | undefined {
+  let lo = Infinity, hi = -Infinity
+  for (const v of values) {
+    if (!Number.isFinite(v)) continue
+    if (v < lo) lo = v
+    if (v > hi) hi = v
+  }
+  if (lo === Infinity) return undefined
+  // 양수 가격이면 min*0.97 / max*1.03 과 같다. 음수(수익률 같은 값)여도
+  // 바깥쪽으로 벌어지도록 절대값으로 여유를 잰다.
+  const padLo = Math.abs(lo) * 0.03 || 1
+  const padHi = Math.abs(hi) * 0.03 || 1
+  return [lo - padLo, hi + padHi]
+}
+
+// 고정 도메인의 눈금은 직접 고른다. recharts 는 도메인을 주면 최소값에서 같은
+// 간격으로 찍다가 마지막에 최대값을 붙여 (3,783 · 4,183 · 4,583 · 5,281) 끝 칸만
+// 간격이 다르다. 1·2·2.5·5 ×10ⁿ 간격 가운데 도메인 안에 6개 이하로 들어가는
+// 가장 촘촘한 것을 쓴다 — 그러면 눈금이 4,000 · 4,250 … 처럼 둥근 값이 된다.
+function roundTicks([lo, hi]: [number, number], maxTicks = 6): number[] {
+  const span = hi - lo
+  if (!(span > 0)) return [lo]
+  const base = 10 ** Math.floor(Math.log10(span / maxTicks))
+  for (const mult of [1, 2, 2.5, 5, 10, 20, 25, 50, 100]) {
+    const step = mult * base
+    const first = Math.ceil(lo / step) * step
+    const n = Math.floor((hi - first) / step) + 1
+    if (n <= maxTicks) {
+      return Array.from({ length: Math.max(n, 0) }, (_, i) => Number((first + i * step).toPrecision(12)))
+    }
+  }
+  return [lo, hi]
+}
 
 function ChartTooltip({ active, payload, label, isIndex }: any) {
   if (!active || !payload?.length) return null
@@ -105,6 +156,9 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
     })
   }, [q.data])
 
+  const yDomain = useMemo(() => closeDomain(chartData.map(p => p.price)), [chartData])
+  const yTicks  = useMemo(() => (yDomain ? roundTicks(yDomain) : undefined), [yDomain])
+
   function submit() {
     // 안내 문구가 '종목 입력 (예: 삼성전자)' 인데 예전에는 입력을 그대로 티커로 보내
     // 이름을 치면 "데이터를 불러올 수 없습니다" 로 끝났다. 이름이 사전과 정확히
@@ -169,12 +223,17 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
       </div>
 
       {q.isLoading && <div className="text-sm text-[#64748b]">로드 중…</div>}
-      {q.isError && <div className="text-sm text-[#ef4444]">{displayTicker(ticker, names)} 데이터를 불러올 수 없습니다.</div>}
+      {q.isError && <div className="text-sm text-[#ef4444]">{labelFor(ticker, names)} 데이터를 불러올 수 없습니다.</div>}
 
       {q.data && (
         <>
           <div className="flex items-center gap-3">
-            <span className="font-bold text-lg text-[#e2e8f0]">{displayTicker(q.data.ticker, names)}</span>
+            {/* 지수는 이름(코스피)으로 부르고 심볼(^KS11)은 작게 곁들인다 — 야후
+                심볼이 제목이면 한국 사용자에게 무슨 지수인지 전해지지 않는다. */}
+            <span className="font-bold text-lg text-[#e2e8f0]">{labelFor(q.data.ticker, names)}</span>
+            {indexDisplayName(q.data.ticker) !== q.data.ticker && (
+              <span className="text-[11px] font-mono text-[#64748b] -ml-1.5">{q.data.ticker}</span>
+            )}
             <span className="text-[11px] font-bold px-2 py-1 rounded uppercase tracking-wider" style={{ color: currentColor, backgroundColor: `${currentColor}1a` }}>
               현재 국면: {regimeLabel(current ?? '')}
             </span>
@@ -232,8 +291,11 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
             <ComposedChart data={chartData} margin={{ top: 5, right: 10, left: 0, bottom: 0 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#1e2d40" vertical={false} />
               <XAxis dataKey="date" tick={{ fill: '#64748b', fontSize: 10 }} tickLine={false} axisLine={false} minTickGap={50} />
-              {/* 예전에는 포맷이 없어 한국 종목 축이 '150000' 처럼 ₩ 도 쉼표도 없이 찍혔다. */}
-              <YAxis tick={{ fill: '#64748b', fontSize: 10 }} tickLine={false} axisLine={false} domain={['auto', 'auto']} width={64}
+              {/* 예전에는 포맷이 없어 한국 종목 축이 '150000' 처럼 ₩ 도 쉼표도 없이 찍혔다.
+                  도메인은 종가 범위로 고정한다(closeDomain). 'auto' 는 눈금을 둥글리느라
+                  범위를 넓혀 코스피 선이 축 가운데 띠에 눌렸다 (B-6). */}
+              <YAxis tick={{ fill: '#64748b', fontSize: 10 }} tickLine={false} axisLine={false}
+                     domain={yDomain ?? ['auto', 'auto']} ticks={yTicks} width={64}
                      tickFormatter={(v: number) => fmtAxis(Number(v), isIndexTicker(q.data?.ticker))} />
               <Tooltip active={tooltipActive} content={<ChartTooltip isIndex={isIndexTicker(q.data?.ticker)} />} />
               <Legend wrapperStyle={{ fontSize: '11px', color: '#64748b' }} />

@@ -5,13 +5,14 @@
 #   ./dev.sh --prod-db      운영 DB (조회·재현용, 쓰기 주의)
 #   ./dev.sh --slot 1       포트 8001/3001 — 병렬 worktree 용
 #   ./dev.sh --slot 2 --db-branch test    창 전용 DB (db-targets.env 참고)
+#   ./dev.sh --neon         Neon 개발 브랜치 (연결 문자열이 있으면 옵션 없이도 기본)
 #   ./dev.sh --slot 1 --auth-emulator   인증을 로컬 에뮬레이터로 (운영과 분리)
 #   ./dev.sh --scheduler                백그라운드 수집을 켠다 (기본은 꺼짐)
 #
-# 로그인은 고정 테스트 계정으로만 한다:
-#     test@gmail.com / 10october@
-# 없으면 아래 명령으로 만든다:
-#     "$PY" -m backend.scripts.seed_test_user   (PY 는 아래에서 자동 탐지)
+# 로그인은 고정 테스트 계정 dev@pfp.local 로만 한다 (인증 에뮬레이터 전용 —
+# --auth-emulator 로 띄운 창에서만 존재한다). 비밀번호는 리포에 없다:
+# Secret Manager 의 TEST_USER_PASSWORD 를 ./seed-test-user.sh 가 받아
+# 에뮬레이터에 시드한다. 에뮬레이터를 다시 띄웠으면 시드도 다시 돌린다.
 #
 # Firebase 프로젝트는 로컬과 운영이 같다. 그래서 로컬에서 아무 이메일로나
 # 가입하면 실서비스 계정과 섞이고, 운영에 있는 이메일로는 가입도 안 된다.
@@ -23,9 +24,16 @@
 # 조용히 다른 포트로 옮겨가면 두 창이 같은 백엔드를 보고 있는 걸
 # 눈치채지 못한다.
 #
-# --db-branch 는 Neon 브랜치 이름이다. 창마다 DB 를 갈라 두지 않으면
-# 한 창의 테스트가 다른 창의 holdings 를 밀어낸다
+# --db-branch 는 db-targets.env 의 PFP_DB_<이름> 이다 (로컬 도커의 창 전용 DB).
+# 창마다 DB 를 갈라 두지 않으면 한 창의 테스트가 다른 창의 holdings 를 밀어낸다
 # (기본키가 (user_id, market, ticker) 라 같은 종목이 서로 덮인다).
+#
+# --neon 은 운영 DB 의 Neon **개발 브랜치**에 붙는다 (같은 데이터, 운영과 격리).
+# 연결 문자열은 환경변수 DATABASE_URL_DEV → db-targets.env 의 PFP_DB_neon →
+# Secret Manager 의 DATABASE_URL_DEV 순으로 찾는다. 한 곳에서라도 찾히면
+# --db-branch/--prod-db 가 없을 때 **옵션 없이도 기본**이다. 못 찾으면
+# 로컬 DB(backend/.env 설정)로 돌아가고 한 줄로 알린다.
+#   ./dev.sh --neon         브랜치를 명시 — 못 찾으면 돌아가지 않고 실패한다
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -38,6 +46,7 @@ fi
 SLOT=0
 PROD_DB=0
 DB_BRANCH=""
+NEON=0
 AUTH_EMU=0
 SCHEDULER=0
 
@@ -46,9 +55,10 @@ while [ $# -gt 0 ]; do
     --prod-db)   PROD_DB=1; shift ;;
     --slot)      SLOT="${2:?--slot 에 숫자가 필요합니다}"; shift 2 ;;
     --db-branch) DB_BRANCH="${2:?--db-branch 에 이름이 필요합니다}"; shift 2 ;;
+    --neon)      NEON=1; shift ;;
     --auth-emulator) AUTH_EMU=1; shift ;;
     --scheduler)     SCHEDULER=1; shift ;;
-    -h|--help)   sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help)   sed -n '2,35p' "$0"; exit 0 ;;
     *)           echo "알 수 없는 옵션: $1"; exit 1 ;;
   esac
 done
@@ -95,9 +105,9 @@ done
 
 # ── 백그라운드 수집 ───────────────────────────────────────────────────────────
 #
-# main.py 의 기본값은 ENABLE_SCHEDULER=true 다. 그대로 두면 기동할 때마다
+# main.py 의 기본값은 ENABLE_SCHEDULER=false 다. 켜면 기동할 때마다
 # 공통 티커 프리패치(2년치) + SP500 전 종목 수집 + 1분 주기 스케줄러가 돈다.
-# 운영에서는 맞지만 병렬 개발에서는 아니다:
+# 운영(Cloud Run)도 꺼져 있고 Cloud Scheduler 가 바깥에서 깨운다. 병렬 개발에서 켜면:
 #
 #   - 창이 다섯이면 같은 수집이 다섯 번 돈다. yfinance 는 IP 단위로 막으므로
 #     한 사람이 레이트리밋에 걸리면 다섯 창이 같이 죽는다.
@@ -144,7 +154,7 @@ if [ "$AUTH_EMU" = 1 ]; then
   export VITE_USE_AUTH_EMULATOR=true
   echo "▸ 인증: 에뮬레이터 127.0.0.1:9099 (운영 계정과 분리됨)"
 else
-  echo "▸ 인증: 운영 Firebase — 새 계정을 만들지 마세요 (test@gmail.com 만)"
+  echo "▸ 인증: 운영 Firebase — 새 계정을 만들지 마세요 (로컬 로그인은 --auth-emulator 로)"
 fi
 
 # 프론트가 죽었을 때 고아 uvicorn 이 남지 않게 한다. pkill 은 Git Bash 에 없어서
@@ -163,12 +173,56 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# ── Neon 개발 브랜치 ──────────────────────────────────────────────────────────
+#
+# 로컬 개발의 기본 DB 는 운영 DB 의 Neon **브랜치**다 — 같은 데이터, 운영과
+# 격리. 연결 문자열은 먼저 찾히는 곳의 것을 쓴다:
+#
+#   1. 환경변수 DATABASE_URL_DEV
+#   2. db-targets.env 의 PFP_DB_neon
+#   3. Secret Manager 의 DATABASE_URL_DEV (gcloud 읽기 — 인증이 있어야 한다)
+#
+# 운영은 Secret DATABASE_URL 이고 --prod-db 로만 건다. 둘을 섞지 않는다 —
+# 브랜치가 운영과 호스트 모양·DB 이름이 같아서 겉으로는 구별이 안 되므로,
+# pytest 는 브랜치의 site_settings.db_role = "dev" 표식을 보고 붙는다
+# (backend/scripts/mark_dev_db.py 가 쓴다. 운영 호스트면 거부한다).
+#
+# 어디서 찾았는지와 호스트는 찍는다. 비밀번호는 절대 찍지 않는다.
+NEON_URL=""
+NEON_SRC=""
+resolve_neon_url() {
+  if [ -n "${DATABASE_URL_DEV:-}" ]; then
+    NEON_URL="$DATABASE_URL_DEV"; NEON_SRC="환경변수 DATABASE_URL_DEV"; return 0
+  fi
+  if [ -f ./db-targets.env ]; then
+    # shellcheck disable=SC1091
+    . ./db-targets.env
+    if [ -n "${PFP_DB_neon:-}" ]; then
+      NEON_URL="$PFP_DB_neon"; NEON_SRC="db-targets.env 의 PFP_DB_neon"; return 0
+    fi
+  fi
+  if command -v gcloud >/dev/null 2>&1; then
+    local url
+    url="$(gcloud secrets versions access latest \
+      --secret=DATABASE_URL_DEV --project=personalfinancialplatform 2>/dev/null || true)"
+    if [ -n "$url" ]; then
+      NEON_URL="$url"; NEON_SRC="Secret Manager DATABASE_URL_DEV"; return 0
+    fi
+  fi
+  return 1
+}
+# 연결 문자열에서 호스트만. '@' 는 마지막 것을 기준으로 자른다 — 비밀번호에
+# '@' 가 있어도 호스트에는 없다.
+url_host() { printf '%s' "$1" | sed -E 's#^.*@##; s#[/?].*$##'; }
+
 if [ "$PROD_DB" = 1 ]; then
   [ -n "$DB_BRANCH" ] && { echo "--prod-db 와 --db-branch 는 함께 쓸 수 없습니다"; exit 1; }
+  [ "$NEON" = 1 ]     && { echo "--prod-db 와 --neon 은 함께 쓸 수 없습니다"; exit 1; }
   echo "▸ 백엔드 ($BE_PORT) — 운영 DB. 쓰기 작업에 주의하세요"
   DB_URL="$(gcloud secrets versions access latest \
     --secret=DATABASE_URL --project=personalfinancialplatform)"
 elif [ -n "$DB_BRANCH" ]; then
+  [ "$NEON" = 1 ] && { echo "--db-branch 와 --neon 은 함께 쓸 수 없습니다"; exit 1; }
   # 창마다 다른 DB 를 준다. 이름 하나로 두 가지를 가리킬 수 있다:
   #   - 로컬 postgres 의 창 전용 데이터베이스 (pfp_develop 등)
   #   - Neon 브랜치
@@ -190,9 +244,25 @@ elif [ -n "$DB_BRANCH" ]; then
     exit 1
   fi
   echo "▸ 백엔드 ($BE_PORT) — DB '$DB_BRANCH'"
+elif [ "$NEON" = 1 ]; then
+  if ! resolve_neon_url; then
+    echo "Neon 개발 브랜치 연결 문자열을 찾지 못했습니다. 다음 중 한 곳에 있어야 합니다:"
+    echo "  1. 환경변수 DATABASE_URL_DEV"
+    echo "  2. db-targets.env 의 PFP_DB_neon"
+    echo "  3. Secret Manager 의 DATABASE_URL_DEV  (gcloud auth login 이 먼저)"
+    echo "브랜치는 Neon 콘솔에서 운영 DB 로부터 만들고, 그 연결 문자열을 위 중 한 곳에 둡니다."
+    echo "로컬 DB 로 돌리려면 --neon 을 빼거나 --db-branch <이름> 을 쓰세요."
+    exit 1
+  fi
+  DB_URL="$NEON_URL"
+  echo "▸ 백엔드 ($BE_PORT) — Neon 개발 브랜치 · $NEON_SRC · host=$(url_host "$NEON_URL")"
+elif resolve_neon_url; then
+  # 기본값: 브랜치 연결 문자열이 있으면 그것. 로컬 DB 를 원하면 --db-branch.
+  DB_URL="$NEON_URL"
+  echo "▸ 백엔드 ($BE_PORT) — Neon 개발 브랜치 (기본) · $NEON_SRC · host=$(url_host "$NEON_URL")"
 else
   DB_URL="${DATABASE_URL:-}"
-  echo "▸ 백엔드 ($BE_PORT) — 로컬 DB"
+  echo "▸ 백엔드 ($BE_PORT) — 로컬 DB (backend/.env 설정) · Neon 브랜치 연결 문자열이 없어 --neon 기본값을 쓰지 못함"
 fi
 
 # ⚠ --reload 를 믿지 마라. 이 환경에서는 조용히 동작하지 않는다.
@@ -239,5 +309,6 @@ fi
 BE_PID=$!
 
 echo "▸ 리로드: 믿지 마세요 — 백엔드를 고쳤으면 이 스크립트를 다시 띄우세요"
-echo "▸ 프론트엔드 ($FE_PORT)  ·  로그인: test@gmail.com / 10october@"
+# 비밀번호는 찍지 않는다 — 리포에도 없다 (Secret TEST_USER_PASSWORD, 파일 머리 참고).
+echo "▸ 프론트엔드 ($FE_PORT)  ·  로그인: dev@pfp.local (에뮬레이터 창 전용 · ./seed-test-user.sh 로 시드)"
 (cd frontend && PFP_FE_PORT="$FE_PORT" PFP_BE_PORT="$BE_PORT" npm run dev)

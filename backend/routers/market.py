@@ -5,17 +5,14 @@ routers/market.py
 """
 from __future__ import annotations
 
-from typing import Optional
-
 import logging
 
 from fastapi import APIRouter, Depends, Query
 
-from backend.services.markets import get_market, market_param
+from backend.services.markets import market_param
 from backend.services.market_data import (
     get_close_df,
     get_sector_table,
-    get_sector_changes,
     get_fred_macro,
     get_portfolio_news,
     get_earnings_dividends,
@@ -89,7 +86,7 @@ def market_snapshot():
 @router.get("/prices")
 def get_prices(
     tickers: str = Query(..., description="콤마 구분 티커 목록. 예: NVDA,AAPL,MSFT"),
-    period: str = Query(default="1y", description="yfinance period. 예: 5d, 1mo, 1y, 5y"),
+    period: str = Query(default="1y", description="기간. 예: 5d, 1mo, 1y, 5y (일봉 DB 는 최근 5년만 둔다)"),
 ):
     """
     지정 티커들의 종가 시계열 반환.
@@ -130,12 +127,6 @@ def get_prices(
 def get_sectors(market: str = Depends(market_param)):
     """섹터 ETF 등락률 테이블. 미국은 SPDR 11 섹터, 한국은 KODEX 업종."""
     return get_sector_table(market)
-
-
-@router.get("/sectors/changes")
-def sectors_changes(market: str = Depends(market_param)):
-    """{ XLK: 1.23, XLF: -0.45, ... } 등락률 맵."""
-    return get_sector_changes(market)
 
 
 @router.get("/macro")

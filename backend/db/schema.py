@@ -354,6 +354,23 @@ ALTER TABLE market_snapshot ADD COLUMN IF NOT EXISTS session      TEXT;
 ALTER TABLE market_snapshot ADD COLUMN IF NOT EXISTS source       TEXT;
 CREATE INDEX IF NOT EXISTS idx_market_snapshot_updated
     ON market_snapshot(updated_at DESC);
+
+-- 비로그인 호출자의 IP 단위 레이트 리밋 기록 (db/rate_limit_repo.py).
+--   비로그인 AI 최적화는 계정이 없어 `deep_analysis_usage` 로 셀 수 없다. 시도
+--   한 건을 한 행으로 남기고 "최근 N초" 안의 행 수를 센다. 메모리에 두지 않는
+--   이유는 jobs 와 같다 — Cloud Run 인스턴스마다 따로 세면 한도가 인스턴스 수만큼
+--   곱해진다. bucket 은 엔드포인트 구분('optimizer_ai' 등).
+--   인덱스 둘: IP 당 한도는 (bucket, ip, hit_at), 전체 한도는 (bucket, hit_at) 로 센다.
+CREATE TABLE IF NOT EXISTS anon_rate_limit (
+    id      BIGSERIAL PRIMARY KEY,
+    bucket  TEXT NOT NULL,
+    ip      TEXT NOT NULL,
+    hit_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_anon_rate_limit_ip_time
+    ON anon_rate_limit(bucket, ip, hit_at DESC);
+CREATE INDEX IF NOT EXISTS idx_anon_rate_limit_bucket_time
+    ON anon_rate_limit(bucket, hit_at DESC);
 """
 
 

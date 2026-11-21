@@ -6,6 +6,7 @@ DB 연결 실패 시 is_available() = False 로 앱이 파일 폴백 모드로 �
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -190,6 +191,63 @@ def require_uid(user_id: "str | None") -> str:
 def is_available() -> bool:
     """DB 풀이 활성 상태인지 확인."""
     return _pool is not None
+
+
+# ── 개발 DB 표식 ───────────────────────────────────────────────────────────────
+#
+# 개발용 DB(Neon 개발 브랜치·로컬 도커)는 site_settings 에 `db_role = "dev"`
+# 행을 갖는다. 운영에는 그 행이 없다. Neon 브랜치는 운영과 호스트 모양도
+# DB 이름도 같아서 연결 정보만으로는 구별이 안 되므로, 테스트·시드 스크립트는
+# 원격 호스트에 붙었을 때 이 행이 'dev' 일 때만 진행한다. 행이 없으면 '모름'
+# 이고 모름은 거절이다 (§1.3(c)). 호스트 이름을 코드에 박지 않는 이유이기도
+# 하다 — 브랜치를 새로 파도 코드를 고칠 필요가 없다.
+# 행을 쓰는 쪽은 backend/scripts/mark_dev_db.py 다 (운영 호스트면 거부한다).
+DB_ROLE_KEY = "db_role"
+
+
+def db_role(conn) -> Optional[str]:
+    """`site_settings.db_role` 의 값. 행이나 테이블이 없으면 None.
+
+    psycopg2 는 jsonb 를 파이썬 값으로 풀어 주므로 보통 str 이 온다. 풀지 않은
+    JSON 원문('"dev"')이 와도 같은 답을 내도록 한 번 더 디코드한다. 문자열이
+    아닌 값은 'dev' 가 아니라는 사실이 메시지에 보이도록 JSON 원문으로 돌려준다.
+    조회 자체가 실패하면 예외를 그대로 올린다 — None 은 '없음' 이지 '실패' 가
+    아니다.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('public.site_settings') IS NOT NULL")
+        if not cur.fetchone()[0]:
+            return None
+        cur.execute("SELECT value FROM site_settings WHERE key = %s", (DB_ROLE_KEY,))
+        row = cur.fetchone()
+    if row is None:
+        return None
+    value = row[0]
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("utf-8", "replace")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            pass
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def set_db_role(conn, role: str, updated_by: str) -> bool:
+    """`db_role` 행을 upsert 한다. 값이 바뀌었으면 True, 이미 같았으면 False.
+
+    멱등이다. **가드가 아니라 표식을 쓰는 손이다** — 운영이 아님을 확인하는
+    것은 호출자 몫이다 (mark_dev_db.py 가 운영 호스트와 대조한다).
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO site_settings(key, value, updated_by) VALUES (%s, %s::jsonb, %s) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "
+            "updated_at = NOW(), updated_by = EXCLUDED.updated_by "
+            "WHERE site_settings.value IS DISTINCT FROM EXCLUDED.value",
+            (DB_ROLE_KEY, json.dumps(role), updated_by),
+        )
+        return cur.rowcount == 1
 
 
 def _try_reinit_pool() -> bool:

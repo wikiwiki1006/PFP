@@ -1,8 +1,13 @@
 """
 services/market_data.py
 ────────────────────────
-yfinance / FRED 데이터 수집. Streamlit 의존 없음.
+시세·섹터·뉴스·실적/배당·변동성 지수 + FRED. Streamlit 의존 없음.
 캐시는 TTL 방식으로 처리.
+
+출처는 티커마다 price_source.route() 가 고른다 — 미국(주식·ETF·허용 지수)은
+FMP, 한국과 Starter 가 막은 심볼은 yfinance, FMP 키가 없으면(테스트) 전부
+yfinance 다. 일봉은 DB(market_prices) 를 거치고 장중 값은 live_quotes 의
+공용 스냅샷(market_snapshot)을 거친다.
 """
 from __future__ import annotations
 
@@ -10,21 +15,13 @@ import logging
 import threading
 import time
 from collections import OrderedDict
-from datetime import datetime, timedelta, timezone, time as _time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pandas as pd
 import yfinance as yf
 
 _logger = logging.getLogger(__name__)
-
-
-def _is_us_market_open() -> bool:
-    """NYSE 장중 여부 (UTC 13:30~20:00, 평일)."""
-    now = datetime.now(timezone.utc)
-    if now.weekday() >= 5:
-        return False
-    return _time(13, 30) <= now.time() < _time(20, 0)
 
 
 # ── TTL 캐시 ──────────────────────────────────────────────────────────────────
@@ -162,8 +159,11 @@ def canonical_period(period: str) -> str:
 
 
 def _bg_refresh_tickers(stale: list[str], period: str) -> None:
-    """stale 티커를 백그라운드 스레드에서 yfinance 수집 → DB 저장. 중복 실행 방지."""
-    from backend.db.market_cache import _yf_download_batched, save_prices_to_db
+    """stale 티커를 백그라운드 스레드에서 수집 → DB 저장. 중복 실행 방지.
+
+    출처는 티커마다 price_source 가 고른다 (미국은 FMP 증분, 나머지는 yfinance).
+    """
+    from backend.services.price_source import refresh_prices
 
     period = canonical_period(period)
     now = time.time()
@@ -182,11 +182,9 @@ def _bg_refresh_tickers(stale: list[str], period: str) -> None:
 
     def _worker():
         try:
-            close_df = _yf_download_batched(new_stale, period=period, inter_batch_sleep=1.0)
-            if not close_df.empty:
-                # ffill 없이 저장: 장중 NaN close가 ffill로 전일 종가로 저장되는 현상 방지
-                save_prices_to_db(close_df.dropna(axis=1, how="all"))
-                _logger.debug(f"백그라운드 갱신 완료: {len(new_stale)}개 티커")
+            res = refresh_prices(new_stale, period=period, with_volume=False,
+                                 inter_batch_sleep=1.0)
+            _logger.debug(f"백그라운드 갱신 완료: {len(new_stale)}개 티커 · {res['written']}셀")
         except Exception as e:
             _logger.warning(f"백그라운드 갱신 실패: {e}")
         finally:
@@ -240,14 +238,17 @@ def get_close_df(
             missing = [t for t in all_tickers if t not in db_df.columns]
             if missing:
                 try:
-                    from backend.db.market_cache import _yf_download_batched
+                    from backend.services.price_source import refresh_prices
                     # 호출자가 짧은 기간을 요청했더라도 DB 에는 깊게 적재한다
-                    fresh = _yf_download_batched(
-                        missing, period=canonical_period(period), inter_batch_sleep=0.5
-                    )
-                    if not fresh.empty:
-                        save_prices_to_db(fresh.dropna(axis=1, how="all"))
+                    # (FMP 경로는 보관 기간 5년 전체, yfinance 경로는 최소 2년).
+                    refresh_prices(missing, period=canonical_period(period),
+                                   with_volume=False, inter_batch_sleep=0.5)
+                    fresh = get_prices_from_db(missing, period, fill=fill)
+                    if fresh is not None and not fresh.empty:
                         db_df = pd.concat([db_df, fresh], axis=1)
+                        db_df = db_df.loc[:, ~db_df.columns.duplicated()]
+                        if fill:
+                            db_df = db_df.ffill()
                 except Exception as e:
                     _logger.warning(f"신규 티커 즉시 수집 실패: {e}")
             # 주말(토·일) 행 제거 — 장외 데이터가 ffill로 전일과 동일해져 0% 변동률 오류 방지.
@@ -265,14 +266,11 @@ def get_close_df(
         all_stale = get_stale_tickers(all_tickers, max_age_hours=22)
         if all_stale:
             try:
-                from backend.db.market_cache import _yf_download_batched
-                fresh_df = _yf_download_batched(
-                    all_stale, period=canonical_period(period), inter_batch_sleep=0.5
-                )
-                if not fresh_df.empty:
-                    save_prices_to_db(fresh_df.dropna(axis=1, how="all"))
+                from backend.services.price_source import refresh_prices
+                refresh_prices(all_stale, period=canonical_period(period),
+                               with_volume=False, inter_batch_sleep=0.5)
             except Exception as e:
-                _logger.warning(f"최초 yfinance 수집 실패: {e}")
+                _logger.warning(f"최초 시세 수집 실패: {e}")
         db_df = get_prices_from_db(all_tickers, period, fill=fill)
         if db_df is not None and not db_df.empty:
             if fill:
@@ -280,12 +278,12 @@ def get_close_df(
             _cache_put(mem_key, db_df)
             return db_df
 
-    # ③ DB 없음 → yfinance 직접 수집 (폴백)
+    # ③ DB 없음 → 출처에서 직접 수집 (폴백 — 미국은 FMP, 나머지는 yfinance)
     try:
-        from backend.db.market_cache import _yf_download_batched
-        result = _yf_download_batched(all_tickers, period=period)
+        from backend.services.price_source import download_close
+        result = download_close(all_tickers, period)
     except Exception as e:
-        _logger.warning(f"yfinance 폴백 수집 실패: {e}")
+        _logger.warning(f"시세 폴백 수집 실패: {e}")
         return pd.DataFrame()
     if result is None or result.empty:
         # 빈 프레임은 RangeIndex 라 .dayofweek 접근 시 AttributeError → 500 이 된다
@@ -299,9 +297,18 @@ def get_close_df(
 
 
 def _get_sector_etf_df_1mo(ttl: int = 300, market: str = "US") -> pd.DataFrame:
-    tickers = [etf for _, etf in sector_etfs_for(market)]
+    """섹터 ETF 의 최근 1개월 일봉 종가 (장중이면 마지막 행이 오늘의 현재가).
 
-    def _fetch():
+    미국(FMP 경로): DB 일봉(get_close_df) + 오늘 칸에 live_quotes 의 현재가.
+      예전에는 프로세스마다 5분에 한 번 11종목을 yfinance 로 통째로 받았다.
+      지금은 일봉은 DB 에서 읽고, 오늘 값만 공용 스냅샷(60초)에서 얹는다.
+    한국·FMP 키 없음: 예전 그대로 yfinance 1mo.
+    """
+    tickers = [etf for _, etf in sector_etfs_for(market)]
+    from backend.services.price_source import route
+    via_db = market == "US" and bool(tickers) and all(route(t)[0] == "fmp" for t in tickers)
+
+    def _fetch_yf():
         from backend.db.market_cache import _yf_sem
         with _yf_sem:
             data = yf.download(
@@ -312,12 +319,66 @@ def _get_sector_etf_df_1mo(ttl: int = 300, market: str = "US") -> pd.DataFrame:
         # 주말(토·일) 행 제거 — ffill로 채워진 주말 행이 0% 변동률을 만드는 버그 방지
         return df[df.index.dayofweek < 5]
 
+    def _fetch():
+        return _sector_etf_df_from_db(tickers, ttl) if via_db else _fetch_yf()
+
     # 캐시 키에 시장을 넣지 않으면 미국 섹터 값이 한국 화면에 그대로 나온다.
     return _cached(f"sector_etf_1mo:{market}", ttl, _fetch)
 
 
-def get_sector_etf_df(ttl: int = 60, market: str = "US") -> pd.DataFrame:
-    return _get_sector_etf_df_1mo(ttl, market)
+def _sector_etf_df_from_db(tickers: list[str], ttl: int = 300) -> pd.DataFrame:
+    """미국 섹터 ETF: DB 일봉 + (정규장이 열린 뒤) 오늘 칸에 현재가.
+
+    오늘 칸을 언제 채우나 — us_market_status():
+      open   정규장 중. DB 에는 오늘 행이 없다(save_prices_to_db 가 미확정 당일을
+             거른다) → 현재가를 오늘 칸에 넣는다.
+      post   마감 후. 수집기가 오늘 종가를 이미 넣었으면 DB 값을 그대로 둔다.
+             아직이면 현재가(= FMP quote 의 정규장 종가)를 넣는다. get_quotes 의
+             확정 종가 백필이 그 종가를 DB·스냅샷에 채워 두므로 묵은 장중 스냅샷이
+             종가 자리에 들어가지 않는다.
+      pre · closed  넣지 않는다. 프리마켓의 quote 가격은 전일 종가라, 넣으면
+             1D 가 0% 로 '보합' 처럼 보인다 (예전 yfinance 일봉도 이 시간에는 오늘
+             행이 없었다).
+    현재가를 못 받은 종목은 오늘 칸이 비고 ffill 로 전일 종가가 들어간다 — 그
+    사실은 live_quotes 가 로그로 남긴다.
+    """
+    df = get_close_df(tickers, period="1mo", ttl=ttl, include_market=False)
+    if df is None or df.empty:
+        _logger.warning("미국 섹터 ETF 일봉이 DB 에 없다 (%d종목)", len(tickers))
+        return pd.DataFrame()
+    df = df[[t for t in tickers if t in df.columns]].copy()
+
+    from backend.services.market_calendar import now_et, us_market_status
+    status = us_market_status()
+    if status not in ("open", "post"):
+        return df
+    today = pd.Timestamp(now_et().date())
+    if status == "post" and today in df.index:
+        return df
+    try:
+        from backend.services.live_quotes import get_quotes
+        quotes = get_quotes(tickers, max_age=60) or {}
+    except Exception:
+        _logger.warning("섹터 ETF 현재가 조회 실패 — 1D 는 전일 종가 기준으로 나간다",
+                        exc_info=True)
+        return df
+    injected = 0
+    for t in tickers:
+        px = (quotes.get(t) or {}).get("price")
+        try:
+            px = float(px)
+        except (TypeError, ValueError):
+            continue
+        if px > 0 and t in df.columns:
+            df.loc[today, t] = px
+            injected += 1
+    if injected:
+        df = df.sort_index().ffill()
+        df = df[df.index.dayofweek < 5]
+    if injected < len(df.columns):
+        _logger.warning("섹터 ETF 현재가 %d/%d종목 — 나머지는 오늘 칸이 전일 종가다",
+                        injected, len(df.columns))
+    return df
 
 
 def get_sector_changes(market: str = "US") -> dict[str, float]:
@@ -363,7 +424,7 @@ def get_sector_changes(market: str = "US") -> dict[str, float]:
 def get_sector_table(market: str = "US") -> list[dict]:
     """섹터 ETF 상세 테이블: 1D/1W/1M/3M/6M 변동률 포함.
 
-    1D/1W: _get_sector_etf_df_1mo() (yfinance 직접 — 장 중 실시간 반영)
+    1D/1W: _get_sector_etf_df_1mo() (미국: DB 일봉 + 오늘 현재가 · 한국: yfinance — 장 중 실시간 반영)
     1M/3M/6M: get_close_df(6mo) (DB 일봉 — 긴 기간 정확도 우선)
     """
     try:
@@ -505,6 +566,29 @@ _MACRO_NEWS_QUERIES = {
     "US": ["^GSPC", "^IXIC", "^TNX"],
     "KR": ["^KS11", "^KQ11", "USDKRW=X"],
 }
+# 미국 시장 뉴스는 FMP 키가 있으면 FMP 일반 뉴스(news/general-latest) 한 번으로
+# 받는다 — 야후 검색 세 번 대신. 키가 없으면 위의 야후 검색어를 쓴다.
+_FMP_GENERAL_NEWS = "__fmp_general_news__"
+
+
+def _fmp_published_unix(s) -> "int | None":
+    """FMP 뉴스의 publishedDate("2026-11-21 09:49:34") → 유닉스 초.
+
+    시간대 표기가 없다. 미 동부 시각으로 읽는다 — 토요일 16:07 UTC 에 받은
+    최신 기사가 "09:49:34" 였다(동부로 읽으면 1시간 18분 전, UTC 로 읽으면
+    6시간 전). 못 읽으면 None.
+    """
+    if not s:
+        return None
+    try:
+        ts = pd.Timestamp(str(s))
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("America/New_York", ambiguous="NaT", nonexistent="shift_forward")
+        if pd.isna(ts):
+            return None
+        return int(ts.timestamp())
+    except Exception:
+        return None
 
 
 def get_portfolio_news(tickers: list[str], max_per: int = 2, max_macro: int = 4, ttl: int = 600,
@@ -549,6 +633,17 @@ def get_portfolio_news(tickers: list[str], max_per: int = 2, max_macro: int = 4,
 
         def _fetch_one(symbol, tag, max_n):
             try:
+                if symbol == _FMP_GENERAL_NEWS:
+                    from backend.services import fmp
+                    out = []
+                    for n in fmp.general_news(limit=max_n):
+                        title = (n.get("title") or "").strip()
+                        if not title:
+                            continue
+                        ts = _fmp_published_unix(n.get("publishedDate"))
+                        out.append({"ticker": tag, "headline": title, "url": n.get("url") or "",
+                                    "datetime": ts if ts is not None else int(datetime.now().timestamp())})
+                    return out
                 if tag == "MACRO":
                     news = yf.Search(symbol, news_count=max_n * 2, max_results=0).news or []
                     return _extract(news, tag, max_n)
@@ -562,7 +657,13 @@ def get_portfolio_news(tickers: list[str], max_per: int = 2, max_macro: int = 4,
                 return []
 
         # 종목 뉴스 + 매크로 뉴스를 한 번에 병렬 조회
-        macro_sources = [(q, "MACRO", max_macro) for q in _MACRO_NEWS_QUERIES.get(market, _MACRO_NEWS_QUERIES["US"])]
+        from backend.services import fmp as _fmp
+        if market == "US" and _fmp.enabled():
+            # 야후 검색어 셋이 각각 max_macro 건을 주던 것과 같은 양을 한 번에 받는다.
+            macro_sources = [(_FMP_GENERAL_NEWS, "MACRO",
+                              max_macro * len(_MACRO_NEWS_QUERIES["US"]))]
+        else:
+            macro_sources = [(q, "MACRO", max_macro) for q in _MACRO_NEWS_QUERIES.get(market, _MACRO_NEWS_QUERIES["US"])]
         tasks = [(t, t, max_per) for t in tickers] + macro_sources
 
         items = []
@@ -591,6 +692,10 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
     key = f"earn_div_{','.join(sorted(tickers))}"
 
     def _fetch_one(t: str) -> dict:
+        from backend.services.price_source import fmp_symbol
+        sym = fmp_symbol(t)
+        if sym is not None:
+            return _earnings_dividends_fmp(t, sym)
         earn_date = "N/A"
         div_date  = "-"
         div_yield = None
@@ -602,8 +707,11 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
                     ed = cal["Earnings Date"]
                     if isinstance(ed, list) and ed:
                         earn_date = ed[0].strftime("%b %d")
-            except Exception:
-                pass
+            except Exception as e:
+                # 실패하면 "N/A" 가 나가는데 그건 "실적 일정 없음" 과 같은 모양이다
+                # (ISSUES C). 값은 그대로 두되 종목별로 남긴다 — debug 는 운영에서
+                # 안 보인다.
+                _logger.warning("실적 일정 조회 실패 (%s) — N/A 로 나간다: %s", t, e)
             try:
                 divs = tk.dividends
                 if len(divs) > 0:
@@ -623,10 +731,11 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
                     div_yield = None
                 else:
                     div_yield = f"{float(dy):.2f}%"
-            except Exception:
-                pass
-        except Exception:
-            pass
+            except Exception as e:
+                _logger.warning("배당 조회 실패 (%s) — 배당일·배당수익률이 비어 나간다: %s", t, e)
+        except Exception as e:
+            # yf.Ticker(t) 자체가 터진 경우 (레이트리밋이면 이쪽). 행은 유지한다.
+            _logger.warning("종목 객체 생성 실패 (%s) — 실적·배당이 전부 비어 나간다: %s", t, e)
         return {"ticker": t, "earn_date": earn_date, "div_date": div_date, "div_yield": div_yield}
 
     def _fetch():
@@ -643,6 +752,114 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
     return _cached(key, ttl, _fetch)
 
 
+# 마지막 배당락이 이보다 오래됐으면 '지금의 배당수익률' 을 만들지 않는다 —
+# 배당을 끊은 종목에 몇 년 전 배당이 붙는다.
+_DIV_YIELD_MAX_AGE_DAYS = 400
+_DIV_PER_YEAR = {"monthly": 12, "quarterly": 4, "semi-annual": 2, "semiannual": 2,
+                 "annual": 1, "annually": 1}
+
+
+def _fmp_dividend_yield(t: str, rows: list[tuple], today) -> "str | None":
+    """연간 배당 / 현재가 × 100 → "x.xx%". 못 구하면 None.
+
+    FMP 배당 행의 `yield` 는 **그 배당락일 주가 기준**의 연율 퍼센트다 (실측
+    2026-11-22: AAPL 분기 0.27 · yield 0.3015 ≈ 0.27×4/당시 주가). 주가가 크게
+    움직인 종목은 지금 값과 크게 다르다 — NVDA 9/10 행 yield 0.24% 대 지금 주가
+    기준 0.80%. yfinance `dividendYield`(현재가 기준, 이미 퍼센트)와 뜻을 맞추려고
+    현재가로 다시 잰다:
+
+      연간 배당  가장 최근 행(선언된 다음 배당 포함)의 adjDividend × 연 횟수
+                 (frequency). 횟수를 모르면 지난 365일 배당 합.
+      현재가     live_quotes 공용 스냅샷 (60초 캐시 — 대개 추가 호출이 없다)
+    """
+    latest_d, latest = max(rows, key=lambda x: x[0])
+    if (today - min(latest_d, today)).days > _DIV_YIELD_MAX_AGE_DAYS:
+        return None
+
+    def _amt(r):
+        v = r.get("adjDividend", r.get("dividend"))
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return None
+        return v if v == v and v >= 0 else None
+
+    per_year = _DIV_PER_YEAR.get(str(latest.get("frequency") or "").strip().lower())
+    annual = None
+    if per_year and _amt(latest) is not None:
+        annual = _amt(latest) * per_year
+    else:
+        ttm = [_amt(r) for d, r in rows if today - timedelta(days=365) < d <= today]
+        if ttm and all(v is not None for v in ttm):
+            annual = sum(ttm)
+    if annual is None:
+        _logger.warning("배당수익률 계산 불가 (%s) — 연간 배당을 정하지 못했다", t)
+        return None
+
+    try:
+        from backend.services.live_quotes import get_quotes
+        px = (get_quotes([t], backfill=False).get(t) or {}).get("price")
+        px = float(px) if px is not None else None
+    except Exception as e:
+        _logger.warning("배당수익률용 현재가 조회 실패 (%s): %s", t, e)
+        px = None
+    if px is None or not (px > 0):
+        _logger.warning("배당수익률 계산 불가 (%s) — 현재가 없음", t)
+        return None
+    return f"{annual / px * 100:.2f}%"
+
+
+def _earnings_dividends_fmp(t: str, sym: str) -> dict:
+    """get_earnings_dividends 의 FMP 경로. 출력 모양은 yfinance 경로와 같다.
+
+    earn_date  `earnings` 중 아직 실적이 안 나온(epsActual 이 null) 오늘 이후 첫 날짜
+    div_date   `dividends` 중 오늘 이전(포함) 마지막 배당락일 — 선언만 된 미래
+               배당락은 제외 (yfinance `dividends` 도 지난 것만 줬다)
+    div_yield  현재가 기준 연간 배당수익률, "0.30%" = 0.30% (_fmp_dividend_yield).
+               배당 이력이 없거나 마지막 배당이 400일보다 오래됐거나 계산할 수
+               없으면 None — 0% 로 적지 않는다 ('무배당' 과 '모름' 은 다르다).
+    실패는 종목별로 로그를 남기고 그 칸만 비운다 (행은 유지).
+    """
+    from datetime import date as _date
+    from backend.services import fmp
+    from backend.services.market_calendar import now_et
+    today = now_et().date()
+    earn_date, div_date, div_yield = "N/A", "-", None
+
+    try:
+        upcoming = []
+        for r in fmp.earnings(sym, limit=8):
+            if r.get("epsActual") is not None:
+                continue
+            try:
+                d = _date.fromisoformat(str(r.get("date", ""))[:10])
+            except ValueError:
+                continue
+            if d >= today:
+                upcoming.append(d)
+        if upcoming:
+            earn_date = min(upcoming).strftime("%b %d")
+    except fmp.FMPError as e:
+        _logger.warning("실적 일정 조회 실패 (%s, FMP) — N/A 로 나간다: %s", t, e)
+
+    try:
+        rows = []
+        for r in fmp.dividends(sym, limit=12):
+            try:
+                rows.append((_date.fromisoformat(str(r.get("date", ""))[:10]), r))
+            except ValueError:
+                continue
+        past = [d for d, _ in rows if d <= today]
+        if past:
+            div_date = max(past).strftime("%b %d")
+        if rows:
+            div_yield = _fmp_dividend_yield(t, rows, today)
+    except fmp.FMPError as e:
+        _logger.warning("배당 조회 실패 (%s, FMP) — 배당일·배당수익률이 비어 나간다: %s", t, e)
+
+    return {"ticker": t, "earn_date": earn_date, "div_date": div_date, "div_yield": div_yield}
+
+
 # ── 시장 스냅샷 ─────────────────────────────────────────────────────────────────
 
 def get_market_snapshot(close_df: pd.DataFrame) -> dict:
@@ -656,21 +873,12 @@ def get_market_snapshot(close_df: pd.DataFrame) -> dict:
     if close_df.empty or len(close_df) < 2:
         return {"prices": {}, "timestamp": datetime.now().isoformat()}
 
-    today_utc = datetime.now(timezone.utc).date()
-    last_date = close_df.index[-1].date() if hasattr(close_df.index[-1], 'date') else None
-
-    if _is_us_market_open() and last_date == today_utc:
-        # 장중: 마지막 행 = intraday 현재가, 두번째 = 전날 종가
-        cur  = close_df.iloc[-1]
-        prev = close_df.iloc[-2]
-    elif (not _is_us_market_open()) and last_date == today_utc:
-        # 장 마감 후 오늘 행이 이미 있음: 오늘 종가 vs 전날 종가
-        cur  = close_df.iloc[-1]
-        prev = close_df.iloc[-2]
-    else:
-        # 아직 오늘 행 없음 (주말·공휴일 등): 가장 최근 종가 vs 그 전날
-        cur  = close_df.iloc[-1]
-        prev = close_df.iloc[-2]
+    # 마지막 행(장중이면 현재가, 아니면 최근 종가) vs 그 직전 행.
+    # 예전에는 장중/마감 후/오늘 행 없음 세 갈래로 나눴는데 세 갈래가 전부
+    # 같은 두 행을 골랐다 — 분기는 주말만 보는 자체 개장 판정을 쓰고 있었고
+    # 결과에 아무 영향이 없어서 지웠다.
+    cur  = close_df.iloc[-1]
+    prev = close_df.iloc[-2]
 
     prices = {}
 
@@ -794,6 +1002,11 @@ def volatility_index(market: str) -> dict:
         lock.release()
 
 
+def _fmp_symbol_of(symbol: str):
+    from backend.services.price_source import fmp_symbol
+    return fmp_symbol(symbol)
+
+
 def _volatility_index_fetch(code: str, key: str, source: str, symbol: str, empty: dict) -> dict:
     """volatility_index 의 실제 조회. `_vol_lock(key)` 를 쥔 채로만 부른다."""
     from backend.db.market_cache import save_common
@@ -808,6 +1021,20 @@ def _volatility_index_fetch(code: str, key: str, source: str, symbol: str, empty
                 out["value"], out["as_of"] = closes[0][0], closes[0][1]
                 if len(closes) > 1:
                     out["prev_close"] = closes[1][0]
+        elif source == "yahoo" and _fmp_symbol_of(symbol):
+            # 미국 VIX — FMP quote (Starter 에서 ^VIX 허용, 실측). 정규장 기준 값이고
+            # previousClose 가 전일 종가다.
+            from backend.services import fmp
+            q = fmp.quote(_fmp_symbol_of(symbol)) or {}
+            px, prev = q.get("price"), q.get("previousClose")
+            if px is not None and float(px) > 0:
+                out["value"] = float(px)
+                ts = q.get("timestamp")
+                if ts:
+                    from backend.services.market_calendar import ET
+                    out["as_of"] = datetime.fromtimestamp(int(ts), tz=ET or timezone.utc).isoformat()
+                if prev is not None and float(prev) > 0:
+                    out["prev_close"] = float(prev)
         elif source == "yahoo":
             import yfinance as yf
             h = yf.Ticker(symbol).history(period="5d")["Close"].dropna()

@@ -198,8 +198,68 @@ _WIRE_PUBLISHERS = {"globenewswire", "prnewswire", "businesswire", "accessnewswi
 _NEWS_WINDOW_H = 72      # 브리프는 '전날' 이다 — 주말을 건너도 직전 세션 기사가 들어오게
 
 
+# 기관 보유 변동 공시(13F)를 옮긴 자동 생성 기사. FMP 종목 뉴스에 많이 섞인다
+# (2026-11-22 AAPL 20건 중 6건 — "Apple Inc. $AAPL Holdings Trimmed by …",
+# "Beacon Bank & Trust Sells 1,873 Shares of Apple Inc. $AAPL"). 회사 소식이 아니다.
+_HOLDINGS_FILING_TITLE = re.compile(
+    r"\$[A-Z][A-Z0-9.\-]* (Holdings|Shares|Stake|Position) "
+    r"(Lifted|Trimmed|Cut|Raised|Lowered|Decreased|Increased|Reduced|Boosted|Sold|Bought|Acquired|Purchased)\b"
+    r"|\b(Sells|Buys|Acquires|Purchases) [\d,]+ Shares of\b",
+    re.I,
+)
+
+
+def _fetch_fmp_news(ticker: str, sym: str, max_items: int) -> list[dict]:
+    """FMP 종목 뉴스 — `_fetch_yf_news` 와 같은 모양의 목록. 실패하면 빈 목록 + 경고.
+
+    FMP 뉴스는 **종목별로 태깅돼** 온다 (`symbols=` 로 그 종목 기사만). 야후 검색처럼
+    다른 회사 기사가 섞이지 않으므로 relatedTickers·제목 이름 대조는 하지 않는다.
+    기관 보유 공시 기사만 거른다 (`_HOLDINGS_FILING_TITLE`).
+
+    `publishedDate` 는 시간대 표기가 없는 "YYYY-MM-DD HH:MM:SS" 다. 미 동부 시각으로
+    읽는다 — FMP 의 다른 시각 필드(분봉)와 같은 기준으로 둔 가정이며, 틀려도 72시간
+    창의 경계가 몇 시간 움직일 뿐이다.
+    """
+    from zoneinfo import ZoneInfo
+    from backend.services import fmp
+    try:
+        rows = fmp.stock_news([sym], limit=max(20, max_items * 4))
+    except fmp.FMPError:
+        logger.warning("FMP 뉴스 조회 실패 (%s) — 이 종목 헤드라인 없이 진행",
+                       ticker, exc_info=True)
+        return []
+    et = ZoneInfo("America/New_York")
+    cutoff = datetime.now(timezone.utc).timestamp() - _NEWS_WINDOW_H * 3600
+    out = []
+    for item in rows:
+        title = str(item.get("title") or "").strip()
+        if not title or _HOLDINGS_FILING_TITLE.search(title):
+            continue
+        ts = None
+        raw = str(item.get("publishedDate") or "")
+        try:
+            ts = datetime.strptime(raw[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=et).timestamp()
+        except ValueError:
+            logger.debug("FMP 뉴스 시각을 읽지 못했다 (%s: %r)", ticker, raw)
+        if ts and ts < cutoff:
+            continue
+        out.append({
+            "title":     title,
+            "publisher": item.get("publisher") or item.get("site") or "",
+            "time":      datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%m/%d %H:%M") if ts else "—",
+            "link":      item.get("url") or "",
+            "_ts":       int(ts) if ts else None,
+        })
+        if len(out) >= max_items:
+            break
+    return out
+
+
 def _fetch_yf_news(ticker: str, max_items: int = 5) -> list[dict]:
-    """종목 헤드라인 (야후). 실패하면 빈 목록 + 경고.
+    """종목 헤드라인. 미국(FMP 경로)은 FMP 종목 뉴스(`_fetch_fmp_news`), 그 밖은 야후.
+    실패하면 빈 목록 + 경고. 이름은 호출부(`market_data.get_portfolio_news`)가 쓴다.
+
+    아래는 야후 경로의 설명이다.
 
     `yf.Ticker(t).news` 를 쓰지 않는다. 그 엔드포인트(`/xhr/ncp?queryRef=latestNews`)가
     2026-10 현재 404 를 주는데, 404 본문도 JSON 이라 yfinance 는 예외 없이 `[]` 를
@@ -210,6 +270,11 @@ def _fetch_yf_news(ticker: str, max_items: int = 5) -> list[dict]:
     회사 기사가 절반을 넘었다(2026-10-05 AAPL 20건 중 본인 기사 3건). 한국 종목은 Search 도
     거의 비어 있어 국내 매체 수집(`_collect_korean_news`)이 주 재료다.
     """
+    from backend.services.price_source import route
+    r = route(ticker)
+    if r[0] == "fmp":
+        return _fetch_fmp_news(ticker, r[1], max_items)
+
     base = ticker.upper()
     try:
         found = yf.Search(ticker, news_count=20, max_results=1)
@@ -319,7 +384,8 @@ def _collect_news(price_data: dict, market: str = "US") -> dict:
     if market != "KR" and len(stock_keys) >= 2 and not any(news.values()):
         # 종목이 여럿인데 전부 0건이면 '뉴스 없는 날' 보다 소스 고장일 가능성이 크다.
         # Ticker.news 가 404 를 [] 로 삼키던 동안 이 신호가 없어서 아무도 몰랐다 (§1.3).
-        logger.warning("야후 헤드라인 전 종목 0건 (%d종목) — 소스 이상 의심", len(stock_keys))
+        logger.warning("종목 헤드라인 전 종목 0건 (%d종목, 미국은 FMP·그 밖은 야후) — 소스 이상 의심",
+                       len(stock_keys))
     return news
 
 

@@ -14,7 +14,7 @@ import os
 
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -23,6 +23,50 @@ from fastapi.responses import JSONResponse
 # ── 환경 설정 ─────────────────────────────────────────────────────────────────
 APP_ENV = os.getenv("APP_ENV", "development")  # "development" | "production"
 _is_prod = APP_ENV == "production"
+
+
+# ── 운영에서 인증이 빠진 채 뜨는 것을 막는다 ───────────────────────────────────
+#
+# 앱을 만들기 전에, import 시점에 돈다. 여기서 막히면 프로세스가 기동 자체를
+# 못 하므로 "보호가 빠진 채 200 을 돌려주는" 상태(§1.3(c))가 생기지 않는다.
+#
+# · FIREBASE_AUTH_EMULATOR_HOST — firebase_admin 은 이 변수가 보이면 ID 토큰의
+#   **서명 검증을 건너뛴다** (_token_gen.py: `if emulated: verified_claims =
+#   payload`, kid·alg 검사도 `not emulated` 조건이라 같이 빠진다). 남는 검사는
+#   aud/iss/sub 뿐이고 셋 다 호출자가 스스로 적는 값이라, 운영에 이 변수가
+#   들어가면 누구나 토큰을 위조해 임의 사용자로 들어온다. deploy.sh 에 같은
+#   가드가 있지만 그건 cloudflared 경로만 본다 — Cloud Run 배포(gcloud run
+#   deploy)는 그 스크립트를 거치지 않는다 (ISSUES S-5). 그래서 기동 시점에 본다.
+# · ALLOW_INSECURE_DEV_AUTH — 코드에서 **없앴다** (services/auth.py). 켜면 토큰
+#   없이 X-User-Id 헤더를 믿던 스위치다. 이제 읽는 곳이 없으니 켜 둬도 동작은
+#   안 하지만, 배포 설정에 이 값이 참으로 남아 있다는 것은 그 설정이 낡았다는
+#   뜻이다. 조용히 무시하면 다음에 누가 스위치를 되살리는 순간 바로 열린다 —
+#   낡은 설정은 고치게 만든다.
+#
+# 운영 판별은 K_SERVICE(Cloud Run)·GAE_ENV(App Engine) 다 — 플랫폼이 자동으로
+# 넣어 주므로 "운영이라고 적는 걸 잊은" 경우가 없다. 로컬은 건드리지 않는다:
+# 에뮬레이터는 로컬 개발의 정상 경로다 (§7.8).
+def _refuse_unsafe_runtime(env: Mapping[str, str]) -> None:
+    """운영 런타임에 인증을 무력화하는 변수가 있으면 RuntimeError — 기동 거부."""
+    managed = bool(env.get("K_SERVICE") or env.get("GAE_ENV"))
+    if not managed:
+        return
+    if (env.get("FIREBASE_AUTH_EMULATOR_HOST") or "").strip():
+        raise RuntimeError(
+            "기동 거부: 운영 환경(K_SERVICE/GAE_ENV)에 FIREBASE_AUTH_EMULATOR_HOST 가 "
+            "설정돼 있습니다. 에뮬레이터 모드에서는 ID 토큰 서명 검증이 생략돼 누구나 "
+            "토큰을 위조해 임의 사용자로 로그인할 수 있습니다. 배포 설정에서 이 변수를 "
+            "제거한 뒤 다시 배포하세요 (CLAUDE.md §7.8)."
+        )
+    if (env.get("ALLOW_INSECURE_DEV_AUTH") or "").strip().lower() in ("1", "true", "yes"):
+        raise RuntimeError(
+            "기동 거부: 운영 환경(K_SERVICE/GAE_ENV)에 ALLOW_INSECURE_DEV_AUTH 가 켜져 "
+            "있습니다. 이 스위치는 코드에서 제거됐으므로(services/auth.py) 이 값이 남아 "
+            "있는 배포 설정은 낡은 것입니다. 배포 설정에서 변수를 제거한 뒤 다시 배포하세요."
+        )
+
+
+_refuse_unsafe_runtime(os.environ)
 
 
 def _clean_floats(obj: Any) -> Any:
@@ -94,7 +138,8 @@ app.add_middleware(
     allow_origins=_cors_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-User-ID"],
+    # X-User-ID 는 뺐다 — 서버가 그 헤더를 읽는 경로가 더는 없다 (services/auth.py).
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 # ── API 응답 캐시 금지 ────────────────────────────────────────────────────────
@@ -154,6 +199,10 @@ def on_startup():
     from backend.db.schema import init_schema
     from backend.db import scheduler
 
+    # 미국 시세·재무의 1차 출처. 키가 없으면 조용히 yfinance 로 돌므로 기동 때 남긴다.
+    from backend.services import fmp
+    fmp.log_status()
+
     db_ok = init_pool()
     if not db_ok:
         logger.warning("DB 미연결 — 파일 폴백 모드로 동작합니다.")
@@ -185,7 +234,7 @@ def on_startup():
     # 기본값은 false 다. 이 리포에서 true 로 세팅하는 실행 경로가 하나도 없다 —
     # Dockerfile 은 false, dev.sh 는 --scheduler 를 줬을 때만 true. 그래서 기본
     # true 는 아무도 쓰지 않으면서 환경변수를 주지 않은 사람만 함정에 빠뜨렸다:
-    # start.bat 이나 문서의 uvicorn 예시로 띄우면 프리패치·SP500 수집·1분
+    # 문서의 uvicorn 예시로 그대로 띄우면 프리패치·SP500 수집·1분
     # 스케줄러가 조용히 돌았고, 병렬 창 다섯이면 그게 다섯 배가 된다.
     # 켜는 쪽을 명시하게 한다.
     if os.getenv("ENABLE_SCHEDULER", "false").lower() not in ("1", "true", "yes"):
@@ -226,7 +275,12 @@ def on_shutdown():
 
 
 # ── 헬스체크 ─────────────────────────────────────────────────────────────────
-@app.get("/health")
+#
+# /health 와 /api/health 는 **같은 함수**다. 운영 도메인(Firebase Hosting)은
+# /api/** 만 Cloud Run 으로 넘기므로 /health 는 밖에서 404 였다 — 외부 모니터링을
+# 걸 주소가 없었다 (ISSUES B-9). /api/ 경로는 위 미들웨어가 no-store 를 붙이므로
+# 캐시된 'ok' 가 장애를 가리지도 않는다. /health 는 Cloud Run 자체 점검과
+# 기존 스크립트가 쓰므로 그대로 둔다.
 def health():
     from backend.db import is_available
     from backend.db.market_cache import is_snapshot_fresh
@@ -235,6 +289,10 @@ def health():
         "db":              "ok" if is_available() else "unavailable",
         "snapshot_fresh":  is_snapshot_fresh(max_age_seconds=90),
     }
+
+
+app.add_api_route("/health", health, methods=["GET"])
+app.add_api_route("/api/health", health, methods=["GET"])
 
 
 # ── 프론트엔드 정적 파일 서빙 (SPA 지원) ─────────────────────────────────────────

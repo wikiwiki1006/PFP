@@ -7,28 +7,24 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import date, timedelta
 from typing import Optional
 
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from backend.routers._errors import hidden_http_error, user_sentence
+from backend.services import fmp, price_source
 
 logger = logging.getLogger(__name__)
 
 # trading_signals.detect_regime_er 가 사용자용 문장으로 올리는 ValueError.
 _REGIME_USER_REASONS = (re.compile(r"ER 계산에 필요한 데이터 부족"),)
 
-from backend.services.auth import optional_user
 from backend.db.market_cache import get_common, save_common
 from backend.services.market_data import get_close_df, _cached
 from backend.services.markets import market_param
 from backend.services.trading_signals import (
-    SP500_NASDAQ_UNIVERSE,
-    scan_universe_with_targets,
-    pairs_trading_signal,
-    mean_reversion_signal,
-    momentum_breakout_signal,
     detect_regime_er,
     get_sp500_universe,
     sma_macd_rsi_scan,
@@ -39,307 +35,9 @@ from backend.services.trading_signals import (
 router = APIRouter(prefix="/api/signals", tags=["signals"])
 
 
-def _none_or(v, cast):
-    """값이 None 이면 None 을 그대로, 아니면 cast 를 적용.
-
-    `bool(None)` 은 False 고 `float(None)` 은 TypeError 다. 둘 다 '모른다' 를
-    지운다 — 앞은 조용히 '아니다' 로 바꾸고, 뒤는 500 을 낸다. 실제로 둘 다
-    일어났다: momentum_breakout_signal 이 거래량 미확인 시 None 을 돌려주도록
-    바뀌자 volume_surge 는 false 로 표시되고 volume_ratio 는 500 이 됐다.
-    """
-    return None if v is None else cast(v)
-
-_scan_cache: dict = {}
-
-
-
-
 # ══════════════════════════════════════════════════════════════════════════════
 # 엔드포인트
 # ══════════════════════════════════════════════════════════════════════════════
-
-
-@router.post("/scan")
-def scan_universe(
-    top_n:  int = Query(default=10, ge=1, le=30),
-    market: str = Depends(market_param),
-):
-    """
-    표준 유니버스 전수 스캔 — 롱/숏 타점 반환.
-    30~60초 소요. 결과는 인메모리 캐시.
-
-    **보유 종목을 섞지 않는다.** 예전에는 `include_portfolio`(기본 True)로
-    로그인 사용자의 보유 종목을 유니버스에 더했다. 그러면 같은 요청이
-    사용자마다 다른 결과를 내고, 그 순간 '불특정 다수에게 동질적인 조언'
-    이라는 전제가 깨진다(자본시장법 제101조 → 제6조 제7항). 스캔 대상은
-    이제 누구에게나 같다.
-    """
-    import yfinance as yf
-    from backend.db.market_cache import _yf_sem
-
-    universe = sorted(set(SP500_NASDAQ_UNIVERSE))
-
-    import logging as _logging
-    _logger = _logging.getLogger(__name__)
-
-    BATCH = 50
-    try:
-        _yf_log = _logging.getLogger("yfinance")
-        _prev = _yf_log.level
-        _yf_log.setLevel(_logging.CRITICAL)
-        close_frames:  list[pd.DataFrame] = []
-        volume_frames: list[pd.DataFrame] = []
-        try:
-            for i in range(0, len(universe), BATCH):
-                batch = universe[i : i + BATCH]
-                with _yf_sem:
-                    data = yf.download(
-                        batch, period="6mo", progress=False,
-                        auto_adjust=True, threads=False
-                    )
-                if data is None or data.empty:
-                    continue
-                if isinstance(data.columns, pd.MultiIndex):
-                    lvl0 = data.columns.get_level_values(0)
-                    if "Close"  in lvl0: close_frames.append(data["Close"])
-                    if "Volume" in lvl0: volume_frames.append(data["Volume"])
-                else:
-                    if "Close"  in data.columns: close_frames.append(data[["Close"]])
-                    if "Volume" in data.columns: volume_frames.append(data[["Volume"]])
-        finally:
-            _yf_log.setLevel(_prev)
-
-        if not close_frames:
-            raise HTTPException(status_code=503, detail="시장 데이터를 가져올 수 없습니다. 잠시 후 다시 시도하세요.")
-
-        close_raw  = pd.concat(close_frames,  axis=1)
-        volume_raw = pd.concat(volume_frames, axis=1) if volume_frames else None
-
-        if close_raw.empty:
-            raise HTTPException(status_code=503, detail="종가 데이터를 가져올 수 없습니다.")
-
-        price_df  = close_raw.ffill().dropna(axis=1, how="all")
-        volume_df = volume_raw.ffill() if volume_raw is not None else None
-
-        _logger.info(f"스캔 데이터 로드 완료: {price_df.shape[1]}개 티커 × {len(price_df)}일")
-
-        raw = scan_universe_with_targets(price_df, volume_df, top_n=top_n, market=market)
-
-        def _clean(picks: list[dict]) -> list[dict]:
-            out = []
-            for p in picks:
-                def _f(v):
-                    try:
-                        r = float(v)
-                        return r if (r == r and abs(r) != float('inf')) else None  # NaN/Inf → None
-                    except Exception:
-                        return None
-                out.append({
-                    "ticker":   p.get("ticker", ""),
-                    "method":   p.get("method", ""),
-                    "score":    round(_f(p.get("score", 0)) or 0, 2),
-                    "entry":    round(_f(p.get("entry", 0)) or 0, 2),
-                    "target":   round(_f(p.get("target", 0)) or 0, 2),
-                    "stop":     round(_f(p.get("stop", 0)) or 0, 2),
-                    "upside":   round(_f(p["upside"]), 2)   if p.get("upside")   is not None else None,
-                    "downside": round(_f(p["downside"]), 2) if p.get("downside") is not None else None,
-                    "reason":   p.get("reason", ""),
-                })
-            return out
-
-        result = {
-            "long_picks":  _clean(raw.get("long_picks", [])),
-            "short_picks": _clean(raw.get("short_picks", [])),
-            "scanned":     raw.get("scanned", len(universe)),
-        }
-        _scan_cache["last"] = result
-        return result
-    except HTTPException:
-        raise
-    except Exception as e:
-        # 원인은 로그로만 — 예전에는 예외 이름과 문구를 detail 에 그대로 실었다.
-        _logger.error(f"스캔 실패 상세: {type(e).__name__}: {e}", exc_info=True)
-        raise HTTPException(status_code=500,
-                            detail="매매신호 스캔에 실패했습니다. 잠시 후 다시 시도해 주세요.")
-
-
-@router.get("/scan/cached")
-def get_cached_scan():
-    """마지막 스캔 결과 반환. 스캔 전이면 빈 결과 반환."""
-    return _scan_cache.get("last") or {"long_picks": [], "short_picks": [], "scanned": 0}
-
-
-@router.get("/pairs")
-def pairs_signal(
-    ticker_a: str = Query(..., description="첫 번째 티커. 예: NVDA"),
-    ticker_b: str = Query(..., description="두 번째 티커. 예: AMD"),
-    lookback: int = Query(default=60, ge=20, le=252),
-    period:   str = Query(default="1y"),
-):
-    """두 종목의 페어 트레이딩 Z-score 신호."""
-    ticker_a = ticker_a.upper()
-    ticker_b = ticker_b.upper()
-
-    close_df = get_close_df([ticker_a, ticker_b], period=period, ttl=300)
-
-    if ticker_a not in close_df.columns or ticker_b not in close_df.columns:
-        raise HTTPException(status_code=400, detail=f"{ticker_a} 또는 {ticker_b} 데이터 없음")
-
-    result = pairs_trading_signal(
-        close_df[ticker_a].dropna(),
-        close_df[ticker_b].dropna(),
-        lookback=lookback,
-    )
-
-    return {
-        "current_z":      round(result["current_z"], 4),
-        "current_signal": _signal_or_none(result["current_signal"]),
-        "beta":           round(result["beta"], 4),
-        "correlation":    round(result["correlation"], 4),
-        "is_valid_pair":  result["is_valid_pair"],
-        "lock_message":   result.get("lock_message"),
-    }
-
-
-@router.get("/mean-reversion")
-def mean_reversion(
-    ticker: str   = Query(..., description="티커. 예: TSLA"),
-    window: int   = Query(default=20, ge=5, le=60),
-    n_std:  float = Query(default=2.0, ge=1.0, le=3.0),
-    period: str   = Query(default="6mo"),
-):
-    """볼린저 밴드 기반 평균 회귀 신호."""
-    ticker   = ticker.upper()
-    close_df = get_close_df([ticker], period=period, ttl=300)
-
-    if ticker not in close_df.columns:
-        raise HTTPException(status_code=400, detail=f"{ticker} 데이터 없음")
-
-    result = mean_reversion_signal(close_df[ticker].dropna(), window=window, n_std=n_std)
-
-    return {
-        "current_signal": _signal_or_none(result["current_signal"]),
-        "current_price":  round(float(result["current_price"]), 2),
-        "upper_band":     round(float(result["upper_band"].iloc[-1]), 2),
-        "lower_band":     round(float(result["lower_band"].iloc[-1]), 2),
-        "mid_band":       round(float(result["mid_band"].iloc[-1]), 2),
-        "pct_b":          round(float(result.get("pct_b", 0.5)), 4),
-        "current_z":      round(float(result.get("current_z", 0.0)), 4),
-    }
-
-
-def _volume_for(ticker: str) -> Optional[pd.Series]:
-    """DB 의 일별 거래량. 없으면 None.
-
-    예전에는 호출부가 `volume=None` 을 하드코딩했다. 그러면 서비스 쪽이
-    `breakout_vol = pd.Series(True, ...)` 로 채워 **거래량 조건이 항상 참**이
-    되고, 응답에는 `volume_surge: true` · `volume_ratio: 1.0` 이 측정값인 척
-    나갔다 — docstring 은 "거래량 급증" 을 조건으로 내걸고 있는데도.
-
-    데이터는 있었다. 같은 순간 /signals/signal-score 는 같은 종목에
-    volume_ratio 0.18 을 준다. 이 경로만 안 쓰고 있었다.
-    """
-    from backend.db.market_cache import get_volume_from_db
-    vol_df = get_volume_from_db([ticker], period="1y")
-    if vol_df is None or ticker not in getattr(vol_df, "columns", []):
-        return None
-    s = vol_df[ticker].dropna()
-    return s if not s.empty else None
-
-
-def _signal_or_none(v) -> Optional[str]:
-    """신호 이름. 값이 없거나 NaN 이면 None.
-
-    `str(v) if v else None` 이었다. **float('nan') 은 truthy** 라 그 가드를
-    통과하고 `str(nan)` = "nan" 이 프론트로 나갔다 — 화면이 그걸 신호 이름으로
-    받는다.
-    """
-    if v is None:
-        return None
-    try:
-        if pd.isna(v):
-            return None
-    except (TypeError, ValueError):
-        pass
-    return str(v) or None
-
-
-@router.get("/momentum")
-def momentum_breakout(
-    ticker:   str = Query(..., description="티커. 예: NVDA"),
-    lookback: int = Query(default=20, ge=5, le=60),
-    period:   str = Query(default="6mo"),
-):
-    """N일 고가 돌파 + 거래량 급증 모멘텀 신호."""
-    ticker   = ticker.upper()
-    close_df = get_close_df([ticker], period=period, ttl=300)
-
-    if ticker not in close_df.columns:
-        raise HTTPException(status_code=400, detail=f"{ticker} 데이터 없음")
-
-    price  = close_df[ticker].dropna()
-    result = momentum_breakout_signal(price, volume=_volume_for(ticker), lookback=lookback)
-
-    resistance = result["resistance"].iloc[-1]
-
-    return {
-        "current_signal":    _signal_or_none(result["current_signal"]),
-        "current_price":     round(float(result["current_price"]), 2),
-        "resistance":        round(float(resistance), 2) if not pd.isna(resistance) else None,
-        # 거래량을 못 받으면 이 셋은 None 이다. bool()/float() 로 감싸면
-        # '모름' 이 '아님'·0 으로 바뀐다 — 서비스가 위장을 그만둔 의미가 없어진다.
-        #
-        # `.get(k, 1.0)` 은 여기서 아무것도 막지 못했다. 키는 있고 값이 None
-        # 이라 기본값이 쓰이지 않고 float(None) 이 500 을 냈다. 기본값 인자는
-        # '키 없음' 만 처리한다.
-        "is_breakout_today": _none_or(result["is_breakout_today"], bool),
-        "volume_surge":      _none_or(result["volume_surge"], bool),
-        "volume_ratio":      _none_or(result["volume_ratio"], lambda v: round(float(v), 2)),
-        "volume_known":      bool(result["volume_known"]),
-    }
-
-
-@router.get("/multi")
-def multi_signal(
-    ticker: str = Query(..., description="분석할 티커"),
-    period: str = Query(default="6mo"),
-):
-    """단일 종목에 대해 평균회귀 + 모멘텀 신호를 동시에 반환."""
-    ticker   = ticker.upper()
-    close_df = get_close_df([ticker], period=period, ttl=300)
-
-    if ticker not in close_df.columns:
-        raise HTTPException(status_code=400, detail=f"{ticker} 데이터 없음")
-
-    price = close_df[ticker].dropna()
-    mr    = mean_reversion_signal(price)
-    mb    = momentum_breakout_signal(price, volume=_volume_for(ticker))
-
-    mr_signal = mr["current_signal"]
-    mb_signal = mb["current_signal"]
-    agreement = (
-        (mr_signal == "BUY"  and mb_signal == "BREAKOUT") or
-        (mr_signal == "SELL" and mb_signal is None)
-    )
-
-    return {
-        "ticker": ticker,
-        "mean_reversion": {
-            "current_signal": _signal_or_none(mr_signal),
-            "current_z":      round(float(mr["current_z"]), 4),
-            "pct_b":          round(float(mr.get("pct_b", 0.5)), 4),
-        },
-        "momentum": {
-            "current_signal":    _signal_or_none(mb_signal),
-            "is_breakout_today": _none_or(mb["is_breakout_today"], bool),
-        },
-        "signals_agree": agreement,
-        "combined_view": (
-            "STRONG BUY"  if mr_signal == "BUY"  and mb_signal == "BREAKOUT" else
-            "STRONG SELL" if mr_signal == "SELL" and mb_signal is None else
-            "MIXED"
-        ),
-    }
 
 
 @router.get("/regime")
@@ -372,13 +70,20 @@ def market_regime(
     ticker = (ticker or benchmark_for(market)).upper()
 
     from backend.services.market_data import _cache_get, _cache_put
-    from backend.services.market_calendar import is_us_extended_hours
+    from backend.services.market_calendar import price_can_move
     _ck  = f"regime_er_{ticker}_{years}_{window}_{threshold}"
-    _ttl = 300 if is_us_extended_hours() else 3600
+    # 게이트는 티커별이다 (§2.7). 미국 시간외 여부로 가르면 한국 지수가 한국장
+    # 중에 1시간짜리 캐시를 받았다.
+    _ttl = 300 if price_can_move(ticker) else 3600
     _hit = _cache_get(_ck, _ttl)
     if _hit is not None:
         return _hit
 
+    # 일봉은 최근 5년만 보관된다 (price_source.RETENTION_YEARS). years=5 는 오류가
+    # 아니라 **있는 만큼** 보여 준다: ER 은 앞쪽 `window` 거래일이 워밍업이라 국면
+    # 라벨은 '5년 전 + window 거래일' 부터 시작하고, regime_pct 는 그 라벨들로 잰다
+    # (window=20 이면 약 4년 11개월, 최대 window=120 이면 약 4년 6개월).
+    # 실제 시작일은 chart_data 의 첫 날짜가 말한다.
     close_df = get_close_df([ticker], period="5y", ttl=300)
     if ticker not in close_df.columns:
         raise HTTPException(status_code=400, detail=f"{ticker} 데이터 없음")
@@ -585,11 +290,15 @@ def signal_score(ticker: str = Query(..., description="점수를 조회할 티�
         if vdf is not None and sym in vdf.columns:
             return vdf[sym]
         # S&P500 밖 종목 등 DB에 거래량이 없는 경우 — 이 조회 한정으로만 온디맨드 수집
+        # (미국은 price_source → FMP, 한국·FMP 키 없음은 yfinance)
         try:
-            import yfinance as yf
-            from backend.db.market_cache import _yf_sem
-            with _yf_sem:
-                hist = yf.Ticker(sym).history(period="1y")
+            if price_source.route(sym)[0] != "yf":
+                hist = price_source.ohlcv(sym, date.today() - timedelta(days=366))
+            else:
+                import yfinance as yf
+                from backend.db.market_cache import _yf_sem
+                with _yf_sem:
+                    hist = yf.Ticker(sym).history(period="1y")
             if hist.empty or "Volume" not in hist.columns:
                 return None
             vol = hist["Volume"]
@@ -645,7 +354,7 @@ def signal_score(ticker: str = Query(..., description="점수를 조회할 티�
 
 
 def _fetch_ohlc(ticker: str) -> "pd.DataFrame | None":
-    """OHLC 데이터: DB common_cache(12h) → 인메모리(1h) → yfinance(3y) 순으로 조회."""
+    """OHLC 데이터: 인메모리(1h) → DB common_cache(12h) → 출처(3y: FMP 또는 yfinance) 순으로 조회."""
     def _do():
         from backend.db.market_cache import get_common, save_common
 
@@ -664,12 +373,17 @@ def _fetch_ohlc(ticker: str) -> "pd.DataFrame | None":
             except Exception as e:
                 logger.warning(f"OHLC DB 캐시 역직렬화 실패 ({ticker}): {e}")
 
-        # 2. yfinance 다운로드 (3y — technical-chart는 최근 3년만 표시)
+        # 2. 다운로드 (3y — technical-chart는 최근 3년만 표시).
+        #    미국은 price_source → FMP(배당 반영 수정주가 = auto_adjust 와 같은 뜻),
+        #    한국·FMP 키 없음은 yfinance.
         try:
-            import yfinance as yf
-            from backend.db.market_cache import _yf_sem
-            with _yf_sem:
-                raw = yf.download(ticker, period="3y", progress=False, auto_adjust=True, threads=False)
+            if price_source.route(ticker)[0] != "yf":
+                raw = price_source.ohlcv(ticker, date.today() - timedelta(days=3 * 366))
+            else:
+                import yfinance as yf
+                from backend.db.market_cache import _yf_sem
+                with _yf_sem:
+                    raw = yf.download(ticker, period="3y", progress=False, auto_adjust=True, threads=False)
             if raw.empty:
                 return None
             if isinstance(raw.columns, pd.MultiIndex):
@@ -694,7 +408,7 @@ def _fetch_ohlc(ticker: str) -> "pd.DataFrame | None":
 
             return result
         except Exception as e:
-            logger.warning(f"OHLC yfinance 실패 ({ticker}): {e}")
+            logger.warning(f"OHLC 다운로드 실패 ({ticker}) — 종가 캐시로 그린다: {e}")
             return None
     return _cached(f"ohlc::{ticker}", 3600, _do)
 
@@ -780,19 +494,22 @@ def pairs_auto(
             return {"ticker": ticker, **precomputed}
 
     def _compute():
-        import yfinance as yf
-        from backend.db.market_cache import _yf_sem
-
         universe   = _universe_for(market)
         candidates = [t for t in universe if t != ticker][:200]
         close_df   = get_close_df([ticker] + candidates, period="2y", ttl=300)
 
-        # 기준 종목이 S&P500 유니버스에 없어서 DB에 없는 경우 yfinance로 직접 취득
+        # 기준 종목이 유니버스에 없어서 DB에 없는 경우 직접 취득
+        # (미국은 price_source → FMP, 한국·FMP 키 없음은 yfinance)
         if ticker not in close_df.columns:
             try:
-                with _yf_sem:
-                    raw = yf.download(ticker, period="2y", progress=False,
-                                      auto_adjust=True, threads=False)
+                if price_source.route(ticker)[0] != "yf":
+                    raw = price_source.ohlcv(ticker, date.today() - timedelta(days=2 * 366))
+                else:
+                    import yfinance as yf
+                    from backend.db.market_cache import _yf_sem
+                    with _yf_sem:
+                        raw = yf.download(ticker, period="2y", progress=False,
+                                          auto_adjust=True, threads=False)
                 if not raw.empty:
                     col = raw["Close"] if isinstance(raw.columns, pd.MultiIndex) else raw.get("Close", raw)
                     if isinstance(col, pd.DataFrame):
@@ -800,7 +517,7 @@ def pairs_auto(
                     col = col.rename(ticker)
                     close_df = pd.concat([close_df, col], axis=1)
             except Exception as _e:
-                logger.warning(f"pairs-auto yfinance fallback 실패 ({ticker}): {_e}")
+                logger.warning(f"pairs-auto 기준 종목 시세 직접 취득 실패 ({ticker}): {_e}")
 
         return pairs_auto_detail(ticker, close_df, candidates, threshold_pct=threshold_pct, top_n=top_n)
 
@@ -808,27 +525,45 @@ def pairs_auto(
     if not result.get("best"):
         raise HTTPException(status_code=400, detail=f"{ticker}에 대한 유사 종목을 찾을 수 없습니다.")
 
-    # 섹터 정보: 보유 종목 DB → common_cache → yfinance 순 조회 (TTL 7일)
+    # 섹터 정보: common_cache → 출처(미국 FMP profile · 그 밖 yfinance) 순 조회 (TTL 7일)
+    #
+    # 화면(PairsTradingPanel)은 **야후 원문 표기**를 받아 기준 종목과 문자열로 비교하고
+    # 한국 화면에서만 한글로 바꾼다. GICS 로 접지 않는다(sector_lookup.normalize_sector
+    # 를 쓰면 캐시에 남은 야후 표기와 'Consumer Cyclical' ≠ 'Consumer Discretionary'
+    # 로 갈라진다). FMP profile 의 섹터는 야후와 같은 표기다 — 2026-11-22 실측:
+    # AAPL Technology · AMZN Consumer Cyclical · KO Consumer Defensive ·
+    # LIN Basic Materials · JNJ Healthcare (야후와 같은 문자열).
     def _get_sector(t: str) -> str:
         # 섹터는 공개 정보다. 예전엔 'default' 사용자의 보유 종목에서 먼저 찾았는데,
         # 남의 포트폴리오를 읽을 이유가 없고 공용 캐시로 충분하므로 제거했다.
         cached_s = get_common(f"sector_info::{t}")
         if cached_s:
             return str(cached_s)
+        r = price_source.route(t)
         try:
-            import yfinance as yf
-            from backend.db.market_cache import _yf_sem, save_common as _save
-            with _yf_sem:
-                info = yf.Ticker(t).fast_info
-            sector = getattr(info, "sector", None) or ""
-            if not sector:
+            if r[0] == "fmp" and r[2]:
+                prof = fmp.profile(r[1]) or {}
+                # ETF 에 FMP 는 운용사의 섹터('Financial Services')를 준다. 야후는 ETF 에
+                # 섹터를 주지 않아 'Unknown' 이었다 — 같게 둔다.
+                fund = prof.get("isEtf") or prof.get("isFund")
+                sector = ("" if fund else (prof.get("sector") or "")) or "Unknown"
+            else:
+                import yfinance as yf
+                from backend.db.market_cache import _yf_sem
                 with _yf_sem:
-                    full_info = yf.Ticker(t).info
-                sector = full_info.get("sector", "Unknown")
+                    info = yf.Ticker(t).fast_info
+                sector = getattr(info, "sector", None) or ""
+                if not sector:
+                    with _yf_sem:
+                        full_info = yf.Ticker(t).info
+                    sector = full_info.get("sector", "Unknown")
             if sector:
                 save_common(f"sector_info::{t}", sector, ttl_seconds=7 * 86400)
             return sector or "Unknown"
         except Exception:
+            # 'Unknown' 은 화면이 섹터 배지를 그리지 않는 값이다. 실패를 캐시하지 않고
+            # 로그를 남긴다 — 예전에는 아무 흔적 없이 삼켰다 (§2.3).
+            logger.warning("섹터 조회 실패 (%s) — 섹터 배지 없이 응답한다", t, exc_info=True)
             return "Unknown"
 
     base_sector      = _get_sector(ticker)

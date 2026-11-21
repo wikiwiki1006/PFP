@@ -24,9 +24,7 @@ from __future__ import annotations
 
 import pathlib
 
-import pytest
 
-from backend.services.optimizer import _ratio_or_none
 from backend.services.portfolio_calculator import MIN_VOL_FOR_RATIO
 
 # 실제로 나왔던 값. 상수로 적는 것이 맞다 — "그때 무엇이 통과했는가" 의
@@ -36,54 +34,6 @@ _OBSERVED_BAD_SHARPE = 47_693_150_800_467.95
 
 # 300일 중 한 번 1틱만 움직인 계열의 변동성 — 작지만 **진짜** 변동성이다.
 _TINY_BUT_REAL_VOL = 4.583e-05
-
-
-# ── 두 방향 다 막는다 ──────────────────────────────────────────────────────────
-
-@pytest.mark.parametrize("vol, why", [
-    (0.0, "정확히 0"),
-    (_OBSERVED_NOISE_VOL, "부동소수 잡음 — 실제로 나왔던 값"),
-    (-1e-9, "음수 (분산 계산이 어긋난 경우)"),
-    (1e-300, "0 은 아니지만 비율이 무의미한 크기"),
-])
-def test_a_denominator_that_is_not_really_volatility_yields_nothing(vol, why):
-    """분모가 진짜 변동성이 아니면 비율을 안 낸다.
-
-    `0.0` 만 찾으면 두 번째 경우를 놓친다. 그게 실제로 새어 나간 쪽이다 —
-    0 은 눈에 띄지만 4.8e13 은 "뭔가 계산됐다" 로 읽힌다.
-    """
-    assert _ratio_or_none(_OBSERVED_BAD_SHARPE, vol) is None, (
-        f"{why}: a ratio was published over a denominator of {vol!r} -- "
-        "the number reads as a measurement and it is not one. (§1.3 a)"
-    )
-
-
-@pytest.mark.parametrize("ratio", [float("inf"), float("-inf"), float("nan")])
-def test_a_non_finite_ratio_yields_nothing(ratio):
-    """분모가 멀쩡해도 비율 자체가 유한하지 않으면 안 낸다.
-
-    분모만 보면 `inf` 가 그대로 나간다. JSON 으로는 `Infinity` 가 되고
-    파서에 따라 통째로 깨진다.
-    """
-    assert _ratio_or_none(ratio, 0.15) is None
-
-
-def test_a_small_but_real_volatility_still_gets_a_ratio():
-    """대조군 — 작아도 **진짜** 변동성이면 비율이 나온다.
-
-    없으면 위 검사들은 "언제나 None" 이라는 구현으로도 통과한다. 그러면
-    저변동성 포트폴리오의 샤프가 통째로 사라지고, 화면은 그걸 "계산 불가"
-    로 그린다 — 반대 방향의 §1.3 위반이다.
-
-    이 값은 300일 중 한 번 1틱만 움직인 계열에서 실측된 것이다. 하한을
-    올리다 보면 제일 먼저 걸리는 쪽이라 경계로 쓴다.
-    """
-    got = _ratio_or_none(1.42, _TINY_BUT_REAL_VOL)
-
-    assert got == pytest.approx(1.42), (
-        f"a genuinely low-volatility portfolio lost its Sharpe ratio ({got}) -- "
-        f"the floor {MIN_VOL_FOR_RATIO} is now above real market data."
-    )
 
 
 def test_the_floor_sits_between_the_two():
@@ -111,19 +61,13 @@ def test_the_floor_sits_between_the_two():
 
 _SRC = pathlib.Path(__file__).resolve().parents[1]
 _RATIO_FILES = [
-    "services/optimizer.py",
     "services/portfolio_optimizer.py",
     "services/portfolio_calculator.py",
 ]
 
-# 발행되지 않는 자리. **이 하나는 예외가 맞다** — 옵티마이저 목적함수가
-# 탐색을 그쪽에서 밀어내려고 쓰는 페널티(`1e6`)이고, 사용자에게 나가는
-# 숫자가 아니다. 하한을 공유할 이유도 없다: 여기서 `None` 을 돌려주면
-# `minimize` 가 죽는다.
-_ALLOWED = {
-    ("services/optimizer.py", "neg_sharpe"):
-        "옵티마이저 목적함수의 페널티 — 발행되지 않는다",
-}
+# 발행되지 않는 자리는 (파일, 함수) 로 적는다. services/optimizer.py 의
+# `neg_sharpe` 페널티가 유일한 예외였는데, 그 모듈은 호출부가 없어 지웠다.
+_ALLOWED: dict[tuple[str, str], str] = {}
 
 
 def _floor_comparisons():

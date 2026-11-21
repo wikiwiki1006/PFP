@@ -4,7 +4,6 @@ frontend/
 __pycache__/
 *.pyc
 .git/
-pfp/
 backend/scripts/backup_*.csv
 
 # 비밀값은 어느 깊이에 있든 이미지에 넣지 않는다.
