@@ -162,40 +162,52 @@ else
 fi
 
 mkdir -p secrets
-if [ -f secrets/firebase-admin.json ]; then
-  echo "  secrets/firebase-admin.json 이미 있음 (운영 Firebase 토큰을 로컬에서 검증할 때 쓴다)"
-elif [ "$HAVE_GCLOUD" = 1 ] && sm FIREBASE_ADMIN_JSON > secrets/firebase-admin.json 2>/dev/null \
-     && [ -s secrets/firebase-admin.json ]; then
-  chmod 600 secrets/firebase-admin.json
-  echo "  secrets/firebase-admin.json 받음"
+FB=secrets/firebase-admin.json
+if [ -f "$FB" ]; then
+  # 손으로 옮기는 파일이라 잘리거나 엉뚱한 프로젝트 것일 수 있다. 여기서
+  # 걸러내지 않으면 나중에 "로그인이 안 된다" 로만 드러나 원인 찾기가 어렵다.
+  if venv/bin/python - "$FB" "$PROJECT" <<'CHECK'
+import json,sys
+path,project = sys.argv[1],sys.argv[2]
+try:
+    d = json.load(open(path))
+except Exception as e:
+    print(f"  JSON 으로 읽히지 않습니다: {e}"); sys.exit(1)
+need = ("type","project_id","private_key","client_email")
+miss = [k for k in need if not d.get(k)]
+if miss:
+    print(f"  필수 필드 누락: {', '.join(miss)}"); sys.exit(1)
+if d["type"] != "service_account":
+    print(f"  service_account 가 아닙니다: {d['type']}"); sys.exit(1)
+if d["project_id"] != project:
+    print(f"  다른 프로젝트의 키입니다: {d['project_id']}"); sys.exit(1)
+if "BEGIN PRIVATE KEY" not in d["private_key"]:
+    print("  private_key 가 잘렸습니다 (BEGIN PRIVATE KEY 없음)"); sys.exit(1)
+print(f"  {path} 확인 — {d['client_email']}")
+CHECK
+  then
+    chmod 600 "$FB"
+  else
+    warn "위 문제 때문에 로그인 검증이 실패합니다. 파일을 다시 옮기세요."
+  fi
+elif [ "$HAVE_GCLOUD" = 1 ] && sm FIREBASE_ADMIN_JSON > "$FB" 2>/dev/null && [ -s "$FB" ]; then
+  chmod 600 "$FB"
+  echo "  $FB 받음 (Secret Manager)"
 else
-  rm -f secrets/firebase-admin.json
-  # 실패가 아니다. 로컬 인증은 에뮬레이터를 쓰므로 이 파일 없이 로그인된다.
-  # (Secret FIREBASE_ADMIN_JSON 은 지금 없다. 운영 토큰을 로컬에서 검증해야 할 때만
-  #  그 이름으로 올려 두면 다음 setup.sh 가 받는다.)
-  note "secrets/firebase-admin.json 없음 — 로컬 인증은 에뮬레이터를 쓰므로 필요 없다:"
-  note "    ./auth-emulator.sh  →  ./seed-test-user.sh  →  ./dev.sh --auth-emulator"
+  rm -f "$FB"
+  warn "$FB 이 없습니다 — 로그인 검증이 실패합니다."
+  warn "  기존 머신에서 이 파일 하나를 직접 옮기세요 (2.4KB):"
+  warn "    scp <기존머신>:~/vscode/pfp/secrets/firebase-admin.json secrets/"
+  warn "  옮긴 뒤 ./setup.sh 를 다시 돌리면 형식을 검사합니다."
 fi
 
-# ── DB ───────────────────────────────────────────────────
-if grep -qsE '^DATABASE_URL=' backend/.env; then
-  say "DB — Neon 개발 브랜치"
-  note "backend/.env 의 DATABASE_URL 을 쓴다 (로컬 postgres 는 필요 없다)."
-  note "브랜치에 개발 표식이 없으면 pytest 가 붙지 않는다. 한 번 돌린다 (멱등·운영 호스트면 거부):"
-  note "    PYTHONPATH=\$PWD $PY -m backend.scripts.mark_dev_db"
+say "로컬 PostgreSQL"
+if lsof -nP -iTCP:5432 -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "  5432 리스닝 확인"
 else
-  say "로컬 PostgreSQL"
-  DB_PORT_LOCAL="$(grep -E '^DB_PORT=' backend/.env 2>/dev/null | head -1 | cut -d= -f2- || true)"
-  DB_PORT_LOCAL="${DB_PORT_LOCAL:-5433}"
-  if port_busy "$DB_PORT_LOCAL"; then
-    echo "  $DB_PORT_LOCAL 리스닝 확인"
-  else
-    warn "$DB_PORT_LOCAL 에 PostgreSQL 이 없습니다. 로컬 개발은 여기에 붙는다."
-    warn "  도커:   CLAUDE.md §7.4 (로컬 도커 postgres 5433, 창별 pfp_* DB)"
-    warn "  macOS:  brew install postgresql@16 && brew services start postgresql@16  (이때는 DB_PORT=5432)"
-    warn "  스키마는 기동 시 init_schema() 가 자동 적용하므로 빈 DB 면 된다."
-    warn "  Neon 개발 브랜치를 쓰려면 Secret DATABASE_URL_DEV 를 만들고 ./setup.sh 를 다시 돌린다."
-  fi
+  warn "5432 에 PostgreSQL 이 없습니다. 로컬 개발은 여기에 붙는다."
+  warn "  macOS:  brew install postgresql@16 && brew services start postgresql@16"
+  warn "  스키마는 기동 시 init_schema() 가 자동 적용하므로 빈 DB 면 된다."
 fi
 
 if [ ! -f frontend/.env.local ]; then
