@@ -126,8 +126,17 @@ def _price_matrix(prices: pd.DataFrame, tickers: list[str]) -> np.ndarray:
 
     숫자로 읽을 수 없는 값은 NaN 으로 남긴다 — `_price_or_cost` 가 NaN 과 0 을
     같은 경로(취득원가 대체 평가)로 처리하므로 결과가 달라지지 않는다.
+
+    프레임에 **열이 없는** 티커도 받는다 — 전 구간 NaN 열이 되어 취득원가로
+    평가된다. 시세가 한 번도 안 잡힌 보유(ISSUES P-7 `ZZZZNOTREAL`·접미사 없는
+    `035420`)를 곡선이 빼면, 총자산(원가로 평가)과 곡선 마지막 점이 그 원가만큼
+    갈린다.
     """
-    sub = prices[tickers]
+    if all(t in prices.columns for t in tickers):
+        sub = prices[tickers]
+    else:
+        # 같은 이름 열이 둘이면 reindex 가 실패한다 — 첫 열만 남기고 맞춘다.
+        sub = prices.loc[:, ~prices.columns.duplicated()].reindex(columns=tickers)
     if all(pd.api.types.is_float_dtype(d) for d in sub.dtypes):
         return sub.to_numpy(dtype=float, copy=False)
     # object 열이 섞여 있으면 to_numpy(dtype=float) 가 예외를 낸다.
@@ -182,26 +191,36 @@ def build_equity_curve(
         sv = prices[tickers].multiply(
             [holdings[t]["q"] for t in tickers]
         ).sum(axis=1) if tickers else pd.Series(0.0, index=idx)
-        return sv + cash
+        # 시세가 아예 없는 보유는 취득원가로 친다 — 총자산과 같은 규칙 (P-7).
+        at_cost = sum(_safe_or(holdings[t].get("q", 0), 0.0) * _safe_or(holdings[t].get("avg", 0), 0.0)
+                      for t in holdings if t != "CASH" and t not in prices.columns)
+        return sv + cash + at_cost
 
     if not trade_log:
         return _fallback()
 
     try:
-        log_df = pd.DataFrame(trade_log)
+        # 원장을 직접 읽지 않고 **재생 일정**을 읽는다 — 사건의 날짜·순서(나중 입금이
+        # 앞선 부족분을 메우는 규칙)를 검증(`cash_ledger.replay_ledger`)과 한 규칙으로
+        # 맞춘다. 예전에는 여기서 '첫 매수일보다 늦은 입금 **전부**를 첫 매수일로' 당겼다:
+        # 최종값은 같았지만 실제로 없던 현금이 몇 달씩 곡선에 있었다 (ISSUES N1).
+        from backend.services.cash_ledger import effective_trade_log
+        log_df = pd.DataFrame(effective_trade_log(trade_log, market))
         log_df["date"] = pd.to_datetime(log_df["date"]).dt.normalize()
-        sort_keys = ["date", "id"] if "id" in log_df.columns else ["date"]
-        log_df = log_df.sort_values(sort_keys).reset_index(drop=True)
 
         # 티커 열을 한 번만 대문자 문자열로 정규화한다. `iterrows()` 는 행마다
         # Series 를 만들므로 이력 300건이면 그것만으로 객체 300개이고, 아래에서
         # 같은 프레임을 세 번 훑고 있었다.
         tickers_up = log_df["ticker"].astype(str).str.upper()
 
-        # 현재 보유 + 과거 매매 이력에 등장한 모든 종목을 추적
+        # 현재 보유 + 과거 매매 이력에 등장한 모든 종목을 추적.
+        # 가격 열이 없는 종목도 넣는다 — 취득원가로 평가된다 (`_price_matrix`).
+        # 예전에는 빼서, 그 종목의 매수는 현금도 안 줄이고 보유도 안 늘렸다(=원가
+        # 평가와 같은 값). 그런데 현금과 무관한 보유 정정(ADJUST)이나 거래 없는
+        # 옛 보유는 곡선에서 통째로 사라졌다.
         traded_tickers  = set(tickers_up[~tickers_up.isin(["CASH", ""])])
         current_tickers = {t for t in holdings if t != "CASH"}
-        all_tickers     = sorted((traded_tickers | current_tickers) & set(prices.columns))
+        all_tickers     = sorted(traded_tickers | current_tickers)
 
         # 거래 이력 없는 보유 종목은 최초 시점부터 현재 수량으로 고정 (레거시 대응)
         logged_tickers = set(tickers_up)
@@ -211,24 +230,7 @@ def build_equity_curve(
             if t not in logged_tickers and holdings.get(t, {}).get("q", 0) > 0
         }
 
-        # DEPOSIT 날짜 보정: 주식 BUY보다 늦게 기록된 DEPOSIT은 첫 BUY 날짜로 당겨서 처리
-        # (사용자가 현금을 오늘 입력했으나 과거에 매수한 경우 자산 왜곡 방지)
-        stock_rows_mask = ~tickers_up.isin(["CASH", ""])
-        if stock_rows_mask.any():
-            first_trade_date = log_df.loc[stock_rows_mask, "date"].min()
-            # `type` 열이 아예 없는 이력도 있다 — 원래 코드의 row.get("type", "")
-            # 가 그 경우 빈 문자열이 되어 아무 행도 당기지 않았다.
-            if "type" in log_df.columns:
-                pull = (
-                    (tickers_up == "CASH")
-                    & (log_df["type"].astype(str).str.upper() == "DEPOSIT")
-                    & (log_df["date"] > first_trade_date)
-                )
-                if pull.any():
-                    log_df.loc[pull, "date"] = first_trade_date
-
-        # 날짜 보정 후 재정렬
-        log_df = log_df.sort_values(sort_keys).reset_index(drop=True)
+        # (입금 날짜 보정은 위 재생 일정에 이미 들어 있다 — 여기서 다시 하지 않는다.)
 
         # 비거래일 이벤트 → 다음 거래일 포지션에 매핑 (정수 인덱스 키)
         # 행을 Series 로 들고 다니면 뒤의 순방향 워크에서 값 접근이 전부 라벨
@@ -236,8 +238,12 @@ def build_equity_curve(
         events_by_pos: dict[int, list] = {}
         positions = idx.searchsorted(log_df["date"].to_numpy(), side="left")
         for pos, row in zip(positions, log_df.to_dict("records")):
-            pos = int(pos)
-            if pos < len(idx):
+            # 마지막 가격 행보다 늦은 사건(주말·휴장일에 기록한 거래, 오늘 날짜의 보유
+            # 정정)은 **마지막 행**에 얹는다. 예전에는 버려서, 일요일에 넣은 정정·입금이
+            # 다음 거래일 전까지 곡선에만 없었다 — 총자산(재생 결과)과 곡선 마지막 점이
+            # 그 금액만큼 갈렸다 (API 점검: 4,526.6 vs 4,426.6).
+            pos = min(int(pos), len(idx) - 1)
+            if pos >= 0:
                 events_by_pos.setdefault(pos, []).append(row)
 
         # 순방향 워크: 현금 0, 보유 0에서 시작
@@ -274,9 +280,22 @@ def build_equity_curve(
                         running_qty[ticker] = new_q
                     elif trade_type in ("SOLD", "SELL"):
                         running_cash += q * pr
-                        running_qty[ticker] = max(0.0, running_qty[ticker] - q)
+                        left = running_qty[ticker] - q
+                        # 1e-6 안쪽은 전량 매도 (cash_ledger.QTY_DUST, ISSUES P-11)
+                        running_qty[ticker] = left if left > 1e-6 else 0.0
                     elif trade_type == "UPDATE":
                         running_qty[ticker] = max(0.0, q)
+                    elif trade_type == "ADJUST":
+                        # 보유 정정 (서버 전용): 수량 += q, 원가 합계 += price.
+                        # 현금과 무관하다 — cash_ledger.replay_ledger 와 같은 규칙.
+                        prev_q = running_qty[ticker]
+                        prev_c = running_cost.get(ticker, 0.0)
+                        new_q  = prev_q + q
+                        if new_q > 1e-6:
+                            running_cost[ticker] = (prev_q * prev_c + pr) / new_q
+                            running_qty[ticker] = new_q
+                        else:
+                            running_qty[ticker] = 0.0
 
             row_prices = px_mat[i]
             # 가격이 없는 날(상장 전·데이터 미수집)에 _safe_or(...)→0 으로 평가하면
@@ -527,6 +546,7 @@ def realized_pnl_from_log(trade_log: list | None) -> RealizedPnL:
       · 매도 — 그 시점 평단으로 손익 확정, 원가를 매도 비율만큼 차감
       · UPDATE — 수량 정정. **주당 평단을 보존한다** (`build_equity_curve` ·
         `build_return_pct_curve` 와 같은 관례).
+      · ADJUST — 보유 정정. 수량·원가 합계를 그만큼 옮긴다. 손익이 아니다.
 
     세 상태를 구별한다 (`calculate_metrics` 의 `trade_log` 와 같은 규약):
         None    호출자가 안 알려줬다 → pnl None + reason `no_trade_log`
@@ -586,6 +606,9 @@ def realized_pnl_from_log(trade_log: list | None) -> RealizedPnL:
             realized_cost += avg * sold
             cost[ticker] = cost.get(ticker, 0.0) - avg * sold
             qty[ticker]  = held - sold
+            if qty[ticker] <= 1e-6:
+                # 전량 매도 — 1e-6 안쪽의 찌꺼기는 남기지 않는다 (cash_ledger.QTY_DUST, P-11)
+                qty[ticker], cost[ticker] = 0.0, 0.0
             sales += 1
 
         elif ttype == "UPDATE":
@@ -600,6 +623,18 @@ def realized_pnl_from_log(trade_log: list | None) -> RealizedPnL:
                 cost[ticker] = 0.0
             else:
                 cost[ticker] = avg * qty[ticker]
+
+        elif ttype == "ADJUST":
+            # 보유 정정 (서버 전용, ✎ 수정·옛 데이터 정합화): 수량 += q, 원가 합계
+            # += price. **실현손익이 아니다** — 판 것이 아니라 기록을 고친 것이다.
+            # 원가 기준만 바뀌고, 이후 매도의 손익이 바뀐 평단으로 계산된다.
+            # cash_ledger.replay_ledger 와 같은 규칙.
+            new_q = qty.get(ticker, 0.0) + q
+            if new_q <= 1e-6:
+                qty[ticker], cost[ticker] = 0.0, 0.0
+            else:
+                qty[ticker] = new_q
+                cost[ticker] = cost.get(ticker, 0.0) + (px or 0.0)
 
     if reason is not None:
         # 한 건이라도 계산 못 한 매도가 있으면 합계를 내보내지 않는다. 부분
@@ -672,10 +707,16 @@ def _priced_holdings(
             out[t] = (p, p, None, None, bool(live.get(t)))
             continue
         if have_fallback and t in fallback_df.columns:
-            # 종가 프레임으로 채운 가격. 일변동률·기준일은 **모른다** —
-            # 0.0 을 넣으면 '보합'이 되므로 None 으로 남긴다 (§1.3).
-            fv = _safe_or(fallback_df[t].iloc[-1], 0.0)
-            if fv:
+            # 종가 프레임으로 채운 가격 = **마지막 DB 종가**. 일변동률·기준일은
+            # **모른다** — 0.0 을 넣으면 '보합'이 되므로 None 으로 남긴다 (§1.3).
+            # 마지막 행이 아니라 마지막 **관측치**다 — ffill 이 안 된 프레임이 와도
+            # 끝이 NaN 이라는 이유로 가격을 버리지 않는다 (ISSUES P-7).
+            col = fallback_df[t]
+            if isinstance(col, pd.DataFrame):          # 같은 이름 열이 둘
+                col = col.iloc[:, 0]
+            col = pd.to_numeric(col, errors="coerce").dropna()
+            fv = _safe_or(col.iloc[-1], 0.0) if len(col) else 0.0
+            if fv > 0:
                 out[t] = (fv, fv, None, None, False)
                 filled.add(t)
     return out, filled
@@ -708,10 +749,15 @@ def calculate_metrics(
     now=None,
     market: str = "US",
     trade_log: list | None = None,
+    twrr_curve: "tuple[pd.Series, pd.Series] | None" = None,
 ) -> dict:
     """포트폴리오 지표.
 
     close_df — ffill 된 프레임 (에쿼티 곡선·베타·알파용)
+    twrr_curve — 선택. 호출자가 이미 `build_return_pct_curve(holdings, trade_log,
+               close_df)` 를 돌렸으면 그 (return_pct, equity) 를 넘긴다 — 같은
+               재생을 여기서 한 번 더 하지 않는다 (`/metrics`). 안 주면 필요할 때
+               직접 만든다.
     raw_df   — fill=False 희소 프레임 (1일 변동 전용). 없으면 기존 곡선 차분으로 폴백.
     live     — 장중 실시간 가격 {ticker: price}
 
@@ -846,9 +892,21 @@ def calculate_metrics(
     stock_cost   = _safe_or(sum(_safe_or(holdings[t]["avg"], 0.0) * _safe_or(holdings[t]["q"], 0.0)
                                 for t in value_tickers), 0.0)
 
+    # 시세를 어디서도 못 구한 보유는 **취득원가로 평가해 총자산에 넣는다**
+    # (운영자 결정 2026-11-23: 마지막 DB 종가 → 없으면 원가). 예전에는 빼서
+    # 총자산이 그 원가만큼 작았고, 같은 보유를 원가로 치는 자산곡선 마지막 점과
+    # 갈렸다 — 한국 실측 ₩6,170,000 vs ₩7,101,000 (ISSUES P-7).
+    # 수익률(`total_return_pct`)에는 **넣지 않는다** — 원가 평가는 0% 이고,
+    # 0% 는 '모름' 이 아니라 '보합' 이라는 단정이다 (§2.3). 그래서 수익률은
+    # `priced_value / priced_cost` 로 따로 검산할 수 있게 둘을 싣는다.
+    at_cost_tickers = [t for t in holdings if t != "CASH" and t not in value_tickers]
+    at_cost_value = _safe_or(sum(_safe_or(holdings[t].get("avg", 0), 0.0)
+                                 * _safe_or(holdings[t].get("q", 0), 0.0)
+                                 for t in at_cost_tickers), 0.0)
+
     # 응답의 `total_equity` 는 현금을 포함한 **총자산**이다 (화면 라벨도 그렇다).
-    total_equity = _safe_or(stock_equity + cash_val, 0.0)
-    total_cost   = stock_cost
+    total_equity = _safe_or(stock_equity + at_cost_value + cash_val, 0.0)
+    total_cost   = stock_cost + at_cost_value
 
     # 보유 종목이 없어도 equity curve 마지막 값을 현재 자산으로 사용
     # (전량 매도 후 현금 보유 또는 CASH 항목 없는 경우 대응)
@@ -895,6 +953,48 @@ def calculate_metrics(
     total_rtn = (_num_or_none((stock_equity / stock_cost - 1) * 100)
                  if stock_cost else None)
 
+    # 누적 TWRR 지수 (1 + R_t) 와 그 자산 시계열. 기간 수익률·1D 폴백·알파가 쓴다.
+    # 필요할 때 한 번만 만든다 (곡선 재생은 날짜 × 종목 루프라 싸지 않다).
+    #
+    # 이력이 있으면 그 이력으로, 없으면(None·[]) **지금 보유를 고정한 바스켓**으로
+    # 만든다. 후자는 현금흐름이 없어 TWRR 이 곧 바스켓의 가격 변화다 — 기간
+    # 수익률에는 쓰지 않고(사용자 성과가 아니다, `curve_is_synthetic`) 1D 폴백에만
+    # 쓴다. 1D 는 "지금 가진 것이 오늘 얼마나 움직였나" 라 그 정의가 맞다.
+    _twrr_cache: dict = {}
+
+    def _twrr(with_log: bool = True):
+        """(index, equity, first_day) 또는 None."""
+        key = "log" if (with_log and trade_log) else "static"
+        if key in _twrr_cache:
+            return _twrr_cache[key]
+        out = None
+        try:
+            if key == "log" and twrr_curve is not None:
+                rp, eq = twrr_curve
+            elif close_df is not None and not close_df.empty:
+                rp, _hbd, _init, _cf, eq = build_return_pct_curve(
+                    holdings, trade_log if key == "log" else [], close_df, market=market)
+            else:
+                rp = eq = None
+            if rp is not None and len(rp) and eq is not None:
+                rp = rp[rp.index.dayofweek < 5] if isinstance(rp.index, pd.DatetimeIndex) else rp
+                eq = eq.reindex(rp.index)
+                pos = eq[eq > 0]
+                if len(pos):
+                    out = ((1.0 + rp / 100.0), eq, pos.index[0])
+        except Exception:
+            logger.warning("TWRR 지수 계산 실패 — 기간 수익률·1D 폴백을 비운다", exc_info=True)
+        _twrr_cache[key] = out
+        return out
+
+    def _twrr_index():
+        got = _twrr(with_log=True) if trade_log else None
+        return got[0] if got is not None else None
+
+    def _twrr_first_day():
+        got = _twrr(with_log=True) if trade_log else None
+        return got[2] if got is not None else None
+
     # 실현손익. `trade_log` 의 세 상태를 그대로 넘긴다 — `or []` 로 뭉개면
     # "안 알려줬다" 와 "이력이 없다" 가 합쳐져, 이력을 안 받는 호출자
     # (리포트·analyst-feedback)에게 `realized_pnl: 0` 이라는 **단정**이 나간다.
@@ -923,7 +1023,10 @@ def calculate_metrics(
     if raw_df is not None and not raw_df.empty:
         try:
             from backend.services.price_series import portfolio_daily_change
-            pc = portfolio_daily_change(holdings, raw_df, live, now)
+            # trade_log: 분모의 현금에서 전 세션 뒤 입출금을 되돌린다 (입출금은 성과가 아니다).
+            # 날짜는 원래 기록이 아니라 원장 재생의 일정으로 센다 — 곡선과 같은 규칙 (ISSUES R-2).
+            pc = portfolio_daily_change(holdings, raw_df, live, now, trade_log=trade_log,
+                                        market=market)
             chg_counted, chg_holdings = pc.counted, pc.holdings_n
             chg_stale = list(pc.stale)
             if pc.chg_val is not None:
@@ -936,20 +1039,26 @@ def calculate_metrics(
             logger.warning("일변동 primitive 실패 — 에쿼티 곡선 기반 폴백으로 계산",
                            exc_info=True)
 
-    # 폴백: raw_df 를 넘기지 않는 기존 호출자(analyst-feedback, 리포트)는 종전 방식 유지
+    # 폴백: 종목별 primitive 가 값을 못 냈다 (raw_df 를 안 주는 호출자, primitive
+    # 실패, 보유 주식이 없는 전부-현금 계좌). **TWRR 지수의 마지막 두 점**으로 잰다.
+    #
+    # 예전에는 자산 곡선의 마지막 두 점의 비율이었다. 그건 입출금·매도 대금을
+    # 성과로 센다 — 전량 매도 뒤(전부 현금) 1DAY 가 −100% 였고 (ISSUES P-10),
+    # 오늘 입금하면 그만큼 '상승' 이 됐다. TWRR 은 그날의 현금흐름을 뺀 순수
+    # 운용 성과다. 금액은 같은 정의로 낸다 — 어제 자산 × 오늘 TWRR 수익률
+    # (= 오늘 자산 − 어제 자산 − 오늘 현금흐름). 두 숫자가 서로 다른 것을 재면
+    # '+$0.00 (+2.9%)' 같은 줄이 나온다.
+    # 지수를 못 만들면 None — 원값 비율로 되돌아가지 않는다.
     if today_chg_val is None:
-        if len(equity_curve) >= 2:
-            _cur_eq = float(equity_curve.iloc[-1])
-            _pre_eq = float(equity_curve.iloc[-2])
-            today_chg_val = _safe_or(_cur_eq - _pre_eq, 0.0)
-            today_chg_pct = (_num_or_none((_cur_eq / _pre_eq - 1) * 100)
-                             if _pre_eq else None)
-        else:
-            # 관측치가 한 개뿐이면 전일 대비가 정의되지 않는다.
-            # today_change_val 은 프론트 타입이 아직 non-nullable 이라 0.0 을
-            # 유지한다 (라우팅되는 화면에서는 쓰이지 않는다).
-            today_chg_val = 0.0
-            today_chg_pct = None
+        got = _twrr(with_log=True)
+        if got is not None:
+            _tw, _eq, _first = got
+            if (len(_tw) >= 2 and _tw.index[-2] >= _first
+                    and _tw.iloc[-2] > 0 and _eq.iloc[-2] > 0):
+                _r = _tw.iloc[-1] / _tw.iloc[-2] - 1
+                today_chg_pct = _num_or_none(_r * 100)
+                today_chg_val = (_num_or_none(float(_eq.iloc[-2]) * _r)
+                                 if today_chg_pct is not None else None)
 
     # 실제 거래일만 추린 인덱스 — 행 개수로 세면 공휴일·합성 today 행이 섞여
     # '5행 전'이 5거래일 전이 아니게 된다 (24/7 자산과 인덱스를 합치면 공휴일 행이 남는다).
@@ -978,7 +1087,7 @@ def calculate_metrics(
         _sessions = list(equity_curve.index)
 
     def _perf(days):
-        """N 거래일 수익률. 기준점이 없거나 0이면 None (0.0 으로 위장하지 않는다).
+        """N 거래일 수익률 (TWRR). 기준점이 없으면 None (0.0 으로 위장하지 않는다).
 
         포트폴리오가 조회 기간보다 짧으면 base 가 0(첫 거래 이전 구간)이라
         예전에는 '이번 주 보합'이라는 잘못된 확신을 표시했다.
@@ -989,12 +1098,18 @@ def calculate_metrics(
             return None
         if len(_sessions) < days + 1:
             return None
-        # 여기서 `0.0` 은 표시값이 아니라 **센티넬**이다 — 바로 아래 `<= 0` 검사가
-        # 그걸 받아 None 을 돌려준다. `None` 으로 바꾸면 `None <= 0` 이 TypeError 다.
-        # 위 docstring 이 말하는 '위장하지 않는다' 는 이 경로로 구현돼 있다.
-        cur = _safe_or(equity_curve.get(_sessions[-1]), 0.0)
-        base = _safe_or(equity_curve.get(_sessions[-(days + 1)]), 0.0)
-        if base <= 0 or cur <= 0:
+        # **시간가중(TWRR)** 으로 잰다. 자산 원값의 비율은 입출금을 성과로 센다 —
+        # $500 출금이 1W 를 −4.46% → −6.66% 로, 같은 날 큰 입·출금이 −100% 로
+        # 만들었다 (ISSUES P-4). 누적 TWRR 지수 (1 + R) 의 두 점 비가 그 구간의
+        # 순수 운용 성과다. 지수를 못 만들면 None — 원값 비율로 되돌아가지 않는다.
+        twrr = _twrr_index()
+        if twrr is None:
+            return None
+        start, end = _sessions[-(days + 1)], _sessions[-1]
+        if start < _twrr_first_day():
+            return None                      # 그때는 아직 보유가 없었다
+        base, cur = twrr.get(start), twrr.get(end)
+        if base is None or cur is None or not (base > 0) or not (cur > 0):
             return None
         return (cur / base - 1) * 100
 
@@ -1071,6 +1186,13 @@ def calculate_metrics(
                 raise ValueError("알파를 낼 창이 없다 (점이 2개 미만)")
             if base > 0 and not b_valid.empty and float(b_valid.iloc[0]) != 0:
                 p_last = float(eq_w.iloc[-1]) / base - 1
+                # 이력이 있으면 포트폴리오 쪽은 **TWRR** 로 잰다. 자산 원값의 비율은
+                # 기간 중 입금을 초과 성과로 센다 — 기간 수익률(P-4)과 같은 결함이다.
+                _tw = _twrr_index()
+                if _tw is not None:
+                    _tw_w = _tw.loc[_tw.index >= start].dropna()
+                    if len(_tw_w) >= 2 and float(_tw_w.iloc[0]) > 0:
+                        p_last = float(_tw_w.iloc[-1]) / float(_tw_w.iloc[0]) - 1
                 b_last = float(b_valid.iloc[-1]) / float(b_valid.iloc[0]) - 1
                 a_val = (p_last - b_last) * 100
                 if math.isfinite(a_val):
@@ -1095,11 +1217,18 @@ def calculate_metrics(
         # 검산할 수 있게 한다:
         #
         #     total_equity == stock_value + cash_value
-        #     total_return_pct == stock_value / total_cost - 1
+        #     total_return_pct == priced_value / priced_cost - 1
+        #
+        # 시세가 있는 보유만 있으면 priced_value == stock_value, priced_cost ==
+        # total_cost 다. 시세를 못 구한 보유는 원가로 stock_value·total_cost 에
+        # 들어가고(총자산이 줄지 않게) 수익률에서는 빠진다 (ISSUES P-7).
         "total_equity":      round(total_equity, 2),
-        "stock_value":       round(stock_equity, 2),
+        "stock_value":       round(stock_equity + at_cost_value, 2),
         "cash_value":        round(_safe_or(cash_val, 0.0), 2),
         "total_cost":        round(total_cost, 2),
+        "priced_value":      round(stock_equity, 2),
+        "priced_cost":       round(stock_cost, 2),
+        "at_cost_value":     round(at_cost_value, 2),
         # 계산 불가는 null 로 내려간다 — `_round_keep_none` 이 None 을 통과시킨다.
         # 0 으로 바꾸면 '보합'·'본전'·'변동성 낮음' 이라는 단정이 된다 (§1.3).
         "total_return_pct":  _round_keep_none(total_rtn, 4),
@@ -1144,9 +1273,10 @@ def calculate_metrics(
         # `beta_value_share` 는 측정된 종목이 주식 평가액에서 차지하는 비중이다
         # (종목 수보다 이 비중이 "이 숫자가 내 포트폴리오를 얼마나 설명하는가"
         # 에 직접 답한다).
-        # 평가액이 덮는 종목 수. `priced_counted == 0` 이고 `priced_holdings > 0`
-        # 이면 `total_equity` 는 **현금만** 담은 값이다 — 화면이 그걸 총자산으로
-        # 그리면 자산이 사라진 것처럼 보인다. 예전에는 이 경우가 `{}` 였다.
+        # 시세로 평가한 종목 수. 나머지(`priced_holdings - priced_counted`)는
+        # 취득원가로 평가돼 `at_cost_value` 에 있다 — 총자산에는 들어가고 수익률
+        # 에서는 빠진다. 예전에는 그 종목이 총자산에서도 빠져 자산이 사라진
+        # 것처럼 보였다 (P-7).
         "priced_counted":    priced_n,
         "priced_holdings":   held_n,
         "beta_counted":      beta_d.counted,
@@ -1180,58 +1310,76 @@ def get_holdings_detail(
 
     `fallback_df` — 선택. `_portfolio_close_df` 로 만든 **ffill 된 2년 종가
     프레임**을 넘기면, 희소 프레임에 최근 관측치가 없는 종목(거래정지·수집
-    실패)도 마지막 확정 종가로 값을 갖는다. 안 넘기면 그 종목은 지금처럼
-    가격 0 · 평가액 0 행이 된다 — `calculate_metrics` 는 이 프레임을 항상
-    넘기므로, 안 넘기는 동안은 그 종목 금액만큼 표 합계가 총자산보다 작다.
+    실패)도 마지막 확정 종가로 값을 갖는다. 그래도 시세가 없는 종목은
+    **취득원가로 평가**하고 현재가·수익률·손익을 None 으로 둔다 (`price_source`
+    "cost", ISSUES P-7). `calculate_metrics` 의 총자산과 같은 규칙이다.
     """
     if close_df.empty and (fallback_df is None or fallback_df.empty):
         return []
 
     # 가격은 `calculate_metrics` 와 **같은 출처**에서 온다. 한쪽만 실시간이
     # 되면서 "총 자산" 과 이 표의 합계가 갈라진 적이 있다 (실측 2.4%).
-    ticker_px, _ = _priced_holdings(holdings, close_df, live, now,
-                                    fallback_df=fallback_df)
+    ticker_px, filled = _priced_holdings(holdings, close_df, live, now,
+                                         fallback_df=fallback_df)
+
+    def _value(t, info) -> float:
+        """평가액 — 시세가 없으면 **취득원가** (calculate_metrics 와 같은 규칙, P-7)."""
+        qty = _safe_or(info.get("q", 0), 0.0)
+        if t in ticker_px:
+            return _safe_or(ticker_px[t][0] * qty, 0.0)
+        return _safe_or(_safe_or(info.get("avg", 0), 0.0) * qty, 0.0)
 
     total_equity = sum(
-        ticker_px.get(t, (0.0,))[0] * _safe_or(info.get("q", 0), 0.0)
-        for t, info in holdings.items() if t != "CASH"
+        _value(t, info) for t, info in holdings.items() if t != "CASH"
     ) + _safe_or(holdings.get("CASH", {}).get("q", 0), 0.0)
     total_equity = _safe_or(total_equity, 0.0)
 
     rows = []
     for t, info in holdings.items():
-        if t == "CASH":
-            price, chg_pct, pnl_pct = 1.0, 0.0, 0.0
-            as_of, is_live = None, False
-        else:
-            price, _prev, chg_pct, as_of, is_live = ticker_px.get(t, (0.0, 0.0, None, None, False))
-            avg     = _safe_or(info.get("avg", 0), 0.0)
-            # 취득원가가 없으면 수익률이 정의되지 않는다 — 0% 로 내려보내면
-            # '손익 없음(보합)' 으로 읽힌다. CASH 는 손익 자체가 없어 0.0 이 맞다.
-            pnl_pct = _safe_or((price / avg - 1) * 100, 0.0) if avg > 0 else None
-
         avg_cost = _safe_or(info.get("avg", 0), 0.0)
         qty      = _safe_or(info.get("q", 0), 0.0)
-        value    = _safe_or(price * qty, 0.0)
-        pnl      = _safe_or((price - avg_cost) * qty, 0.0)
+        if t == "CASH":
+            price, chg_pct, pnl_pct = 1.0, 0.0, 0.0
+            as_of, is_live, source = None, False, None
+            pnl = 0.0
+        elif t in ticker_px:
+            price, _prev, chg_pct, as_of, is_live = ticker_px[t]
+            # 취득원가가 없으면 수익률이 정의되지 않는다 — 0% 로 내려보내면
+            # '손익 없음(보합)' 으로 읽힌다. CASH 는 손익 자체가 없어 0.0 이 맞다.
+            pnl_pct = _safe_or((price / avg_cost - 1) * 100, 0.0) if avg_cost > 0 else None
+            pnl = _safe_or((price - avg_cost) * qty, 0.0)
+            source = "live" if is_live else ("last_close" if t in filled else "close")
+        else:
+            # 어디서도 시세를 못 구했다 (없는 종목·수집 실패). 예전에는 가격 0 으로
+            # 쳐서 **−100%** · 비중 0% 가 떴다 — 전액 손실이라는 단정이다 (ISSUES
+            # P-7, §2.3). 평가액은 취득원가, 현재가·수익률·손익은 모른다(None).
+            # 화면은 `price_source == "cost"` 를 보고 '시세 없음' 을 그린다.
+            price, chg_pct, pnl_pct, pnl = None, None, None, None
+            as_of, is_live, source = None, False, "cost"
+
+        value = _value(t, info) if t != "CASH" else _safe_or(qty, 0.0)
 
         rows.append({
             "ticker":        t,
             "sector":        info.get("sector", "Other"),
             "qty":           round(qty, 4),
             "avg_cost":      round(avg_cost, 2),
-            "current_price": round(price, 2),
+            "current_price": round(price, 2) if price is not None else None,
             # 변동률을 못 구한 경우 0.0 이 아니라 null — 프론트에서 '—' 로 표시된다.
             # 0.0 으로 내려보내면 '진짜 보합'과 구분되지 않는다.
             "chg_pct":       round(chg_pct, 4) if chg_pct is not None else None,
             "pnl_pct":       round(pnl_pct, 4) if pnl_pct is not None else None,
-            "pnl":           round(pnl, 2),
+            "pnl":           round(pnl, 2) if pnl is not None else None,
             "market_value":  round(value, 2),
             # 평가액 합이 0 이면 비중이 정의되지 않는다. 이 조건은 전 종목에
             # 동시에 걸리므로 '일부만 null' 인 상태는 생기지 않는다.
             "weight":        round(_safe_or(value / total_equity, 0.0), 4) if total_equity else None,
             "as_of":         as_of.strftime("%Y-%m-%d") if as_of is not None else None,
             "is_live":       bool(is_live),
+            # 현재가가 어디서 왔는가: "live"(장중 실시간) · "close"(최근 확정 종가)
+            # · "last_close"(최근 관측이 없어 마지막 DB 종가로 채움) · "cost"(시세
+            # 없음 — 취득원가로 평가). CASH 는 None.
+            "price_source":  source,
         })
     return rows
 
@@ -1246,7 +1394,11 @@ def build_return_pct_curve(
 ) -> "tuple[pd.Series, dict[str, list[dict]], float, dict[str, float], pd.Series]":
     """
     시간가중수익률(TWRR) 누적 커브 반환.
-    build_equity_curve 를 재사용하지 않고 직접 순방향 시뮬레이션 (날짜 보정 없음).
+    build_equity_curve 를 재사용하지 않고 직접 순방향 시뮬레이션한다. 사건의 날짜·순서는
+    원장 검증과 **같은 재생 일정**(`cash_ledger.effective_trade_log`)을 쓴다 — 나중 입금이
+    앞선 매수의 부족분을 메웠으면, 그 조각은 매수한 날의 외부 입금(CF)이다. 성과가
+    아니다. 예전에는 날짜 보정 없이 음수 현금을 '암묵적 입금' 으로 메워, 사용자가
+    입금한 적 없는 돈이 곡선에 생겼다 (총자산 $11,515.66 · 곡선 $13,515.66, ISSUES N1).
 
     일별 TWRR:  r_t = (V_t - CF_t) / V_{t-1} - 1
         V_t  : 당일 종가 기준 총자산 (입출금 반영 후)
@@ -1285,15 +1437,16 @@ def build_return_pct_curve(
     # ── 거래 종목 집합 구성 ───────────────────────────────────────────────────
     current_tickers = {t for t in holdings if t != "CASH"}
     if trade_log:
-        log_df = pd.DataFrame(trade_log)
+        # 재생 일정 — 이미 재생 순서로 정렬돼 있고 티커·유형이 정규화돼 있다.
+        from backend.services.cash_ledger import effective_trade_log
+        log_df = pd.DataFrame(effective_trade_log(trade_log, market))
         log_df["date"] = pd.to_datetime(log_df["date"]).dt.normalize()
-        sort_keys = ["date", "id"] if "id" in log_df.columns else ["date"]
-        log_df = log_df.sort_values(sort_keys).reset_index(drop=True)
 
-        # 주식 거래 이력에서 등장한 티커 수집 (CASH 제외)
+        # 주식 거래 이력에서 등장한 티커 수집 (CASH 제외). 가격 열이 없는 종목도
+        # 넣는다 — 취득원가로 평가된다 (build_equity_curve 와 같은 이유, P-7).
         stock_mask = ~log_df["ticker"].str.upper().isin(["CASH", ""])
         traded_tickers = set(log_df.loc[stock_mask, "ticker"].str.upper().tolist())
-        all_tickers    = sorted((traded_tickers | current_tickers) & set(prices.columns))
+        all_tickers    = sorted(traded_tickers | current_tickers)
 
         # 거래 이력 없는 보유 종목 → 최초 시점부터 현재 수량 고정
         logged_tickers = set(log_df.loc[stock_mask, "ticker"].str.upper().tolist())
@@ -1304,13 +1457,17 @@ def build_return_pct_curve(
         }
         static_avg: dict[str, float] = {t: _safe_or(holdings[t].get("avg", 0), 0.0) for t in static_qty}
 
-        # 모든 이벤트(주식 + 현금)를 날짜 포지션에 매핑 — 날짜 보정 없음
+        # 모든 이벤트(주식 + 현금)를 날짜 포지션에 매핑 — 날짜는 재생 일정의 날짜다.
         # 행은 Series 가 아니라 dict 로 들고 간다 (build_equity_curve 와 같은 이유).
         all_events_by_pos: dict[int, list] = {}
         positions = idx.searchsorted(log_df["date"].to_numpy(), side="left")
         for pos, row in zip(positions, log_df.to_dict("records")):
-            pos = int(pos)
-            if pos < len(idx):
+            # 마지막 가격 행보다 늦은 사건(주말·휴장일에 기록한 거래, 오늘 날짜의 보유
+            # 정정)은 **마지막 행**에 얹는다. 예전에는 버려서, 일요일에 넣은 정정·입금이
+            # 다음 거래일 전까지 곡선에만 없었다 — 총자산(재생 결과)과 곡선 마지막 점이
+            # 그 금액만큼 갈렸다 (API 점검: 4,526.6 vs 4,426.6).
+            pos = min(int(pos), len(idx) - 1)
+            if pos >= 0:
                 all_events_by_pos.setdefault(pos, []).append(row)
     else:
         all_tickers       = sorted(current_tickers & set(prices.columns))
@@ -1328,9 +1485,19 @@ def build_return_pct_curve(
 
     equity_arr    = np.zeros(len(idx), dtype=float)
     cash_events: dict[str, float] = {}
+    # 보유 정정(ADJUST·옛 UPDATE)이 그날 평가액을 바꾼 만큼. **현물 입출금**으로
+    # 보고 TWRR 의 현금흐름에 더한다 — ✎ 로 27주를 8주로 고치면 평가액이 줄지만
+    # 그건 운용 손실이 아니라 기록 정정이다. 화면의 입출금 마커(`cash_events`)
+    # 와는 따로 둔다 — 사용자가 입금한 적 없는 날에 입금 점이 찍히면 안 된다.
+    adjust_flows: dict[str, float] = {}
     holdings_by_date: dict[str, list[dict]] = {}
+    # 원장으로도 메울 수 없던 현금 부족 (날짜, 금액) — 옛 위반 데이터의 신호
+    from backend.services.cash_ledger import cash_tolerance
+    cash_tol = float(cash_tolerance(market))
+    implicit: list[tuple[str, float]] = []
 
     px_mat = _price_matrix(prices, all_tickers)
+    col_of = {t: j for j, t in enumerate(all_tickers)}
     # 날짜 포맷도 한 번에 — 루프 안에서 Timestamp.strftime 을 날짜마다 부르면
     # 날짜 수만큼 포맷 파싱이 반복된다.
     date_strs = idx.strftime("%Y-%m-%d").tolist()
@@ -1361,22 +1528,44 @@ def build_return_pct_curve(
                     running_qty[ticker] = new_qty
                     running_cash -= q * pr
                 elif trade_type in ("SOLD", "SELL"):
-                    running_qty[ticker] = max(0.0, running_qty[ticker] - q)
+                    left = running_qty[ticker] - q
+                    # 1e-6 안쪽은 전량 매도 (cash_ledger.QTY_DUST, ISSUES P-11)
+                    running_qty[ticker] = left if left > 1e-6 else 0.0
                     if running_qty[ticker] == 0:
                         running_avg[ticker] = 0.0
                     running_cash += q * pr
-                elif trade_type == "UPDATE":
-                    running_qty[ticker] = max(0.0, q)
+                elif trade_type in ("UPDATE", "ADJUST"):
+                    px_t = row_prices[col_of[ticker]]
+                    before = _price_or_cost(px_t, running_avg[ticker]) * running_qty[ticker]
+                    if trade_type == "UPDATE":
+                        running_qty[ticker] = max(0.0, q)
+                    else:
+                        # 보유 정정: 수량 += q, 원가 합계 += price (cash_ledger 와 같은 규칙)
+                        prev_qty = running_qty[ticker]
+                        new_qty  = prev_qty + q
+                        if new_qty > 1e-6:
+                            running_avg[ticker] = (prev_qty * running_avg[ticker] + pr) / new_qty
+                            running_qty[ticker] = new_qty
+                        else:
+                            running_qty[ticker] = 0.0
+                            running_avg[ticker] = 0.0
+                    after = _price_or_cost(px_t, running_avg[ticker]) * running_qty[ticker]
+                    adjust_flows[date_str] = adjust_flows.get(date_str, 0.0) + (after - before)
 
-        # 현금이 음수가 되는 경우 = 아직 기록되지 않은 자금 조달(입금 누락·역순 입력).
+        # 현금이 음수가 되는 경우. 나중 입금으로 메울 수 있는 부족분은 재생 일정이 이미
+        # 그 날로 당겨 왔으므로(`effective_trade_log`), 여기까지 오는 것은 **원장 자체가
+        # 위반인** 옛 기록뿐이다 (쓰기 검증이 생기기 전의 데이터 — 지금은 쓰기가 막는다).
         # 예전에는 max(0.0, running_cash) 로 잘라냈는데, 그러면 V(t-1)이 부풀려진 상태에서
         # 나중에 실제 DEPOSIT 이 들어오면 현금흐름(CF)에는 잡히고 자산(V)에는 안 잡혀
         # daily_factor 가 붕괴하고, 곱셈 누적이라 그 오차가 곡선 끝까지 영구히 남았다.
         # 그렇다고 음수를 그대로 두면 자산이 음수가 되어 TWRR 이 발산한다.
         # → 부족분을 '암묵적 외부 자금 유입'으로 기록해 V 와 CF 가 같이 움직이게 한다.
-        if running_cash < -1e-9:
+        # 이 곡선은 그만큼 총자산과 갈리므로 조용히 넘기지 않는다 (아래 경고, §2.3).
+        # 허용치는 원장과 같다 — 센트 미만 잔차로 0.001 짜리 입금 점을 찍지 않는다.
+        if running_cash < -cash_tol:
             shortfall = -running_cash
             cash_events[date_str] = cash_events.get(date_str, 0.0) + shortfall
+            implicit.append((date_str, shortfall))
             running_cash = 0.0
 
         # 시세 없는 날은 취득원가로 대체 평가 (0원 평가 시 곡선에 절벽 발생)
@@ -1406,6 +1595,14 @@ def build_return_pct_curve(
             })
         holdings_by_date[date_str] = rows_today
 
+    if implicit:
+        # 원장이 위반인 상태 — 곡선은 이 금액만큼 총자산보다 크다. 쓰기 검증이 새 위반을
+        # 막으므로 보이면 옛 데이터다. 사용자 화면은 막지 않되 흔적을 남긴다.
+        logger.warning(
+            "자산곡선: 나중 입금으로도 메울 수 없는 현금 부족 %d일 (합계 %.2f, 첫 날 %s) — "
+            "암묵적 입금으로 메웠다. 원장에 현금 위반이 있다 (market=%s)",
+            len(implicit), sum(a for _d, a in implicit), implicit[0][0], market)
+
     equity = pd.Series(equity_arr, index=idx, dtype=float)
 
     # ── 초기 자산: 첫 번째 양수 값 ───────────────────────────────────────────
@@ -1425,7 +1622,7 @@ def build_return_pct_curve(
     for i, (date, e_val) in enumerate(equity.items()):
         e_f      = float(e_val) if not pd.isna(e_val) else 0.0
         date_str = date.strftime("%Y-%m-%d")
-        cf_f     = cash_events.get(date_str, 0.0)
+        cf_f     = cash_events.get(date_str, 0.0) + adjust_flows.get(date_str, 0.0)
 
         if date < first_idx:
             return_pct_arr[i] = 0.0
@@ -1446,7 +1643,10 @@ def build_return_pct_curve(
             cumulative_factor *= daily_factor
             return_pct_arr[i] = (cumulative_factor - 1.0) * 100.0
         else:
-            return_pct_arr[i] = 0.0
+            # 전부 출금해 자산이 0 인 구간 — 운용할 것이 없으니 성과는 그대로다.
+            # 예전에는 0% 로 되돌려서, 비웠다 다시 채운 계좌의 누적 수익률이 중간에
+            # 0 으로 꺾였고 그 점을 기준으로 잰 기간 수익률(perf_1w·1m)이 틀렸다.
+            return_pct_arr[i] = (cumulative_factor - 1.0) * 100.0
 
         prev_e = e_f
 

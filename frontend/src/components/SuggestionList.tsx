@@ -25,7 +25,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { createPortal } from 'react-dom'
 import { cn } from '@/lib/utils'
 import { useMarket } from '@/lib/useMarket'
-import type { Suggestion } from '@/lib/suggestions'
+import { pickOnRelease, type Suggestion } from '@/lib/suggestions'
 
 /** 인라인 색을 쓰는 화면(종목 상세 모달)용. 주면 클래스 대신 이 색으로 그린다. */
 export interface SuggestionPalette {
@@ -149,6 +149,43 @@ export default function SuggestionList<T extends Suggestion>({
 
   useEffect(() => { setHover(-1) }, [items])
 
+  // ── 고르기는 **마우스를 뗄 때** (mouseup) 한다 — 누를 때(mousedown)가 아니라.
+  //
+  // 한국어는 마지막 글자가 IME 조합 중이다 ('삼성' 의 '성'). 브라우저는 마우스를 누르는
+  // 순간 그 조합을 확정하는데, 확정이 mousedown 처리 **뒤에** 도착하는 경우가 있다 (Windows
+  // TSF 등 — CDP 로 같은 순서를 재현했다). mousedown 에서 골라 칸의 글자를 바꾸면, 뒤늦은
+  // 확정이 바뀐 칸에 조합 글자를 다시 넣는다: 거래 바는 '삼성화재성' 이 되어 고른 종목이
+  // 풀렸고, 상단 검색은 비운 칸에 '성' 이 남아 목록이 모달 위에 다시 떴다 — 그래서 한 번 더
+  // 눌러야 했다. 미국 티커는 조합이 없어 한 번에 됐다. mouseup 은 확정이 끝난 뒤라 칸을
+  // 안전하게 바꿀 수 있다. mousedown 은 기본 동작만 막는다 — 입력칸 포커스가 유지되어
+  // blur 가 먼저 목록을 닫지 않는다.
+  //
+  // 목록 **밖에서** 누르고 끌어와 목록 위에서 뗀 것(칸의 글자를 드래그로 고르다 내려온 것)은
+  // 고르지 않는다. 누름이 아예 안 보였으면(IME 가 첫 mousedown 을 먹는 환경) 뗀 자리를 고른다.
+  // click 은 마우스 없이 오는 활성화(보조기술의 click 등)를 위해 남기되, 방금 mouseup 으로
+  // 고른 같은 동작이면 두 번 고르지 않는다.
+  const downInside = useRef<boolean | null>(null)
+  const pickedAt = useRef(0)
+  useEffect(() => {
+    if (!visible) return
+    downInside.current = null
+    const onDown = (e: MouseEvent) => {
+      downInside.current = !!listRef.current?.contains(e.target as Node)
+    }
+    document.addEventListener('mousedown', onDown, true)
+    return () => document.removeEventListener('mousedown', onDown, true)
+  }, [visible])
+  const pick = (s: T) => { pickedAt.current = Date.now(); onPick(s) }
+  const onRowMouseUp = (e: React.MouseEvent, s: T) => {
+    const inside = downInside.current
+    downInside.current = null
+    if (pickOnRelease(inside, e.button)) pick(s)
+  }
+  const onRowClick = (s: T) => {
+    if (Date.now() - pickedAt.current < 700) return
+    pick(s)
+  }
+
   // 키보드로 옮긴 줄이 목록 밖에 있으면 보이게 한다.
   useEffect(() => {
     if (!visible || highlighted < 0) return
@@ -188,9 +225,10 @@ export default function SuggestionList<T extends Suggestion>({
             key={s.ticker}
             role="option"
             aria-selected={active}
-            // mousedown 에서 고르고 기본 동작을 막는다 — 입력칸의 포커스가 유지되어
-            // blur 가 먼저 목록을 닫아 클릭이 허공에 떨어지는 일이 없다.
-            onMouseDown={e => { e.preventDefault(); onPick(s) }}
+            // mousedown 은 기본 동작만 막는다(포커스 유지). 고르기는 mouseup — 위 주석.
+            onMouseDown={e => e.preventDefault()}
+            onMouseUp={e => onRowMouseUp(e, s)}
+            onClick={() => onRowClick(s)}
             onMouseEnter={() => setHover(idx)}
             onMouseLeave={() => setHover(h => (h === idx ? -1 : h))}
             className={palette ? undefined : cn(

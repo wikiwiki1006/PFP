@@ -336,6 +336,8 @@ def test_optimizer_does_not_fetch_fundamentals_for_tickers_with_stored_views(mon
     monkeypatch.setattr(po, "_fetch_benchmark", lambda t, p: frame["AAA"])
     monkeypatch.setattr(po, "_gather_fundamentals",
                         lambda t: (asked.append(list(t)), {x: {} for x in t})[1])
+    # BL 사전분포의 시가총액 (ISSUES Q-24) — 바깥으로 나가지 않게 닫는다.
+    monkeypatch.setattr(po, "_fetch_market_caps", lambda t, f, m: {})
     monkeypatch.setattr("backend.services.perplexity.search", lambda prompt, **kw: "{}")
     monkeypatch.setattr(po, "_run_pypfopt", lambda *a, **kw: {
         k: None for k in ("optimizations", "effective_target_return", "posterior_returns",

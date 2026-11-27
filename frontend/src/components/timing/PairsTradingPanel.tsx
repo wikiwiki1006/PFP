@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   ComposedChart, Line, Area, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -7,28 +7,35 @@ import {
 import { Star } from 'lucide-react'
 import { getPairsAuto } from '@/api'
 import { COLOR_DOWN } from './colors'
+import AsOfBadge from './AsOfBadge'
 import { useTouchDismissTooltip } from '@/lib/useTouchDismissTooltip'
 import { useIsMobile } from '@/lib/useIsMobile'
 import { cn } from '@/lib/utils'
 import type { HoldingsMap } from '@/types'
-import { formatAxisPrice, formatPrice, getMarket } from '@/lib/market'
-
+import { useMarket } from '@/lib/useMarket'
+import {
+  axisTickFormatter, formatUnitPrice, priceDomain, priceUnitOf, roundTicks, sharedAxisStyles,
+} from '@/lib/priceAxis'
 import { toKoSector } from '@/lib/sectors'
 import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
-import { tickerByExactName } from '@/lib/suggestions'
+import { useTickerSearch } from '@/lib/useTickerSearch'
+import { retryUnlessClientError } from '@/lib/queryRetry'
+import { stringDetail } from '@/components/serverError'
+import SuggestionList from '@/components/SuggestionList'
 
 // 주가 비교 차트와 스프레드 차트가 syncId 로 커서를 공유한다(아래 참조) — 어느
 // 쪽을 가리켜도 같은 날짜의 두 값을 한 번에 보여줘야 "동일 시점 비교"가 된다.
 // 그래서 툴팁도 하나로 합쳐 a/b 가격과 스프레드를 항상 함께 보여준다.
-function PairsTooltip({ active, payload, label, tickerA, tickerB }: any) {
+// 가격의 통화는 화면 시장이 아니라 **각 종목의 티커**가 정한다 (§2.4).
+function PairsTooltip({ active, payload, label, tickerA, tickerB, unitA, unitB }: any) {
   if (!active || !payload?.length) return null
   const p = payload[0]?.payload
   if (!p) return null
   return (
     <div className="bg-[#1a2035] border border-[#1e2d40] rounded-lg p-3 text-[11px] shadow-xl space-y-1 min-w-[160px]">
       <p className="text-[#64748b] mb-1">{label}</p>
-      {p.a != null && <p style={{ color: '#3b82f6' }}>{tickerA}: {formatPrice(Number(p.a))}</p>}
-      {p.b != null && <p style={{ color: '#f59e0b' }}>{tickerB}: {formatPrice(Number(p.b))}</p>}
+      {p.a != null && <p style={{ color: '#3b82f6' }}>{tickerA}: {formatUnitPrice(Number(p.a), unitA)}</p>}
+      {p.b != null && <p style={{ color: '#f59e0b' }}>{tickerB}: {formatUnitPrice(Number(p.b), unitB)}</p>}
       {p.spread != null && (
         <p className="font-mono font-bold" style={{ color: '#8b5cf6' }}>스프레드: {Number(p.spread).toFixed(2)}%p</p>
       )}
@@ -41,8 +48,8 @@ interface PairsTradingPanelProps {
 }
 
 export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelProps) {
+  const market = useMarket()
   const names = useTickerNames()
-  const [tickerInput, setTickerInput]       = useState('')
   // 프리셋으로 채운 칸의 글자와 그 티커. 사용자가 글자를 고치면 더는 쓰지 않는다.
   const [picked, setPicked]                 = useState<{ text: string; ticker: string } | null>(null)
   const [thresholdInput, setThresholdInput] = useState('5')
@@ -52,11 +59,26 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
   const { tooltipActive, onPointerDown, onPointerUp } = useTouchDismissTooltip()
   const isMobile = useIsMobile()
 
+  const applyThreshold = () => {
+    const th = parseFloat(thresholdInput)
+    if (!isNaN(th) && th > 0) setThreshold(th)
+  }
+  // 기준 종목 입력 — 상단 검색과 같은 자동완성·코드 해석 (Q-12). 예전에는 사전 이름과
+  // 정확히 같을 때만 풀고 나머지는 입력을 대문자로 보냈다 — `삼성` 이 그대로 서버에
+  // 가서 "삼성 는 현재 선택한 시장의 종목이 아닙니다" 가 났다.
+  const onChoose = useCallback((t: string) => {
+    setTicker(t); setSelectedPair(null); setPicked(null)
+  }, [])
+  const search = useTickerSearch({ onChoose })
+
   const q = useQuery({
-    queryKey: ['timing-pairs-auto', ticker, threshold],
+    // 시장을 키에 넣는다 (§2.1) — 서버도 pairs_auto::{market} 로 캐시를 가른다.
+    queryKey: ['timing-pairs-auto', market, ticker, threshold],
     queryFn: () => getPairsAuto(ticker as string, threshold, 5),
     enabled: !!ticker,
     staleTime: 600_000,
+    // 없는 종목·다른 시장 종목(400)을 다시 불러 공급원 한도를 쓰지 않는다 (Q-12).
+    retry: retryUnlessClientError,
   })
 
   // 보유 종목 프리셋 — 평가금액(수량×평단) 큰 순으로 정렬해 자주 쓰는 종목이 앞에 오게 한다
@@ -69,32 +91,33 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
   )
 
   function submit() {
-    // 입력칸의 글자를 티커로 바꾼다. 프리셋으로 채운 이름이 그대로면 그 티커,
-    // 아니면 사전에서 이름이 정확히 같은 종목, 그것도 없으면 입력을 코드로 읽는다.
+    // 프리셋으로 채운 이름이 그대로면 그 티커, 아니면 입력칸이 푼다 (목록 · 6자리
+    // 코드 · 정확한 이름 · 서버 검색 — lib/suggestions resolveTickerInput).
     // 한국은 코드를 화면에 안 보여 주므로 사용자는 이름으로 칠 수밖에 없다.
-    const typed = tickerInput.trim()
-    const t  = picked && typed === picked.text
-      ? picked.ticker
-      : (tickerByExactName(typed, names) ?? typed.toUpperCase())
-    const th = parseFloat(thresholdInput)
-    if (t) { setTicker(t); setSelectedPair(null) }
-    if (!isNaN(th) && th > 0) setThreshold(th)
+    applyThreshold()
+    const typed = search.text.trim()
+    if (picked && typed === picked.text) { setTicker(picked.ticker); setSelectedPair(null); return }
+    void search.submit()
   }
 
   /** 프리셋 클릭 — 입력창도 함께 채워 현재 선택을 명확히 보여준다.
    *  칸에는 이름(한국)을 넣는다 — 티커를 넣으면 '005930.KS' 가 그대로 보인다. */
   function pickHolding(t: string) {
     const text = displayTicker(t, names)
-    setTickerInput(text)
+    search.setText(text)
     setPicked({ text, ticker: t })
     setTicker(t)
     setSelectedPair(null)
-    const th = parseFloat(thresholdInput)
-    if (!isNaN(th) && th > 0) setThreshold(th)
+    applyThreshold()
   }
 
   // activePair: user-selected or fallback to best
   const activePair = selectedPair ?? q.data?.best?.ticker ?? null
+
+  // 두 가격축은 데이터 범위로 — recharts 기본값([0, 'auto'])이면 $0/₩0 에서 시작해
+  // 두 선이 위쪽에 눌렸다 (Q-15). 눈금 한 벌은 같은 표기로, 통화는 각 종목의 티커로.
+  const unitA = priceUnitOf(q.data?.ticker ?? ticker ?? '')
+  const unitB = priceUnitOf(activePair ?? '')
 
   // Pick chart data for the active pair from the new `charts` map
   const activeChart = useMemo(() => {
@@ -112,6 +135,27 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
     [activeBreaches]
   )
 
+  // 두 축은 **같은 표기**로 적는다 (sharedAxisStyles). 축마다 따로 정하면 한 차트에
+  // 왼쪽 삼성전자 `₩100,000`, 오른쪽 SK하이닉스 `₩100만` 이 함께 나왔다.
+  const [axisA, axisB] = useMemo(() => {
+    const dA = priceDomain(activeChart.map(p => p.a))
+    const dB = priceDomain(activeChart.map(p => p.b))
+    const ticksA = dA ? roundTicks(dA, 5) : []
+    const ticksB = dB ? roundTicks(dB, 5) : []
+    const [styleA, styleB] = sharedAxisStyles([
+      { values: ticksA, unit: unitA }, { values: ticksB, unit: unitB },
+    ])
+    return [
+      { domain: dA, ticks: ticksA, fmt: axisTickFormatter(ticksA, unitA, styleA) },
+      { domain: dB, ticks: ticksB, fmt: axisTickFormatter(ticksB, unitB, styleB) },
+    ]
+  }, [activeChart, unitA, unitB])
+
+  // 두 차트의 축 폭은 같아야 같은 날짜가 같은 x 에 온다 (아래 syncId 주석). 원화 축은
+  // 자리가 길어(₩1,200,000) 고정 폭 34/55 에서 잘렸다 — 가장 긴 눈금 글자로 잰다.
+  const longest = Math.max(0, ...[...axisA.ticks.map(axisA.fmt), ...axisB.ticks.map(axisB.fmt)].map(l => l.length))
+  const axisWidth = Math.min(isMobile ? 64 : 84, Math.max(isMobile ? 34 : 55, longest * 6.2 + 6))
+
   return (
     <div className="p-2 md:p-4 space-y-4">
       <div className="text-[11px] text-[#64748b] font-bold tracking-widest uppercase">페어 트레이딩 — 자동 유사종목 탐색</div>
@@ -121,12 +165,20 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
         <div className="flex-1">
           <label className="text-[11px] text-[#64748b] block mb-1">기준 종목</label>
           <input
-            value={tickerInput}
-            onChange={(e) => setTickerInput(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && submit()}
-            placeholder={getMarket() === 'KR' ? "예: 삼성전자" : "예: KO"}
+            {...search.inputProps}
+            onKeyDown={(e) => {
+              // 프리셋 이름이 그대로인 칸의 Enter 는 그 티커로 — 나머지는 입력칸 규칙 (목록·코드 해석)
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && picked && search.text.trim() === picked.text) {
+                e.preventDefault(); submit(); return
+              }
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) applyThreshold()
+              search.inputProps.onKeyDown(e)
+            }}
+            placeholder={market === 'KR' ? "예: 삼성전자" : "예: KO"}
             className="w-full bg-[#060b14] border border-[#1e2d40] rounded px-3 py-2 text-sm text-[#e2e8f0] placeholder:text-[#374151] focus:outline-none focus:border-[#10b981]"
           />
+          {/* 목록은 body 로 띄운다 (SuggestionList 주석). 한국은 이름만 보인다. */}
+          <SuggestionList {...search.listProps} minWidth={240} />
         </div>
         <div className="w-[120px]">
           <label className="text-[11px] text-[#64748b] block mb-1">임계값 %</label>
@@ -138,8 +190,10 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
             className="w-full bg-[#060b14] border border-[#1e2d40] rounded px-3 py-2 text-sm text-[#e2e8f0] focus:outline-none focus:border-[#10b981]"
           />
         </div>
-        <button onClick={submit} className="px-4 py-2 bg-[#10b981]/10 border border-[#10b981]/25 text-[#10b981] text-sm rounded hover:bg-[#10b981]/18 font-bold">
-          탐색
+        {/* 누르는 순간 입력칸 포커스를 뺏지 않는다 (상단 검색과 같은 처리). */}
+        <button onMouseDown={e => e.preventDefault()} onClick={submit} disabled={search.resolving}
+          className="px-4 py-2 bg-[#10b981]/10 border border-[#10b981]/25 text-[#10b981] text-sm rounded hover:bg-[#10b981]/18 font-bold whitespace-nowrap disabled:opacity-60">
+          {search.resolving ? '확인 중…' : '탐색'}
         </button>
       </div>
 
@@ -166,7 +220,9 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
       )}
 
       {q.isLoading && <div className="text-sm text-[#64748b]">{displayTicker(ticker as string, names)} 유사 종목 탐색 중… (최초 1회, 다소 소요)</div>}
-      {q.isError   && <div className="text-sm text-[#ef4444]">{displayTicker(ticker as string, names)}에 대한 데이터를 찾을 수 없습니다.</div>}
+      {/* 서버가 이유를 말하면 그 문장을 쓴다 — "다른 시장 종목" 과 "데이터 없음" 은
+          다른 사실이다 (Q-12: 서버는 전자를 말했는데 화면은 후자를 띄웠다). */}
+      {q.isError   && <div className="text-sm text-[#ef4444]">{stringDetail(q.error) ?? `${displayTicker(ticker as string, names)}에 대한 데이터를 찾을 수 없습니다.`}</div>}
 
       {q.data && q.data.best && (
         <>
@@ -191,7 +247,7 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
                         ? 'bg-[#10b981]/10 text-[#10b981] border-[#10b981]/20'
                         : 'bg-[#3b82f6]/10 text-[#3b82f6] border-[#3b82f6]/20'
                     }`}>
-                      {m.sector}
+                      {toKoSector(m.sector)}
                     </span>
                   )}
                   <span className="text-[11px] text-[#64748b]">
@@ -199,6 +255,20 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
                   </span>
                 </>
               ) : null
+            })()}
+            {/* 차트가 며칠 종가까지인가 (R-5). 서버는 1위 페어 차트로 재 주므로, 다른 페어를
+                고르면 그 차트의 마지막 날을 같은 기준(서버가 준 마지막 확정 세션)과 비교한다.
+                서버는 차트 끝이 두 종목 모두의 실제 관측치인지 확인한다 (ffill 복사본이면 다시
+                계산한다). 확인하지 못했으면 behind=null 이다 — 그때는 차트 끝이 세션에 닿아 보여도
+                '최신' 이라고 하지 않는다. 세션보다 앞서 끝나면 확인 여부와 무관하게 뒤처진 것이다. */}
+            {(() => {
+              const pts = (activePair ? q.data.charts?.[activePair] : null) ?? q.data.chart
+              const last = pts?.length ? pts[pts.length - 1].date : (q.data.as_of ?? null)
+              const exp = q.data.expected_as_of ?? null
+              const behind = last && exp
+                ? (last < exp ? true : (q.data.behind === null ? null : false))
+                : (last === q.data.as_of ? q.data.behind : null)
+              return <AsOfBadge className="ml-auto" data={{ as_of: last, expected_as_of: exp, behind }} />
             })()}
           </div>
 
@@ -260,18 +330,20 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
                   yAxisId="left"
                   tick={{ fill: '#3b82f6', fontSize: 10 }}
                   tickLine={false} axisLine={false}
-                  width={isMobile ? 34 : 55}
-                  tickFormatter={(v: number) => formatAxisPrice(v)}
+                  width={axisWidth}
+                  domain={axisA.domain ?? ['auto', 'auto']} ticks={axisA.ticks.length ? axisA.ticks : undefined}
+                  tickFormatter={(v: number) => axisA.fmt(Number(v))}
                 />
                 <YAxis
                   yAxisId="right"
                   orientation="right"
                   tick={{ fill: '#f59e0b', fontSize: 10 }}
                   tickLine={false} axisLine={false}
-                  width={isMobile ? 34 : 55}
-                  tickFormatter={(v: number) => formatAxisPrice(v)}
+                  width={axisWidth}
+                  domain={axisB.domain ?? ['auto', 'auto']} ticks={axisB.ticks.length ? axisB.ticks : undefined}
+                  tickFormatter={(v: number) => axisB.fmt(Number(v))}
                 />
-                <Tooltip active={tooltipActive} content={<PairsTooltip tickerA={displayTicker(q.data.ticker, names)} tickerB={displayTicker(activePair, names)} />} />
+                <Tooltip active={tooltipActive} content={<PairsTooltip tickerA={displayTicker(q.data.ticker, names)} tickerB={displayTicker(activePair, names)} unitA={unitA} unitB={unitB} />} />
                 <Legend wrapperStyle={{ fontSize: '11px', color: '#64748b' }} />
                 <Line yAxisId="left"  type="monotone" dataKey="a" stroke="#3b82f6" strokeWidth={2} dot={false} name={displayTicker(q.data.ticker, names)}  isAnimationActive={false} />
                 <Line yAxisId="right" type="monotone" dataKey="b" stroke="#f59e0b" strokeWidth={2} dot={false} name={displayTicker(activePair ?? q.data.best.ticker, names)} isAnimationActive={false} />
@@ -283,9 +355,9 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
                 <CartesianGrid strokeDasharray="3 3" stroke="#1e2d40" vertical={false} />
                 <XAxis dataKey="date" tick={{ fill: '#64748b', fontSize: 10 }} tickLine={false} axisLine={false} minTickGap={50} />
                 {/* 좌측 축 폭을 위 차트와 맞춰 두 패널의 x좌표를 정렬한다 */}
-                <YAxis yAxisId="left"  tick={{ fill: '#64748b', fontSize: 10 }} tickLine={false} axisLine={false} width={isMobile ? 34 : 55}
+                <YAxis yAxisId="left"  tick={{ fill: '#64748b', fontSize: 10 }} tickLine={false} axisLine={false} width={axisWidth}
                   tickFormatter={(v: number) => `${v.toFixed(0)}%`} />
-                <YAxis yAxisId="right" orientation="right" tick={false} tickLine={false} axisLine={false} width={isMobile ? 34 : 55} />
+                <YAxis yAxisId="right" orientation="right" tick={false} tickLine={false} axisLine={false} width={axisWidth} />
                 <ReferenceLine yAxisId="left" y={threshold}  stroke={COLOR_DOWN} strokeDasharray="4 2" />
                 <ReferenceLine yAxisId="left" y={-threshold} stroke={COLOR_DOWN} strokeDasharray="4 2" />
                 <ReferenceLine yAxisId="left" y={0}          stroke="#374151" />

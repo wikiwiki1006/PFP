@@ -134,6 +134,13 @@ export function formatAxisPrice(value: number | null | undefined, market?: Marke
   return sign + spec.symbol + Math.round(v).toLocaleString(spec.locale)
 }
 
+/** 숫자 문자열에 세 자리 쉼표 ("1192.33" → "1,192.33"). 정수부만 묶는다 —
+ *  반올림은 호출자가 이미 끝냈다 (toFixed 와 파이썬 `_quantize` 가 같은 규칙). */
+function groupDigits(s: string): string {
+  const [i, ...f] = s.split('.')
+  return i.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (f.length ? '.' + f.join('') : '')
+}
+
 /**
  * 큰 금액을 짧게. 단위 체계가 시장마다 다르다.
  *
@@ -147,8 +154,10 @@ export function formatCompact(value: number | null | undefined, market?: Market)
   const v = Math.abs(value)
 
   if (spec.code === 'KR') {
-    if (v >= 1e12) return `${sign}${spec.symbol}${(v / 1e12).toFixed(2)}조`
-    if (v >= 1e8)  return `${sign}${spec.symbol}${(v / 1e8).toFixed(2)}억`
+    // 조·억은 정수부에 자리구분을 넣는다 — 삼성전자 시가총액이 `₩1192.33조` 로
+    // 나왔다. 반올림은 그대로 toFixed (report_writer._fmt_amount 와 같은 규칙).
+    if (v >= 1e12) return `${sign}${spec.symbol}${groupDigits((v / 1e12).toFixed(2))}조`
+    if (v >= 1e8)  return `${sign}${spec.symbol}${groupDigits((v / 1e8).toFixed(2))}억`
     // 만 구간은 소수 1자리까지 쓰되 필요할 때만 붙인다. 정수로 반올림하면
     // 12,340 이 ₩1만 이 되어 19% 어긋나고, 14,999 는 33% 어긋난다. 달러 쪽
     // 같은 자릿수 구간(K)이 이미 소수 1자리라 정수 반올림은 비대칭이었다.
@@ -186,7 +195,7 @@ export function formatNumberInput(raw: string | number | null | undefined): stri
   const body = neg ? str.slice(1) : str
   const [intPart = '', ...rest] = body.split('.')
   const digits = intPart.replace(/\D/g, '')
-  const grouped = digits.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+  const grouped = groupDigits(digits)
   const frac = rest.length ? '.' + rest.join('').replace(/\D/g, '') : ''
   return (neg ? '-' : '') + grouped + frac
 }

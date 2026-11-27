@@ -21,6 +21,8 @@ from __future__ import annotations
 import io
 import logging
 import re
+import threading
+import time
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,132 @@ _KIND_URL = (
 _ALL_KEY   = "kr_listed_all"        # 전체 상장 종목 (검색용)
 _SCAN_KEY  = "kr_scan_universe"     # 시총 상위 (신호 스캔용)
 _NAME_KEY  = "kr_name_map"          # 티커 → 종목명
+_FUND_KEY  = "kr_fund_tickers"      # 네이버가 ETF·ETN 으로 분류한 티커 + 이름으로 가린 리츠·펀드
+
+
+# ── 프로세스 메모리 캐시 (ISSUES Q-14) ────────────────────────────────────────
+#
+# 한국 검색 한 번이 common_cache 를 세 번(상장목록 2,600행 · 이름 사전 · 유니버스) DB 에서
+# 읽었다 — 개발 DB 실측 0.85–0.94초, 운영에서 3–6초(`삼성` 6.1s). 상단 검색은 250ms
+# 디바운스로 타자마다 부른다. 세 값은 하루에 한 번도 잘 안 바뀌므로 프로세스 메모리에
+# 10분 둔다 — 검색은 메모리 조회가 된다.
+#
+# 키에 **읽은 함수**(`market_cache.get_common`)도 넣는다. 테스트가 그 함수를 대역으로
+# 바꿔 끼우면 다른 대역이 남긴 값을 주지 않는다 (운영에서는 늘 같은 함수다).
+# 빈 값·None 은 기억하지 않는다 — 수집기가 "비었으니 다시 만든다" 를 판단하는 값이다.
+
+_MEM_TTL = 600
+_mem: "dict[str, tuple[float, object, object]]" = {}
+_mem_lock = threading.Lock()
+
+
+def _source():
+    from backend.db import market_cache
+    return market_cache.get_common
+
+
+def _common(key: str, remember_empty: bool = False):
+    """common_cache 값 — 메모리(10분) → DB. 없으면 None.
+
+    `remember_empty` — 없음도 10분 기억한다 (ETF 집합처럼 "없으면 없는 대로" 인 값.
+    유니버스·이름 사전은 아니다: 비었다는 사실이 수집기의 재생성 신호다).
+    """
+    src = _source()
+    now = time.monotonic()
+    with _mem_lock:
+        hit = _mem.get(key)
+        if hit is not None and hit[2] is src and now - hit[0] < _MEM_TTL:
+            return hit[1]
+    val = src(key)
+    if val or remember_empty:
+        with _mem_lock:
+            _mem[key] = (now, val, src)
+    return val
+
+
+def _stale(key: str, max_age: float = 3600.0):
+    """만료된 메모리 값이라도 (같은 출처, `max_age` 초 이내면). DB·원천이 안 될 때만 쓴다.
+
+    상한을 두는 이유: 상한이 없으면 DB 가 빈 뒤로 이 프로세스는 원천을 다시 부르지 않고
+    옛 값을 영원히 준다. 한 시간마다 한 번은 원천으로 간다.
+    """
+    hit = _mem.get(key)
+    if hit is None or hit[2] is not _source() or time.monotonic() - hit[0] >= max_age:
+        return None
+    return hit[1]
+
+
+def _remember(key: str, val) -> None:
+    """방금 저장한 값을 메모리에도 둔다 — 이 프로세스의 다음 읽기가 DB 를 기다리지 않게."""
+    if val:
+        with _mem_lock:
+            _mem[key] = (time.monotonic(), val, _source())
+
+
+def clear_memory_cache() -> None:
+    with _mem_lock:
+        _mem.clear()
+
+
+# ── ETF·ETN·리츠·펀드 가리기 (ISSUES Q-13) ─────────────────────────────────────
+#
+# 스캔·페어 유니버스는 "KOSPI200·KOSDAQ150 종목" 이라고 화면에 적는다. 그런데 네이버
+# 시총 순위에는 ETF 가 섞여 있어(KOSPI 상위 100 중 10개가 ETF, 8페이지까지 304개)
+# 매수 목록에 'TIGER CD금리투자KIS(합성)'·'KODEX 머니마켓액티브'(RSI 100), 매도에
+# 'KODEX 반도체'·'맥쿼리인프라' 가 올랐고, 삼성전자의 1위 페어가 그 종목을 담은 ETF 였다.
+#
+# 1순위는 **구조 신호**다 — 네이버 응답의 `stockEndType` 이 'stock'/'etf'/'etn' 을
+# 가른다 (2026-11-23 실측: KOSPI 8페이지 stock 485 · etf 304 · etn 11, KOSDAQ 전부 stock).
+# 리츠·인프라펀드·선박펀드·스팩은 'stock' 으로 온다 — 이것만 **이름**으로 가린다.
+# 이름 규칙은 여기 한 곳이다 (test_korea_fund_filter.py 가 실제 이름으로 고정한다).
+# 예전에 저장된 유니버스(구조 신호 없이 만든 것)도 이름 규칙으로 걸러진다.
+
+# ETF 운용사 브랜드 — 이름 맨 앞, 뒤에 공백. 'HK이노엔'·'BNK금융지주' 같은 보통주는
+# 공백 없이 붙어 있어 걸리지 않는다.
+_ETF_BRANDS = (
+    "KODEX", "TIGER", "RISE", "KBSTAR", "ACE", "KINDEX", "ARIRANG", "HANARO", "SOL", "PLUS",
+    "KOSEF", "KIWOOM", "TIMEFOLIO", "TIME", "WOORI", "WON", "1Q", "BNK", "HK", "UNICORN",
+    "VITA", "TRUSTON", "DAISHIN343", "KCGI", "FOCUS", "ITF", "KoAct", "HEROES", "마이티",
+    "에셋플러스", "파워", "히어로즈", "마이다스", "흥국",
+)
+_FUND_NAME = re.compile(
+    r"^(?:" + "|".join(re.escape(b) for b in _ETF_BRANDS) + r")\s"   # ETF 브랜드
+    r"|ETN"                                    # ETN 은 이름에 'ETN' 이 붙는다
+    r"|(?<!메)리츠$|^이리츠"                   # 리츠 ('메리츠금융지주' 는 보통주)
+    r"|^(?:맥쿼리인프라|KB발해인프라)$"         # 상장 인프라펀드 ('NICE인프라' 는 보통주)
+    r"|\d+호$|스팩"                            # 선박투자회사(…12호)·기업인수목적회사
+    r"|채권|머니마켓|CD금리|MMF|KOFR"           # 현금성 상품 (브랜드가 바뀌어도 걸리게)
+)                                               # 대소문자 구분 — 'ETN' 이 아무 로마자 이름에나 걸리지 않게
+
+_structural_funds: "set[str]" = set()     # 이 프로세스가 네이버에서 본 etf/etn
+
+
+def is_fund_name(name: str) -> bool:
+    """이름만으로 ETF·ETN·리츠·인프라·선박펀드·스팩·현금성 상품으로 보이는가."""
+    return bool(name) and bool(_FUND_NAME.search(name.strip()))
+
+
+def _fund_lookup():
+    """(구조 신호 집합, 이름 사전) — 네트워크를 타지 않는다 (캐시에 있는 것만)."""
+    structural = set(_structural_funds)
+    structural.update(_common(_FUND_KEY, remember_empty=True) or [])
+    names = dict(_common(_NAME_KEY) or {})
+    return structural, names
+
+
+def is_fund(ticker: str, _lookup=None) -> bool:
+    """한국 티커가 ETF·ETN·리츠·펀드인가. 한국 접미사가 아니면 False (미국 ETF 는 다루지 않는다)."""
+    t = (ticker or "").upper().strip()
+    if not t.endswith((".KS", ".KQ")):
+        return False
+    structural, names = _lookup or _fund_lookup()
+    return t in structural or is_fund_name(names.get(t, ""))
+
+
+def drop_funds(tickers: "list[str]") -> "list[str]":
+    """유니버스에서 ETF·ETN·리츠·펀드를 뺀다 (순서 유지)."""
+    lk = _fund_lookup()
+    return [t for t in tickers if not is_fund(t, lk)]
 
 KOSPI_TOP  = 200    # KOSPI 200 에 대응
 KOSDAQ_TOP = 150    # KOSDAQ 150 에 대응
@@ -72,25 +200,141 @@ def fetch_listed_from_krx() -> list[dict]:
     return out
 
 
+# 네이버 시총 순위 **전 페이지** — KIND 가 막힌 곳(운영 Cloud Run 싱가포르, 해외 IP 403)의
+# 전체 상장목록. 예전에는 대신할 것이 없어 운영의 상장목록이 **비어 있었다** — 그래서
+# `lookup` 이 모든 한국 종목에 None, ticker-exists 는 005930 도 exists:false, 거래 바의
+# 현재가 조회는 전부 404 → "삼성전자은(는) 유효하지 않은 종목입니다" 였다 (2026-11-27 운영
+# 실측: 검색은 이름 사전으로 삼성전자를 찾는데 ticker-exists 는 false). 코스닥은 시총 상위
+# 150 밖이면 이름 사전에도 없어 검색조차 안 됐다.
+#
+# 페이지당 100행이 상한이다 (pageSize 500 은 JSON 이 아닌 응답 — 2026-11-27 실측).
+# KOSPI 2,488 · KOSDAQ 1,800 여 행 (ETF 포함) → 40여 요청을 4개씩 나눠 받는다.
+# ETF·ETN 은 뺀다 — KIND 목록(상장법인)과 같은 범위다. **한 페이지라도 실패하면 예외** —
+# 반쪽 목록을 30일 저장하면 빠진 종목이 그 기간 내내 '없는 종목' 이 된다.
+_NAVER_PAGE = 100
+_NAVER_PAGE_MAX = 60        # 응답이 이상해도(전체 수가 터무니없이 큼) 이 이상은 돌지 않는다
+
+
+def fetch_listed_from_naver() -> list[dict]:
+    """네이버 시총 순위 전 페이지 → [{ticker, name, board, sector}] (보통주·우선주·리츠 등, ETF·ETN 제외)."""
+    import math
+    from concurrent.futures import ThreadPoolExecutor
+
+    import requests
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                      "AppleWebKit/537.36 Chrome/120",
+        "Referer": "https://m.stock.naver.com/",
+    }
+
+    def _page(board: str, page: int) -> dict:
+        r = requests.get(_NAVER_MV.format(board=board),
+                         params={"page": page, "pageSize": _NAVER_PAGE},
+                         headers=headers, timeout=20)
+        r.raise_for_status()
+        return r.json()
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    for board, suffix, _want in _NAVER_BOARDS:
+        first = _page(board, 1)
+        total = int(first.get("totalCount") or 0)
+        pages = min(_NAVER_PAGE_MAX, max(1, math.ceil(total / _NAVER_PAGE)))
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            rest = list(ex.map(lambda p: _page(board, p), range(2, pages + 1)))
+        rows = [r for payload in [first, *rest] for r in (payload.get("stocks") or [])]
+        kept = 0
+        for row in rows:
+            code = str(row.get("itemCode") or "")
+            name = str(row.get("stockName") or "").strip()
+            if len(code) != 6 or not name:
+                continue
+            if str(row.get("stockEndType") or "stock").lower() != "stock":
+                continue
+            ticker = f"{code}{suffix}"
+            if ticker in seen:          # 실시간 정렬이라 페이지 사이에 중복이 생긴다
+                continue
+            seen.add(ticker)
+            out.append({"ticker": ticker, "name": name, "board": board, "sector": ""})
+            kept += 1
+        if total and len(rows) < total * 0.9:
+            # 페이지 사이에 순위가 바뀌면 몇 행은 어긋난다. 그 이상 모자라면 응답이 바뀐 것이다.
+            raise RuntimeError(f"네이버 상장목록 {board}: {total}행 중 {len(rows)}행만 받았다")
+        if kept == 0:
+            raise RuntimeError(f"네이버 상장목록 {board}: 보통주가 한 행도 없다 (응답 형태 변경?)")
+    return out
+
+
+# KRX KIND 가 실패하면(해외 IP 403 — Cloud Run 싱가포르) 이만큼은 다시 부르지 않는다.
+# 예전에는 캐시가 빈 동안 **검색 한 번마다** KIND 로 나갔다 (timeout 30초).
+_KIND_RETRY_SEC = 30 * 60
+_kind_down_until = 0.0
+# 목록을 원천에서 받는 일은 한 스레드만 — 캐시가 빈 순간 검색 요청 여럿이 동시에 KIND·네이버로
+# 나가지 않게. 기다린 쪽은 받아 둔 값을 읽는다.
+_listing_fetch_lock = threading.Lock()
+
+
 def get_listed_all(refresh: bool = False) -> list[dict]:
-    """전체 상장 종목. DB 캐시 우선, 없으면 KRX 에서 받아 저장(30일)."""
-    from backend.db.market_cache import get_common, save_common
+    """전체 상장 종목. 메모리(10분) → DB 캐시 → KRX KIND (막히면 네이버 전 페이지) 에서 받아 저장(30일).
+
+    둘 다 실패하면 [] — 호출자는 '목록 없음' 을 '종목 없음' 으로 읽지 않는다 (`listing_available`)."""
+    global _kind_down_until
 
     if not refresh:
-        cached = get_common(_ALL_KEY)
+        cached = _common(_ALL_KEY)
         if cached:
             return cached
+        if time.monotonic() < _kind_down_until:
+            return _stale(_ALL_KEY) or []
 
+    # 원천 조회는 한 스레드만. 기다린 쪽은 그사이 저장된 값을 읽는다 (refresh 는 직접 받는다).
+    if not _listing_fetch_lock.acquire(timeout=60):
+        logger.warning("한국 상장목록: 다른 요청의 수집을 60초 기다렸지만 끝나지 않았다 — 받아 둔 값으로 답한다")
+        return _common(_ALL_KEY) or _stale(_ALL_KEY) or []
+    try:
+        if not refresh:
+            cached = _common(_ALL_KEY)
+            if cached:
+                return cached
+            if time.monotonic() < _kind_down_until:
+                return _stale(_ALL_KEY) or []
+        return _fetch_and_store_listing()
+    finally:
+        _listing_fetch_lock.release()
+
+
+def _fetch_and_store_listing() -> list[dict]:
+    global _kind_down_until
+    from backend.db.market_cache import save_common
+
+    source = "KRX KIND"
     try:
         rows = fetch_listed_from_krx()
     except Exception as e:
-        logger.error(f"KRX 상장목록 수집 실패: {e}")
-        return get_common(_ALL_KEY) or []
+        logger.warning(f"KRX 상장목록 수집 실패 — 네이버 시총 전 페이지로 받는다: {e}")
+        rows = []
+    if not rows:
+        source = "네이버"
+        try:
+            rows = fetch_listed_from_naver()
+        except Exception as e:
+            _kind_down_until = time.monotonic() + _KIND_RETRY_SEC
+            logger.error(f"한국 상장목록을 KIND·네이버 어디서도 받지 못했다 — {_KIND_RETRY_SEC // 60}분 "
+                         f"동안 다시 시도하지 않는다. 그동안 한국 종목 확인은 이름 사전(시총 상위)에만 "
+                         f"기대고, 사전에도 없으면 '확인 불가'(503)로 답한다: {e}")
+            return _common(_ALL_KEY) or _stale(_ALL_KEY) or []
 
     if rows:
         save_common(_ALL_KEY, rows, ttl_seconds=86400 * 30)
-        logger.info(f"KRX 상장목록 {len(rows)}종목 저장")
+        _remember(_ALL_KEY, rows)
+        logger.info(f"한국 상장목록 {len(rows)}종목 저장 ({source})")
     return rows
+
+
+def listing_available() -> bool:
+    """전체 상장목록을 갖고 있는가 (원천을 부를 수 있다). False 면 '목록에 없다' 는 '없는 종목' 이 아니다."""
+    return bool(get_listed_all())
 
 
 # 네이버 시총 순위 — **JSON API 를 쓴다. HTML 을 긁지 않는다.**
@@ -146,6 +390,7 @@ def fetch_top_by_marketcap() -> tuple[list[str], dict[str, str]]:
     universe: list[str] = []
     names: dict[str, str] = {}
     seen: set[str] = set()
+    funds: set[str] = set()
     for board, suffix, want in _NAVER_BOARDS:
         picked: list[str] = []
         page = 1
@@ -169,6 +414,13 @@ def fetch_top_by_marketcap() -> tuple[list[str], dict[str, str]]:
                 if len(code) != 6 or not name:
                     logger.warning("네이버 시총 %s: 예상 밖의 행 %r", board, list(row)[:6])
                     continue
+                # ETF·ETN 은 네이버가 `stockEndType` 으로 가른다 (Q-13). 필드가 없으면
+                # 주식으로 본다 — 빠졌다고 전부 버리면 유니버스가 0 이 된다. 리츠·
+                # 인프라·스팩은 'stock' 으로 오므로 이름 규칙으로 가린다.
+                end_type = str(row.get("stockEndType") or "stock").lower()
+                if end_type != "stock" or is_fund_name(name):
+                    funds.add(f"{code}{suffix}")
+                    continue
                 if _is_common_stock(code):
                     ticker = f"{code}{suffix}"
                     # 페이지 사이에 중복이 생긴다. 이 API 는 시총 내림차순으로
@@ -186,6 +438,9 @@ def fetch_top_by_marketcap() -> tuple[list[str], dict[str, str]]:
         if len(picked) < want:
             logger.warning("%s 목표 %d 중 %d종목만 수집", suffix, want, len(picked))
         universe += picked[:want]
+    if funds:
+        _structural_funds.update(funds)
+        logger.info("네이버 시총 순위에서 ETF·ETN·리츠·펀드 %d개를 유니버스에서 뺐다", len(funds))
     return universe, {t: n for t, n in names.items() if t in set(universe)}
 
 
@@ -206,6 +461,12 @@ def rebuild_scan_universe(max_probe: Optional[int] = None) -> dict:
     fast, fast_names = fetch_top_by_marketcap()
     if len(fast) >= (KOSPI_TOP + KOSDAQ_TOP) * 0.8:
         save_common(_SCAN_KEY, fast, ttl_seconds=86400 * 7)
+        _remember(_SCAN_KEY, fast)
+        if _structural_funds:
+            # 다른 인스턴스·예전 캐시(구조 신호 없이 만든 유니버스)도 같은 판정을 쓰게 남긴다.
+            funds = sorted(set(_common(_FUND_KEY) or []) | _structural_funds)
+            save_common(_FUND_KEY, funds, ttl_seconds=86400 * 30)
+            _remember(_FUND_KEY, funds)
         if fast_names:
             # **덮어쓰지 않고 합친다.** 시총 상위 350종의 이름으로 통째로
             # 갈아치우면 그 밖의 종목은 화면에 코드만 남는다 (상장 전체는
@@ -218,6 +479,7 @@ def rebuild_scan_universe(max_probe: Optional[int] = None) -> dict:
             merged = dict(get_common(_NAME_KEY) or {})
             merged.update(fast_names)
             save_common(_NAME_KEY, merged, ttl_seconds=86400 * 7)
+            _remember(_NAME_KEY, merged)
         logger.info(f"한국 스캔 유니버스 {len(fast)}종목 (네이버 시총순)")
         return {"ok": True, "universe": len(fast), "source": "naver", "remaining": 0}
     logger.warning(f"네이버 시총 수집 부족({len(fast)}종목) — yfinance 폴백")
@@ -265,6 +527,7 @@ def rebuild_scan_universe(max_probe: Optional[int] = None) -> dict:
     enough = len(universe) >= (KOSPI_TOP + KOSDAQ_TOP) * 0.8
     ttl = 86400 * 7 if enough else 1800
     save_common(_SCAN_KEY, universe, ttl_seconds=ttl)
+    _remember(_SCAN_KEY, universe)
 
     logger.info("한국 스캔 유니버스 %d종목 (시총 조회 완료 %d, 남음 %d, TTL %ds)",
                 len(universe), len(caps), remaining, ttl)
@@ -284,9 +547,60 @@ def get_scan_universe() -> list[str]:
 
     캐시가 비어 있으면 빈 리스트를 돌려준다 — 여기서 만들지 않는다.
     요청 처리 중에 한 시간짜리 작업을 시작하면 안 된다.
+
+    ETF·ETN·리츠·펀드는 뺀다 (ISSUES Q-13, `drop_funds`). 새로 만드는 유니버스는 이미
+    구조 신호로 걸러져 있고, 그 전에 저장된 목록(7일)은 여기서 이름 규칙으로 걸러진다.
+    수집기·스캔·페어가 전부 이 함수를 지나므로 한 자리에서 거른다.
     """
-    from backend.db.market_cache import get_common
-    return get_common(_SCAN_KEY) or []
+    u = _common(_SCAN_KEY) or []
+    return drop_funds(list(u)) if u else []
+
+
+# 검색 별칭 — **사람이 치는 말 → 목록에 적힌 표기** (ISSUES Q-14). 한 곳에 둔다.
+# 앞부분 치환이다: '엘지전자' → 'LG전자', '에스케이하이닉스' → 'SK하이닉스'. 긴 것부터 본다
+# ('케이티앤지' 가 '케이티' 보다 먼저). 작게 유지한다 — 목록에 실제로 있는 표기로만 바꾼다.
+_NAME_ALIASES = {
+    # 로마자 회사명의 한글 읽기
+    "네이버": "NAVER", "엘지": "LG", "에스케이": "SK", "케이티앤지": "KT&G", "케이티": "KT",
+    "포스코": "POSCO", "씨제이": "CJ", "케이비": "KB", "에이치디": "HD", "지에스": "GS",
+    "엘에스": "LS", "디비": "DB", "에쓰오일": "S-OIL", "에스오일": "S-OIL", "비엔케이": "BNK",
+    "에이치엠엠": "HMM", "케이씨씨": "KCC",
+    # 한글 회사명의 로마자 표기
+    "samsung": "삼성", "hyundai": "현대", "kakao": "카카오", "kia": "기아",
+    "celltrion": "셀트리온", "hanwha": "한화", "lotte": "롯데", "hynix": "하이닉스",
+    "naver": "NAVER", "doosan": "두산", "posco": "POSCO",
+}
+_ALIAS_KEYS = sorted(_NAME_ALIASES, key=len, reverse=True)
+
+# 뉴스 검색어 — 화면 이름이 로마자인데 한국 기사는 한글로 쓰는 종목 (naver_news).
+_NEWS_QUERY_NAME = {"NAVER": "네이버"}
+
+
+def _query_variants(q: str) -> "list[str]":
+    """검색어 → 대조할 표기들 (대문자). 원래 검색어가 첫째다."""
+    base = q.strip()
+    out: list[str] = []
+
+    def _add(s: str) -> None:
+        s = s.strip().upper()
+        if s and s not in out:
+            out.append(s)
+
+    _add(base)
+    _add(base.replace(" ", ""))
+    low = base.replace(" ", "").lower()
+    for k in _ALIAS_KEYS:
+        if low.startswith(k):
+            _add(_NAME_ALIASES[k] + base.replace(" ", "")[len(k):])
+            break
+    return out
+
+
+def news_query_name(ticker: str) -> str:
+    """뉴스를 찾을 한국어 종목명. 모르면 '' — 코드로 찾지 않는다 (코드가 든 아무 기사나 나온다)."""
+    t = (ticker or "").upper().strip()
+    name = name_map().get(t) or ((lookup(t) or {}).get("name") or "")
+    return _NEWS_QUERY_NAME.get(name, name)
 
 
 def search_listed(query: str, limit: int = 5) -> list[dict]:
@@ -308,11 +622,16 @@ def search_listed(query: str, limit: int = 5) -> list[dict]:
     그래서 두 이름 모두로 찾고, 돌려주는 이름은 **화면과 같은 이름**(사전 우선)
     이다. 사전에만 있는 종목(ETF 등)도 찾는다. 상장목록에 같은 종목이 두 번
     있는 경우가 있어 티커로 접는다.
+
+    **사람이 치는 말과 목록의 표기가 다를 때**는 별칭(`_NAME_ALIASES`)으로 검색어를
+    하나 더 만든다 — '네이버' → 'NAVER', '엘지전자' → 'LG전자', 'samsung' → '삼성'
+    (ISSUES Q-14: '네이버' 가 결과 없음이었다). 띄어쓰기도 무시한다 ('SK 하이닉스').
+    세 목록은 메모리 캐시라(`_common`) 검색 한 번은 DB 를 기다리지 않는다.
     """
     q = (query or "").strip()
     if not q:
         return []
-    qu = q.upper()
+    variants = _query_variants(q)
 
     display = name_map()
     candidates: dict[str, set[str]] = {}
@@ -327,14 +646,20 @@ def search_listed(query: str, limit: int = 5) -> list[dict]:
     for t, names in candidates.items():
         code = t.split(".")[0]
         ups = {n.upper() for n in names if n}
+        ups |= {n.replace(" ", "") for n in ups}
         shown = display.get(t) or next((n for n in sorted(names) if n), "")
         row = {"ticker": t, "name": shown}
-        if code == q or qu in ups:
-            exact.append(row)
-        elif code.startswith(q) or any(n.startswith(qu) for n in ups):
-            starts.append(row)
-        elif any(qu in n for n in ups):
-            contains.append(row)
+        group = None
+        for v in variants:
+            if code == v or v in ups:
+                group = 0
+                break
+            if code.startswith(v) or any(n.startswith(v) for n in ups):
+                group = 1 if group is None else min(group, 1)
+            elif group is None and any(v in n for n in ups):
+                group = 2
+        if group is not None:
+            (exact, starts, contains)[group].append(row)
 
     # 같은 묶음 안에서는 큰 회사를 먼저 보여준다. 이름 길이로만 정렬하면
     # '삼성'을 쳤을 때 삼성제약이 삼성전자보다 앞에 온다(둘 다 네 글자라
@@ -365,13 +690,46 @@ def lookup(ticker: str) -> Optional[dict]:
     # 실제로 삼성전자가 그렇게 조회되지 않았다.
     code = sym.split(".")[0]
     try:
-        for row in get_listed_all():
-            t = (row.get("ticker") or "").upper()
-            if t == sym or t.split(".")[0] == code:
-                return {"ticker": row["ticker"], "name": row.get("name") or "", "is_etf": False}
+        row = _code_index(get_listed_all()).get(code)
+        if row is not None:
+            return {"ticker": row["ticker"], "name": row.get("name") or "", "is_etf": False}
     except Exception as e:
         logger.warning(f"korea_universe 조회 실패 ({sym}): {e}")
+    # 상장목록에 없으면 이름 사전(네이버 시총 상위)에서. 상장목록이 비어 있는 동안(KIND·네이버
+    # 전 페이지 둘 다 실패) 사전에 있는 종목까지 '없는 종목' 이 되지 않게 — 검색은 사전으로
+    # 찾아 주는데 현재가·매수 확인은 404 였다 (2026-11-27 운영). **받아 둔 사전만** 본다 —
+    # 없는 코드 하나 확인하려고 네이버로 나가지 않는다 (사전은 검색·이름 표시가 채운다).
+    if re.fullmatch(r"\d{6}", code):
+        try:
+            names = _common(_NAME_KEY) or _stale(_NAME_KEY) or {}
+            for t in (f"{code}.KS", f"{code}.KQ"):
+                if names.get(t):
+                    return {"ticker": t, "name": names[t], "is_etf": False}
+        except Exception as e:
+            logger.warning(f"korea_universe 이름 사전 조회 실패 ({sym}): {e}")
     return None
+
+
+_index_memo: "tuple[int, int, dict] | None" = None
+
+
+def _code_index(rows: "list[dict]") -> "dict[str, dict]":
+    """6자리 코드 → 상장목록 행 (첫 행). 같은 목록 객체면 다시 만들지 않는다.
+
+    `get_listed_all()` 은 메모리 캐시라 같은 객체를 돌려준다 — 2,600행을 매 조회마다
+    훑던 것(ticker-exists 한 번에 0.5초대)이 사전 조회가 된다.
+    """
+    global _index_memo
+    memo = _index_memo
+    if memo is not None and memo[0] == id(rows) and memo[1] == len(rows):
+        return memo[2]
+    idx: dict[str, dict] = {}
+    for row in rows:
+        t = (row.get("ticker") or "").upper()
+        if t:
+            idx.setdefault(t.split(".")[0], row)
+    _index_memo = (id(rows), len(rows), idx)
+    return idx
 
 
 def name_map() -> dict[str, str]:
@@ -381,11 +739,16 @@ def name_map() -> dict[str, str]:
     상장목록은 전 종목을 담고 있어 더 넓지만 해외 IP 에서 403 이라, 서버가
     한국 밖에 있으면 그 경로만으로는 이름이 하나도 나오지 않는다.
     """
-    from backend.db.market_cache import get_common, save_common
+    from backend.db.market_cache import save_common
 
-    cached = get_common(_NAME_KEY)
+    cached = _common(_NAME_KEY)          # 메모리(10분) → DB (Q-14: 첫 로드 10초)
     if cached:
         return dict(cached)
+    # 방금 이 프로세스가 직접 채운 사전(저장이 실패했어도)이 있으면 그것을 쓴다 —
+    # DB 가 비어 있는 동안 요청마다 네이버·KRX 로 다시 나가지 않는다.
+    stale = _stale(_NAME_KEY)
+    if stale:
+        return dict(stale)
 
     # 캐시가 없으면 직접 채운다. 유니버스가 이미 만들어져 있으면 재생성이
     # 걸리지 않아 이름만 영영 비는데, 시총 페이지 조회는 2초면 끝난다.
@@ -406,6 +769,7 @@ def name_map() -> dict[str, str]:
 
     if names:
         save_common(_NAME_KEY, names, ttl_seconds=86400 * 7)
+        _remember(_NAME_KEY, names)
     else:
         # 둘 다 실패했다. 빈 사전을 캐시에 넣으면 그 상태가 7일 굳는다.
         logger.warning("한국 종목명을 한 곳에서도 받지 못했습니다 — 화면에 코드만 나옵니다")

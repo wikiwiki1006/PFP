@@ -122,11 +122,14 @@ def search(
     system: Optional[str] = None,
     timeout: int = 30,
     scope_by_market: bool = True,
+    normalize_krw: bool = True,
 ) -> str:
     """Perplexity 검색 결과 텍스트. 실패하면 `""` 이고, 이유는 로그에 남는다.
 
     `label` 은 로그에만 쓴다 — 어느 리포트의 뉴스가 빠졌는지 알아야
     나중에 그 리포트가 왜 얇은지 설명할 수 있다.
+
+    `normalize_krw` 는 원화 금액의 영문 단위를 조·억·만으로 바꾼다 (아래 본문 참고).
 
     `scope_by_market` 은 검색 출처를 그 시장 쪽으로 좁힌다(한국이면 국내
     경제지). 프롬프트로 관점만 바꾸고 출처가 미국 매체뿐이면 한국 이야기가
@@ -139,8 +142,16 @@ def search(
     if data is None:
         return ""
     try:
-        return data["choices"][0]["message"]["content"]
+        text = data["choices"][0]["message"]["content"]
     except Exception:
         logger.warning("%sPerplexity 응답 형식이 예상과 다르다 — 뉴스 없이 진행 (keys=%s)",
                        who, list(data)[:6])
         return ""
+    # 영문 기사의 원화 금액("KRW 437.7 billion", "₩130.5bn")을 조·억·만으로 바꿔서
+    # 넘긴다. 이 텍스트는 그대로 모델 입력이 되고, 모델은 bn 을 옮겨 적거나 billion 을
+    # 억으로 잘못 옮겼다 — 조선 리포트의 KPI 표 ₩437.7bn / 본문 437.7억 (10배, ISSUES Q-22).
+    # 결과를 쓰는 곳이 여럿이라(리포트·브리핑·매크로·최적화) 여기 한 곳에서 한다.
+    if normalize_krw:
+        from backend.services.report_writer import normalize_krw_amounts
+        text = normalize_krw_amounts(text)
+    return text

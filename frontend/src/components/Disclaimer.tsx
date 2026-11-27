@@ -43,6 +43,8 @@ export const AI_LABEL_REPORT = '※ 이 리포트는 생성형 AI가 작성한 A
 export const AI_LABEL_SCENARIO = '※ 이 시나리오 분석은 생성형 AI가 작성한 AI 생성물입니다.'
 // 전날 브리핑은 본문 전체를 모델이 쓴다 — backend/services/disclaimer.py 와 같은 문장.
 export const AI_LABEL_BRIEF = '※ 이 브리핑은 생성형 AI가 작성한 AI 생성물입니다.'
+// AI 피드백 — backend/services/disclaimer.py 의 AI_LABEL_FEEDBACK 과 같은 문장.
+export const AI_LABEL_FEEDBACK = '※ 이 피드백은 생성형 AI가 작성한 AI 생성물입니다.'
 export const AI_LABEL_OPTIMIZER_VIEW =
   '※ AI 뷰(종목별 기대수익률·신뢰도·근거)는 생성형 AI가 작성한 AI 생성물입니다.'
 

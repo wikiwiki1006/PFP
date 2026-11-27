@@ -142,8 +142,9 @@ export interface HoldingDetail {
   avg_cost: number
   current_price: number
   market_value: number
-  pnl: number
-  /** null = 취득단가가 없어 수익률 계산 불가 (0%와 구분해야 함). */
+  /** null = 시세가 없어 손익을 계산할 수 없음 (price_source 'cost'). */
+  pnl: number | null
+  /** null = 취득단가가 없거나 시세가 없어 수익률 계산 불가 (0%와 구분해야 함). */
   pnl_pct: number | null
   sector: string
   /** null = 총 평가액이 0이라 비중 계산 불가 (0%와 구분해야 함). */
@@ -154,6 +155,26 @@ export interface HoldingDetail {
   as_of?: string | null
   /** 장중 실시간 가격으로 계산됐는지. */
   is_live?: boolean
+  /** 현재가의 출처. 'live' 실시간 · 'close' 확정 종가 · 'last_close' 최근 시세를 못 받아
+   *  마지막 DB 종가 · 'cost' 시세가 아예 없어 **원가로 평가** (이때 수익률·손익은 null).
+   *  예전에는 가격이 없으면 0 으로 쳐서 −100% 로 보였다 (ISSUES P-7). */
+  price_source?: 'live' | 'close' | 'last_close' | 'cost'
+  /** 이 종목 거래소의 지금 세션 (market_calendar.market_session). 'pre'·'post' 에 실시간가면
+   *  정규장 종가가 아니라 시간외 체결이다 (ISSUES O-3). 현금은 null. */
+  session?: 'pre' | 'open' | 'post' | 'closed' | null
+}
+
+/** `GET /api/portfolio/holdings/{ticker}/delete-preview` — 보유를 '기록에서 지우기' 전에
+ *  무엇이 바뀌는지 (ISSUES P-16). */
+export interface HoldingDeletePreview {
+  ticker: string
+  /** 이 종목 거래를 지우면 현금에 더해지는 금액 (순원가). 음수면 현금이 줄어든다. */
+  cash_restored: number
+  /** 같이 사라지는 실현손익. null = 계산 불가. */
+  realized_pnl_removed: number | null
+  trades_removed: number
+  /** 지우면 원장이 깨져(남은 거래의 현금 부족 등) 서버가 거부할 경우 그 문장. 아니면 null. */
+  blocked_reason?: string | null
 }
 
 export interface SectorWeights {
@@ -164,7 +185,8 @@ export interface Trade {
   id?: number
   date: string
   ticker: string
-  type: 'ADD' | 'SOLD' | 'UPDATE' | 'BUY' | 'SELL'
+  /** ADJUST = ✎ 보유 정정 (q 수량 변화 ±, price 총원가 변화 ±, 현금 영향 없음). */
+  type: 'ADD' | 'SOLD' | 'UPDATE' | 'BUY' | 'SELL' | 'DEPOSIT' | 'WITHDRAW' | 'ADJUST'
   q: number
   price: number | null
   memo?: string | null
@@ -235,6 +257,19 @@ export interface EarningsEvent {
 }
 
 // Signals Types
+
+/** 일봉으로 그린 응답의 기준일 표지 (`market_data.data_freshness`, ISSUES R-5).
+ *  한국은 장 마감 뒤 몇 시간 동안 막 끝난 세션의 일봉이 없다 — 그동안 화면이 조용히
+ *  전 세션에서 끝나지 않도록 서버가 '며칠 종가까지인가' 와 '뒤처졌는가' 를 준다. */
+export interface DataFreshness {
+  /** 데이터의 마지막 날짜 (YYYY-MM-DD). 없으면 null. */
+  as_of?: string | null
+  /** 그 종목 시장의 마지막 확정 세션. 판정 대상이 아니거나(암호화폐 등) 모르면 null. */
+  expected_as_of?: string | null
+  /** as_of 가 마지막 확정 세션보다 앞서면 true. **null 은 '모름'** 이다 (false 가 아니다). */
+  behind?: boolean | null
+}
+
 interface RegimeChartPoint {
   date: string
   price: number
@@ -244,7 +279,7 @@ interface RegimeChartPoint {
 /** 카우프만 ER 기반 3국면. */
 type RegimeLabel = 'Bull' | 'Sideways' | 'Bear' | 'Unknown'
 
-export interface MarketRegime {
+export interface MarketRegime extends DataFreshness {
   ticker: string
   current_regime: RegimeLabel
   regime_pct: Partial<Record<RegimeLabel, number>>
@@ -284,7 +319,7 @@ export interface SignalScanPick {
   name?: string
 }
 
-export interface SignalScanResult {
+export interface SignalScanResult extends DataFreshness {
   /** 점수 상위 N개 (섹터 무관). */
   long_picks: SignalScanPick[]
   short_picks: SignalScanPick[]
@@ -299,7 +334,7 @@ export interface SignalScanResult {
 }
 
 /** 검색된 임의 종목의 매수/매도 참고 점수 — Signal Scan 상위 N개에 없어도 조회 가능. */
-export interface SignalScoreResult {
+export interface SignalScoreResult extends DataFreshness {
   ticker: string
   price: number | null
   insufficient_history: boolean
@@ -338,7 +373,7 @@ interface TechnicalChartKeyPoint {
   type: 'BAND_BREAK_UP' | 'BAND_BREAK_DOWN' | 'RESISTANCE_BREAK'
 }
 
-export interface TechnicalChartResult {
+export interface TechnicalChartResult extends DataFreshness {
   ticker: string
   series: TechnicalChartPoint[]
   key_points: TechnicalChartKeyPoint[]
@@ -365,7 +400,7 @@ interface PairsAutoBreach {
   spread: number
 }
 
-export interface PairsAutoResult {
+export interface PairsAutoResult extends DataFreshness {
   ticker: string
   base_sector?: string
   matches: PairsAutoMatch[]
@@ -433,6 +468,8 @@ export interface OptimizationMode {
   max_drawdown?: number
   calmar_ratio?: number
   beta?: number | null
+  /** 1일 기준 95% CVaR (최악 5% 일간 수익률의 평균, 소수). 연환산하지 않는다 —
+   *  √252 를 곱하면 롱 온리에서 −100% 아래가 나왔다. */
   cvar_95?: number
 }
 
@@ -522,6 +559,11 @@ export interface ReportFile {
   size_kb: number
   mtime: number
   model_tier?: string
+  /** 서버가 붙이는 사람이 읽는 제목. 없으면(옛 행·옛 서버) 파일명에서 만든다
+   *  (lib/reportHistory.ts `historyRowTitle`, ISSUES Q-26). */
+  title?: string | null
+  /** 종목 리포트의 티커 (저장 때 metadata). */
+  ticker?: string | null
 }
 
 export interface Industry {
@@ -541,7 +583,8 @@ export interface OHLCVPoint {
   high: number
   low: number
   close: number
-  volume: number
+  /** null = 거래량을 모른다 (막 끝난 한국 세션을 메타·5분봉으로 만든 봉 — 0 은 '거래 없음' 이라 쓰지 않는다). */
+  volume: number | null
   ma20: number | null
   ma50: number | null
   ma200: number | null
@@ -580,7 +623,9 @@ interface TickerDetailRisk {
   avg_volume: number | null
   rsi14: number | null
   current_price: number
-  change_pct: number
+  /** null = 전일 종가를 모른다 (공식 종가로 헤더를 채웠는데 그 앞 세션 봉도 비었을 때, 또는
+   *  바로 앞 세션 봉이 빠졌는데 그 세션의 공식 종가를 모를 때 — 두 세션 변동을 하루 등락으로 내지 않는다). */
+  change_pct: number | null
 }
 
 interface TickerDetailVar {
@@ -643,5 +688,28 @@ export interface TickerDetail {
   /** 캐시된 본문에 최근 일봉을 덧씌운 결과 (routers/ticker.py `_overlay_recent_bars`).
    *  ok=false 면 최신 시세를 받지 못해 last_date 까지만 있다.
    *  live=true 면 마지막 봉이 정규장 진행 중인 부분 봉이다. */
-  bars_refresh?: { ok: boolean; last_date: string | null; live: boolean }
+  bars_refresh?: {
+    ok: boolean
+    last_date: string | null
+    live: boolean
+    /** 확정 세션의 봉이 빠졌다 — 마지막 봉이 그 시장의 마지막 확정 세션(expected_date)보다 앞서거나,
+     *  그 뒤 봉은 있는데 그 세션만 비었다(missing_date). ok 도 false (ISSUES R-1).
+     *  null 은 '모름'. 옛 응답에는 없다. */
+    behind?: boolean | null
+    expected_date?: string | null
+    /** 확정 세션의 봉이 빠졌으면 그 날짜 — 그 뒤 봉은 있는데 그 세션만 없을 때도 있다 (야후 구멍).
+     *  그때도 behind=true · ok=false 다. */
+    missing_date?: string | null
+    /** 위험 지표(RSI·변동성·VaR)를 며칠 종가까지로 쟀는가 */
+    stats_as_of?: string | null
+    /** 퀀트·국면·패닉 점수가 며칠 종가 기준인가 */
+    quant_as_of?: string | null
+    /** 성과표(1W~5Y·52주 고저)가 며칠 종가 기준인가 */
+    perf_as_of?: string | null
+    /** 헤더 현재가·등락률이 며칠 종가인가. 뒤처졌어도 공식 종가를 알면 expected_date 다. */
+    price_as_of?: string | null
+  }
+  /** ohlcv 가 배당·분할 반영 수정주가인가 (ISSUES D-2). true 면 차트에 '수정주가' 표지.
+   *  없으면(옛 응답) 모른다 — 표지를 붙이지 않는다. */
+  ohlc_adjusted?: boolean | null
 }

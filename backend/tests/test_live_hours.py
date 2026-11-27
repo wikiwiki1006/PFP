@@ -48,11 +48,21 @@ def test_us_ticker_follows_us_hours():
     assert _can_move_at("AAPL", WEEKEND) is False
 
 
-@pytest.mark.parametrize("ticker", ["BTC-USD", "USDKRW=X", "CL=F"])
+@pytest.mark.parametrize("ticker", ["BTC-USD", "CL=F"])
 def test_round_the_clock_assets_always_move(ticker):
     """24시간 자산은 시간대와 무관하게 계속 움직인다."""
     for when in (KR_SESSION, KR_AFTER, US_SESSION, WEEKEND):
         assert _can_move_at(ticker, when) is True
+
+
+def test_fx_moves_on_weekdays_but_rests_over_the_weekend_closure():
+    """환율은 평일엔 밤낮없이 움직이지만 주말 휴장(금 17:00 → 일 17:00 ET)에는 쉰다.
+    예전에는 '항상 움직임' 이라 주말 내내 다시 받아 왔다 (ISSUES Q-4)."""
+    for when in (KR_SESSION, KR_AFTER, US_SESSION):
+        assert _can_move_at("USDKRW=X", when) is True
+    assert _can_move_at("USDKRW=X", WEEKEND) is False
+    sunday_evening = datetime(2026, 9, 6, 18, 0, tzinfo=ET)      # 일 18:00 ET — 다시 열림
+    assert _can_move_at("USDKRW=X", sunday_evening) is True
 
 
 def test_korean_and_us_windows_do_not_collide():

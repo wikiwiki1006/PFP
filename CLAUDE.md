@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| 운영 | https://pfpstudio.io · https://personalfinancialplatform.web.app |
+| 운영 | https://personalfinancialplatform.web.app (`pfpstudio.io` 는 2026-11-22 부터 NXDOMAIN — 쓰지 않는다) |
 | 백엔드 | FastAPI → Cloud Run `pfp-backend` (asia-southeast1). Firebase Hosting 이 `/api/**` 를 리라이트 |
 | 프론트 | React 18 + TypeScript + Vite → Firebase Hosting |
 | DB | PostgreSQL (Neon). 로컬은 도커 postgres 5433 |
@@ -95,9 +95,9 @@ GET `/…/job/{id}` 폴링 → DELETE 로 취소. Firebase Hosting→Cloud Run �
 - 상수 사용자 ID(`"default"`) 금지. 모든 개인 데이터는 토큰의 `uid` 로만 조회한다. 경로·쿼리의 사용자 식별자는 믿지 않는다.
 - 잡 조회는 소유자가 다르면 **404** (403 은 잡의 존재를 흘린다). 관리자 라우트도 비관리자에게 404.
 - `optional_user` 엔드포인트에서 비로그인은 `ANONYMOUS` 소유자다 — `None` 을 넘기면 job_store 가 "검사 생략" 으로 읽는다.
-- 법적 이유로 **보유 종목을 입력으로 쓰는 분석을 만들지 않는다** (개별성 → 투자자문업). 스캔·최적화·시나리오는 사용자가 직접 입력한 티커만 받는다. 리포트·브리핑 끝에는 `disclaimer.py`/`Disclaimer.tsx` 의 고지가 붙고 두 사본은 같이 고친다.
+- 법적 이유로 **보유 종목을 입력으로 쓰는 분석을 새로 만들지 않는다** (개별성 → 투자자문업). 스캔·최적화·시나리오는 사용자가 직접 입력한 티커만 받는다. **예외 (운영자 결정 2026-11-23)**: 이미 있는 셋 — 전날 브리핑, AI 피드백, 종목 상세의 '내 포트폴리오 내 위치' — 은 운영자가 위험을 감수하고 유지한다. 셋 다 법정 고지와 AI 생성물 표기를 붙인다. 리포트·브리핑·피드백 끝에는 `disclaimer.py`/`Disclaimer.tsx` 의 고지가 붙고 두 사본은 같이 고친다.
 - 외부 API 비용이 나가는 경로는 전부 관리자 스위치 `ai_enabled`(`services/auth.ai_enabled_for`) 를 지난다 — 로그인 필수 경로는 `ai_feature_user`, 비로그인 허용 경로(`/api/optimizer/ai-optimize-job`)는 직접 부른다. 비로그인은 거기에 **IP 레이트리밋**(3회/시간/IP + 전체 60회/시간, `db/rate_limit_repo.py`)이 붙고, 확인이 불가능하면 503 으로 닫는다. 새 비로그인 AI 경로를 열면 둘 다 붙인다.
-- 사용자별 쓰기 락 `user_write_lock` 은 **트랜잭션 락**이어야 한다. DB 주소가 Neon pooler(PgBouncer 트랜잭션 모드)라 세션 락은 요청에 붙지 않는다 — 실제로 운영에서 락이 동작하지 않고 있었다. 새 advisory lock 도 `pg_advisory_xact_lock` 으로 쓴다.
+- 사용자별 쓰기 락 `user_write_lock` 은 **트랜잭션 락**이어야 한다. DB 주소가 Neon pooler(PgBouncer 트랜잭션 모드)라 세션 락은 요청에 붙지 않는다 — 실제로 운영에서 락이 동작하지 않고 있었다. 새 advisory lock 도 `pg_advisory_xact_lock` 으로 쓴다. 락 블록 안의 `get_conn()` 은 **락 커넥션을 그대로**(savepoint 로) 쓴다 — 블록 전체가 한 트랜잭션이라 중간 실패 시 반쪽 기록이 남지 않는다. 느린 네트워크 일(티커 확인·시세 조회)은 락을 잡기 **전에** 한다.
 - 서버가 토큰 없이 신원을 믿는 경로는 **없다.** `ALLOW_INSECURE_DEV_AUTH`/`X-User-Id` 는 2026-11 에 제거했다. 운영 런타임(K_SERVICE/GAE_ENV)에 그 변수나 `FIREBASE_AUTH_EMULATOR_HOST` 가 있으면 `main.py` 가 기동을 거부한다 — 에뮬레이터 모드는 토큰 서명 검증을 건너뛰기 때문이다.
 
 ### 2.3 실패는 신호를 남긴다
@@ -123,7 +123,7 @@ GET `/…/job/{id}` 폴링 → DELETE 로 취소. Firebase Hosting→Cloud Run �
 - 백엔드 리포트는 `report_writer._fmt_amount/_fmt_price`. 통화는 yfinance 응답(`currency`, `financialCurrency`)에서 읽는다.
 - **원화에 `B` 를 쓰지 않는다.** LLM 이 달러로 읽어 삼성전자 매출이 1,300배로 서술됐다.
 - 예외: 상단 마퀴의 WTI·BTC 같은 글로벌 지표는 `$`.
-- 프론트/백엔드가 같은 규칙을 구현하는 자리(포맷·반올림·캘린더)는 **실제 node 에 물어 대조한다**. 손으로 옮긴 전사본과 비교하면 자기 읽기만 검증된다 (`toFixed` 는 `.5` 를 올리고 파이썬 `format` 은 짝수로 내린다 — `Decimal.quantize(ROUND_HALF_UP)` 이 `toFixed` 다).
+- 프론트/백엔드가 같은 규칙을 구현하는 자리(포맷·반올림·캘린더)는 **실제 node 에 물어 대조한다**. 손으로 옮긴 전사본과 비교하면 자기 읽기만 검증된다 (`toFixed` 는 `.5` 를 올리고 파이썬 `format` 은 짝수로 내린다 — `Decimal(x).quantize(ROUND_HALF_UP)` 이 `toFixed` 다. 화면 금액 포맷(`toLocaleString`)은 **가장 짧은 십진 표현**을 반올림하므로 사용자가 입력한 금액은 `Decimal(repr(x))` 로 읽어야 화면과 같다 — 1.005 는 toLocaleString 1.01, toFixed 1.00).
 
 ### 2.5 시장 캘린더 (`services/market_calendar.py`)
 
@@ -136,20 +136,32 @@ GET `/…/job/{id}` 폴링 → DELETE 로 취소. Firebase Hosting→Cloud Run �
 ### 2.6 시세 저장은 한 곳으로만 — DB 는 5년, 증분으로 채운다
 
 `market_cache.save_prices_to_db()` 가 `market_prices` 의 **유일한 SQL 기록 지점**이다. 여기서 비거래일 행과 종가 미확정 당일 행(미국 16:00 ET / 한국 15:30 KST)을 거른다. 호출자가 `ffill` 된 프레임을 넘겨도 위조 종가가 저장되지 않게 하려는 구조다. 다른 곳에 `INSERT INTO market_prices` 를 추가하지 않는다.
-실시간가(`live_quotes`)는 `market_snapshot` 에만 쓴다.
+실시간가(`live_quotes`)는 `market_snapshot` 에만 쓴다. 한국 시세의 전일종가·마감 후 가격은 **미조정 일봉**에서 온다 — Yahoo 한국 1분봉은 14:59 에서 끝나 동시호가가 빠진다 (`_settle_kr_with_daily`, 같은 날 일봉은 16:00 KST 이후에만 공식 종가로 믿는다).
 DB 를 채우는 쪽은 `services/price_source.refresh_prices` 다 (수집기·`get_close_df` 가 부른다). 미국은 마지막 저장일 7일 전부터만 받고, 겹친 날짜 값이 바뀌었으면(배당·분할) · 이력이 얕거나 중간이 비었으면 · 거래량이 듬성하면 5년치를 받아 **통째로 교체**한다(`save_prices_to_db(replace_tickers=)`). 보관은 5년 — 그 앞은 요청도 저장도 하지 않고 수집기가 하루 한 번 지운다. FMP treasury-rates 는 한 요청에 90일만 주므로 나눠 받는다 (모르고 받으면 조용히 잘린다).
 일괄 정렬은 `python -m backend.scripts.backfill_prices --target dev|prod` (운영은 `--yes-production`, dev 표식을 보고 대상을 두 번 확인한다).
 
 ### 2.7 실시간 수집 시간대는 시장마다 다르다
 
 `live_quotes._can_move(ticker)` / `market_calendar.price_can_move(ticker)`:
-미국 주식 04:00–20:00 ET · 한국 `.KS/.KQ/^KS11` 08:30–18:00 KST 평일 · 암호화폐·환율·선물 항상.
+미국 주식 04:00–20:00 ET · 한국 `.KS/.KQ/^KS11` 08:30–18:00 KST 평일 · 환율은 주말 휴장(금 17:00 → 일 17:00 ET) 밖 · 암호화폐·선물 항상.
 두 장은 겹치지 않는다(KRX 09:00 KST = 20:00 ET). "미국이냐 아니냐" 로만 가르면 한국 종목이 24시간 자산 취급을 받아 밤새 yfinance 를 두드린다. 게이트는 **티커별**로 건다 — 포트폴리오 하나에 두 시장이 섞일 수 있다.
 자산곡선 프레임에 실시간가를 넣는 `live_prices._inject_live` 도 티커별이다: 한국 종목은 KST 날짜 칸, 그 밖은 ET 날짜 칸에, 그 칸만 덮는다 (행 전체를 지우면 같은 날짜의 다른 시장 종가까지 날아간다). 프레임 전체를 미국 장중 여부로 막던 버그가 있었다.
 
 ### 2.8 비동기 함수에서 블로킹 I/O 금지
 
 `async def` 는 이벤트 루프에서 돈다. 그 안에서 `verify_id_token`·yfinance·DB 를 부르면 서버 전체가 멈춘다 (실측 동시 100명 10.6s → 1.3s). 인증 의존성은 전부 동기 `def` 다. 무거운 일은 `def` 엔드포인트(스레드풀) 또는 잡 스레드에서.
+
+### 2.9 보유·현금은 거래 내역을 재생한 결과다 (원장 단일화, 2026-11-23)
+
+`holdings` 테이블은 **캐시**다. 진실은 `trade_log` 이고, 보유·현금은 `cash_ledger` 의 재생 함수 하나로만 만든다.
+모든 포트폴리오 쓰기는 "입력 검증 → 거래 기록 → 전체 재생 → **모든 시점에** 보유 ≥ 0 · 현금 ≥ 0 검사 → holdings 동기화" 를
+한 트랜잭션(§2.2 의 락 블록)으로 한다. 재생이 새 위반을 만들면 전부 되돌리고 400 이다.
+예전에는 엔드포인트마다 holdings 를 증분으로 고쳐, 거래 날짜를 고치면 현금이 생기고 ✎ 수정이 다음 재생 때 조용히 되돌아갔다 (ISSUES P-1·P-2·P-3).
+- ✎ 수정은 `ADJUST` 거래(수량 Δ, `price` = 원가 Δ 합계, 현금 영향 없음)로 남긴다. 사용자는 ADJUST/UPDATE 를 직접 만들 수 없다.
+- holdings 에 직접 `save_holding`·`_adjust_cash` 로 수량·현금을 쓰지 않는다. 옛 계정은 첫 쓰기 때 재생과 다른 만큼을 '원장 정정' 거래로 먼저 메운다 (화면 값 유지).
+- 기간 수익률(1D·1W·1M·차트 헤더)은 **TWRR** 이다 — 입출금·정정은 성과가 아니다.
+- 가격을 못 받은 보유는 마지막 DB 종가, 없으면 원가로 평가하고(`price_source`) 수익률은 `None`.
+- 최적화는 종목당 비중 **최대 70%** (`portfolio_optimizer.MAX_SINGLE_WEIGHT`, 운영자 결정) — 모든 카드 공통.
 
 ---
 
@@ -163,7 +175,7 @@ DB 를 채우는 쪽은 `services/price_source.refresh_prices` 다 (수집기·`
 | 한국 매크로 | 한국은행 ECOS | `KOREA_BANK_API_KEY` |
 | 한국 종목 목록·시총·종목명 | 네이버 금융 시가총액 | 시총 내림차순이라 7요청 2초 |
 | 미국 상장 목록 | NASDAQ Trader SymDir | |
-| 뉴스 | Perplexity | 시장별 출처로 좁힌다 |
+| 뉴스 | 미국 FMP · 한국 **NAVER API HUB** 뉴스 검색 · 리포트 근거는 Perplexity | 네이버 검색 API 신규 신청은 2026-07-31 부터 개발자센터가 아니라 네이버 클라우드 API HUB (`NAVER_API_HUB_CLIENT_ID/SECRET`, 헤더 `X-NCP-APIGW-API-KEY-ID/KEY`, 응답 Content-Type 이 text/plain). 실패하면 Yahoo 로 내려간다 |
 | AI | Anthropic | 스트리밍, 잡 취소 지원 |
 
 **막힌 경로**: KRX MDC(`data.krx.co.kr`, 브라우저 세션 필요) · KRX KIND(해외 IP 403 — Cloud Run 싱가포르에서 안 됨).
@@ -213,6 +225,7 @@ cd frontend && npm run build                       # 타입체크는 tsc -b 로�
 - 실DB 테스트(advisory lock·격리 등)는 `backend/.env` 가 가리키는 DB — Neon 개발 브랜치(표식 필요) 또는 로컬 도커 `pfp_*` — 에 붙는다. 못 붙으면 skip 이 아니라 **ERROR** 다 — 의도된 것이다. `postgres` 템플릿과 표식 없는 원격 DB(= 운영일 수 있다)는 거부한다.
 - 테스트는 바깥 네트워크를 막는다(`conftest.py`). 조용히 인터넷을 타던 테스트 18개가 폴백에 흡수돼 통과하고 있었다. **이 가드는 psycopg2 를 못 막는다** — libpq 가 C 에서 소켓을 연다 (실측: 가드 아래서 외부 호스트에 `psycopg2.connect` 를 걸면 거부가 아니라 타임아웃). DB 쪽 안전장치는 소켓 가드가 아니라 `decide_db_target` 의 표식 검사다.
 - `uvicorn --reload` 를 믿지 마라. Windows 에서 조용히 안 돈다(로그는 리로드했다고 말하는데 안 했다). **백엔드를 고쳤으면 dev.sh 를 다시 띄운다.**
+- DB 연결을 잃으면 요청이 올 때 15초 간격으로 한 스레드만 다시 붙는다 (`db._maybe_reconnect`, 앱 기동이 켠다). 예전에는 재시작 전까지 "DB 미연결" 로 굳었다. pytest 는 `conftest._no_db_auto_reconnect` 가 꺼 둔다 — 소켓 가드가 libpq 를 못 막으므로 몰래 붙으면 안 된다. 가입 확인이 DB 를 못 읽으면 403(미가입)이 아니라 503 이다.
 - 프론트 단위 검사: `cd frontend && node --test "e2e/unit/**/*.test.mjs"` (pytest 의 `test_frontend_unit_suite` 가 같이 돌린다). 브라우저 검사 `e2e/browser` 는 dev 서버가 떠 있어야 하고 게이트에 넣지 않는다.
 - **브라우저로 확인한다.** 코드만 봐서는 안 보이는 버그가 반복됐다(전환 시 재조회 0건, 5일 묵은 지수). Playwright 는 devDependency 이고 **브라우저 바이너리는 받지 않는다** — `chromium.launch({ channel: 'chrome' })` 로 설치된 Chrome 을 쓴다. 스크립트는 `NODE_PATH=frontend/node_modules` 로 돌린다.
 - 일괄 치환은 구문을 깨뜨린다. 바꾼 뒤 `python -c "import ast; ast.parse(open(f).read())"` 로 확인한다. BSD `sed` 는 `\b` 가 없다.
@@ -286,7 +299,7 @@ cd frontend && npm run build && cd .. && npx firebase-tools deploy --only hostin
 - 환경변수는 Secret Manager. `gcloud run deploy --set-env-vars` 는 **기존 값을 전부 날린다** → `--update-secrets`.
 - `.dockerignore` 의 비밀값 패턴은 `**/.env` 여야 한다(`backend/.env` 가 이미지에 들어간 적이 있다. 옛 태그에는 아직 남아 있다).
 - `/api/**` 응답은 `Cache-Control: no-store` 다 (`firebase.json` + `main.py` 미들웨어 둘 다). Hosting 이 기본 10분 캐시를 해서 고친 뒤에도 옛 응답이 나가고 사용자 데이터가 섞일 수 있었다.
-- 배포 뒤 상태 확인은 `https://pfpstudio.io/api/health` (`{"status","db","snapshot_fresh"}`). `/health` 는 Hosting 이 Cloud Run 으로 넘기지 않아 밖에서는 404 다.
+- 배포 뒤 상태 확인은 `https://personalfinancialplatform.web.app/api/health` (`{"status","db","snapshot_fresh"}`). `/health` 는 Hosting 이 Cloud Run 으로 넘기지 않아 밖에서는 404 다.
 - `deploy.sh` 는 운영 배포가 아니다 — 로컬 백엔드를 cloudflared 터널로 잠깐 공개하는 데모용이다.
 
 ---

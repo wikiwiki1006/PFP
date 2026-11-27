@@ -67,6 +67,7 @@ def _fred(df=None, error: Exception | None = None) -> dict:
         return df
 
     with mock.patch.object(md, "_cached", lambda key, ttl, fn: fn()), \
+         mock.patch("backend.services.shared_cache.get_or_fetch", lambda key, fetch, **kw: fetch()), \
          mock.patch("pandas_datareader.data.DataReader", reader):
         return md.get_fred_macro()
 

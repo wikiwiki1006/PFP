@@ -135,8 +135,15 @@ def _macd_hist(close: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9
     return macd - _ema(macd, signal)
 
 
-def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
-    """Wilder RSI(14). avg_loss=0(전부 상승) 구간은 RSI 100 으로 둔다."""
+def wilder_rsi(close: pd.Series, period: int = 14) -> pd.Series:
+    """Wilder RSI(14) 시계열. avg_loss=0(전부 상승) 구간은 RSI 100 으로 둔다.
+
+    **RSI 는 이 함수 하나다** (ISSUES Q-11). 종목 상세의 `risk.rsi14`, 공포 패널의
+    RSI 점수, 신호 스캔이 전부 여기를 부른다. 예전에는 세 벌이었다 — 상세는 단순
+    이동평균(Cutler) RSI, 공포 패널은 상승일끼리·하락일끼리만 평균한 값(일수
+    비중을 무시해 RSI 가 아니다)이라, 같은 창에 AAPL `RSI 68` 과 `RSI(14) 53.4`
+    가 나란히 떴다.
+    """
     delta = close.diff()
     gain  = delta.clip(lower=0.0)
     loss  = -delta.clip(upper=0.0)
@@ -144,7 +151,21 @@ def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
     avg_loss = loss.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
     rs  = avg_gain / avg_loss
     rsi = 100.0 - 100.0 / (1.0 + rs)
+    # 워밍업(min_periods 미달) 구간은 NaN 으로 남긴다. avg_loss 가 NaN 이면 `!= 0`
+    # 이 참이라 아래 where 가 NaN 을 그대로 둔다.
     return rsi.where(avg_loss != 0.0, 100.0)
+
+
+def latest_wilder_rsi(close: pd.Series, period: int = 14) -> "float | None":
+    """마지막 시점의 Wilder RSI (소수 1자리). 이력이 짧거나 값이 없으면 None — 50 으로 채우지 않는다."""
+    c = close.dropna().astype(float)
+    if len(c) < period + 1:
+        return None
+    v = wilder_rsi(c, period).iloc[-1]
+    return None if pd.isna(v) else round(float(v), 1)
+
+
+_rsi = wilder_rsi      # 옛 이름 — 스캔 코드와 테스트가 쓴다
 
 
 def _score_ticker_side(
@@ -357,7 +378,13 @@ def sma_macd_rsi_scan(
     valid = [c for c in close_df.columns if int(close_df[c].notna().sum()) >= min_history]
     if not valid:
         return empty
-    close = close_df[valid].ffill()
+    # ffill 하지 않는다 — 지표(SMA·MACD·RSI)는 **그 종목이 실제로 거래된 날**로만 잰다.
+    # 유니버스 프레임의 날짜는 종목들 날짜의 합집합이라, ffill 하면 그 날 행이 없는 종목에
+    # 전날 종가가 복사된 '보합일' 이 끼어 RSI·MACD 가 하루 더 진행되고, 점수 가격은 전 세션
+    # 값인데 스캔 날짜로 표시됐다 (ISSUES '수집기가 페어·신호 사전계산에 ffill 프레임을 쓴다').
+    # 수집기는 이제 `fill=False` 로 읽는다. ffill 된 프레임을 넘기는 호출자는 그 복사본까지
+    # 관측치로 읽힌다 — 되돌릴 수 없으므로 넘기지 않는다.
+    close = close_df[valid]
 
     if volume_df is not None and not volume_df.empty:
         vcols = [c for c in valid if c in volume_df.columns]
@@ -365,40 +392,63 @@ def sma_macd_rsi_scan(
     else:
         vol = pd.DataFrame(index=close.index)
 
-    # '당일' = 거래량이 폭넓게 존재하는 마지막 날짜.
-    # close 는 일부 티커의 장중·부분 봉 때문에 뒤쪽이 들쭉날쭉할 수 있고(ffill 로 메워짐),
+    # '당일' = 거래량이 폭넓게 존재하는 마지막 날짜 (거래량이 없으면 종가가 폭넓게 있는 날).
+    # close 는 일부 티커의 장중·부분 봉 때문에 뒤쪽이 들쭉날쭉할 수 있고,
     # 그 마지막 행을 '오늘'로 잡으면 거래량이 아직 없어 1차 필터가 전부 탈락한다.
-    if vol.shape[1]:
-        coverage = vol.notna().sum(axis=1)
-        good = coverage[coverage >= max(1, int(vol.shape[1] * 0.5))]
-        if len(good):
-            asof = good.index[-1]
-            close = close.loc[:asof]
-            vol   = vol.loc[:asof]
+    cover_src = vol if vol.shape[1] else close
+    coverage = cover_src.notna().sum(axis=1)
+    good = coverage[coverage >= max(1, int(cover_src.shape[1] * 0.5))]
+    if len(good):
+        asof = good.index[-1]
+        close = close.loc[:asof]
+        vol   = vol.loc[:asof]
 
-    # ── Step 1: 벡터 1차 필터 (완화 단계 포함) ─────────────────────────────────
-    last   = close.iloc[-1]
-    sma20  = close.rolling(20).mean().iloc[-1]
-    sma50  = close.rolling(50).mean().iloc[-1]
-    sma100 = close.rolling(100).mean().iloc[-1]
-    sma200 = close.rolling(200).mean().iloc[-1]
+    # 종목마다 자기 관측치 — 지표·거래량 모두 이 날짜들 위에서 잰다.
+    own_close = {t: close[t].dropna() for t in valid}
+    own_vol = {t: (vol[t].reindex(own_close[t].index) if t in vol.columns else None) for t in valid}
+    scan_day = close.index[-1] if len(close.index) else None
+
+    # ── Step 1: 1차 필터 (완화 단계 포함) — 종목마다 자기 관측치의 마지막 값 ────────
+    def _tail_mean(s: pd.Series, n: int) -> float:
+        # rolling(n).mean().iloc[-1] 과 같다 — 마지막 n 개가 전부 있어야 값이 있다.
+        tail = s.iloc[-n:]
+        return float(tail.mean()) if len(tail) == n and bool(tail.notna().all()) else float("nan")
+
+    def _stat(fn) -> pd.Series:
+        return pd.Series({t: fn(t) for t in valid}, index=valid, dtype=float)
+
+    last   = _stat(lambda t: float(own_close[t].iloc[-1]) if len(own_close[t]) else float("nan"))
+    sma20  = _stat(lambda t: _tail_mean(own_close[t], 20))
+    sma50  = _stat(lambda t: _tail_mean(own_close[t], 50))
+    sma100 = _stat(lambda t: _tail_mean(own_close[t], 100))
+    sma200 = _stat(lambda t: _tail_mean(own_close[t], 200))
 
     if vol.shape[1]:
-        vol_today = vol.iloc[-1].reindex(valid)
-        vsma20    = vol.rolling(20).mean().iloc[-1].reindex(valid)
+        vol_today = _stat(lambda t: float(own_vol[t].iloc[-1])
+                          if own_vol[t] is not None and len(own_vol[t]) else float("nan"))
+        vsma20    = _stat(lambda t: _tail_mean(own_vol[t], 20) if own_vol[t] is not None else float("nan"))
     else:
         vol_today = pd.Series(index=valid, dtype=float)
         vsma20    = pd.Series(index=valid, dtype=float)
 
+    # 목록(매수·매도 후보)에는 스캔 날짜에 실제로 거래된 종목만 올린다. 자기 데이터가 그 전에
+    # 끝난 종목(거래정지·수집 구멍)의 점수는 전 세션 값이라, 목록의 '스캔 날짜 종가 기준'
+    # 표지와 맞지 않는다. 그 종목의 점수는 `scores` 에 남고 상세(`/signal-score`)가 그 종목의
+    # 실제 기준일을 적는다 (routers/signals._scan_score_as_of).
+    current = [t for t in valid if len(own_close[t]) and own_close[t].index[-1] == scan_day]
+    if len(current) < len(valid):
+        logger.info("스캔 날짜(%s)에 관측치가 없는 종목 %d개는 후보 목록에서 뺀다: %s",
+                    scan_day, len(valid) - len(current),
+                    [t for t in valid if t not in set(current)][:10])
+
     long_cands, long_level, long_note = _step1_with_relaxation(
-        "long", valid, top_n, last, sma20, sma50, sma100, sma200, vol_today, vsma20)
+        "long", current, top_n, last, sma20, sma50, sma100, sma200, vol_today, vsma20)
     short_cands, short_level, short_note = _step1_with_relaxation(
-        "short", valid, top_n, last, sma20, sma50, sma100, sma200, vol_today, vsma20)
+        "short", current, top_n, last, sma20, sma50, sma100, sma200, vol_today, vsma20)
 
     # ── Step 2: 스코어링 ────────────────────────────────────────────────────
     def _score(ticker: str, side: str) -> "dict | None":
-        vt = vol[ticker] if ticker in vol.columns else None
-        return _score_ticker_side(ticker, close[ticker], vt, side, min_history)
+        return _score_ticker_side(ticker, own_close[ticker], own_vol[ticker], side, min_history)
 
     longs  = [r for r in (_score(t, "long")  for t in long_cands)  if r]
     shorts = [r for r in (_score(t, "short") for t in short_cands) if r]
@@ -422,8 +472,7 @@ def sma_macd_rsi_scan(
         # 그 순간 두 숫자가 또 갈린다.
         scores: dict = {}
         for t in valid:
-            vt = vol[t] if t in vol.columns else None
-            r = score_ticker_both_sides(t, close[t], vt, min_history=min_history)
+            r = score_ticker_both_sides(t, own_close[t], own_vol[t], min_history=min_history)
             if not r.get("insufficient_history"):
                 scores[t] = r
         out["scores"] = scores

@@ -23,7 +23,7 @@ from __future__ import annotations
 import pytest
 
 import backend.db as db
-from backend.db.portfolio_repo import save_holding
+from backend.db.portfolio_repo import add_trade, save_holding
 from backend.models.portfolio import HoldingItem, UpdateHoldingRequest
 from backend.routers import portfolio as portfolio_router
 from backend.tests.helpers.concurrency import delay_first_call, run_concurrently
@@ -80,6 +80,11 @@ def test_concurrent_put_records_one_deposit(db_uid, monkeypatch):
     - 직렬화되지 않으면 둘 다 old=100 을 읽어 +50 을 두 번 기록한다.
       수량은 150 인데 원장은 +100 이라, 거래 이력과 잔액이 갈라진다.
     """
+    # 출발 현금도 거래 기록으로 둔다 — 보유·현금은 이제 거래 내역을 재생한 결과다
+    # (원장 단일화, ISSUES P-1·P-2). 기록 없이 holdings 행만 만들면 첫 쓰기가 그
+    # 차이를 '원장 정정' 입금으로 먼저 메워 입금 건수가 하나 더 생긴다.
+    add_trade({"date": "2026-01-01", "ticker": "CASH", "type": "DEPOSIT",
+               "q": 100.0, "price": 1.0, "memo": None}, db_uid, market=MARKET)
     save_holding("CASH", 100.0, 1.0, "Cash", db_uid, market=MARKET)
 
     real, wrapper = delay_first_call(portfolio_router, "get_holdings")
@@ -102,13 +107,13 @@ def test_concurrent_put_records_one_deposit(db_uid, monkeypatch):
     qty, deposits, ledger = _cash_rows(db_uid)
 
     assert qty == pytest.approx(150.0), f"qty={qty}, expected 150.0"
-    assert deposits == 1, (
-        f"DEPOSIT={deposits}, expected 1 -- update_holding in "
+    assert deposits == 2, (     # 출발 입금 1 + 이번 +50 한 건
+        f"DEPOSIT={deposits}, expected 2 (seed + one +50) -- update_holding in "
         "routers/portfolio.py lacks user_write_lock. "
         "(두 요청이 같은 old_q 를 읽어 각자 +50 을 기록했다.)"
     )
-    assert ledger == pytest.approx(qty - 100.0), (
-        f"ledger={ledger}, actual change={qty - 100.0} -- trade_log and holdings diverged. "
+    assert ledger == pytest.approx(qty), (
+        f"ledger={ledger}, qty={qty} -- trade_log and holdings diverged. "
         "(거래 이력과 잔액이 갈라졌다.)"
     )
 

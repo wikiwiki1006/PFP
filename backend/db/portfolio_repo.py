@@ -28,11 +28,53 @@ holdings / trade_log 사용자별 CRUD. 읽기·쓰기 모두 DB 전용이다.
 from __future__ import annotations
 
 import logging
+import math
 from contextlib import contextmanager
+from decimal import Decimal
 
 from backend.db import get_conn, is_available, require_uid
 
 logger = logging.getLogger(__name__)
+
+
+# ── 금액·수량 컬럼 경계 (ISSUES P-15, 2026-11-27) ──────────────────────────────
+#
+# `holdings.qty/avg_cost` · `trade_log.qty/price` 는 NUMERIC 이다 (db/schema.py).
+# 예전 float8 은 재생이 Decimal 로 맞춘 값을 저장하면서 다시 이진수로 깎았다.
+#
+# 쓰기: Decimal 은 그대로, 그 밖의 숫자는 **가장 짧은 십진 표기**(`repr`)로 —
+#   `cash_ledger.dec()` 와 같은 규칙이다. 화면·재생이 읽는 십진수가 그대로 저장된다.
+#   유한하지 않은 값은 거절한다 (NUMERIC 은 NaN 을 받지만, 그건 저장이 아니라 오염이다).
+# 읽기: float 로 돌려준다. 이 값을 쓰는 쪽(라우터·곡선·지표·JSON)이 전부 float
+#   산술이라 Decimal 을 그대로 흘리면 `float * Decimal` 이 TypeError 다. 재생은 받은
+#   float 를 다시 `repr` 로 읽으므로, 유효숫자 15자리 이내의 값(₩10조 = 14자리,
+#   $10조의 센트까지 = 16자리도 이 구간의 float 간격이 1센트보다 좁아 같은 값)은
+#   저장값과 같은 십진수로 돌아온다.
+
+def _num_in(x, what: str):
+    """쓰기 경계 — NUMERIC 에 넣을 Decimal. None 은 None (trade_log.price 는 NULL 허용)."""
+    if x is None:
+        return None
+    if isinstance(x, Decimal):
+        if not x.is_finite():
+            raise ValueError(f"{what} 이(가) 유한하지 않다: {x!r}")
+        return x
+    f = float(x)
+    if not math.isfinite(f):
+        raise ValueError(f"{what} 이(가) 유한하지 않다: {x!r}")
+    return Decimal(repr(f))
+
+
+def _num_out(x):
+    """읽기 경계 — NUMERIC(Decimal) → float. 옛 float8 DB 에서도 그대로 동작한다."""
+    return None if x is None else float(x)
+
+
+# 거래 행의 출처 (`trade_log.origin`). 서버가 만든 행을 메모가 아니라 이 값으로 가른다.
+ORIGIN_USER = "user"
+ORIGIN_REGISTRATION = "registration"     # 보유 등록의 현금 중립 짝 (입금 + 매수)
+ORIGIN_RECONCILE = "reconcile"           # 옛 계정 정합화 (`cash_ledger.reconciliation_records`)
+TRADE_ORIGINS = (ORIGIN_USER, ORIGIN_REGISTRATION, ORIGIN_RECONCILE)
 
 
 # ── Holdings ───────────────────────────────────────────────────────────────────
@@ -57,7 +99,7 @@ def get_holdings(user_id: "str | None" = None, market: str = "US") -> dict:
                 (user_id, market),
             )
             rows = cur.fetchall()
-    return {r[0]: {"q": r[1], "avg": r[2], "sector": r[3]} for r in rows}
+    return {r[0]: {"q": _num_out(r[1]), "avg": _num_out(r[2]), "sector": r[3]} for r in rows}
 
 
 def save_holding(
@@ -85,7 +127,8 @@ def save_holding(
                        ON CONFLICT(user_id, market, ticker) DO UPDATE
                        SET qty=EXCLUDED.qty, avg_cost=EXCLUDED.avg_cost,
                            sector=EXCLUDED.sector, updated_at=NOW()""",
-                    (user_id, market, ticker, float(qty), float(avg_cost), sector or "Other"),
+                    (user_id, market, ticker, _num_in(qty, "수량"), _num_in(avg_cost, "평균 단가"),
+                     sector or "Other"),
                 )
     except Exception as e:
         logger.error(f"DB save_holding({ticker}) 실패: {e}")
@@ -101,9 +144,20 @@ def user_write_lock(user_id: "str | None" = None):
     두 매수가 같은 수량을 읽고 같은 값을 써서 한 건이 통째로 사라진다
     (제출 버튼 더블클릭만으로 재현). 핸들러 전체를 사용자 단위로 직렬화한다.
 
-    락은 **트랜잭션 단위**(pg_advisory_xact_lock)다. 커넥션 하나를 빌려 트랜잭션을
-    연 채로 블록 동안 쥐고 있다가, 끝나면 롤백해 놓는다(이 커넥션에는 쓴 것이
-    없다). 예전에는 autocommit 세션 락(pg_advisory_lock)이었는데, 운영 DB 주소가
+    **락 커넥션이 곧 그 요청의 트랜잭션이다** (2026-11-23, ISSUES P-9). 락을 잡은
+    커넥션을 이 스레드의 트랜잭션으로 등록하므로(`backend.db.transaction` 설명)
+    블록 안의 repo 함수는 전부 같은 커넥션에서 세이브포인트로 돈다. 블록이 정상
+    종료하면 COMMIT, 예외(HTTPException 포함)면 ROLLBACK — 둘 다 락도 함께 푼다.
+    그래서 거래 기록·원장 재생·보유 갱신 중 하나라도 실패하면 **아무것도 남지
+    않는다.** 예전에는 쿼리마다 커넥션을 따로 꺼내 각자 커밋해서, 등록 도중
+    끊기면 반쪽 포트폴리오가 남았고 쓰기 요청 하나가 커넥션을 두 개 쥐었다.
+    COMMIT 이 실패하면 예외를 올린다 — 저장 안 된 쓰기가 200 을 받으면 안 된다.
+
+    느린 네트워크 작업(티커 존재 확인·시세 조회)은 이 블록 **밖에서** 먼저 한다.
+    블록 안에서 기다리면 그동안 그 사용자의 다른 쓰기가 전부 줄을 선다.
+
+    락은 **트랜잭션 단위**(pg_advisory_xact_lock)다. 예전에는 autocommit 세션
+    락(pg_advisory_lock)이었는데, 운영 DB 주소가
     Neon **pooler**(PgBouncer 트랜잭션 모드)라서 문장 하나가 끝나면 서버 쪽 연결이
     풀로 돌아가 **락이 이 요청에 붙어 있지 않았다.** dev 브랜치에서 실측했다:
     pooler 주소로는 동시 PUT 두 건이 입금을 두 번 기록했고(test_holdings_write_race),
@@ -123,6 +177,18 @@ def user_write_lock(user_id: "str | None" = None):
     user_id = require_uid(user_id)
     import backend.db as _db
 
+    key = f"pfp:{user_id}"
+
+    # 이미 이 스레드의 트랜잭션 안이면(재진입 — 예: `transaction()` 안에서 다시
+    # 락을 요청) 같은 커넥션에 락을 한 번 더 건다. 트랜잭션 락은 같은 세션에서
+    # 중첩되고 그 트랜잭션이 끝날 때 함께 풀린다. 커밋은 바깥이 한다.
+    amb = _db.ambient_connection()
+    if amb is not None:
+        with amb.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (key,))
+        yield
+        return
+
     # 이 블록이 쓸 풀을 고정한다. 전역을 나중에 다시 읽으면 안 된다 —
     # 도중에 `_try_reinit_pool()` 이 돌면 전역이 새 풀로 바뀌고, 거기에 옛
     # 커넥션을 반납하면 `trying to put unkeyed connection` 이 난다. 그러면
@@ -133,7 +199,6 @@ def user_write_lock(user_id: "str | None" = None):
         yield
         return
 
-    key = f"pfp:{user_id}"
     conn = None
     try:
         conn = pool.getconn()
@@ -147,6 +212,10 @@ def user_write_lock(user_id: "str | None" = None):
         logger.error(f"user_write_lock({user_id}) 획득 실패, 요청을 거절한다: {e}")
         if conn is not None:
             try:
+                conn.rollback()
+            except Exception as rb_err:
+                logger.warning(f"user_write_lock({user_id}) 롤백 실패: {rb_err}")
+            try:
                 pool.putconn(conn)
             except Exception as put_err:
                 logger.warning(f"user_write_lock({user_id}) 커넥션 반납 실패: {put_err}")
@@ -155,29 +224,52 @@ def user_write_lock(user_id: "str | None" = None):
             "요청이 몰려 지금 처리할 수 없습니다. 잠시 후 다시 시도해 주세요."
         ) from e
 
+    def _release() -> None:
+        try:
+            # 빌릴 때 켠 autocommit 을 되돌린다. 풀은 커넥션 상태를
+            # 정리해주지 않으므로, 이대로 반납하면 다음에 이 커넥션을 받는
+            # 쪽이 트랜잭션 없이 돌게 된다.
+            if not conn.closed:
+                conn.autocommit = False
+        except Exception as e:
+            logger.warning(f"user_write_lock({user_id}) autocommit 복원 실패: {e}")
+        try:
+            pool.putconn(conn)
+        except Exception as e:
+            logger.warning(f"user_write_lock({user_id}) 커넥션 반납 실패: {e}")
+
+    _db._enter_ambient(conn)
     try:
         yield
-    finally:
-        if conn is not None:
-            try:
-                # 롤백이 곧 해제다 (트랜잭션 락). 이 커넥션에서는 아무것도 쓰지 않았다.
-                conn.rollback()
-            except Exception as e:
-                # 커넥션이 끊겼으면 락도 이미 풀렸다. 다만 조용히 넘기지 않는다 —
-                # 이 줄이 곧 "직렬화가 언제 끊겼는가" 의 유일한 단서다.
-                logger.warning(f"user_write_lock({user_id}) 해제 실패: {e}")
-            try:
-                # 빌릴 때 켠 autocommit 을 되돌린다. 풀은 커넥션 상태를
-                # 정리해주지 않으므로, 이대로 반납하면 다음에 이 커넥션을 받는
-                # 쪽이 트랜잭션 없이 돌게 된다.
-                if not conn.closed:
-                    conn.autocommit = False
-            except Exception as e:
-                logger.warning(f"user_write_lock({user_id}) autocommit 복원 실패: {e}")
-            try:
-                pool.putconn(conn)
-            except Exception as e:
-                logger.warning(f"user_write_lock({user_id}) 커넥션 반납 실패: {e}")
+    except BaseException:
+        _db._exit_ambient()
+        try:
+            # 롤백이 곧 해제다 (트랜잭션 락). 블록에서 쓴 것도 전부 사라진다.
+            conn.rollback()
+        except Exception as e:
+            # 커넥션이 끊겼으면 락도, 쓰던 것도 이미 사라졌다. 다만 조용히
+            # 넘기지 않는다 — 이 줄이 곧 "직렬화가 언제 끊겼는가" 의 단서다.
+            logger.warning(f"user_write_lock({user_id}) 롤백 실패: {e}")
+        _release()
+        raise
+    _db._exit_ambient()
+    try:
+        conn.commit()
+    except Exception as e:
+        # 커밋이 안 됐으면 블록의 쓰기는 하나도 남지 않았다. 성공 응답을 내보내면
+        # 사용자는 저장된 줄 안다 — 실패로 올린다 (다시 시도하면 되는 상태라 503).
+        logger.error(f"user_write_lock({user_id}) 커밋 실패 — 이 요청의 쓰기는 "
+                     f"저장되지 않았다: {e}")
+        try:
+            conn.rollback()
+        except Exception as rb_err:
+            logger.warning(f"user_write_lock({user_id}) 커밋 실패 뒤 롤백 실패: {rb_err}")
+        _release()
+        from backend.db import DBUnavailable
+        raise DBUnavailable(
+            "변경을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요."
+        ) from e
+    _release()
 
 
 def update_holding_sector(ticker: str, sector: str, user_id: "str | None" = None,
@@ -241,7 +333,9 @@ def delete_holding(ticker: str, user_id: "str | None" = None, with_trades: bool 
 # ── Trade Log ──────────────────────────────────────────────────────────────────
 
 def get_trade_log(user_id: "str | None" = None, market: str = "US") -> list[dict]:
-    """[{id, date, ticker, type, q, price, memo}, ...] 반환.
+    """[{id, date, ticker, type, q, price, memo, origin}, ...] 반환.
+
+    `origin` 은 행의 출처(`TRADE_ORIGINS`) — 표식이 생기기 전의 행은 None 이다.
 
     get_holdings 와 같다 — DB 를 못 읽으면 빈 목록 대신 예외를 올린다.
     거래 이력이 비어 보이면 그 위에서 계산하는 현금 원장·수익률이 전부
@@ -253,7 +347,7 @@ def get_trade_log(user_id: "str | None" = None, market: str = "US") -> list[dict
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                """SELECT id, trade_date, ticker, trade_type, qty, price, memo
+                """SELECT id, trade_date, ticker, trade_type, qty, price, memo, origin
                    FROM trade_log WHERE user_id=%s AND market=%s
                    ORDER BY trade_date ASC, id ASC""",
                 (user_id, market),
@@ -265,9 +359,10 @@ def get_trade_log(user_id: "str | None" = None, market: str = "US") -> list[dict
             "date":   str(r[1]),
             "ticker": r[2],
             "type":   r[3],
-            "q":      r[4],
-            "price":  r[5],
+            "q":      _num_out(r[4]),
+            "price":  _num_out(r[5]),
             "memo":   r[6],
+            "origin": r[7],
         }
         for r in rows
     ]
@@ -295,8 +390,8 @@ def update_trade_by_id(trade_id: int, record: dict, user_id: "str | None" = None
                         record.get("date"),
                         record.get("ticker"),
                         record.get("type"),
-                        float(record.get("q", 0)),
-                        record.get("price"),
+                        _num_in(record.get("q", 0), "수량"),
+                        _num_in(record.get("price"), "단가"),
                         record.get("memo"),
                         trade_id,
                         user_id,
@@ -330,12 +425,23 @@ def delete_trade_by_id(trade_id: int, user_id: "str | None" = None,
         raise
 
 
-def add_trade(record: dict, user_id: "str | None" = None, market: str = "US"):
-    """거래 1건 추가. DB 를 못 쓰면 예외를 올린다.
+def add_trade(record: dict, user_id: "str | None" = None, market: str = "US") -> int:
+    """거래 1건 추가. 새 행의 id 를 돌려준다. DB 를 못 쓰면 예외를 올린다.
 
     save_holding 과 같은 이유다 — 조용히 반환하면 기록되지 않은 매매가 200 을
-    받는다. 그 뒤 현금 원장·보유 재계산이 없는 거래 위에서 돈다."""
+    받는다. 그 뒤 현금 원장·보유 재계산이 없는 거래 위에서 돈다.
+
+    id 를 돌려주는 이유: 원장 재생은 같은 날짜 안에서 id 순으로 정렬한다
+    (`cash_ledger.replay_ledger`). 방금 넣은 거래가 재생 순서의 어디에 서는지
+    호출자가 알 수 있어야 한다.
+
+    `record["origin"]` 이 없으면 'user' 다 — 서버가 만드는 행(보유 등록 짝·정합화)만
+    자기 표식을 단다. NULL 로 두지 않는 이유: NULL 은 '표식 전의 옛 행' 이라 읽는 쪽이
+    메모로 판정하는데, 사용자가 입금 메모에 '원장 정정' 이라고 쓰면 그게 정정으로 읽혔다."""
     user_id = require_uid(user_id)
+    origin = record.get("origin") or ORIGIN_USER
+    if origin not in TRADE_ORIGINS:
+        raise ValueError(f"모르는 거래 출처: {origin!r}")
     if not is_available():
         raise RuntimeError("DB 미연결 — 거래 이력을 저장할 수 없다")
     try:
@@ -343,19 +449,24 @@ def add_trade(record: dict, user_id: "str | None" = None, market: str = "US"):
             with conn.cursor() as cur:
                 cur.execute(
                     """INSERT INTO trade_log
-                           (user_id, market, trade_date, ticker, trade_type, qty, price, memo)
-                       VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+                           (user_id, market, trade_date, ticker, trade_type, qty, price, memo,
+                            origin)
+                       VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       RETURNING id""",
                     (
                         user_id,
                         market,
                         record["date"],
                         record["ticker"],
                         record["type"],
-                        float(record["q"]),
-                        record.get("price"),
+                        _num_in(record["q"], "수량"),
+                        _num_in(record.get("price"), "단가"),
                         record.get("memo"),
+                        origin,
                     ),
                 )
+                row = cur.fetchone()
+                return int(row[0]) if row else 0
     except Exception as e:
         logger.error(f"DB add_trade({record.get('ticker')}) 실패: {e}")
         raise

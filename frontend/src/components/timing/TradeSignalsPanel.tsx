@@ -6,10 +6,12 @@ import { getSignalScan, getSignalScore } from '@/api'
 import { getMarket } from '@/lib/market'
 import BollingerChart from './BollingerChart'
 import { COLOR_UP, COLOR_DOWN } from './colors'
+import { shortDay } from './asOf'
 import type { SignalScanPick, SignalScanResult } from '@/types'
 import TickerLabel from '@/components/TickerLabel'
+import SuggestionList from '@/components/SuggestionList'
 import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
-import { tickerByExactName } from '@/lib/suggestions'
+import { useTickerSearch } from '@/lib/useTickerSearch'
 
 /** 서버가 준 실패 사유. 없으면 null (호출부가 기본 문구를 쓴다).
  *
@@ -127,7 +129,7 @@ function TickerScoreCard({ ticker, listAsOf, onStale }: {
   if (q.isLoading) return <div className="text-xs text-[#64748b] mb-3">매매신호 점수 계산 중…</div>
   if (q.isError || !q.data) return null
 
-  const { long, long_filter_pass, short, short_filter_pass, as_of, basis } = q.data
+  const { long, long_filter_pass, short, short_filter_pass, as_of, basis, behind, expected_as_of } = q.data
   if (!long && !short) {
     return (
       <div className="text-xs text-[#64748b] mb-3">
@@ -149,6 +151,14 @@ function TickerScoreCard({ ticker, listAsOf, onStale }: {
       {as_of ? `${as_of} 종가 기준` : '기준일 정보 없음'}
       {basis === 'on_demand' && ' · 스캔 대상 밖 종목이라 따로 계산'}
       {basis === 'scan_unavailable' && ' · 스캔 결과를 아직 만들 수 없어 따로 계산'}
+      {/* 마지막으로 끝난 세션이 아직 반영되지 않았으면 밝힌다 (R-5) — 날짜만으로는
+          '최신' 인지 알 수 없다. */}
+      {behind === true && (
+        <span className="text-[#f59e0b] font-bold"
+          title="마지막으로 끝난 세션의 일봉을 아직 받지 못했습니다 — 받는 대로 반영됩니다.">
+          {` · ${expected_as_of ? `${shortDay(expected_as_of)} 세션 ` : '최신 세션 '}미반영`}
+        </span>
+      )}
     </div>
     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
       {sides.map(({ key, side, pass, label, color }) => {
@@ -188,13 +198,15 @@ function TickerScoreCard({ ticker, listAsOf, onStale }: {
 export default function TradeSignalsPanel() {
   const names = useTickerNames()
   const [selected,     setSelected]     = useState<string | null>(null)
-  const [search,       setSearch]       = useState('')
   const [sidebarOpen,  setSidebarOpen]  = useState(true)
   // 모바일: 종목을 고르면 오른쪽에서 상세 서랍이 나온다. 예전에는 목록 아래에 상세가
   // 쌓여 차트를 보려면 목록을 끝까지 내려야 했고, 다른 종목을 보려면 다시 올라와야 했다.
   const isMobile = useIsMobile()
   const [drawerOpen, setDrawerOpen] = useState(false)
   const pick = useCallback((t: string) => { setSelected(t); setDrawerOpen(true) }, [])
+  // 검색칸 — 상단 검색과 같은 자동완성·코드 해석 (Q-12). 한국은 이름으로 찾는다 — 코드를
+  // 화면 어디에도 안 보여 주므로 사용자가 코드를 알 방법이 없다. 고르면 칸을 비운다.
+  const search = useTickerSearch({ onChoose: pick, clearOnChoose: true })
 
   // 보유 종목 목록을 없앴다. 예전에는 왼쪽에 '보유종목' 칸이 있어 내 종목만
   // 따로 신호를 보여 줬는데, 그러면 같은 화면이 사용자마다 다른 목록을 낸다.
@@ -223,15 +235,6 @@ export default function TradeSignalsPanel() {
   const { refetch: refetchScanQuery } = scanQ
   const refetchScan = useCallback(() => { void refetchScanQuery() }, [refetchScanQuery])
 
-  function submitSearch() {
-    // 한국은 이름으로 찾는다 — 코드를 화면 어디에도 안 보여 주므로 사용자가 코드를
-    // 알 방법이 없다. 이름이 사전과 정확히 같으면 그 티커, 아니면 입력을 코드로 읽는다.
-    const typed = search.trim()
-    const t = tickerByExactName(typed, names) ?? typed.toUpperCase()
-    if (t) pick(t)
-    setSearch('')
-  }
-
   // 모바일에서는 목록과 차트를 좌우로 나눌 폭이 없다.
   // 위아래로 쌓아 차트가 화면 폭을 온전히 쓰게 한다.
   return (
@@ -253,12 +256,13 @@ export default function TradeSignalsPanel() {
           <div className="relative">
             <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#374151]" />
             <input
-              value={search}
-              onChange={e => setSearch(e.target.value)}
-              onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && submitSearch()}
+              {...search.inputProps}
               placeholder={getMarket() === 'KR' ? '종목명 검색…' : '티커 검색…'}
               className="w-full bg-[#060b14] border border-[#1e2d40] rounded pl-8 pr-3 py-2 text-sm text-[#e2e8f0] placeholder:text-[#374151] focus:outline-none focus:border-[#10b981]"
             />
+            {/* 목록은 body 로 띄운다 (SuggestionList 주석) — 이 목록 칸은 overflow-y-auto 라 잘린다. */}
+            <SuggestionList {...search.listProps} minWidth={260} />
+            {search.resolving && <div className="text-[10px] text-[#64748b] mt-1">종목 확인 중…</div>}
           </div>
 
           {/* 시장별 스캔 결과 (미국 S&P500 · 한국 KOSPI200·KOSDAQ150) */}
@@ -292,6 +296,13 @@ export default function TradeSignalsPanel() {
                   {universeLabel ? `${universeLabel} ` : ''}
                   {d.scanned}개 종목 · SMA 1차 필터 + MACD/RSI 스코어링
                   {d.as_of ? ` · ${d.as_of} 종가 기준` : ''}
+                  {/* 스캔이 마지막으로 끝난 세션보다 뒤처졌으면 밝힌다 (R-5). */}
+                  {d.behind === true && (
+                    <span className="text-[#f59e0b] font-bold"
+                      title="마지막으로 끝난 세션의 일봉이 아직 반영되지 않은 스캔입니다 — 다음 수집 뒤 갱신됩니다.">
+                      {` · ${d.expected_as_of ? `${shortDay(d.expected_as_of)} 세션 ` : '최신 세션 '}미반영`}
+                    </span>
+                  )}
                 </div>
                 <div className="text-[10px] text-[#475569] leading-relaxed border-t border-[#1e2d40] pt-2 mt-1">
                   기술적 지표로 계산한 참고 정보입니다. 특정 종목의 매매를 권유하지 않으며,

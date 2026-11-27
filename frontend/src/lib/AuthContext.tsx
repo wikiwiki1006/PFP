@@ -16,6 +16,7 @@ import { auth, logout as fbLogout, type User } from './firebase'
 import AuthModal from '@/components/auth/AuthModal'
 import { api } from '@/api'
 import { setMarket, hasStoredMarket } from '@/lib/market'
+import { useTour } from '@/lib/TourContext'
 
 export interface Profile {
   uid: string
@@ -50,6 +51,12 @@ interface AuthState {
   isAuthed: boolean
   /** 인증은 됐지만 가입하지 않은 상태 — 소셜 가입 진행 중이거나 미가입 로그인 시도. */
   unregistered: boolean
+  /**
+   * 세션은 있는데 서버가 계정을 확인하지 못했다 (503·네트워크). '미가입' 과
+   * 다르다 — 예전에는 둘을 구분하지 않아 DB 장애 동안 로그인한 사용자가
+   * 조용히 로그아웃된 화면을 봤다 (ISSUES Q-41). 잠시 뒤 자동으로 다시 묻는다.
+   */
+  serverUnreachable: boolean
   logout: () => Promise<void>
   refreshProfile: () => Promise<'ok' | 'unregistered' | 'error'>
   /**
@@ -85,15 +92,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [profile, setProfile] = useState<Profile | null>(null)
   const [loading, setLoading] = useState(true)
-  const [unregistered, setUnregistered] = useState(false)
+  // 마지막 가입 확인의 결과 하나로 둔다 — '미가입' 과 '확인 못 함' 을 불리언 둘로
+  // 들고 있으면 매 분기마다 둘 다 맞춰 줘야 하고, 하나를 빠뜨리면 어긋난다.
+  const [check, setCheck] = useState<'ok' | 'unregistered' | 'unreachable' | null>(null)
+  // 확인 못 함이 이어지는 동안 재시도 타이머를 다시 거는 데 쓴다 (값이 바뀌어야 effect 가 돈다).
+  const [retryTick, setRetryTick] = useState(0)
   const [authModal, setAuthModal] = useState<'login' | 'signup' | null>(null)
   const qc = useQueryClient()
+  // AuthProvider 는 TourProvider 안쪽이다 (App.tsx) — 계정이 바뀌면 투어를 버린다.
+  const { abandon: abandonTour } = useTour()
 
   const syncProfile = useCallback(async (): Promise<'ok' | 'unregistered' | 'error'> => {
     try {
       const { data } = await api.get<Profile>('/api/auth/me')
       setProfile(data)
-      setUnregistered(false)
+      setCheck('ok')
       // 계정에 저장된 기본 시장을 반영한다. 이 기기에서 아직 한 번도 시장을
       // 고른 적이 없을 때만 — 사용자가 방금 상단에서 바꾼 시장을 로그인 응답이
       // 덮어써 버리면 전환이 되돌아간 것처럼 보인다.
@@ -102,22 +115,52 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       return 'ok'
     } catch (e) {
-      setProfile(null)
       // 403 = 토큰은 유효하지만 가입하지 않은 계정. 구글 팝업이 Firebase 계정을
       // 자동으로 만들어 준 경우가 여기 해당한다. 세션을 닫아 로그인 상태로
       // 보이지 않게 한다.
       const status = (e as { response?: { status?: number } })?.response?.status
-      setUnregistered(status === 403)
-      if (status === 403) return 'unregistered'
+      if (status === 403) {
+        setProfile(null)
+        setCheck('unregistered')
+        return 'unregistered'
+      }
+      // 서버가 답하지 못한 경우(응답 없음·5xx)만 '확인 못 함' 이다. 이미 받은 프로필은
+      // 지우지 않는다 — 지우면 DB 가 잠깐 흔들리는 동안 로그인한 사람이 로그아웃된
+      // 화면을 본다 (ISSUES Q-41). 처음 확인이었다면 프로필이 없으니 로그인 상태로
+      // 보이지 않지만, 안내 띠가 이유를 말하고 아래 타이머가 다시 묻는다.
+      if (status == null || status >= 500) {
+        setCheck('unreachable')
+        setRetryTick(n => n + 1)
+        return 'error'
+      }
+      // 401 등 그 밖의 4xx 는 서버가 이 세션을 거절한 것이다 — 예전처럼 프로필을 비운다.
+      setProfile(null)
+      setCheck(null)
       return 'error'
     }
   }, [])
+
+  // 서버가 돌아오면 저절로 회복되게 한다. 사용자가 새로고침할 필요가 없다.
+  // 실패할 때마다 retryTick 이 바뀌어 다음 타이머가 다시 걸린다 — 예전에는 한 번
+  // 재시도한 뒤 상태가 그대로라 effect 가 다시 돌지 않았다 ("자동으로 다시 시도" 가 거짓).
+  useEffect(() => {
+    if (check !== 'unreachable' || !user) return
+    const t = window.setTimeout(() => { void syncProfile() }, 15000)
+    return () => window.clearTimeout(t)
+  }, [check, retryTick, user, syncProfile])
 
   useEffect(() => {
     return onAuthStateChanged(auth, async (u) => {
       // 계정이 바뀌었으면(로그아웃 포함) 앞 계정의 흔적을 모두 지운다.
       const prevUid = localStorage.getItem(LAST_UID_KEY)
+      // 온보딩 투어는 그 계정 것이다. 로그아웃했거나(세션 없음) 다른 계정이면 하다 만
+      // 투어를 버린다 — 예전에는 앞 계정의 투어가 비로그인 화면과 다음 가입자 앞에
+      // 그대로 떠 화면을 막았다 (ISSUES Q-30 점검). 같은 계정의 새로고침은 이어 간다.
+      if (!u || prevUid !== u.uid) abandonTour()
       if (prevUid !== (u?.uid ?? null)) {
+        // 앞 계정의 프로필도 지운다. 아래 확인이 '확인 못 함' 이면 프로필을 남겨
+        // 두므로, 지우지 않으면 새 세션에 앞 사람의 이름·권한이 붙는다 (§2.2).
+        setProfile(null)
         qc.clear()
         clearPersonalCache()
         if (u) localStorage.setItem(LAST_UID_KEY, u.uid)
@@ -134,11 +177,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         await syncProfile()
       } else {
         setProfile(null)
-        setUnregistered(false)
+        setCheck(null)
       }
       setLoading(false)
     })
-  }, [syncProfile, qc])
+  }, [syncProfile, qc, abandonTour])
 
   const logout = useCallback(async () => {
     await fbLogout()
@@ -154,11 +197,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     user, profile, loading,
     // 서버가 프로필을 내준 경우에만 로그인으로 본다 (가입 확인 완료).
     isAuthed: !!user && !!profile,
-    unregistered,
+    unregistered: check === 'unregistered',
+    serverUnreachable: check === 'unreachable',
     logout,
     refreshProfile: syncProfile,
     openAuth,
-  }), [user, profile, loading, unregistered, logout, syncProfile, openAuth])
+  }), [user, profile, loading, check, logout, syncProfile, openAuth])
 
   return (
     <Ctx.Provider value={value}>

@@ -199,10 +199,11 @@ def cancel_job(job_id: str, _auth: dict = Depends(current_user), market: str = D
     _store.cancel() 이 상태 변경과 취소 신호를 함께 처리한다 — 신호가 없으면
     9개 에이전트가 끝까지 돌아 화면에서만 멈춘 것처럼 보인다.
     """
-    prev = _store.cancel(job_id, owner=_auth["uid"])
-    if prev is None:
+    state = _store.cancel(job_id, owner=_auth["uid"])
+    if state is None:
         raise HTTPException(status_code=404, detail="잡을 찾을 수 없습니다.")
-    return {"ok": True, "status": prev}
+    # 취소 **뒤의** 실제 상태 (Q-26 — 예전에는 이전 상태 'pending' 이 나갔다).
+    return {"ok": True, "status": state, "cancelled": state == "cancelled"}
 
 
 @router.get("/reports")
@@ -215,10 +216,23 @@ def list_macro_reports(_auth: dict = Depends(current_user), market: str = Depend
             "name":       r["name"],
             "event":      r["metadata"].get("event", ""),
             "mode":       r["metadata"].get("mode", ""),
+            # 이력에 원시값 "fast"/"standard" 가 보였다 (Q-26). 화면(MacroScenario 의
+            # 모드 라벨)과 같은 말을 준다. 모르는 모드는 None — 원시값을 지어 붙이지 않는다.
+            "mode_label": _MODE_LABEL.get(r["metadata"].get("mode", "")),
+            "title":      _scenario_title(r["metadata"].get("event", "")),
             "created_at": r["created_at"],
         }
         for r in rows
     ]
+
+
+# 화면 `MacroScenario.tsx` 의 모드 라벨과 같은 말 (ANALYSIS_MODES 의 키).
+_MODE_LABEL = {"fast": "빠름", "standard": "표준", "full": "전체"}
+
+
+def _scenario_title(event: str) -> str:
+    ev = str(event or "").strip()
+    return f"매크로 시나리오 — {ev[:40]}" if ev else "매크로 시나리오"
 
 
 @router.get("/reports/{filename}")
@@ -294,18 +308,32 @@ def analyst_feedback_auto(
 
     from datetime import datetime as _dt
     from backend.db.reports_repo import get_analysis, save_analysis
+    from backend.services.ai_analysis import sector_key, sector_name_ko
+    from backend.services.disclaimer import AI_LABEL_FEEDBACK, DISCLAIMER_TEXT
 
     cache_key = _feedback_session_key(market)
+    session = cache_key.rsplit("_", 1)[-1]
+    holdings = _load_holdings(uid, market=market) or {}
+    tickers  = [t for t in holdings if t != "CASH"]
+
+    # 보유 종목이 없으면 400 이 아니라 200 + 빈 값 + `is_empty` (§2.3, ISSUES L-2).
+    # 빈 포트폴리오는 실패가 아니다. 현금만 있는 계좌도 같다 — 섹터가 없어 모델에게
+    # 줄 것이 없는데 부르면 비용만 나간다. 캐시보다 먼저 본다: 장중에 보유를 다 지운
+    # 사용자에게 지운 종목의 피드백을 재사용해 보여 주지 않게.
+    if not tickers:
+        return {"feedback": None, "is_empty": True, "metrics_snapshot": None,
+                "from_cache": False, "generated_at": None, "session": session,
+                "disclaimer": None, "ai_label": None}
+
+    # 법정 고지와 AI 생성물 표기 — 브리핑·렌즈·매크로에는 있고 이 카드에만 없었다 (L-2).
+    # 짧은 카드라 본문에 붙이지 않고 필드로 준다. 캐시에서 나온 옛 결과에도 붙인다.
+    notice = {"disclaimer": DISCLAIMER_TEXT, "ai_label": AI_LABEL_FEEDBACK, "is_empty": False}
+
     cached = get_analysis("analyst_feedback", cache_key, user_id=uid)
     if cached:
-        return {**cached, "from_cache": True}
-    holdings  = _load_holdings(uid, market=market)
+        return {**cached, **notice, "from_cache": True}
     trade_log = _load_trade_log(uid, market=market)
 
-    if not holdings:
-        raise HTTPException(status_code=400, detail="보유 종목 없음")
-
-    tickers  = [t for t in holdings if t != "CASH"]
     close_df = get_close_df(tickers, period="5d", ttl=60)
 
     equity_curve = build_equity_curve(holdings, trade_log, close_df, market=market)
@@ -319,8 +347,12 @@ def analyst_feedback_auto(
     metrics = calculate_metrics(holdings, close_df, equity_curve, raw_df=raw_df,
                                 market=market, trade_log=trade_log)
 
-    # 포트폴리오 보유 종목 섹터 비중 계산
+    # 포트폴리오 보유 종목 섹터 비중 계산.
+    # 섹터 이름은 **한국어로** 모은다 — 영문 GICS 이름("Technology", "Communication
+    # Services")이 그대로 프롬프트에 실려 한국어 문장 안에 섞여 나왔다 (L-2). ETF 등락은
+    # 같은 섹터 키로 찾는다 (`sector_key`).
     sector_weights: dict[str, float] = {}
+    sector_keys: dict[str, str | None] = {}
     total_cost = sum(
         h.get("q", 0) * h.get("avg", 0)
         for t, h in holdings.items() if t != "CASH"
@@ -329,7 +361,8 @@ def analyst_feedback_auto(
         for t, h in holdings.items():
             if t == "CASH":
                 continue
-            sec = h.get("sector") or "Other"
+            sec = sector_name_ko(h.get("sector"))
+            sector_keys.setdefault(sec, sector_key(h.get("sector")))
             cost = h.get("q", 0) * h.get("avg", 0)
             sector_weights[sec] = sector_weights.get(sec, 0) + cost / total_cost
 
@@ -337,8 +370,7 @@ def analyst_feedback_auto(
     sector_chgs = get_sector_changes(market)
     from backend.services.market_data import sector_etfs_for
     _sector_list = sector_etfs_for(market)
-    _etf_to_label = {etf: label for label, etf in _sector_list}
-    _label_to_etf = {label: etf for label, etf in _sector_list}
+    _key_to_etf = {label: etf for label, etf in _sector_list}
 
     # 보유 섹터를 비중 내림차순 정렬
     held_sectors = sorted(sector_weights.items(), key=lambda x: x[1], reverse=True)
@@ -346,12 +378,8 @@ def analyst_feedback_auto(
     # 섹터별 비중 + 오늘 변동률 조합
     sector_lines = []
     for sec, wt in held_sectors[:4]:
-        # GICS label → ETF lookup (대소문자 무시)
-        etf_chg = None
-        for label, etf in _sector_list:
-            if label.lower() in sec.lower() or sec.lower() in label.lower():
-                etf_chg = sector_chgs.get(etf)
-                break
+        etf = _key_to_etf.get(sector_keys.get(sec) or "")
+        etf_chg = sector_chgs.get(etf) if etf else None
         # 등락을 모르면 그 조각을 **빼고** 적는다. "오늘N/A" 를 넣으면 모델은
         # 'N/A' 라는 문자열을 값으로 받는다 — 모르는 것을 넘기는 방법은
         # 문자열이 아니라 생략이다.
@@ -388,10 +416,10 @@ def analyst_feedback_auto(
     )
     result = {"feedback": text, "metrics_snapshot": metrics,
               "generated_at": _dt.now().astimezone().isoformat(timespec="minutes"),
-              "session": cache_key.rsplit("_", 1)[-1]}
+              "session": session}
     # TTL 은 넉넉히(긴 연휴 포함) 잡되, 실제 만료는 새 장이 열려 cache_key 가 바뀌는 시점이다.
     save_analysis("analyst_feedback", cache_key, result, ttl_hours=24 * 12, user_id=uid)
-    return {**result, "from_cache": False}
+    return {**result, **notice, "from_cache": False}
 
 
 # ── 제거된 엔드포인트 ─────────────────────────────────────────────────────────

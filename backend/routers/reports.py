@@ -11,7 +11,7 @@ import logging
 import re
 import threading
 import uuid
-from datetime import datetime
+from datetime import date, datetime, timezone
 
 from backend.routers._errors import log_hidden, user_sentence
 from backend.services.markets import market_param
@@ -28,7 +28,7 @@ from backend.db.reports_repo import (
 )
 from backend.services.report_writer import (industries_for, industry_meta,
                                             write_equity_report, write_industry_report)
-from backend.services.daily_report import generate_daily_report
+from backend.services.daily_report import generate_daily_report, session_label
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
@@ -80,17 +80,39 @@ def _cached_shared_result(
             sections = _parse_sections(hit["content"])
         except Exception:
             sections = {}
+    kind = "equity" if report_type == "equity_research" else "industry"
+    warnings = meta.get("quality_warnings")
+    if warnings is None:
+        # 규칙 검사 이전에 저장된 리포트 — 저장본으로 검사만 다시 한다 (모델 호출 없음).
+        # 고쳐 쓰지는 않는다: 캐시 재사용은 비용 0 이 약속이다.
+        try:
+            from backend.services.report_writer import check_report, report_facts
+            facts = report_facts(meta.get("market_data")) if kind == "equity" else None
+            warnings = [i["message"] for i in check_report(hit["content"] or "", kind=kind,
+                                                           market=market, facts=facts)]
+        except Exception:
+            logger.warning("캐시 리포트 규칙 검사 실패 (%s %s) — 경고 없이 돌려준다",
+                           report_type, subject_key, exc_info=True)
+            warnings = None
     result = {
         "raw":            hit["content"],
         "sections":       sections,
         "file_path":      hit["filename"],
         "model_tier":     meta.get("model_tier", "basic"),
         "cache_tier":     model_tier,
-        # 캐시 재사용임을 화면에서 알 수 있도록 출처 정보를 함께 내려보낸다
+        "market":         market,
+        # 캐시 재사용임을 화면에서 알 수 있도록 출처 정보를 함께 내려보낸다.
+        # 새로 만든 결과도 같은 키를 갖는다 (from_cache=False, cached_at=None) — 화면이
+        # 키의 유무가 아니라 값으로 가르게 (Q-26).
         "from_cache":     True,
         "cached_at":      hit["created_at"],
+        "generated_at":   meta.get("generated_at") or hit["created_at"],
         "cache_age_hours": hit["age_hours"],
         "cache_ttl_hours": SHARED_TTL_HOURS.get(report_type, 24),
+        # 저장 당시 남은 규칙 검사 경고 (옛 저장본은 지금 다시 잰 것, 잴 수 없으면 None)
+        "quality_warnings": warnings,
+        "quality_repaired": bool(meta.get("quality_repaired", False)),
+        "title":          report_title({"type": report_type, "metadata": meta}, market),
     }
     if report_type == "equity_research":
         result.update({
@@ -107,6 +129,131 @@ def _cached_shared_result(
             "industry_name_en": meta.get("industry_name_en"),
         })
     return result
+
+
+# ── 이력 표시용 이름 (ISSUES Q-26) ────────────────────────────────────────────────
+#
+# 이력 목록이 파일명(`lens_industry_Shipbuilding_&_Machinery_20261122_2357.md`,
+# `daily_brief_….md`)을 그대로 보였다. 파일명은 저장 키라 사람이 읽으라고 만든 것이
+# 아니다. 서버가 metadata 로 제목을 만들어 `title` 로 준다 — 화면이 파일명을 되짚어
+# 추측하지 않게.
+
+_MARKET_KO = {"US": "미국", "KR": "한국"}
+_TIER_KO = {"basic": "기본", "deep": "심층"}
+
+
+def _equity_names(rows: list[dict], market: str) -> dict[str, str]:
+    """이력의 종목 리포트 티커 → 표시 이름. 한국은 상장 목록의 한글명(옛 리포트는
+    metadata 의 회사명이 영문이다 — 'SK hynix Inc.'). 실패하면 빈 사전 + 경고."""
+    tickers = sorted({(r.get("metadata") or {}).get("ticker") for r in rows
+                      if r.get("type") == "equity_research"} - {None})
+    if not tickers or market != "KR":
+        return {}
+    try:
+        from backend.services.markets import name_map_for
+        return name_map_for(tickers, market)
+    except Exception:
+        logger.warning("이력 종목명 조회 실패 (%d개) — metadata 의 회사명으로 쓴다",
+                       len(tickers), exc_info=True)
+        return {}
+
+
+# 2026-11-25 전에 저장된 브리핑의 세션 표기는 `strftime('%a')` 라 영어 요일이다
+# (`2026년 11월 23일 (Mon)`, 로캘이 C). 새 브리핑은 `daily_report.session_label` 이 한글로
+# 쓴다. 이력 제목은 저장값을 그대로 보이므로 옛 행도 여기서 한글로 읽어 준다 (QA 2026-11-25).
+_EN_WEEKDAY_KO = {"Mon": "월", "Tue": "화", "Wed": "수", "Thu": "목",
+                  "Fri": "금", "Sat": "토", "Sun": "일"}
+_EN_WEEKDAY_RE = re.compile(r"\((Mon|Tue|Wed|Thu|Fri|Sat|Sun)\)")
+
+
+def _ko_weekday(session: str) -> str:
+    return _EN_WEEKDAY_RE.sub(lambda m: f"({_EN_WEEKDAY_KO[m.group(1)]})", session)
+
+
+# 브리핑 이력 제목의 날짜 (운영자 보고 2026-11-27: 과거 브리핑 목록에 분석 날짜가 안 보였다).
+# 날짜는 **브리핑이 다룬 세션**이다 — 만든 시각이 아니다. 밤에 만든 미국 브리핑과
+# 다음 날 아침에 만든 브리핑은 같은 세션을 다룬다. 찾는 순서:
+#   1. metadata.session          — 2026-11-24 부터 저장 때 싣는다
+#   2. 본문 첫 줄의 머리말        — `# 📊 ALPHA TERMINAL DAILY BRIEF (2026년 11월 18일 (Wed) 정산(…))`.
+#                                   그 전 브리핑은 metadata 에 세션이 없어 제목이 `전날 브리핑 (미국)`
+#                                   뿐이었다. 화면은 서버 제목을 먼저 쓰므로 파일명의 시각도 못 썼다.
+#   3. created_at 을 그 시장 시간대(한국 KST · 미국 ET)의 날짜로 — 세션이 아니라 작성일이므로
+#                                   `작성` 을 붙여 구별한다.
+# 저장값은 고치지 않는다 (읽을 때 계산 — 이전 행까지 한 번에 맞는다).
+_KO_DATE_RE = re.compile(r"(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일")
+
+
+def _session_from_text(text: str | None) -> str | None:
+    """`2026년 11월 18일 (Wed)` 같은 문장 속 첫 날짜 → `session_label` 표기. 없으면 None."""
+    m = _KO_DATE_RE.search(text or "")
+    if not m:
+        return None
+    try:
+        d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+    return session_label(d)
+
+
+def brief_session_text(row: dict, market: str) -> str | None:
+    """브리핑 이력 행이 다룬 날짜의 표기. 위 1→2→3 순. 아무것도 모르면 None."""
+    meta = row.get("metadata") or {}
+    if meta.get("session"):
+        # 저장된 표기 그대로 (요일만 한글로) — 예전과 같은 결과.
+        return _ko_weekday(str(meta["session"]))
+    head = (row.get("head") or "").lstrip()
+    if head:
+        hit = _session_from_text(head.splitlines()[0])
+        if hit:
+            return hit
+    created = row.get("created_at")
+    if not created:
+        return None
+    try:
+        from backend.services.market_calendar import ET, KST
+        ts = created if isinstance(created, datetime) else datetime.fromisoformat(str(created))
+        if ts.tzinfo is None:          # DB 는 timestamptz — 오프셋 없는 값은 UTC 로 읽는다
+            ts = ts.replace(tzinfo=timezone.utc)
+        local = ts.astimezone(KST if market == "KR" else ET).date()
+    except Exception:
+        logger.warning("브리핑 이력 created_at 을 읽지 못했다 (%r) — 제목에 날짜 없음", created,
+                       exc_info=True)
+        return None
+    return f"{session_label(local)} 작성"
+
+
+def report_title(row: dict, market: str, names: dict[str, str] | None = None) -> str:
+    """이력 한 줄의 사람이 읽는 제목. 모르는 종류는 파일명 그대로."""
+    meta = row.get("metadata") or {}
+    kind = row.get("type")
+    if kind == "equity_research":
+        t = meta.get("ticker")
+        name = (names or {}).get(t) or meta.get("company") or t or "종목"
+        return f"{name} 종목 리포트"
+    if kind == "industry_research":
+        name = (meta.get("industry_name_kr")
+                or (industry_meta(meta.get("industry_id") or "") or {}).get("name_kr")
+                or "산업")
+        return f"{name} 산업 리포트"
+    if kind == "daily_brief":
+        title = f"전날 브리핑 ({_MARKET_KO.get(market, market)})"
+        session = brief_session_text(row, market)
+        return f"{title} — {session}" if session else title
+    if kind == "macro_scenario":
+        ev = str(meta.get("event") or "").strip()
+        return f"매크로 시나리오 — {ev[:40]}" if ev else "매크로 시나리오"
+    return row.get("name") or ""
+
+
+def _size_kb(row: dict) -> float | None:
+    """크기(KB). 모르면 None — 0.0 은 '빈 파일' 이라는 값이다 (§2.3).
+
+    `size` 는 `reports_repo.list_reports` 가 준다. 그 값이 본문이 아니라 **파일명의
+    길이**(`len(filename)`)였다 — 그래서 브리핑이 `size: 28`, 리포트가 `0.0 KB` 였다
+    (Q-26). 고칠 곳은 저장소의 SELECT 다 (본문 바이트 수).
+    """
+    size = row.get("size")
+    return round(size / 1024, 1) if isinstance(size, (int, float)) and size > 0 else None
 
 
 def _job_set(job_id: str, data: dict, owner: str | None = None) -> None:
@@ -139,8 +286,12 @@ def daily_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depe
     """
     uid = _auth["uid"]
     holdings = get_holdings(uid, market=market)
-    if not holdings:
-        raise HTTPException(status_code=400, detail="보유 종목 없음")
+    # 보유 주식이 없는 것은 실패가 아니라 정상 상태다 (§2.3, 운영자 결정 2026-11-23).
+    # 400 대신 200 + is_empty 로 답하고 잡을 만들지 않는다 — 브리핑할 종목이 없으면
+    # 모델 호출(비용)도 없다. 현금만 있는 포트폴리오도 같다.
+    if not any(t != "CASH" for t in holdings):
+        return {"job_id": None, "is_empty": True,
+                "detail": "보유 종목이 없어 브리핑할 내용이 없습니다. 종목을 추가한 뒤 다시 시도해 주세요."}
 
     job_id = str(uuid.uuid4())
     _job_set(job_id, {"status": "pending", "pct": 0, "stage": "준비 중"}, owner=uid)
@@ -159,11 +310,22 @@ def daily_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depe
             if should_cancel():
                 return
             date_str = datetime.now().strftime("%Y%m%d_%H%M")
-            filename = f"daily_brief_{date_str}.md"
-            save_report(filename, report, report_type="daily_brief",
-                        metadata={"user_id": uid}, user_id=uid, market=market)
+            # 파일명에 시장을 넣는다. 화면은 이 이름으로 PDF 를 저장하는데, 미·한 브리핑이
+            # 둘 다 `daily_brief_20261122_2352.pdf` 였다 (Q-26). 앞머리 `daily_brief_` 는
+            # 그대로 둔다 — `/daily-brief/file/{filename}` 이 그걸로 종류를 가른다.
+            filename = f"daily_brief_{market}_{date_str}.md"
+            session = (_price_data or {}).get("__date")
+            meta = {"user_id": uid, "session": session}
+            saved = save_report(filename, report, report_type="daily_brief",
+                                metadata=meta, user_id=uid, market=market) is not None
+            if not saved:
+                # save_report 는 실패를 로그만 남기고 None 을 준다. 잡은 '완료' 로 끝나는데
+                # 이력에는 없다 — 2026-11-23 실측(DB 교착). 결과에 적어 화면이 알게 한다 (§2.3).
+                logger.warning("데일리 브리프를 이력에 저장하지 못했다 (%s, %s)", market, filename)
             # price_data 는 싣지 않는다 — 화면이 쓰지 않고, 잡 결과는 JSON 으로 저장된다.
-            result = {"report": report, "file_path": filename, "logs": logs}
+            result = {"report": report, "file_path": filename, "logs": logs,
+                      "title": report_title({"type": "daily_brief", "metadata": meta}, market),
+                      "market": market, "session": session, "saved": saved}
             if not _store.update_if(job_id, "pending", {"status": "done", "result": result}):
                 logger.info("데일리 브리프 잡 %s: 완료 시점에 이미 pending 이 아니다(취소)", job_id)
         except Exception as e:
@@ -186,7 +348,14 @@ def daily_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depe
 def daily_brief_history(_auth: dict = Depends(current_user), market: str = Depends(market_param)):
     uid = _auth["uid"]
     rows = list_reports(uid, report_type="daily_brief", limit=20, market=market)
-    return [{"name": r["name"], "path": r["name"], "size": r.get("size", 0)} for r in rows]
+    # `title`·`created_at`·`size_kb` 를 더했다 (Q-26 — 목록이 파일명과 `size: 28` 을
+    # 보였다). `size` 는 바이트, 모르면 None.
+    return [{"name": r["name"], "path": r["name"],
+             "title": report_title(r, market),
+             "created_at": r.get("created_at"),
+             "size": r.get("size") or None,
+             "size_kb": _size_kb(r),
+             "market": market} for r in rows]
 
 
 @router.get("/daily-brief/file/{filename}")
@@ -196,7 +365,9 @@ def get_daily_brief_file(filename: str, _auth: dict = Depends(current_user), mar
     content = get_report_content(filename, _auth["uid"])
     if content is None:
         raise HTTPException(status_code=404, detail="파일 없음")
-    return {"content": content, "name": filename}
+    # 제목은 이력 목록의 `title` 과 같은 규칙이다 — 기준 세션은 본문 머리말에서 읽는다.
+    return {"content": content, "name": filename,
+            "title": report_title({"type": "daily_brief", "head": content[:300]}, market)}
 
 
 # ── LENS 종목 레포트 (기존 동기 엔드포인트 유지) ─────────────────────────────────
@@ -282,7 +453,7 @@ def equity_research_start(
             # 취소한 리포트를 저장하면 공용 캐시로 남아 다른 사용자에게도 노출된다.
             if should_cancel():
                 return
-            save_report(
+            saved = save_report(
                 filename, raw,
                 report_type="equity_research",
                 metadata={
@@ -290,13 +461,22 @@ def equity_research_start(
                     # 캐시 재사용 시 결과를 그대로 복원하기 위해 파싱된 섹션도 함께 보관
                     "sections": write_result.get("sections", {}),
                     "market_data": write_result.get("market_data"),
+                    # 규칙 검사에서 남은 경고 — 공용 캐시로 다른 사용자가 받아도 보이게 (Q-23).
+                    "quality_warnings": write_result.get("quality_warnings") or [],
+                    "quality_repaired": bool(write_result.get("quality_repaired")),
+                    "generated_at": write_result.get("generated_at"),
                 },
                 user_id=uid,
                 scope="shared",
-                subject_key=ticker, market=market,)
+                subject_key=ticker, market=market,) is not None
+            if not saved:
+                # 저장 실패는 save_report 가 로그만 남긴다 — 이력·공용 캐시에 없다는 걸 결과에도 적는다.
+                logger.warning("종목 리포트를 이력에 저장하지 못했다 (%s, %s)", ticker, market)
 
-
-            result = {**write_result, "report_type": "equity", "file_path": filename}
+            result = {**write_result, "report_type": "equity", "file_path": filename, "saved": saved,
+                      "title": report_title({"type": "equity_research",
+                                             "metadata": {"ticker": ticker, "company": company_name}},
+                                            market)}
             # pending 일 때만 done 으로 바꾼다 — 취소된 잡을 되살리지 않는다.
             _store.update_if(job_id, "pending", {"status": "done", "result": result})
 
@@ -366,7 +546,7 @@ def industry_research_start(
             filename = f"lens_industry_{ind_name}_{date_str}.md"
             if should_cancel():
                 return
-            save_report(
+            saved = save_report(
                 filename, raw,
                 report_type="industry_research",
                 metadata={
@@ -374,13 +554,21 @@ def industry_research_start(
                     "sections": write_result.get("sections", {}),
                     "industry_name_kr": write_result.get("industry_name_kr"),
                     "industry_name_en": write_result.get("industry_name_en"),
+                    "quality_warnings": write_result.get("quality_warnings") or [],
+                    "quality_repaired": bool(write_result.get("quality_repaired")),
+                    "generated_at": write_result.get("generated_at"),
                 },
                 user_id=uid,
                 scope="shared",
-                subject_key=industry_id, market=market,)
+                subject_key=industry_id, market=market,) is not None
+            if not saved:
+                logger.warning("산업 리포트를 이력에 저장하지 못했다 (%s, %s)", industry_id, market)
 
-
-            result = {**write_result, "report_type": "industry", "file_path": filename}
+            result = {**write_result, "report_type": "industry", "file_path": filename, "saved": saved,
+                      "title": report_title({"type": "industry_research",
+                                             "metadata": {"industry_id": industry_id,
+                                                          "industry_name_kr": write_result.get("industry_name_kr")}},
+                                            market)}
             _store.update_if(job_id, "pending", {"status": "done", "result": result})
 
         except JobCancelled:
@@ -413,10 +601,12 @@ def cancel_report_job(job_id: str, _auth: dict = Depends(current_user), market: 
     그 신호를 보고 LLM 스트리밍을 끊고 빠져나온다 — 상태만 바꾸던 예전 방식은
     화면에서만 멈춘 것처럼 보이고 생성은 끝까지 진행됐다.
     """
-    prev = _store.cancel(job_id, owner=_auth["uid"])
-    if prev is None:
+    state = _store.cancel(job_id, owner=_auth["uid"])
+    if state is None:
         raise HTTPException(status_code=404, detail="잡을 찾을 수 없습니다.")
-    return {"ok": True, "status": prev}
+    # `status` 는 취소 **뒤의** 실제 상태다 — 예전에는 이전 상태('pending')를 그대로
+    # 내보내 취소가 안 된 것처럼 보였다 (Q-26). 이미 끝난 잡이면 'done' 이 그대로 나간다.
+    return {"ok": True, "status": state, "cancelled": state == "cancelled"}
 
 
 # ── 레포트 이력 (전체) ───────────────────────────────────────────────────────────
@@ -425,14 +615,24 @@ def cancel_report_job(job_id: str, _auth: dict = Depends(current_user), market: 
 def report_history(_auth: dict = Depends(current_user), market: str = Depends(market_param)):
     uid = _auth["uid"]
     rows = list_reports(uid, limit=30, market=market)
+    names = _equity_names(rows, market)
     return [
         {
             "name":       r["name"],
+            # 사람이 읽는 제목 — 화면은 파일명 대신 이것을 보인다 (Q-26).
+            "title":      report_title(r, market, names),
             "type":       r["type"],
-            "size_kb":    round(r.get("size", 0) / 1024, 1),
+            "size_kb":    _size_kb(r),
             "mtime":      r.get("created_at"),
             "created_at": r.get("created_at"),
             "model_tier": (r.get("metadata") or {}).get("model_tier", "basic"),
+            "tier_label": _TIER_KO.get((r.get("metadata") or {}).get("model_tier") or "basic"),
+            "market":     market,
+            # 저장 당시 규칙 검사에서 남은 경고 (없으면 빈 목록 — 옛 리포트는 검사 전이라 None).
+            "quality_warnings": (r.get("metadata") or {}).get("quality_warnings"),
+            # 검사에 걸려 한 번 고쳐 썼는가 — 화면이 경고와 함께 머리에 보인다 (QA 2026-11-25:
+            # 두 값 모두 화면이 읽지 않아 경고가 접힌 마지막 섹션에만 있었다).
+            "quality_repaired": bool((r.get("metadata") or {}).get("quality_repaired", False)),
             # 종목 리포트의 티커. 화면은 파일명(`lens_005930KS_…`)이 아니라 이 값으로
             # 종목 이름을 찾는다 — 파일명의 티커는 점이 빠진 형태라 되짚으려면 추측이
             # 필요하다. 저장 때 metadata 에 넣는다(두 생성 경로 모두). 산업은 None.

@@ -115,6 +115,58 @@ def check_and_record(bucket: str, ip: str, per_ip_limit: int, global_limit: int,
     return result
 
 
+def check_and_record_windows(bucket: str, ip: str,
+                             limits: "list[tuple[int, int, int]]") -> tuple[bool, int]:
+    """여러 창(분·시간)을 **한 번에** 세고, 전부 한도 안이면 한 건을 기록한다.
+
+    `limits` 는 `[(window_seconds, per_ip_limit, global_limit), ...]`. 반환은
+    `check_and_record` 와 같다 — `(True, 0)` 기록함 / `(False, n)` n 초 뒤 자리.
+    확인 자체가 불가능하면 **올린다** (판정은 호출자 몫이다).
+
+    비로그인 **시세** 경로(ISSUES D-3)용이다. `check_and_record` 와 다른 점:
+
+    - 창이 둘 이상이다 (분당 30·시간당 300). 창마다 따로 부르면 트랜잭션이 둘이고
+      앞 창만 통과한 시도가 기록으로 남는다. 한 행을 한 번만 쓰고 COUNT 한 번으로 센다.
+    - **advisory lock 을 잡지 않는다.** 이 경로는 차트·국면 화면을 여는 모든 비로그인
+      요청이 지난다. 버킷 락으로 직렬화하면 그 요청들이 서로를 기다린다. 대가는
+      동시에 들어온 요청 수만큼 한도를 넘길 수 있다는 것 — 남용 억제가 목적이라
+      (비용 상한이 아니다) 그 정도는 받아들인다. AI 경로(비용)는 계속 락을 쓰는
+      `check_and_record` 다.
+    """
+    if not bucket or not ip or not limits:
+        raise ValueError("check_and_record_windows 에 bucket/ip/limits 가 없다")
+    if not is_available():
+        raise RuntimeError("DB 미연결 — 비로그인 레이트 리밋을 확인할 수 없다")
+
+    widest = max(w for w, _, _ in limits)
+    cols, params = [], []
+    for w, _, _ in limits:
+        cols.append("COUNT(*) FILTER (WHERE ip = %s AND hit_at >= NOW() - (%s * INTERVAL '1 second'))")
+        params += [ip, w]
+        cols.append("COUNT(*) FILTER (WHERE hit_at >= NOW() - (%s * INTERVAL '1 second'))")
+        params += [w]
+    params += [bucket, widest]
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""SELECT {', '.join(cols)}
+                    FROM anon_rate_limit
+                    WHERE bucket = %s
+                      AND hit_at >= NOW() - (%s * INTERVAL '1 second')""",
+                params,
+            )
+            counts = [int(v) for v in cur.fetchone()]
+            for i, (w, per_ip, glob) in enumerate(limits):
+                ip_hits, all_hits = counts[2 * i], counts[2 * i + 1]
+                if ip_hits >= per_ip:
+                    return False, _seconds_until_slot(cur, bucket, ip, w, ip_hits - per_ip)
+                if all_hits >= glob:
+                    return False, _seconds_until_slot(cur, bucket, None, w, all_hits - glob)
+            cur.execute("INSERT INTO anon_rate_limit (bucket, ip) VALUES (%s, %s)", (bucket, ip))
+    _maybe_purge()
+    return True, 0
+
+
 def _seconds_until_slot(cur, bucket: str, ip: Optional[str], window_seconds: int,
                         skip: int) -> int:
     """창 안에서 **자리를 내줄** 시도가 창을 벗어나기까지 남은 초 (최소 1).

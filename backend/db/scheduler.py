@@ -630,10 +630,52 @@ def _update_daily_prices(max_tickers: int | None = None, market: str = "US") -> 
             "remaining": remaining, "scan_refreshed": scan_refreshed}
 
 
+def _pairs_cache_current(cached: dict, ticker: str, close_df: "pd.DataFrame") -> bool:
+    """저장된 페어 결과의 차트마다 마지막 점이 지금 프레임의 '두 종목 모두 거래된 마지막 날' 의
+    실제 관측치인가. 아니면(새 세션이 들어왔다 · ffill 로 만든 옛 결과 · 그 뒤 수정주가 교체)
+    다시 계산한다.
+
+    예전에는 캐시가 있기만 하면 건너뛰어, 새 세션이 수집된 뒤에도 25시간 동안 전 세션에서
+    끝나는 차트가 나갔다 (라우터는 그것을 '뒤처짐' 으로 정직하게 표시할 뿐 다시 계산하지 않는다).
+    """
+    charts = dict(cached.get("charts") or {})
+    best = (cached.get("best") or {}).get("ticker")
+    if best and cached.get("chart") and best not in charts:
+        charts[best] = cached["chart"]
+    if not charts or ticker not in close_df.columns:
+        return False
+    a = close_df[ticker].dropna()
+    for b, pts in charts.items():
+        if not pts or b not in close_df.columns:
+            return False
+        bs = close_df[b].dropna()
+        common = a.index.intersection(bs.index)
+        if not len(common):
+            return False
+        day = common.max()
+        tail = pts[-1]
+        if tail.get("date") != day.strftime("%Y-%m-%d"):
+            return False
+        try:
+            if (abs(float(tail.get("a")) - round(float(a.loc[day]), 2)) > 0.006
+                    or abs(float(tail.get("b")) - round(float(bs.loc[day]), 2)) > 0.006):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def _precompute_pairs(market: str = "US"):
     """
     인기 종목 20개의 페어트레이딩 결과를 common_cache에 사전 저장 (TTL 25h).
-    이미 캐시가 있는 종목은 스킵. pairs-auto 엔드포인트가 이 캐시를 우선 반환.
+    저장된 결과의 차트 끝이 지금 관측치와 같으면 스킵 (`_pairs_cache_current`).
+    pairs-auto 엔드포인트가 이 캐시를 우선 반환.
+
+    가격은 **실제 관측치**(`fill=False`)로 읽는다. 유니버스 프레임은 종목들 날짜의 합집합이라
+    ffill 하면 그 날 행이 없는 기준 종목에 전날 종가가 복사돼, 차트·스프레드의 마지막 점이
+    지어낸 값이 된다 — 라우터(`routers/signals._pairs_tail_observed`)가 그걸 보고 매번 다시
+    계산했다. `pairs_auto_detail` 은 종목마다 dropna 한 뒤 공통 날짜만 쓰므로 두 종목이 모두
+    거래된 날만 남는다.
     """
     from backend.services.trading_signals import pairs_auto_detail
     from backend.services.market_data import get_close_df
@@ -644,7 +686,7 @@ def _precompute_pairs(market: str = "US"):
         logger.warning(f"precompute_pairs[{market}]: 유니버스 비어 있음 — 스킵")
         return
     targets  = _pairs_targets(market, universe)
-    close_df = get_close_df(universe, period="2y", include_market=False)
+    close_df = get_close_df(universe, period="2y", include_market=False, fill=False)
     if close_df is None or close_df.empty:
         logger.warning(f"precompute_pairs[{market}]: 가격 데이터 없음 — 스킵")
         return
@@ -654,8 +696,9 @@ def _precompute_pairs(market: str = "US"):
         if ticker not in close_df.columns:
             continue
         cache_key = f"pairs_precomputed::{ticker}::5.0::5"
-        if get_common(cache_key):
-            continue  # 신선한 캐시 있음
+        cached = get_common(cache_key)
+        if cached and _pairs_cache_current(cached, ticker, close_df):
+            continue  # 차트 끝이 지금 관측치와 같다
         try:
             candidates = [c for c in universe if c != ticker and c in close_df.columns]
             result = pairs_auto_detail(ticker, close_df, candidates, threshold_pct=5.0, top_n=5)
@@ -680,7 +723,9 @@ def _update_signal_scan(market: str = "US"):
     if not universe:
         logger.warning(f"signal_scan[{market}]: 유니버스 비어 있음, 스킵")
         return
-    close_df  = get_prices_from_db(universe, "1y", fill=True)
+    # fill=False — 실제 관측치만. 지표는 종목마다 자기가 거래된 날로 잰다 (sma_macd_rsi_scan).
+    # ffill 하면 그 날 행이 없는 종목의 점수가 전 세션 값인데 스캔 날짜로 표시됐다.
+    close_df  = get_prices_from_db(universe, "1y", fill=False)
     if close_df is None or close_df.empty:
         logger.warning(f"signal_scan[{market}]: 종가 데이터 없음, 스킵")
         return

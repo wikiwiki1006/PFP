@@ -172,6 +172,7 @@ def test_sector_lookups_come_back_empty_when_prices_fail(fn, expected, why):
 
 def _earnings_for(ticker_obj) -> dict:
     with mock.patch.object(md, "_cached", lambda key, ttl, f: f()), \
+         mock.patch("backend.services.shared_cache.get_or_fetch", lambda key, fetch, **kw: fetch()), \
          mock.patch("yfinance.Ticker", lambda t: ticker_obj):
         rows = md.get_earnings_dividends(["__TEST__"])
     return rows[0]
@@ -230,6 +231,7 @@ def test_a_ticker_that_cannot_be_constructed_still_returns_a_row():
     그 줄은 지금까지 한 번도 돌지 않았다.
     """
     with mock.patch.object(md, "_cached", lambda key, ttl, f: f()), \
+         mock.patch("backend.services.shared_cache.get_or_fetch", lambda key, fetch, **kw: fetch()), \
          mock.patch("yfinance.Ticker", side_effect=RuntimeError("rate limited")):
         rows = md.get_earnings_dividends(["__TEST__"])
 
@@ -292,6 +294,7 @@ def test_news_for_one_broken_ticker_does_not_lose_the_others(caplog):
         return res
 
     with mock.patch.object(md, "_cached", lambda key, ttl, f: f()), \
+         mock.patch("backend.services.shared_cache.get_or_fetch", lambda key, fetch, **kw: fetch()), \
          mock.patch("yfinance.Search", fake_search), \
          caplog.at_level(logging.WARNING):
         out = md.get_portfolio_news(["__BROKEN__", "__OK__"], max_per=1)

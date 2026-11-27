@@ -22,7 +22,10 @@ logger = logging.getLogger(__name__)
 _REGIME_USER_REASONS = (re.compile(r"ER 계산에 필요한 데이터 부족"),)
 
 from backend.db.market_cache import get_common, save_common
-from backend.services.market_data import get_close_df, _cached
+from backend.services.anon_quota import anon_quote_limit
+from backend.services.market_data import (
+    get_close_df, _cached, is_known_missing, remember_missing_ticker,
+)
 from backend.services.markets import market_param
 from backend.services.trading_signals import (
     detect_regime_er,
@@ -48,6 +51,7 @@ def market_regime(
     window:    int   = Query(default=20, ge=5, le=120, description="ER 계산 기간(거래일)"),
     threshold: float = Query(default=0.30, ge=0.05, le=0.90, description="추세 판정 임계값"),
     market:    str   = Depends(market_param),
+    _quota:    Optional[dict] = Depends(anon_quote_limit),     # 비로그인 IP 한도 (ISSUES D-3)
 ):
     """효율성 비율(ER) 기반 시장 국면 분류 (상승/횡보/하락).
 
@@ -69,25 +73,44 @@ def market_regime(
     from backend.services.markets import benchmark_for
     ticker = (ticker or benchmark_for(market)).upper()
 
-    from backend.services.market_data import _cache_get, _cache_put
+    from backend.services.market_data import _cache_get, _cache_put, data_freshness
     from backend.services.market_calendar import price_can_move
     _ck  = f"regime_er_{ticker}_{years}_{window}_{threshold}"
     # 게이트는 티커별이다 (§2.7). 미국 시간외 여부로 가르면 한국 지수가 한국장
     # 중에 1시간짜리 캐시를 받았다.
     _ttl = 300 if price_can_move(ticker) else 3600
+
+    def _stamp(p: dict) -> dict:
+        # 기준일(as_of = 종가의 마지막 날)과 뒤처짐(behind)을 응답마다 다시 잰다 — 캐시된
+        # 값이라도 '지금' 의 마지막 확정 세션과 비교해야 한다. market_prices 에 막 끝난 세션이
+        # 아직 없으면 국면·차트가 조용히 전 세션에서 끝났다 (ISSUES R-5, market_data 주석).
+        return {**p, **data_freshness(ticker, p.get("as_of"))}
+
     _hit = _cache_get(_ck, _ttl)
     if _hit is not None:
-        return _hit
+        return _stamp(_hit)
+    # 방금 '데이터 없음' 이던 티커는 공급원을 다시 부르지 않는다 (D-3). 없는 티커는
+    # get_close_df 안에서 DB → 수집 → 폴백 수집으로 공급원을 두 번 부른다.
+    if is_known_missing(ticker):
+        raise HTTPException(status_code=400, detail=f"{ticker} 데이터 없음")
 
     # 일봉은 최근 5년만 보관된다 (price_source.RETENTION_YEARS). years=5 는 오류가
     # 아니라 **있는 만큼** 보여 준다: ER 은 앞쪽 `window` 거래일이 워밍업이라 국면
     # 라벨은 '5년 전 + window 거래일' 부터 시작하고, regime_pct 는 그 라벨들로 잰다
     # (window=20 이면 약 4년 11개월, 최대 window=120 이면 약 4년 6개월).
     # 실제 시작일은 chart_data 의 첫 날짜가 말한다.
-    close_df = get_close_df([ticker], period="5y", ttl=300)
+    # include_market=False — 시장 지수(ALWAYS_FETCH)를 섞으면 프레임 날짜가 미·한
+    # 캘린더의 합집합이 되고, 이 종목의 휴장일이 전날 종가로 채워진 '보합일' 로
+    # 들어온다 (NVDA 에 미국 휴장일 10일, 삼성전자에 설·추석 등 15일 — ISSUES Q-2).
+    # 국면 라벨·regime_pct·ER 이 그 가짜 날을 센다. 이 종목 하나만 받으면 자기
+    # 거래일만 남는다.
+    close_df = get_close_df([ticker], period="5y", ttl=300, include_market=False)
     if ticker not in close_df.columns:
+        remember_missing_ticker(ticker)
         raise HTTPException(status_code=400, detail=f"{ticker} 데이터 없음")
     price_all = close_df[ticker].dropna()
+    # 국면·차트가 쓴 종가의 마지막 날. 빈 시계열이면 None (아래 detect_regime_er 가 400 을 준다).
+    data_as_of = price_all.index.max().strftime("%Y-%m-%d") if len(price_all) else None
 
     try:
         result = detect_regime_er(price_all, window=window, threshold=threshold)
@@ -103,10 +126,10 @@ def market_regime(
 
     rl = result.get("regime_labels")
     if rl is None or len(rl) == 0:
-        return {"ticker": ticker, "current_regime": "Unknown",
-                "regime_pct": {}, "n_regimes": 3, "chart_data": [],
-                "method": "efficiency_ratio", "current_er": None,
-                "window": window, "threshold": threshold}
+        return _stamp({"ticker": ticker, "current_regime": "Unknown",
+                       "regime_pct": {}, "n_regimes": 3, "chart_data": [],
+                       "method": "efficiency_ratio", "current_er": None,
+                       "window": window, "threshold": threshold, "as_of": data_as_of})
 
     rl_series    = pd.Series(rl)
     cutoff       = rl_series.index.max() - pd.Timedelta(days=365 * years)
@@ -141,9 +164,17 @@ def market_regime(
         "current_er":     result.get("current_er"),
         "window":         result.get("window", window),
         "threshold":      result.get("threshold", threshold),
+        "as_of":          data_as_of,
     }
-    _cache_put(_ck, _payload)
-    return _payload
+    # 뒤처진 프레임으로 만든 국면은 짧게만 둔다. get_close_df 는 뒤처진 프레임을 120초만
+    # 두는데(그 사이 백그라운드 갱신이 그 세션을 쓴다), 그걸로 만든 이 결과가 장외에는 3600초
+    # 살아 — 한국은 18:00 뒤가 장외이고 야후가 막 끝난 세션을 채우는 때(01~03시 KST)다 — DB 에
+    # 새 세션이 들어온 뒤에도 국면 패널이 한 시간 동안 전 세션에 머물렀다 (2026-11-25 검토
+    # verify:rules-ui:3). 표지(behind)는 정직했지만 '받는 대로 반영' 이 아니었다.
+    from backend.services.market_data import _BEHIND_FRAME_MAX_AGE
+    _behind = data_freshness(ticker, data_as_of)["behind"] is True
+    _cache_put(_ck, _payload, max_age=_BEHIND_FRAME_MAX_AGE if _behind else None)
+    return _stamp(_payload)
 
 
 def _universe_for(market: str) -> list[str]:
@@ -171,6 +202,116 @@ def _scan_cache_key(market: str) -> str:
     return f"signal_scan:v3:{market}"
 
 
+# ── 기준일은 그 종목의 실제 관측치로 ──────────────────────────────────────────
+#
+# 스캔(`scheduler._update_signal_scan`)과 페어 사전 계산(`scheduler._precompute_pairs`)은 유니버스
+# 전체를 한 프레임으로 읽는다. 예전에는 그 프레임을 **ffill** 했다 (`get_prices_from_db(fill=True)`).
+# 지금은 둘 다 실제 관측치(`fill=False`)로 계산하지만, 그 전에 저장된 결과(스캔 최대 30시간 · 페어 25시간)와
+# 계산 뒤에 DB 가 바뀐 경우(아래) 때문에 여기서 계속 맞춰 본다. 예전 프레임의 마지막 날은
+# 유니버스 중 **누구든** 그 날 행이 있는 날이고, 그 날 행이 없는 종목은 전날 종가가 복사돼 들어간다.
+# 그 프레임의 마지막 날을 기준일로 쓰면 자기 데이터는 전 세션에서 끝난 종목이 '최신' 표지를 받았다
+# (2026-11-25 01:00 KST — SK하이닉스는 11-24 가 있고 삼성전자는 11-23 에서 끝났는데 삼성전자 페어
+# 차트가 11-23 종가를 복사한 11-24 점으로 끝나며 "11/24 종가 기준" 회색 표지 · 검토 rules-ui:0,
+# regression:1). 그래서 기준일·마지막 점을 **ffill 없는 관측치**(`fill=False`)와 맞춰 본다.
+#
+# 날짜만 보면 안 된다: 사전 계산 뒤에 그 날 행이 DB 에 들어오면 날짜는 맞는데 값은 복사본이다.
+# ffill 한 값은 '그 종목의 마지막 실제 종가' 와 같으므로, 값이 실제 관측치와 맞는 가장 최근 날이
+# 그 점수·차트의 진짜 기준일이다.
+
+def _observed_closes(tickers: list[str], period: str = "3mo") -> "pd.DataFrame | None":
+    """그 티커들의 **실제 관측치**(ffill 없음 · 시장 지수 섞지 않음). 못 읽으면 None."""
+    try:
+        df = get_close_df(list(dict.fromkeys(tickers)), period=period, ttl=300,
+                          include_market=False, fill=False)
+    except Exception:
+        logger.warning("관측 종가 조회 실패 (%s) — 기준일을 확인하지 못한다", tickers[:5], exc_info=True)
+        return None
+    if df is None or df.empty:
+        return None
+    return df
+
+
+def _same_close(a, b) -> bool:
+    """응답에 실린 값(소수 둘째 자리 반올림)과 실제 종가가 같은 관측인가."""
+    try:
+        a, b = float(a), float(b)
+    except (TypeError, ValueError):
+        return False
+    if a != a or b != b:
+        return False
+    return abs(a - b) <= max(0.006, abs(a) * 1e-6)
+
+
+def _observed_at(obs: "pd.DataFrame | None", ticker: str, day: str, value) -> "bool | None":
+    """그 날 그 값이 그 종목의 실제 관측치인가. 관측치를 못 읽었으면 None (모름)."""
+    if obs is None or ticker not in obs.columns:
+        return None
+    s = obs[ticker].dropna()
+    ts = pd.Timestamp(day)
+    if ts not in s.index:
+        return False
+    return _same_close(s.loc[ts], value)
+
+
+def _pairs_tail_observed(ticker: str, res: dict) -> "bool | None":
+    """페어 결과의 차트마다 마지막 점이 두 종목 모두의 실제 관측치인가.
+
+    True = 전부 확인, False = 하나라도 복사본(그 날 행이 없거나 값이 다르다), None = 관측치를
+    못 읽어 모른다. 1위 페어 차트(`chart`)와 상위 페어 차트(`charts`)를 모두 본다 — 화면은
+    다른 페어를 고르면 그 차트의 마지막 날로 기준일을 적는다 (PairsTradingPanel).
+    """
+    charts = dict(res.get("charts") or {})
+    best = (res.get("best") or {}).get("ticker")
+    if best and res.get("chart") and best not in charts:
+        charts[best] = res["chart"]
+    tails = {b: pts[-1] for b, pts in charts.items() if pts}
+    if not tails:
+        return None
+    obs = _observed_closes([ticker] + list(tails))
+    if obs is None:
+        logger.warning("페어 차트 끝을 실제 관측치와 맞춰 보지 못했다 (%s) — 기준일 '모름'", ticker)
+        return None
+    unknown = False
+    for b, p in tails.items():
+        day = p.get("date")
+        for t, v in ((ticker, p.get("a")), (b, p.get("b"))):
+            ok = _observed_at(obs, t, day, v)
+            if ok is False:
+                logger.info("페어 차트 끝 %s 의 %s 값(%s)이 실제 관측치가 아니다 (%s ↔ %s)",
+                            day, t, v, ticker, b)
+                return False
+            if ok is None:
+                unknown = True
+    return None if unknown else True
+
+
+def _scan_score_as_of(sym: str, scan_as_of, price) -> "tuple[str | None, bool]":
+    """스캔 점수의 **이 종목** 기준일 — (날짜 | None, 실제 관측치로 확인했는가).
+
+    스캔의 `as_of` 는 유니버스 프레임의 날짜다 (위 주석). 이 종목의 점수 가격이 실제 종가와 맞는
+    가장 최근 날(스캔 날짜 이하)이 이 종목의 기준일이다. 어느 날과도 맞지 않으면(그 뒤 수정주가
+    교체 등) 기준일을 모른다 → None. 관측치를 못 읽으면 스캔 날짜를 그대로 두고 '확인 못 함'.
+    """
+    if not scan_as_of or price is None:
+        return (str(scan_as_of)[:10] if scan_as_of else None), False
+    obs = _observed_closes([sym])
+    if obs is None or sym not in obs.columns:
+        logger.warning("스캔 점수의 기준일을 확인하지 못했다 (%s, 스캔 %s) — 관측 종가가 없다", sym, scan_as_of)
+        return str(scan_as_of)[:10], False
+    s = obs[sym].dropna()
+    s = s[s.index <= pd.Timestamp(str(scan_as_of)[:10])]
+    for ts in reversed(list(s.index[-15:])):
+        if _same_close(s.loc[ts], price):
+            day = ts.strftime("%Y-%m-%d")
+            if day != str(scan_as_of)[:10]:
+                logger.info("스캔 점수 %s 는 %s 종가 기준이다 (스캔 프레임 %s — 그 날 행이 없어 ffill)",
+                            sym, day, scan_as_of)
+            return day, True
+    logger.warning("스캔 점수 가격(%s)이 %s 의 최근 실제 종가 어디와도 맞지 않는다 (스캔 %s) — 기준일을 모른다",
+                   price, sym, scan_as_of)
+    return None, True
+
+
 def _load_or_compute_scan(market: str) -> dict:
     """스캔 결과(캐시 우선). 캐시 미스면 DB 종가·거래량으로 즉석 계산해 저장한다."""
     cache_key = _scan_cache_key(market)
@@ -187,7 +328,8 @@ def _load_or_compute_scan(market: str) -> dict:
             status_code=503,
             detail="종목 목록을 준비하는 중입니다. 잠시 후 다시 시도하세요.",
         )
-    close_df = get_prices_from_db(universe, "1y", fill=True)
+    # fill=False — 수집기(`scheduler._update_signal_scan`)와 같은 입력. 같은 캐시 키에 쓴다.
+    close_df = get_prices_from_db(universe, "1y", fill=False)
     if close_df is None or close_df.empty:
         raise HTTPException(
             status_code=503,
@@ -224,21 +366,32 @@ def signal_scan(top_n: int = Query(default=10, ge=1, le=30),
     # 한국 종목은 코드만 보여 주면 무슨 회사인지 알 수 없다. 미국은 티커가
     # 곧 이름 역할을 하지만 '044490.KQ' 는 아무것도 알려 주지 않는다.
     if market == "KR":
-        from backend.services.korea_universe import name_map
+        from backend.services.korea_universe import is_fund, name_map
         names = name_map()
-        long_picks  = [{**p, "name": names.get(p.get("ticker"), "")} for p in long_picks]
-        short_picks = [{**p, "name": names.get(p.get("ticker"), "")} for p in short_picks]
+        # ETF·ETN·리츠·인프라펀드는 목록에 올리지 않는다 (ISSUES Q-13 — 매수 목록에 'TIGER
+        # CD금리투자KIS(합성)'·'KODEX 머니마켓액티브'(RSI 100)가 떴다). 유니버스가 이미
+        # 거르지만, 그 전에 계산해 둔 스캔 캐시가 다음 수집 주기까지 남는다.
+        long_picks  = [{**p, "name": names.get(p.get("ticker"), "")} for p in long_picks
+                       if not is_fund(p.get("ticker") or "")]
+        short_picks = [{**p, "name": names.get(p.get("ticker"), "")} for p in short_picks
+                       if not is_fund(p.get("ticker") or "")]
 
     # `scores` 는 응답에 싣지 않는다 — 유니버스 전 종목이라 수백 KB 다. 상세 점수는
     # /signal-score 가 종목 하나씩 꺼내 준다.
     body = {k: v for k, v in cached.items() if k != "scores"}
+    # 스캔의 기준일이 그 시장의 마지막 확정 세션보다 뒤처졌는가 (ISSUES R-5). 시장의 세션은
+    # 그 시장 기준 지수의 캘린더로 잰다 — 유니버스 전 종목이 같은 거래소다.
+    from backend.services.market_data import data_freshness
+    from backend.services.markets import benchmark_for
     return {**body, "long_picks": long_picks, "short_picks": short_picks,
-            "universe_label": _UNIVERSE_LABEL.get(market)}
+            "universe_label": _UNIVERSE_LABEL.get(market),
+            **data_freshness(benchmark_for(market), cached.get("as_of"))}
 
 
 @router.get("/signal-score")
 def signal_score(ticker: str = Query(..., description="점수를 조회할 티커. 예: AAPL"),
-                 market: str = Depends(market_param)):
+                 market: str = Depends(market_param),
+                 _quota: Optional[dict] = Depends(anon_quote_limit)):      # D-3
     """
     단일 종목의 매수/매도 점수. 응답의 `as_of` 가 점수의 기준일, `basis` 가 출처다.
 
@@ -256,6 +409,7 @@ def signal_score(ticker: str = Query(..., description="점수를 조회할 티�
     점수를 냈다 — 실측 HPE 목록 80 / 상세 50, FICO 79 / 39 (sma_macd_rsi_scan docstring).
     """
     from backend.db.market_cache import get_volume_from_db
+    from backend.services.market_data import data_freshness
     from backend.services.trading_signals import score_ticker_both_sides
 
     sym = ticker.upper().strip()
@@ -271,10 +425,18 @@ def signal_score(ticker: str = Query(..., description="점수를 조회할 티�
         scan = None
     scored = ((scan or {}).get("scores") or {}).get(sym)
     if scored:
-        return {**scored, "as_of": scan.get("as_of"), "basis": "scan"}
+        # 기준일과 뒤처짐 (ISSUES R-5) — 그 종목 시장의 마지막 확정 세션과 비교한다. 기준일은
+        # 스캔 전체의 날짜가 아니라 **이 종목의 실제 관측치**로 정한다 (`_scan_score_as_of`).
+        as_of, verified = _scan_score_as_of(sym, scan.get("as_of"), scored.get("price"))
+        st = data_freshness(sym, as_of)
+        if not verified and st["behind"] is False:
+            st = {**st, "behind": None}      # 확인하지 못한 것을 '최신' 이라고 하지 않는다 (§2.3)
+        return {**scored, **st, "basis": "scan"}
     # 스캔이 없어서 즉석 계산하는 것과, 스캔 대상 밖이라 즉석 계산하는 것은 다르다.
     # 앞의 경우를 '스캔 대상 밖' 이라고 말하면 사실이 아니다.
     basis = "on_demand" if scan is not None else "scan_unavailable"
+    if is_known_missing(sym):                                 # D-3
+        raise HTTPException(status_code=404, detail=f"{sym} 데이터를 찾을 수 없습니다")
 
     # ── 2) 유니버스 밖: 같은 공식, 같은 날짜의 가격·거래량으로 즉석 계산 ──
     # include_market=False · fill=False — 이 종목이 실제로 거래된 날만 쓴다. 기본값
@@ -283,6 +445,7 @@ def signal_score(ticker: str = Query(..., description="점수를 조회할 티�
     # 가짜 봉으로 계산된다.
     close_df = get_close_df([sym], period="1y", ttl=300, include_market=False, fill=False)
     if sym not in close_df.columns:
+        remember_missing_ticker(sym)
         raise HTTPException(status_code=404, detail=f"{sym} 데이터를 찾을 수 없습니다")
 
     def _volume_series():
@@ -349,52 +512,161 @@ def signal_score(ticker: str = Query(..., description="점수를 조회할 티�
     result = score_ticker_both_sides(sym, close, vol)
     if result.get("insufficient_history"):
         raise HTTPException(status_code=400, detail=f"{sym}의 가격 이력이 부족해 점수를 계산할 수 없습니다")
-    return {**result, "as_of": as_of, "basis": basis}
+    return {**result, **data_freshness(sym, as_of), "basis": basis}
 
 
 
 def _fetch_ohlc(ticker: str) -> "pd.DataFrame | None":
-    """OHLC 데이터: 인메모리(1h) → DB common_cache(12h) → 출처(3y: FMP 또는 yfinance) 순으로 조회."""
-    def _do():
-        from backend.db.market_cache import get_common, save_common
+    """차트 캔들용 **미조정** OHLC: 인메모리(1h) → DB common_cache(12h) → 출처(3y) 순으로 조회.
 
-        # 1. DB 캐시 우선 확인
-        db_key = f"ohlc_df::{ticker}"
-        cached = get_common(db_key)
-        if cached and isinstance(cached, list) and len(cached) > 0:
-            try:
-                df = pd.DataFrame(cached)
-                df["date"] = pd.to_datetime(df["date"])
-                df = df.set_index("date")
-                df.index.name = None
-                cols = [c for c in ["Open", "High", "Low", "Close"] if c in df.columns]
-                if len(cols) == 4:
-                    return df[cols].apply(pd.to_numeric, errors="coerce").dropna()
-            except Exception as e:
-                logger.warning(f"OHLC DB 캐시 역직렬화 실패 ({ticker}): {e}")
+    배당 반영 수정주가가 아니라 실제 체결가다 (ISSUES D-2, 운영자 결정). 이 창은 미국
+    종목도 우리 캔들로 그린다(TechLwcChart) — 수정주가로 그리면 과거 봉이 호가 단위가
+    아닌 값이 된다 (삼성전자 ₩286,041). 출처는 `market_data.unadjusted_ohlcv` (미국 FMP
+    `/full`, 한국 yfinance `auto_adjust=False`). 받는 횟수는 예전과 같다 — 수정주가 대신
+    받는다. 캐시 키에 `raw` 를 넣어 예전(수정주가) 캐시를 읽지 않는다.
 
-        # 2. 다운로드 (3y — technical-chart는 최근 3년만 표시).
-        #    미국은 price_source → FMP(배당 반영 수정주가 = auto_adjust 와 같은 뜻),
-        #    한국·FMP 키 없음은 yfinance.
+    DB 캐시가 그 종목 시장의 마지막 확정 세션보다 **뒤처졌으면** 한 번 더 받아 본다 (ISSUES
+    R-5). 한국은 마감 뒤 몇 시간 동안 야후 일봉에 그 세션이 없다 — 그 사이 저장된 캐시가
+    12시간 남아, 야후가 행을 채운 뒤에도 차트가 반나절 전 세션에서 끝났다 (2026-11-25 01:20
+    KST 에 저장된 005930.KS 캐시). 받은 것이 캐시보다 새롭지 않거나 실패하면 캐시를 그대로
+    쓴다 — 응답의 `behind` 가 그 사실을 말한다.
+
+    **확정된 세션의 봉만 다룬다** (`market_data.last_session_for` — 한국은 오늘 16:00 KST 뒤에만
+    오늘, 미국은 16:00 ET). 야후 일봉은 장중에도 오늘 행을 현재가로 채우고, 한국은 마감 뒤
+    20분가량 동시호가 전 값을 준다. 그 행을 12시간 캐시에 넣으면 —
+      · 10:00 에 받은 부분 봉이 16:30 부터 '11/25 종가' 로 나갔다 (날짜는 마지막 확정 세션과 같아
+        뒤처짐 재수집도 걸리지 않는다)
+      · 15:35 의 재수집이 동시호가 전 종가(275,500 — 공식 276,000)를 받아 다음 날 새벽까지 굳혔다
+    (2026-11-25 적대적 검토 correctness:0, regression:0, rules-ui:1, §2.3·§2.6). 그래서 받은 것과
+    캐시된 것 모두에서 마지막 확정 세션 **뒤의** 행을 뺀 다음에 비교·저장한다. 장중 부분 봉은
+    차트에 싣지 않는다 — 이 차트의 표지는 '종가 기준' 이고, 받은 시각의 현재가는 종가가 아니다.
+
+    인메모리 캐시는 1시간이다. 다만 마지막 확정 세션이 빠졌거나, 그 시장의 가격이 지금 움직일 수
+    있으면(곧 새 세션이 확정된다 — 한국 16:00) `_OHLC_BEHIND_MEM_AGE` 만 둔다. 15:50 에 넣은
+    프레임이 1시간 살면 16:00 에 확정된 세션이 16:50 까지 '미반영' 이었다. 다시 읽는 것은 대개
+    DB 캐시라 싸다 — 받는 것은 그 세션이 실제로 빠졌을 때뿐이다 (야후 IP 한도).
+    """
+    from backend.services.market_calendar import price_can_move
+    from backend.services.market_data import _cache_get, _cache_put
+
+    mem_key = f"ohlc:raw::{ticker}"
+    hit = _cache_get(mem_key, 3600)
+    if hit is not None:
+        return hit
+    df, behind = _fetch_ohlc_settled(ticker)
+    if df is not None:
         try:
-            if price_source.route(ticker)[0] != "yf":
-                raw = price_source.ohlcv(ticker, date.today() - timedelta(days=3 * 366))
-            else:
-                import yfinance as yf
-                from backend.db.market_cache import _yf_sem
-                with _yf_sem:
-                    raw = yf.download(ticker, period="3y", progress=False, auto_adjust=True, threads=False)
-            if raw.empty:
-                return None
-            if isinstance(raw.columns, pd.MultiIndex):
-                lvl = raw.columns.get_level_values(1)
-                raw = raw.xs(ticker, level=1, axis=1) if ticker in lvl else raw.droplevel(1, axis=1)
-            cols = [c for c in ["Open", "High", "Low", "Close"] if c in raw.columns]
-            if len(cols) != 4:
-                return None
-            result = raw[cols].dropna()
+            short = behind or price_can_move(ticker)
+        except Exception:
+            logger.warning("장 시간 판정 실패 (%s) — 캔들 메모리 캐시를 짧게 둔다", ticker, exc_info=True)
+            short = True
+        _cache_put(mem_key, df, max_age=_OHLC_BEHIND_MEM_AGE if short else None)
+    return df
 
-            # 3. DB에 저장 (12h TTL — 서버 재시작해도 재다운로드 불필요)
+
+# 마지막 확정 세션이 빠진 캔들 프레임을 메모리에 두는 최대 초 (최신 프레임은 1시간).
+_OHLC_BEHIND_MEM_AGE = 600
+
+
+def _ohlc_db_key(ticker: str) -> str:
+    """캔들 DB 캐시(common_cache, 12시간) 키.
+
+    v2 — 확정된 세션의 봉만 담는다. 예전 키(`ohlc_df:raw:`)의 캐시에는 장중 부분 봉이 그날 날짜로
+    들어 있을 수 있다 (10:00 에 저장된 11-25 행). 그 행은 날짜로 가려낼 수 없다 — 16:30 에는
+    11-25 가 마지막 확정 세션이라 '그 뒤 행' 이 아니다. 그래서 키를 바꿔 옛 캐시를 읽지 않는다.
+    """
+    return f"ohlc_df:raw:v2:{ticker}"
+
+
+def _settled_cutoff(ticker: str) -> "tuple[pd.Timestamp | None, bool]":
+    """(마지막 확정 세션, 판정했는가). 확정 세션을 잴 수 없는 티커는 (None, True).
+
+    판정이 **실패**하면 (None, False) — 호출자는 행을 자르지 못하므로 DB 캐시에 넣지 않는다
+    (확인하지 못한 장중 봉을 12시간 굳히지 않는다 — 안전장치는 실패 시 닫는다, §2.3).
+    """
+    from backend.services.market_data import last_session_for
+    try:
+        d = last_session_for(ticker)
+    except Exception:
+        logger.warning("마지막 확정 세션 판정 실패 (%s) — 캔들을 DB 캐시에 넣지 않는다", ticker,
+                       exc_info=True)
+        return None, False
+    return (pd.Timestamp(d) if d is not None else None), True
+
+
+def _fetch_ohlc_settled(ticker: str) -> "tuple[pd.DataFrame | None, bool]":
+    """(확정 세션까지의 미조정 OHLC | None, 마지막 확정 세션이 빠졌는가). `_fetch_ohlc` 의 본체."""
+    from backend.db.market_cache import get_common, save_common
+
+    cut, cut_ok = _settled_cutoff(ticker)
+
+    def _settled(df: "pd.DataFrame | None") -> "pd.DataFrame | None":
+        # 마지막 확정 세션 뒤의 행(장중 부분 봉·동시호가 전 일봉)을 뺀다.
+        if df is None or df.empty or cut is None:
+            return df
+        idx = pd.DatetimeIndex(df.index)
+        if idx.tz is not None:
+            idx = idx.tz_localize(None)
+        keep = idx.normalize() <= cut
+        if not keep.all():
+            logger.info("OHLC 에서 확정 전 행 %d개를 뺐다 (%s, 마지막 확정 세션 %s, 뺀 날 %s)",
+                        int((~keep).sum()), ticker, cut.date(),
+                        sorted({d.strftime("%Y-%m-%d") for d in idx[~keep]}))
+        out = df[keep]
+        return out if not out.empty else None
+
+    def _has_session(df: "pd.DataFrame | None") -> bool:
+        # 확정 행만 남겼으므로 '마지막 확정 세션이 프레임에 있다' == '마지막 행이 그 날이다'.
+        if cut is None:
+            return True
+        if df is None or df.empty:
+            return False
+        last = pd.Timestamp(df.index.max())
+        if last.tzinfo is not None:
+            last = last.tz_localize(None)
+        return last.normalize() >= cut
+
+    # 1. DB 캐시 우선 확인
+    db_key = _ohlc_db_key(ticker)
+    cached = get_common(db_key)
+    cached_df = None
+    if cached and isinstance(cached, list) and len(cached) > 0:
+        try:
+            df = pd.DataFrame(cached)
+            df["date"] = pd.to_datetime(df["date"])
+            df = df.set_index("date")
+            df.index.name = None
+            cols = [c for c in ["Open", "High", "Low", "Close"] if c in df.columns]
+            if len(cols) == 4:
+                # 저장할 때 이미 뺐지만 읽을 때도 뺀다 (방어 — 옛 키의 캐시는 `_ohlc_db_key` 가 읽지 않는다).
+                cached_df = _settled(df[cols].apply(pd.to_numeric, errors="coerce").dropna())
+        except Exception as e:
+            logger.warning(f"OHLC DB 캐시 역직렬화 실패 ({ticker}): {e}")
+    if cached_df is not None and not cached_df.empty:
+        if _has_session(cached_df):
+            return cached_df, False
+        logger.info("OHLC 캐시에 마지막 확정 세션(%s)이 없다 (%s, 마지막 %s) — 다시 받아 본다",
+                    cut.date() if cut is not None else None, ticker, cached_df.index.max().date())
+
+    # 2. 다운로드 (3y — technical-chart는 최근 3년만 표시). 미조정 — 위 docstring.
+    try:
+        from backend.services.market_data import unadjusted_ohlcv
+        raw = unadjusted_ohlcv(ticker, date.today() - timedelta(days=3 * 366))
+        if raw is None or raw.empty:
+            return cached_df, not _has_session(cached_df)
+        cols = [c for c in ["Open", "High", "Low", "Close"] if c in raw.columns]
+        if len(cols) != 4:
+            return cached_df, not _has_session(cached_df)
+        result = _settled(raw[cols].dropna())
+        if result is None or result.empty:
+            return cached_df, not _has_session(cached_df)
+        if cached_df is not None and not cached_df.empty and result.index.max() <= cached_df.index.max():
+            # 새로 받은 것도 그 세션이 없다 — 캐시를 덮지 않는다
+            return cached_df, not _has_session(cached_df)
+
+        # 3. DB에 저장 (12h TTL — 서버 재시작해도 재다운로드 불필요). 확정 세션을 판정하지
+        #    못했으면 넣지 않는다 (`_settled_cutoff`) — 이번 응답에만 쓴다.
+        if cut_ok:
             try:
                 rows = [
                     {"date": str(dt.date() if hasattr(dt, "date") else dt),
@@ -406,11 +678,13 @@ def _fetch_ohlc(ticker: str) -> "pd.DataFrame | None":
             except Exception as e:
                 logger.warning(f"OHLC DB 저장 실패 ({ticker}): {e}")
 
-            return result
-        except Exception as e:
-            logger.warning(f"OHLC 다운로드 실패 ({ticker}) — 종가 캐시로 그린다: {e}")
-            return None
-    return _cached(f"ohlc::{ticker}", 3600, _do)
+        return result, not _has_session(result)
+    except Exception as e:
+        if cached_df is not None:
+            logger.warning(f"OHLC 다시 받기 실패 ({ticker}) — 캐시된 캔들로 그린다: {e}")
+            return cached_df, not _has_session(cached_df)
+        logger.warning(f"OHLC 다운로드 실패 ({ticker}) — 종가 캐시로 그린다: {e}")
+        return None, True
 
 
 @router.get("/technical-chart")
@@ -420,10 +694,19 @@ def technical_chart(
     bb_period: int   = Query(default=20,  ge=5,  le=100, description="볼린저밴드 기간"),
     bb_std:    float = Query(default=2.0, ge=0.5, le=5.0, description="볼린저밴드 표준편차 배수"),
     resistance_lookback: int = Query(default=55, ge=10, le=200, description="저항선 롤링 기간"),
+    _quota: Optional[dict] = Depends(anon_quote_limit),      # 비로그인 IP 한도 (D-3)
 ):
-    """가격(OHLC) + 볼린저밴드 + 저항선 + 키포인트. 매매신호/평균회귀 패널 공용."""
+    """가격(OHLC) + 볼린저밴드 + 저항선 + 키포인트. 매매신호/평균회귀 패널 공용.
+
+    응답의 `ohlc_adjusted` 가 가격(price·open/high/low)의 성격이다 (D-2):
+    False = 실제 체결가(배당 미반영, 분할만 반영) — 밴드·이평선·저항선도 같은 가격으로
+    잰다(캔들 위에 겹쳐 그리므로). True = 캔들을 못 받아 DB 의 수정 종가로만 그렸다
+    (그때 open/high/low 는 null).
+    """
     ticker = ticker.upper()
-    cache_key = f"technical_chart::{ticker}::{bb_period}::{bb_std}::{resistance_lookback}"
+    cache_key = f"technical_chart:raw::{ticker}::{bb_period}::{bb_std}::{resistance_lookback}"
+    if is_known_missing(ticker):                              # D-3
+        raise HTTPException(status_code=400, detail=f"{ticker} 데이터 없음")
 
     def _compute():
         ohlc = _fetch_ohlc(ticker)
@@ -432,11 +715,13 @@ def technical_chart(
             close_raw = ohlc["Close"].dropna()
             if hasattr(close_raw, "squeeze"):
                 close_raw = close_raw.squeeze()
+            adjusted = False
         else:
-            close_df = get_close_df([ticker], period="3y", ttl=300)
+            close_df = get_close_df([ticker], period="3y", ttl=300, include_market=False)   # Q-2
             if ticker not in close_df.columns:
                 return None
             close_raw = close_df[ticker].dropna()
+            adjusted = True       # DB 종가는 배당 반영 수정주가다
 
         # _fetch_ohlc가 이미 3y 다운로드이므로 별도 트림 불필요하나 안전하게 유지
         cutoff = close_raw.index.max() - pd.Timedelta(days=365 * 3)
@@ -446,19 +731,24 @@ def technical_chart(
 
         ohlc_trimmed = ohlc[ohlc.index >= cutoff] if ohlc is not None else None
 
-        return technical_chart_detail(
+        return {**technical_chart_detail(
             price,
             window=bb_period,
             n_std=bb_std,
             resistance_lookback=resistance_lookback,
             ohlc_df=ohlc_trimmed,
-        )
+        ), "ohlc_adjusted": adjusted}
 
     result = _cached(cache_key, 600, _compute)
     if result is None:
+        remember_missing_ticker(ticker)
         raise HTTPException(status_code=400, detail=f"{ticker} 데이터 없음")
 
-    return {"ticker": ticker, **result}
+    # 기준일(차트 마지막 날)과 뒤처짐 — 응답마다 '지금' 의 마지막 확정 세션과 비교한다 (R-5).
+    from backend.services.market_data import data_freshness
+    series = result.get("series") or []
+    return {"ticker": ticker, **result,
+            **data_freshness(ticker, series[-1]["date"] if series else None)}
 
 
 @router.get("/pairs-auto")
@@ -467,6 +757,7 @@ def pairs_auto(
     threshold_pct: float = Query(default=5.0, ge=0.1, le=100.0),
     top_n:         int   = Query(default=5, ge=1, le=20),
     market:        str   = Depends(market_param),
+    _quota:        Optional[dict] = Depends(anon_quote_limit),     # 비로그인 IP 한도 (D-3)
 ):
     """기준 종목과 가장 유사한 페어를 **같은 시장 안에서** 자동 탐색.
 
@@ -482,21 +773,66 @@ def pairs_auto(
     # 후보는 한국 종목이라 의미 없는 결과가 나온다.
     from backend.services.markets import belongs_to
     if not belongs_to(ticker, market):
+        # 조사는 받침으로 고른다 (ISSUES Q-12). '는' 을 고정하면 'AAPL 는'·'삼성 는' 이 된다.
+        # 라틴 문자로 끝나는 티커는 읽는 법이 하나가 아니라 '은(는)' 으로 쓴다 (korean_text).
+        from backend.services.korean_text import josa
         raise HTTPException(
             status_code=400,
-            detail=f"{ticker} 는 현재 선택한 시장의 종목이 아닙니다.",
+            detail=f"{josa(ticker, '은는')} 현재 선택한 시장의 종목이 아닙니다.",
         )
+
+    if is_known_missing(ticker):                              # D-3
+        raise HTTPException(status_code=400, detail=f"{ticker} 데이터 없음")
+
+    # 페어 후보에 ETF·ETN·리츠·인프라펀드를 넣지 않는다 (ISSUES Q-13). 삼성전자의 1위
+    # 페어가 `RISE 삼성전자SK하이닉스채권혼합50`(0.958), 이어 KODEX 레버리지·KODEX 200
+    # 이었다 — 그 종목을 담은 ETF 라 상관이 높은 것은 당연하고 페어 매매의 근거가 안 된다.
+    # 유니버스(`get_scan_universe`)가 이미 거르지만, 그 전에 저장된 사전 계산 결과
+    # (25시간)가 남아 있을 수 있어 여기서도 본다.
+    from backend.services.korea_universe import is_fund
+
+    def _has_fund(res: dict) -> bool:
+        tickers = [m.get("ticker") for m in (res.get("matches") or [])]
+        tickers.append((res.get("best") or {}).get("ticker"))
+        return any(t and is_fund(t) for t in tickers)
+
+    # 기준일(1위 페어 차트의 마지막 날)과 뒤처짐 — 응답마다 다시 잰다 (ISSUES R-5). 사전 계산
+    # 결과(25시간)도 그 시각의 market_prices 로 만든 것이라 막 끝난 세션이 빠져 있을 수 있다.
+    from backend.services.market_data import data_freshness
+
+    def _stamp(res: dict, verified: bool = True) -> dict:
+        chart = res.get("chart") or []
+        st = data_freshness(ticker, chart[-1].get("date") if chart else None)
+        if not verified and st["behind"] is False:
+            # 차트 끝이 실제 관측치인지 확인하지 못했다 — '최신' 이라고 하지 않는다 (§2.3).
+            st = {**st, "behind": None}
+        return st
 
     # 기본 파라미터이면 사전 계산 캐시 우선 조회 (scheduler._precompute_pairs 가 저장)
     if threshold_pct == 5.0 and top_n == 5:
         precomputed = get_common(f"pairs_precomputed::{ticker}::5.0::5")
-        if precomputed and precomputed.get("best"):
-            return {"ticker": ticker, **precomputed}
+        if precomputed and precomputed.get("best") and not _has_fund(precomputed):
+            # 사전 계산은 유니버스 전체를 ffill 한 프레임으로 만든다 — 차트 끝이 다른 종목의 새
+            # 날짜에 끌려가 기준 종목(또는 상대 종목)의 전날 종가 복사본일 수 있다 (위
+            # '기준일은 그 종목의 실제 관측치로'). 페어마다 차트의 마지막 점이 두 종목 모두의
+            # 실제 관측치인지 본다. 아니면 사전 계산을 쓰지 않고 아래에서 관측치로 다시 잰다.
+            verdict = _pairs_tail_observed(ticker, precomputed)
+            if verdict is not False:
+                return {"ticker": ticker, **precomputed,
+                        **_stamp(precomputed, verified=verdict is True)}
+            logger.info("페어 사전 계산의 차트 끝이 실제 관측치가 아니다 (%s) — 다시 계산한다", ticker)
 
     def _compute():
         universe   = _universe_for(market)
-        candidates = [t for t in universe if t != ticker][:200]
-        close_df   = get_close_df([ticker] + candidates, period="2y", ttl=300)
+        candidates = [t for t in universe if t != ticker and not is_fund(t)][:200]
+        # 같은 시장 종목끼리만 — 시장 지수를 섞으면 상대 시장 휴장일이 보합일로 낀다 (Q-2).
+        # fill=False — 실제 관측치만. 기본값(ffill)으로 받으면 프레임 끝이 후보 200개 중 누구든
+        # 새 날짜가 있는 날까지 늘어나고, 그 날 행이 없는 기준 종목은 전날 종가가 복사돼 차트·
+        # 스프레드의 마지막 점이 지어낸 값이 된다 (위 '기준일은 그 종목의 실제 관측치로').
+        # `pairs_auto_detail` 은 종목마다 dropna 한 뒤 공통 날짜만 쓰므로 두 종목 모두 거래된
+        # 날만 남는다.
+        close_df   = get_close_df([ticker] + candidates, period="2y", ttl=300, include_market=False,
+                                  fill=False)
 
         # 기준 종목이 유니버스에 없어서 DB에 없는 경우 직접 취득
         # (미국은 price_source → FMP, 한국·FMP 키 없음은 yfinance)
@@ -516,19 +852,24 @@ def pairs_auto(
                         col = col.squeeze()
                     col = col.rename(ticker)
                     close_df = pd.concat([close_df, col], axis=1)
+                else:
+                    remember_missing_ticker(ticker)         # 공급원이 빈 응답 — 없는 티커 (D-3)
             except Exception as _e:
                 logger.warning(f"pairs-auto 기준 종목 시세 직접 취득 실패 ({ticker}): {_e}")
 
         return pairs_auto_detail(ticker, close_df, candidates, threshold_pct=threshold_pct, top_n=top_n)
 
+    # 메모리 캐시(10분)는 프로세스마다라 배포로 비워진다. DB 에 남는 사전 계산 결과는 위에서
+    # ETF 가 섞였는지 보고 건너뛴다 (Q-13).
     result = _cached(f"pairs_auto::{market}::{ticker}::{threshold_pct}::{top_n}", 600, _compute)
     if not result.get("best"):
         raise HTTPException(status_code=400, detail=f"{ticker}에 대한 유사 종목을 찾을 수 없습니다.")
 
     # 섹터 정보: common_cache → 출처(미국 FMP profile · 그 밖 yfinance) 순 조회 (TTL 7일)
     #
-    # 화면(PairsTradingPanel)은 **야후 원문 표기**를 받아 기준 종목과 문자열로 비교하고
-    # 한국 화면에서만 한글로 바꾼다. GICS 로 접지 않는다(sector_lookup.normalize_sector
+    # 화면(PairsTradingPanel)은 **야후 원문 표기**를 받아 기준 종목과 문자열로 비교하고,
+    # 표시할 때 두 시장 모두 `lib/sectors.toKoSector` 로 한글로 바꾼다. 그래서 여기서는
+    # 원문 그대로 준다. GICS 로 접지 않는다(sector_lookup.normalize_sector
     # 를 쓰면 캐시에 남은 야후 표기와 'Consumer Cyclical' ≠ 'Consumer Discretionary'
     # 로 갈라진다). FMP profile 의 섹터는 야후와 같은 표기다 — 2026-11-22 실측:
     # AAPL Technology · AMZN Consumer Cyclical · KO Consumer Defensive ·
@@ -579,4 +920,5 @@ def pairs_auto(
         "base_sector":  base_sector,
         "matches":      matches_sectored,
         **{k: v for k, v in result.items() if k != "matches"},
+        **_stamp(result),
     }

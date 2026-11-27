@@ -265,7 +265,15 @@ class JobStore:
     # ── 취소 ────────────────────────────────────────────────────────────────
 
     def cancel(self, job_id: str, owner: "Owner" = None) -> Optional[str]:
-        """실행 중이면 취소 처리. 이전 상태를 반환하고, 잡이 없거나 남의 것이면 None.
+        """실행 중이면 취소 처리. **취소를 시도한 뒤의 실제 상태**를 반환하고, 잡이 없거나
+        남의 것이면 None.
+
+        반환값: 진행 중이던 잡을 취소했으면 'cancelled', 이미 끝난 잡이면 그 상태
+        ('done'·'error'·'cancelled'), 취소 기록에 실패했으면 다시 읽은 상태.
+
+        예전에는 **이전 상태**를 돌려줬고, 라우터가 그걸 그대로 `{"ok": true, "status":
+        "pending"}` 으로 내보냈다 — 취소는 됐는데 응답은 '아직 진행 중' 이라고 말했다
+        (ISSUES Q-26). 호출자는 "그래서 지금 어떤 상태인가" 를 알고 싶어 한다.
 
         소유자 판정은 아래 `get()` 하나를 지난다 — 취소에 따로 규칙을 두면
         읽기와 쓰기의 권한이 갈린다. 읽을 수 없는 잡은 취소도 못 한다.
@@ -290,9 +298,11 @@ class JobStore:
                 j = self._jobs.get(job_id)
                 if j:
                     self._jobs[job_id] = {**j, "status": "cancelled", "_ts": time.time()}
+                    return "cancelled"
             return prev
 
         get_conn, _ = db
+        changed = 0
         try:
             with get_conn() as conn:
                 with conn.cursor() as cur_:
@@ -301,10 +311,15 @@ class JobStore:
                            WHERE id = %s AND kind = %s AND status IN ('pending','running')""",
                         (job_id, self.kind),
                     )
+                    changed = cur_.rowcount or 0
                 conn.commit()
         except Exception as e:
             logger.error(f"jobs 취소 실패({job_id}): {e}")
-        return prev
+        if changed > 0:
+            return "cancelled"
+        # 0행이면 그 사이에 잡이 끝났거나(완료와 경쟁) 기록이 실패했다 — 지금 상태를 다시 본다.
+        now = self.get(job_id, owner=owner)
+        return (now or {}).get("status", prev)
 
     def is_cancelled(self, job_id: str) -> bool:
         """취소됐는지.

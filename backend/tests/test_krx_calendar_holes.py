@@ -204,7 +204,7 @@ def test_cache_key_changes_with_the_source_list():
         # 옛 구성으로 한 번 채운다.
         with mock.patch.object(mc, "_KRX_CALENDAR_SOURCES", ("^KS11",)):
             mc.reset_krx_calendar_memo()
-            store["krx_trading_days:^KS11"] = stale
+            store["krx_trading_days:v2:^KS11"] = stale     # 키 형식 v2 (개장일 판정 규칙 변경)
             assert mc._krx_trading_days() == frozenset(
                 date.fromisoformat(d) for d in stale), "전제: 옛 키가 읽힌다"
 

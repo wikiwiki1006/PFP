@@ -7,7 +7,7 @@ import {
 import { Brain, Plus, X, Download, ChevronRight, TrendingUp, TrendingDown, Minus, Square, Info, Lock } from 'lucide-react'
 import { useLoginPrompt } from '@/components/auth/LockedPreview'
 import LoadingSpinner from '@/components/LoadingSpinner'
-import { startAIOptimizeJob, getAIOptimizeJob, cancelAIOptimizeJob, getHoldings, checkTickerExists } from '@/api'
+import { startAIOptimizeJob, getAIOptimizeJob, cancelAIOptimizeJob, getHoldings, checkTickerExists, searchTickers } from '@/api'
 import { AiGeneratedNote, AI_LABEL_OPTIMIZER_VIEW } from '@/components/Disclaimer'
 import type { AIOptimizationResult, OptimizationMode } from '@/types'
 import { cn, colorForValue } from '@/lib/utils'
@@ -16,11 +16,28 @@ import { useMarket } from '@/lib/useMarket'
 import { marketSession } from '@/lib/marketStorage'
 import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
 import TickerLabel from '@/components/TickerLabel'
-import { tickerByExactName } from '@/lib/suggestions'
+import { priceMarketOf } from '@/lib/chartProvider'
+import {
+  addChip, settleChip, removeChip, pickCandidate, chipsFromTickers, confirmedTickers,
+  runBlocker, resolveOptimizerInput, chipLabel, type TickerChip,
+} from '@/lib/optimizerTickers'
+import { priorSummary, posteriorNote, type BLPrior, type PosteriorSource } from '@/lib/optimizerPrior'
+import { RISK_ROWS, riskValue, realizedWindowLabel, type RealizedWindow } from '@/lib/optimizerRisk'
+
+// 서버 응답의 사전분포(ISSUES Q-24)·사후수익 출처. 공용 타입(types/index.ts)에는 아직
+// 없어 이 화면에서만 넓힌다. 이 필드 전에 세션에 저장된 결과에는 없을 수 있다.
+type OptimizerResult = AIOptimizationResult & {
+  prior?: BLPrior | null
+  posterior_source?: PosteriorSource
+  /** 실제로 적용한 종목당 비중 [최소, 최대] — 상한 70% (운영자 결정 2026-11-23). */
+  weight_bounds?: [number, number] | null
+  /** 리스크 표 실현 지표를 계산한 일별 수익 구간. 옛 세션 결과에는 없다. */
+  realized_window?: RealizedWindow | null
+}
 
 // ─── Module-level cache (SPA 내 페이지 이동 시에도 유지) ─────────────────────
 
-let _cachedResult: AIOptimizationResult | null = null
+let _cachedResult: OptimizerResult | null = null
 try {
   const s = marketSession.get('opt_result')
   if (s) _cachedResult = JSON.parse(s)
@@ -46,14 +63,17 @@ const OPT_CARDS = [
     subtitle: 'Black-Litterman + AI 뷰',
     color: '#8b5cf6',
     basis: 'BL 사후',
-    desc: 'AI가 생성한 전망을 Black-Litterman 모델에 베이즈 방식으로 반영해 계산한 비중',
+    // 출발점은 시가총액 가중 균형수익률이다 — 과거 수익률이 아니다 (ISSUES Q-24).
+    desc: '시가총액으로 역산한 균형수익률에서 출발해, AI 전망을 신뢰도만큼 베이즈 방식으로 반영해 계산한 비중',
   },
   {
     key: 'max_sharpe_hist' as const,
     title: '위험대비 수익 최대',
     subtitle: '과거 데이터 기반 Max Sharpe',
     color: '#3b82f6',
-    basis: '과거 실적',
+    // '과거 실적' 이라고 쓰면 리스크 표의 '실현' 값과 같은 것으로 읽힌다. 이 카드의 기대수익은
+    // 종목별 과거 기하평균(mu_hist)을 비중으로 더한 사전 추정이고, 실현 수익과 다르다.
+    basis: '과거 평균',
     desc: '과거 수익률 데이터로 샤프비율을 최대화하는 비중 (AI 뷰 미반영).',
   },
   {
@@ -86,17 +106,26 @@ const GLOSSARY: Record<string, string> = {
   '샤프비율': '(기대수익률 - 무위험이자율) / 변동성. 위험 한 단위당 초과수익입니다. 높을수록 효율적입니다.',
   '변동성': '수익률의 표준편차를 연간화한 수치입니다. 낮을수록 안정적이지만 기대수익도 제한됩니다.',
   '효율적 프론티어': '동일 위험에서 최대 수익, 동일 수익에서 최소 위험을 실현하는 포트폴리오 집합입니다. 이 선 위의 포트폴리오만 최적입니다.',
-  'BL 사후수익률': 'AI 전망을 반영한 Black-Litterman 사후(posterior) 기대수익률입니다. 순수 과거 수익률보다 펀더멘털을 반영합니다.',
-  '소르티노': '(기대수익 - 무위험이율) / 하방편차. 샤프비율과 달리 손실 방향의 변동만 위험으로 봅니다. 1 이상이면 양호합니다.',
+  'BL 사후수익률': '균형수익률(출발점)과 AI 전망을 Black-Litterman 방식으로 결합한 사후(posterior) 기대수익률입니다. 전망의 신뢰도가 높을수록 AI 예상수익 쪽으로, 낮을수록 균형수익률 쪽으로 갑니다.',
+  '균형수익률': '시가총액 비중의 시장 포트폴리오가 최적이 되도록 거꾸로 계산한 기대수익률(π = 무위험이자율 + δ·Σ·w)입니다. Black-Litterman 의 출발점이며, 과거 수익률을 그대로 쓰지 않으므로 최근 많이 오른 종목에 비중이 쏠리지 않습니다. δ 는 기준 지수의 초과수익 ÷ 분산입니다.',
+  // 리스크 표의 실현 지표 — 분석 기간 동안 그 비중을 그대로 들고 있었다면의 값 (lib/optimizerRisk.ts).
+  '실현 수익률': '분석 기간 동안 이 비중을 그대로 들고 있었다면 얻었을 연환산 수익률(복리)입니다. 비중을 같은 기간 데이터로 정했으므로 표본 내 값이며, 미래 수익을 뜻하지 않습니다.',
+  '실현 변동성': '분석 기간 동안 이 비중 포트폴리오의 일별 수익률 표준편차를 연환산한 값입니다.',
+  '실현 샤프': '(실현 연환산 수익률 − 무위험이자율) / 실현 변동성. 소르티노·칼마와 같은 기간·같은 수익률로 계산합니다.',
+  '기대 샤프': '(카드의 기대수익률 − 무위험이자율) / 예상 변동성(Ledoit-Wolf 공분산). 카드 위에 적힌 기대 샤프와 같은 사전 추정치이며, 위 실현 지표와는 잣대가 다릅니다.',
+  '소르티노': '(실현 연환산 수익률 − 무위험이자율) / 하방편차. 샤프와 달리 손실 방향의 변동만 위험으로 봅니다. 1 이상이면 양호합니다.',
   '최대낙폭': 'MDD (Max Drawdown). 분석 기간 중 최고점 대비 최대 손실폭입니다. 과거 최악 시나리오의 하락 크기를 보여줍니다.',
-  '칼마비율': '연환산 수익률 / |MDD|. 낙폭 위험 대비 수익을 측정합니다. 0.5 이상이면 양호, 1 이상이면 우수합니다.',
+  '칼마비율': '실현 연환산 수익률 / |MDD|. 같은 기간의 낙폭 위험 대비 수익입니다. 0.5 이상이면 양호, 1 이상이면 우수합니다.',
   // 벤치마크를 문구에 박지 않는다. 이 화면의 베타는 아직 SPY 고정이지만
   // (portfolio_optimizer:895 가 하드코딩), 포트폴리오 화면의 베타는 이미
   // 시장별 지수로 계산된다. 같은 단어가 화면마다 다른 기준을 가리키는
   // 상태라, 문구가 특정 지수를 단정하면 둘 중 하나는 거짓이 된다.
   '베타': '시장 지수 대비 민감도. 1이면 지수와 동일하게 움직이며, 1 초과면 더 크게 반응합니다.',
   'HRP': '계층적 리스크 패리티(Hierarchical Risk Parity). 상관계수 거리로 자산을 계층 군집화한 뒤, 클러스터 간에는 분산에 반비례하게, 클러스터 내부에서는 다시 같은 방식으로 비중을 나눕니다. 공분산 역행렬을 쓰지 않아 종목이 많아도 안정적이며, 상관 높은 자산군에 비중이 쏠리는 현상을 막습니다.',
-  'CVaR 95%': '조건부 VaR. 수익률 하위 5% 시나리오에서 기대되는 평균 연손실입니다. 극단적 하락 위험의 크기를 나타냅니다.',
+  // 하루 기준이다 (backend portfolio_optimizer._compute_extended_metrics). 예전 설명은 '평균
+  // 연손실' 이었고 서버도 일간 꼬리 평균에 √252 를 곱해 롱 온리에 −141.9% 같은 불가능한 값이
+  // 떴다 (QA 2026-11-25). 단위를 이름과 설명 둘 다에 적는다.
+  '일간 CVaR 95%': '조건부 VaR(기대 손실). 과거 일 수익률 중 가장 나빴던 5% 날들의 하루 평균 손실입니다. 하루 기준이라 −100% 아래로 내려가지 않으며, 절댓값이 클수록 극단적 하락일의 손실이 큽니다.',
 }
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
@@ -221,7 +250,8 @@ function OptCard({
               // 변동성이 0 이면 샤프는 정의되지 않는다. `?? 0` 으로 메우면
               // "위험조정수익 0" 이라는 판정이 되고, 이 칸은 그걸 카드 색으로
               // 칠해 근거 있는 결론처럼 보인다. 값이 없으면 색도 중립이다.
-              { label: '샤프비율',
+              // 기대수익·변동성과 같은 사전 추정이다 — 리스크 표의 '실현 샤프' 와 구별한다.
+              { label: '기대 샤프',
                 value: mode.sharpe_ratio != null ? mode.sharpe_ratio.toFixed(2) : '—',
                 color: mode.sharpe_ratio != null ? card.color : '#64748b' },
             ].map(({ label, value, color }) => (
@@ -266,63 +296,59 @@ function OptCard({
 
 function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations'] }) {
   const cols = OPT_CARDS.map(c => ({ ...c, mode: modes[c.key] }))
-
-  const METRICS = [
-    {
-      key: 'sharpe_ratio'  as const,
-      tip: '샤프비율',
-      fmt: (v: number) => v.toFixed(2),
-      norm: (v: number) => Math.max(0, Math.min(1, v / 3)),
-      good: 'high' as const,
-    },
-    {
-      key: 'sortino_ratio' as const,
-      tip: '소르티노',
-      fmt: (v: number) => v.toFixed(2),
-      norm: (v: number) => Math.max(0, Math.min(1, v / 3)),
-      good: 'high' as const,
-    },
-    {
-      key: 'calmar_ratio'  as const,
-      tip: '칼마비율',
-      fmt: (v: number) => v.toFixed(2),
-      norm: (v: number) => Math.max(0, Math.min(1, v / 2)),
-      good: 'high' as const,
-    },
-    {
-      key: 'max_drawdown'  as const,
-      tip: '최대낙폭',
-      fmt: (v: number) => `${(v * 100).toFixed(1)}%`,
-      norm: (v: number) => Math.max(0, Math.min(1, Math.abs(v) / 0.5)),
-      good: 'low'  as const,
-    },
-    {
-      key: 'beta'          as const,
-      tip: '베타',
-      fmt: (v: number) => v.toFixed(2),
-      norm: (v: number) => Math.max(0, Math.min(1, Math.abs(v) / 2)),
-      good: 'low'  as const,
-    },
-    {
-      key: 'cvar_95'       as const,
-      tip: 'CVaR 95%',
-      fmt: (v: number) => `${(v * 100).toFixed(1)}%`,
-      norm: (v: number) => Math.max(0, Math.min(1, Math.abs(v) / 0.5)),
-      good: 'low'  as const,
-    },
-  ]
+  // 지표 정의·기준은 lib/optimizerRisk.ts 한 곳 — 위 묶음은 전부 실현(같은 기간), 아래는 기대.
+  const realized = RISK_ROWS.filter(r => r.group === 'realized')
+  const expected = RISK_ROWS.filter(r => r.group === 'expected')
 
   const barColor = (good: 'high' | 'low', norm: number) => {
     const t = good === 'high' ? norm : 1 - norm
     return t > 0.6 ? '#10b981' : t > 0.3 ? '#f59e0b' : '#ef4444'
   }
 
+  const renderRow = (m: typeof RISK_ROWS[number]) => (
+    <tr key={m.key} className="border-b border-[#1e2d40]/30 hover:bg-[#1a2540]">
+      <td className="py-2 px-3 text-[#64748b]">
+        <GlossaryTip term={m.term} />
+        <span className="block text-[9px] text-[#4a5568] mt-0.5">{m.basis}</span>
+      </td>
+      {cols.map(c => {
+        const val = riskValue(c.mode, m.key)
+        // 기대 샤프는 카드마다 기대수익 벡터가 다르다 — 칸마다 출처를 적는다.
+        const sub = m.group === 'expected' ? c.basis : null
+        if (val == null) return (
+          <td key={c.key} className="py-2 px-3 text-center text-[#4a5568]">
+            —{sub && <span className="block text-[9px] mt-0.5">{sub}</span>}
+          </td>
+        )
+        const n = m.norm(val)
+        const color = barColor(m.good, n)
+        return (
+          <td key={c.key} className="py-2 px-3">
+            <div className="flex flex-col items-center gap-1">
+              <span className="font-mono font-bold" style={{ color }}>{m.fmt(val)}</span>
+              <div className="w-full h-1 bg-[#1e2d40] rounded-full overflow-hidden">
+                <div className="h-full rounded-full" style={{ width: `${n * 100}%`, backgroundColor: color }} />
+              </div>
+              {sub && <span className="text-[9px] text-[#4a5568]">{sub}</span>}
+            </div>
+          </td>
+        )
+      })}
+    </tr>
+  )
+
+  const groupHeader = (label: string) => (
+    <tr className="bg-[#0b0f1a]">
+      <td colSpan={cols.length + 1} className="py-1.5 px-3 text-[10px] font-semibold text-[#64748b]">{label}</td>
+    </tr>
+  )
+
   return (
     <div className="overflow-x-auto">
       <table className="w-full text-xs min-w-[540px]">
         <thead>
           <tr className="border-b border-[#1e2d40]">
-            <th className="py-2 px-3 text-left text-[#64748b] w-24">지표</th>
+            <th className="py-2 px-3 text-left text-[#64748b] w-28">지표</th>
             {cols.map(c => (
               <th key={c.key} className="py-2 px-3 text-center font-semibold" style={{ color: c.color }}>
                 {c.title}
@@ -331,28 +357,10 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
           </tr>
         </thead>
         <tbody>
-          {METRICS.map(m => (
-            <tr key={m.key} className="border-b border-[#1e2d40]/30 hover:bg-[#1a2540]">
-              <td className="py-2 px-3 text-[#64748b]"><GlossaryTip term={m.tip} /></td>
-              {cols.map(c => {
-                const raw = c.mode?.[m.key]
-                const val = typeof raw === 'number' ? raw : null
-                if (val == null) return <td key={c.key} className="py-2 px-3 text-center text-[#4a5568]">—</td>
-                const n = m.norm(val)
-                const color = barColor(m.good, n)
-                return (
-                  <td key={c.key} className="py-2 px-3">
-                    <div className="flex flex-col items-center gap-1">
-                      <span className="font-mono font-bold" style={{ color }}>{m.fmt(val)}</span>
-                      <div className="w-full h-1 bg-[#1e2d40] rounded-full overflow-hidden">
-                        <div className="h-full rounded-full" style={{ width: `${n * 100}%`, backgroundColor: color }} />
-                      </div>
-                    </div>
-                  </td>
-                )
-              })}
-            </tr>
-          ))}
+          {groupHeader('실현 (표본 내) — 같은 기간 · 같은 일별 수익')}
+          {realized.map(renderRow)}
+          {groupHeader('기대 (사전 추정) — 실현 값과 잣대가 다르다')}
+          {expected.map(renderRow)}
         </tbody>
       </table>
     </div>
@@ -641,9 +649,12 @@ function reusedNote(cachedAt?: string): string {
   return `이미 분석해 둔 AI 결과를 재사용했습니다 (분석 시각 ${when} KST).`
 }
 
-function AIViewsTable({ result }: { result: AIOptimizationResult }) {
+function AIViewsTable({ result }: { result: OptimizerResult }) {
   const names = useTickerNames()
   const { tickers, ai_views, price_stats, posterior_returns } = result
+  // 균형수익률(BL 사전분포). 없으면(옛 세션 결과) 그 칸은 '—' 다 — 무엇이 출발점이었는지
+  // 모르는 채 과거 수익률로 채우지 않는다.
+  const priorReturns = result.prior?.returns ?? {}
   // 종목별 뷰의 출처. 이 필드가 없는 결과(예전에 세션에 저장된 것)는 출처를 모른다 —
   // 그때는 아무 표시도 하지 않는다. 모르는 것을 'AI 분석' 이라고 단정하지 않는다.
   const source = result.ai_view_source ?? {}
@@ -651,11 +662,12 @@ function AIViewsTable({ result }: { result: AIOptimizationResult }) {
     <div className="space-y-3">
       <div>
         <h3 className="text-xs font-semibold text-[#64748b] uppercase tracking-wider">
-          AI 분석 뷰 (밸류에이션·애널리스트·모멘텀 → <GlossaryTip term="BL 사후수익률" />)
+          AI 분석 뷰 (<GlossaryTip term="균형수익률" /> + AI 전망 → <GlossaryTip term="BL 사후수익률" />)
         </h3>
         <p className="text-[10px] text-[#4a5568] mt-1 leading-relaxed">
-          포트폴리오 기대수익은 종목별 기대수익의 <b className="text-[#64748b]">비중가중평균</b>이므로
-          개별 종목 최댓값을 넘을 수 없습니다. 단, ‘위험대비 수익 최대’ 카드만 과거 실적 기준이라
+          BL 사후수익은 균형수익률에서 출발해 AI 예상수익 쪽으로 <b className="text-[#64748b]">신뢰도만큼</b> 움직인
+          값입니다. 포트폴리오 기대수익은 종목별 기대수익의 <b className="text-[#64748b]">비중가중평균</b>이므로
+          개별 종목 최댓값을 넘을 수 없습니다. 단, ‘위험대비 수익 최대’ 카드만 과거 평균 수익 기준이라
           아래 BL 사후수익과 잣대가 다릅니다.
         </p>
       </div>
@@ -663,7 +675,7 @@ function AIViewsTable({ result }: { result: AIOptimizationResult }) {
         <table className="w-full text-xs">
           <thead>
             <tr className="border-b border-[#1e2d40]">
-              {['종목', '현재가', '1M / 3M / 1Y', '변동성', 'AI 심리', 'AI 예상수익', '신뢰도', 'BL 사후수익'].map(h => (
+              {['종목', '현재가', '1M / 3M / 1Y', '변동성', 'AI 심리', 'AI 예상수익', '신뢰도', '균형수익률', 'BL 사후수익'].map(h => (
                 <th key={h} className="py-2 px-3 text-left text-[#64748b] font-medium whitespace-nowrap">{h}</th>
               ))}
             </tr>
@@ -673,6 +685,7 @@ function AIViewsTable({ result }: { result: AIOptimizationResult }) {
               const view  = ai_views[t]
               const stats = price_stats[t]
               const post  = posterior_returns[t]
+              const prior = priorReturns[t]
               const confPct = view ? Math.round(view.confidence * 100) : 0
               // 대체 뷰는 'AI 심리'·'AI 예상수익' 칸에 AI 판단처럼 앉아 있었다 — 서버가
               // Neutral · 과거 1년 수익률로 채운 값이다 (§1.3). 심리는 판단이 없으므로
@@ -685,7 +698,8 @@ function AIViewsTable({ result }: { result: AIOptimizationResult }) {
                 <tr key={t} className="border-b border-[#1e2d40]/20 hover:bg-[#1a2540] transition-colors">
                   <td className="py-2 px-3"><TickerLabel ticker={t} name={names[t]} primaryClass="text-sm font-bold" /></td>
                   <td className="py-2 px-3 font-mono text-[#94a3b8]">
-                    {formatPrice(stats?.current_price)}
+                    {/* 통화는 화면 시장이 아니라 티커로 정한다 (CLAUDE.md §2.4). */}
+                    {formatPrice(stats?.current_price, priceMarketOf(t))}
                   </td>
                   <td className="py-2 px-3">
                     {stats ? (
@@ -728,6 +742,11 @@ function AIViewsTable({ result }: { result: AIOptimizationResult }) {
                       </div>
                     ) : '—'}
                   </td>
+                  <td className="py-2 px-3 font-mono text-[#94a3b8]"
+                    title="BL 의 출발점 — 시가총액 비중으로 역산한 균형수익률">
+                    {typeof prior === 'number' && Number.isFinite(prior)
+                      ? `${prior >= 0 ? '+' : ''}${(prior * 100).toFixed(1)}%` : '—'}
+                  </td>
                   {/* 위와 같다. 이쪽은 양수 색이 보라라 colorForValue 를 쓸 수 없어
                       null 을 직접 갈라낸다. */}
                   <td className={cn('py-2 px-3 font-mono',
@@ -739,7 +758,7 @@ function AIViewsTable({ result }: { result: AIOptimizationResult }) {
               if (view?.key_driver) {
                 rows.push(
                   <tr key={`${t}-d`} className="border-b border-[#1e2d40]/30">
-                    <td colSpan={8} className="px-3 pb-2.5 pt-0">
+                    <td colSpan={9} className="px-3 pb-2.5 pt-0">
                       <p className="text-[10px] text-[#4a5568] leading-relaxed">
                         <span className="text-[#374151] font-medium mr-1">근거</span>{view.key_driver}
                       </p>
@@ -755,6 +774,34 @@ function AIViewsTable({ result }: { result: AIOptimizationResult }) {
       {/* AI 뷰(기대수익률·신뢰도·근거)는 LLM 이 쓴다 — 산출물 끝에 표기한다
           (인공지능기본법 제31조 제2항). */}
       <AiGeneratedNote text={AI_LABEL_OPTIMIZER_VIEW} className="px-3 py-2 border-t border-[#1e2d40]" />
+    </div>
+  )
+}
+
+// ─── BL Prior ─────────────────────────────────────────────────────────────────
+
+function PriorBanner({ prior, posteriorSource }: {
+  prior: BLPrior | null | undefined
+  posteriorSource: PosteriorSource | undefined
+}) {
+  const summary = priorSummary(prior)
+  const postNote = posteriorNote(posteriorSource)
+  if (!summary && !postNote) return null
+  const notes = prior?.notes ?? []
+  const warn = !!summary?.fallback || !!postNote
+  return (
+    <div data-testid="bl-prior"
+      className={cn('rounded-lg border px-3 py-2 text-[10px] leading-relaxed',
+        warn ? 'border-[#f59e0b]/40 bg-[#f59e0b]/10 text-[#fbbf24]' : 'border-[#1e2d40] bg-[#111827] text-[#64748b]')}>
+      {summary && (
+        <p>
+          <span className="text-[#94a3b8] font-medium">AI 뷰 반영(BL) 출발점:</span>{' '}
+          <GlossaryTip term="균형수익률" /> — {summary.label}
+          {summary.detail && <span className="font-mono ml-1">({summary.detail})</span>}
+        </p>
+      )}
+      {notes.map((n, i) => <p key={i}>{n}</p>)}
+      {postNote && <p>{postNote}</p>}
     </div>
   )
 }
@@ -793,12 +840,26 @@ export default function Optimizer() {
   const market = useMarket()
   const names = useTickerNames()
   const { isAuthed, requireLogin, modalEl } = useLoginPrompt()
-  const [tickers, setTickers]             = useState<string[]>([])
+  // 종목 칩 — 칩마다 확인 상태를 든다 (ISSUES Q-25 · Q-14). 요청 본문은 확정(ok) 칩만이다.
+  const [chips, setChipsState]            = useState<TickerChip[]>([])
+  // 클릭 순간의 최신 칩. 핸들러가 렌더 시점의 `chips` 를 닫아 두면, 확인이 끝난 칩이
+  // 요청에서 빠진다 — "칩은 AAPL·MSFT 인데 본문은 AAPL" 이 그 모양이었다.
+  // 그래서 ref 가 원본이고 state 는 그 사본이다 — 갱신은 전부 `updateChips` 로, 동기적으로.
+  // (setState 의 갱신 함수는 다음 렌더에 돌 수 있어 그 안에서 ref 를 고치면 클릭 순간에
+  // 아직 옛 값일 수 있다.)
+  const chipsRef                          = useRef<TickerChip[]>([])
+  const chipSeq                           = useRef(0)
+  const updateChips = (f: (prev: TickerChip[]) => TickerChip[]): TickerChip[] => {
+    const next = f(chipsRef.current)
+    chipsRef.current = next
+    setChipsState(next)
+    return next
+  }
   const [tickerInput, setTickerInput]     = useState('')
   const [targetReturn, setTargetReturn]   = useState(10)
   const [holdingYears, setHoldingYears]   = useState(1.0)
   const [loadingPortfolio, setLoadingPortfolio] = useState(false)
-  const [result, setResult]               = useState<AIOptimizationResult | null>(_cachedResult)
+  const [result, setResult]               = useState<OptimizerResult | null>(_cachedResult)
   const [jobId, setJobId]                 = useState<string | null>(() => marketSession.get('opt_job_id'))
   const [jobError, setJobError]           = useState<string | null>(null)
   const [elapsed, setElapsed]             = useState(0)
@@ -817,7 +878,7 @@ export default function Optimizer() {
   useEffect(() => {
     if (!jobData) return
     if (jobData.status === 'done' && jobData.result) {
-      const r = jobData.result as AIOptimizationResult
+      const r = jobData.result as OptimizerResult
       _cachedResult = r
       try { marketSession.set('opt_result', JSON.stringify(r)) } catch {}
       setResult(r)
@@ -854,9 +915,14 @@ export default function Optimizer() {
   // ── Start / Stop ─────────────────────────────────────────────────────────────
   const startOptimize = async () => {
     setJobError(null)
+    // 버튼이 막혀 있어도 한 번 더 본다 — 확인이 끝나는 순간과 클릭이 겹칠 수 있다.
+    const current = chipsRef.current
+    const blocked = runBlocker(current)
+    if (blocked) { setJobError(blocked); return }
+    const body = confirmedTickers(current)
     try {
       const { job_id } = await startAIOptimizeJob({
-        tickers: tickers.length ? tickers : undefined,
+        tickers: body,
         // period 는 보내지 않는다 — 백엔드가 holding_period_years 로부터 자동 결정한다
         target_return: targetReturn / 100,
         risk_free_rate: 0.04,
@@ -879,58 +945,48 @@ export default function Optimizer() {
   }
 
   // ── Ticker helpers ────────────────────────────────────────────────────────────
-  const [tickerError,    setTickerError]    = useState<string | null>(null)
-  const [checkingTicker, setCheckingTicker] = useState(false)
-  // 검증 도중 다른 티커가 추가/삭제되며 응답이 뒤늦게 와도 그 결과가 최신 요청인지
-  // 확인하기 위한 카운터 — 없으면 빠르게 여러 개 입력할 때 오래된 응답이 화면을
-  // 덮어써 엉뚱한 에러가 표시될 수 있다.
-  const tickerCheckSeq = useRef(0)
-
-  const addTicker = async (raw: string) => {
+  //
+  // 칩마다 자기 확인을 들고 있다. 예전에는 화면 전체에 '확인 중' 하나 · 오류 하나 ·
+  // "가장 최근 요청만 반영" 카운터가 있어서, 빨리 두 개를 넣으면 앞의 확인 결과가
+  // **버려져** 그 종목이 조용히 빠졌고, 오류도 마지막 것만 보였다.
+  //
+  // 한국 이름은 받아 둔 이름 사전으로 먼저 풀고, 못 풀면(사전이 아직 안 왔거나 별칭)
+  // 상단 검색과 같은 검색 API 에 묻는다. 예전에는 사전이 비어 있는 첫 10초 동안
+  // '삼성전자' 가 "종목을 찾을 수 없습니다" 였다 (ISSUES Q-14).
+  const addTicker = (raw: string) => {
     const typed = raw.trim()
     setTickerInput('')
     if (!typed) return
-    // 한국은 이름으로 넣는다 (입력칸 안내가 '삼성전자 SK하이닉스…'). 예전에는 영문·숫자
-    // 밖의 글자를 전부 지워 '삼성전자' 가 빈 문자열이 되고 **아무 말 없이** 버려졌다.
-    // 이름이 사전과 정확히 같으면 그 티커로 바꾸고, 아니면 코드로 읽는다.
-    const t = tickerByExactName(typed, names) ?? typed.toUpperCase().replace(/[^A-Z0-9.-]/g, '')
-    if (!t) {
-      setTickerError(`${typed}: 종목을 찾을 수 없습니다. 종목명을 정확히 입력해 주세요.`)
-      return
-    }
-    if (tickers.includes(t)) return
-
-    const seq = ++tickerCheckSeq.current
-    setTickerError(null)
-    setCheckingTicker(true)
-    try {
-      const res = await checkTickerExists(t)
-      if (seq !== tickerCheckSeq.current) return   // 그 사이 더 최신 요청이 나감 — 무시
-      if (res.exists) {
-        // 서버가 정식 심볼로 돌려준다 ('005930' → '005930.KS'). 입력 그대로 넣으면
-        // 이름 사전에 없는 키가 되어 칩에 코드가 남는다.
-        const sym = res.ticker || t
-        setTickers(prev => (prev.includes(sym) ? prev : [...prev, sym]))
-      } else {
-        setTickerError(`${displayTicker(t, names)}: 시장에 존재하지 않는 종목입니다.`)
-      }
-    } catch {
-      // 검증 자체가 실패(네트워크 등)하면 막지 않는다 — 최적화 실행 단계에서 다시 걸러진다.
-      if (seq === tickerCheckSeq.current) {
-        setTickers(prev => (prev.includes(t) ? prev : [...prev, t]))
-      }
-    } finally {
-      if (seq === tickerCheckSeq.current) setCheckingTicker(false)
-    }
+    const id = ++chipSeq.current
+    const before = chipsRef.current.length
+    if (updateChips(prev => addChip(prev, typed, id)).length === before) return   // 이미 있는 종목
+    void resolveOptimizerInput(typed, market, names, {
+      search: searchTickers,
+      exists: checkTickerExists,
+    }).then(result => {
+      if (result) updateChips(prev => settleChip(prev, id, result))
+      else updateChips(prev => removeChip(prev, id))
+    }).catch(() => {
+      // 해석 함수는 던지지 않게 짰지만, 던지면 칩이 '확인 중' 에 영원히 묶여 실행
+      // 버튼도 같이 묶인다 — 오류 칩으로 풀어 준다 (§2.3: 실패는 신호를 남긴다).
+      updateChips(prev => settleChip(prev, id, {
+        status: 'error', message: '종목을 확인하지 못했습니다. 다시 입력해 주세요.',
+      }))
+    })
   }
-  const removeTicker = (t: string) => setTickers(prev => prev.filter(x => x !== t))
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     // 한글 조합 중의 키는 IME 몫이다 — 받으면 아직 확정되지 않은 글자로 종목이 추가될
     // 수 있다. (headless 브라우저는 IME 를 거치지 않아 이 분기는 실측하지 못했다.)
     if (e.nativeEvent.isComposing) return
-    if (e.key === 'Enter' || e.key === ' ' || e.key === ',') { e.preventDefault(); void addTicker(tickerInput) }
-    if (e.key === 'Backspace' && !tickerInput && tickers.length) setTickers(prev => prev.slice(0, -1))
+    if (e.key === 'Enter' || e.key === ' ' || e.key === ',') { e.preventDefault(); addTicker(tickerInput) }
+    if (e.key === 'Backspace' && !tickerInput && chipsRef.current.length) {
+      updateChips(prev => prev.slice(0, -1))
+    }
   }
+  const confirmed   = confirmedTickers(chips)
+  const runBlocked  = runBlocker(chips)
+  const checkingAny = chips.some(c => c.status === 'checking')
+  const errorChips  = chips.filter(c => c.status === 'error')
   // 이 화면은 로그인 없이도 쓸 수 있다 — 종목을 직접 입력하면 공개 시세만으로
   // 최적화가 돌아간다. "포트폴리오에서 불러오기"만 개인 데이터가 필요하므로
   // 그 버튼에서만 로그인을 요구한다. (2026-10 에 없앴다가 사용자 요청으로 되살렸다.)
@@ -942,7 +998,12 @@ export default function Optimizer() {
         const holdings = await getHoldings()
         const list = Object.keys(holdings).filter(t => t !== 'CASH')
         // 보유가 없으면 입력해 둔 종목을 지우지 않고 알린다.
-        if (list.length) { setTickers(list); setJobError(null) }
+        if (list.length) {
+          const first = chipSeq.current + 1
+          chipSeq.current += list.length
+          updateChips(() => chipsFromTickers(list, first))
+          setJobError(null)
+        }
         else setJobError('불러올 보유 종목이 없습니다.')
       } catch (e: any) {
         // 실패를 삼키면 '보유 없음' 과 구별되지 않는다 (§1.3).
@@ -967,7 +1028,7 @@ export default function Optimizer() {
         <div>
           <h1 className="text-xl font-bold text-[#e2e8f0]">포트폴리오 최적화</h1>
           <p className="text-xs text-[#64748b] mt-0.5">
-            분석할 종목을 2개 이상 직접 입력하면 과거 수익률·변동성으로 모델별 비중을 계산해 보여 줍니다.
+            분석할 종목을 2개 이상 직접 입력하면 시가총액 균형수익률·AI 전망·과거 수익률·변동성으로 모델별 비중을 계산해 보여 줍니다.
             계산 결과이며 투자 권유가 아닙니다.
           </p>
         </div>
@@ -994,11 +1055,18 @@ export default function Optimizer() {
             className="min-h-[44px] bg-[#0b0f1a] border border-[#1e2d40] rounded-lg px-3 py-2 flex flex-wrap gap-1.5 items-center cursor-text focus-within:border-[#10b981] transition-colors"
             onClick={() => inputRef.current?.focus()}
           >
-            {tickers.map(t => (
-              <span key={t} className="flex items-center gap-1 bg-[#1e2d40] text-[#e2e8f0] text-xs px-2 py-0.5 rounded">
-                {displayTicker(t, names)}
-                <button onClick={(e) => { e.stopPropagation(); removeTicker(t) }}
-                  disabled={isRunning}
+            {chips.map(c => (
+              <span key={c.id} data-chip-status={c.status}
+                title={c.message ?? (c.status === 'checking' ? '종목을 확인하는 중입니다' : undefined)}
+                className={cn('flex items-center gap-1 text-xs px-2 py-0.5 rounded border',
+                  c.status === 'ok' && !c.unverified && 'bg-[#1e2d40] border-transparent text-[#e2e8f0]',
+                  c.status === 'ok' && c.unverified && 'bg-[#1e2d40] border-[#f59e0b]/50 text-[#e2e8f0]',
+                  c.status === 'checking' && 'bg-[#1e2d40]/60 border-[#334155] text-[#94a3b8]',
+                  c.status === 'error' && 'bg-[#ef4444]/10 border-[#ef4444]/50 text-[#ef4444] line-through decoration-[#ef4444]/60')}>
+                {c.status === 'checking' && <LoadingSpinner size="sm" />}
+                {chipLabel(c, names)}
+                <button onClick={(e) => { e.stopPropagation(); updateChips(prev => removeChip(prev, c.id)) }}
+                  disabled={isRunning} aria-label={`${c.input} 빼기`}
                   className="text-[#64748b] hover:text-[#ef4444] transition-colors disabled:opacity-40">
                   <X className="w-2.5 h-2.5" />
                 </button>
@@ -1009,24 +1077,47 @@ export default function Optimizer() {
               value={tickerInput}
               onChange={e => setTickerInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              onBlur={() => { if (tickerInput) void addTicker(tickerInput) }}
+              onBlur={() => { if (tickerInput) addTicker(tickerInput) }}
               disabled={isRunning}
-              placeholder={tickers.length ? '' : TICKER_HINT[market]}
+              placeholder={chips.length ? '' : TICKER_HINT[market]}
               className="flex-1 bg-transparent text-xs text-[#e2e8f0] outline-none placeholder-[#374151] min-w-[180px] disabled:opacity-50"
             />
-            {checkingTicker
-              ? <LoadingSpinner size="sm" />
-              : tickerInput && (
-                <button onClick={() => void addTicker(tickerInput)} className="text-[#10b981] hover:text-[#34d399]">
-                  <Plus className="w-3.5 h-3.5" />
-                </button>
-              )}
+            {tickerInput && (
+              <button onClick={() => addTicker(tickerInput)} className="text-[#10b981] hover:text-[#34d399]">
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
-          {tickerError ? (
-            <p className="text-[10px] text-[#ef4444] mt-1">{tickerError}</p>
-          ) : (
-            <p className="text-[10px] text-[#374151] mt-1">Enter로 추가. 2개 이상 입력하거나 '포트폴리오에서 불러오기'로 보유 종목을 채우세요.</p>
+          {/* 칩마다 자기 사유를 보인다 — 예전에는 마지막 오류 하나만 보였다. */}
+          {errorChips.length > 0 && (
+            <ul className="mt-1 space-y-1" data-testid="ticker-errors">
+              {errorChips.map(c => (
+                <li key={c.id} className="text-[10px] text-[#ef4444] leading-relaxed">
+                  <span className="font-semibold">{c.input}</span>: {c.message}
+                  {c.candidates && c.candidates.length > 0 && (
+                    <span className="ml-1 inline-flex flex-wrap gap-1 align-middle">
+                      {c.candidates.map(sg => (
+                        <button key={sg.ticker} disabled={isRunning}
+                          onClick={() => updateChips(prev => pickCandidate(prev, c.id, sg))}
+                          className="px-1.5 py-0.5 rounded bg-[#1e2d40] text-[#e2e8f0] hover:bg-[#334155] disabled:opacity-40">
+                          {sg.name && sg.name !== sg.ticker ? `${sg.name} (${sg.ticker})` : sg.ticker}
+                        </button>
+                      ))}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
           )}
+          {chips.some(c => c.status === 'ok' && c.unverified) && (
+            <p className="text-[10px] text-[#f59e0b] mt-1">
+              노란 테두리 종목은 확인하지 못했습니다 — 실행할 때 서버가 다시 확인합니다.
+            </p>
+          )}
+          <p className="text-[10px] text-[#374151] mt-1">
+            Enter로 추가. 서로 다른 종목 2개 이상 — 지금 확정 {confirmed.length}개
+            {checkingAny ? ' · 확인 중' : ''}. ‘포트폴리오에서 불러오기’로 보유 종목을 채울 수도 있습니다.
+          </p>
         </div>
 
         {/* Options — 데이터 기간은 투자기간에 따라 백엔드가 자동 결정하므로 입력받지 않는다 */}
@@ -1078,8 +1169,11 @@ export default function Optimizer() {
         <div className="space-y-3">
           <div className="flex items-center gap-4">
             {!isRunning ? (
-              <button onClick={startOptimize}
-                className="flex items-center gap-2 px-6 py-2.5 bg-[#10b981] hover:bg-[#059669] text-white text-sm font-semibold rounded-lg transition-colors">
+              // 확인 중인 칩이 있거나 확정 칩이 2개 미만이면 막는다 (ISSUES Q-25). 서버도
+              // 400 으로 막지만, 여기서 막아야 화면의 칩과 요청 본문이 어긋나지 않는다.
+              <button onClick={startOptimize} disabled={!!runBlocked}
+                title={runBlocked ?? undefined}
+                className="flex items-center gap-2 px-6 py-2.5 bg-[#10b981] hover:bg-[#059669] text-white text-sm font-semibold rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#10b981]">
                 <Brain className="w-4 h-4" /> AI 최적화 실행
               </button>
             ) : (
@@ -1089,8 +1183,8 @@ export default function Optimizer() {
               </button>
             )}
             {!isRunning && (
-              <p className="text-[10px] text-[#4a5568] leading-relaxed">
-                약 20–30초 소요
+              <p className="text-[10px] text-[#4a5568] leading-relaxed" data-testid="run-hint">
+                {runBlocked ?? '약 20–30초 소요'}
               </p>
             )}
           </div>
@@ -1112,13 +1206,19 @@ export default function Optimizer() {
         <div className="space-y-6">
           {/* 분석 메타 */}
           {result.data_period && (
-            <div className="flex items-center gap-2 text-[10px] text-[#4a5568]">
+            <div className="flex flex-wrap items-center gap-2 text-[10px] text-[#4a5568]">
               <span className="px-2 py-0.5 rounded bg-[#1e2d40] text-[#64748b] font-mono">
                 데이터 기간: {result.data_period}
               </span>
-              <span>· 투자기간 기반 자동 선택 · 기하평균 수익률 · Ledoit-Wolf 공분산</span>
+              <span>· 투자기간 기반 자동 선택 · Ledoit-Wolf 공분산 · 위험대비 수익 최대 카드의 기대수익은 과거 기하평균</span>
+              {result.weight_bounds?.[1] != null && result.weight_bounds[1] < 1 && (
+                <span>· 종목당 최대 {Math.round(result.weight_bounds[1] * 100)}%</span>
+              )}
             </div>
           )}
+          {/* BL 의 출발점 — 무엇에서 출발했는지 말한다 (ISSUES Q-24). 옛 세션 결과처럼
+              필드가 없으면 그리지 않는다 (모르는 것을 단정하지 않는다). */}
+          <PriorBanner prior={result.prior} posteriorSource={result.posterior_source} />
 
           {/* AI Views */}
           <div className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5">
@@ -1140,9 +1240,19 @@ export default function Optimizer() {
 
           {/* 리스크 지표 비교 */}
           <div className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5">
-            <h3 className="text-xs font-semibold text-[#64748b] uppercase tracking-wider mb-4">
-              최적화 방식별 리스크 지표 비교 (역사 데이터 기반)
+            <h3 className="text-xs font-semibold text-[#64748b] uppercase tracking-wider mb-2">
+              최적화 방식별 리스크 지표 비교
             </h3>
+            {/* 무엇으로 계산했는지 표 위에 말한다 — 예전 표는 샤프만 기대수익, 소르티노·칼마는
+                실현 수익이었는데 '역사 데이터 기반' 한 줄로 묶여 있었다. */}
+            <p className="text-[10px] text-[#4a5568] leading-relaxed mb-4">
+              실현 지표: 각 카드의 비중을 분석 기간
+              {realizedWindowLabel(result.realized_window)
+                ? ` (${realizedWindowLabel(result.realized_window)})`
+                : ''} 내내 그대로 들고 있었다고 가정한 일별 수익으로 계산한 <b className="text-[#64748b]">표본 내</b> 값입니다.
+              비중을 같은 기간 데이터로 정했으므로 미래 성과가 아니며, 특히 ‘위험대비 수익 최대’ 카드는 이 기간 수익률로 직접 최적화해 유리하게 나옵니다.
+              기대 샤프는 카드 위의 기대 샤프와 같은 사전 추정치(카드의 기대수익 ÷ 예상 변동성)라 실현 지표와 나란히 비교하지 않습니다.
+            </p>
             <RiskMetricsGrid modes={result.optimizations} />
           </div>
 

@@ -2,7 +2,7 @@ import axios from 'axios'
 import { getIdToken } from '@/lib/firebase'
 import { getMarket } from '@/lib/market'
 import type {
-  PortfolioMetrics, EquityCurvePoint, HoldingsMap, HoldingDetail,
+  PortfolioMetrics, EquityCurvePoint, HoldingsMap, HoldingDetail, HoldingDeletePreview,
   SectorWeights, Trade, TradeForm, MarketSnapshot, SectorData,
   MacroData, NewsItem, EarningsEvent,
   MarketRegime,
@@ -11,6 +11,7 @@ import type {
   SignalScanResult, SignalScoreResult, TechnicalChartResult, PairsAutoResult,
   TickerDetail, AIOptimizationResult,
 } from '@/types'
+import type { CashFlowTrade } from '@/lib/portfolioInput'
 
 // 개발(로컬+LAN): VITE_API_URL 미설정 → undefined → axios 상대경로 → Vite proxy가 /api/* 를 localhost:8000 으로 중계
 // 배포(단일서버): VITE_API_URL 미설정 → FastAPI 가 /api/* 직접 처리, 정적파일도 FastAPI 서빙
@@ -112,7 +113,14 @@ export const postTrade = async (trade: TradeForm): Promise<{
 }> =>
   (await api.post('/api/portfolio/trades', trade)).data
 
-export const updateHolding = async (ticker: string, body: { q: number; avg: number; sector?: string; date?: string }): Promise<void> =>
+/** 현금 입금·출금 — **금액**을 거래 1건으로 보낸다 (`lib/portfolioInput.cashFlowTrade`).
+ *  예전에는 '화면 잔고 ± 금액' 을 목표 잔고로 `PUT /holdings/CASH` 에 보냈고, 서버는 자기
+ *  잔고와의 차이를 기록했다. 화면 잔고가 낡았으면(다른 기기에서 매도) $500 입금이
+ *  $3,000 출금으로 남았다. 잔고 검사(현금 ≥ 0)는 서버의 원장 재생이 한다. */
+export const postCashFlow = async (flow: CashFlowTrade): Promise<{ ok: boolean; record: Trade }> =>
+  (await api.post('/api/portfolio/trades', flow)).data
+
+export const updateHolding =async (ticker: string, body: { q: number; avg: number; sector?: string; date?: string }): Promise<void> =>
   { await api.put(`/api/portfolio/holdings/${ticker}`, body) }
 
 export const addHolding = async (ticker: string, body: { q: number; avg: number; sector: string; date?: string }): Promise<void> =>
@@ -120,6 +128,10 @@ export const addHolding = async (ticker: string, body: { q: number; avg: number;
 
 export const deleteHolding = async (ticker: string): Promise<void> =>
   { await api.delete(`/api/portfolio/holdings/${ticker}`) }
+
+/** 보유를 '기록에서 지우기' 전에 돌려받는 현금·사라지는 실현손익·지워지는 거래 수 (ISSUES P-16). */
+export const getHoldingDeletePreview = async (ticker: string): Promise<HoldingDeletePreview> =>
+  (await api.get(`/api/portfolio/holdings/${ticker}/delete-preview`)).data
 
 export const updateTrade = async (id: number, body: {
   date: string; ticker: string; type: string; q: number; price?: number; memo?: string
@@ -212,7 +224,11 @@ export const getAIOptimizeJob = async (jobId: string): Promise<{
   detail?: string
 }> => (await api.get(`/api/optimizer/ai-optimize-job/${jobId}`)).data
 
-export const cancelAIOptimizeJob = async (jobId: string): Promise<{ ok: boolean }> =>
+// 취소 응답의 status — 옛 서버는 취소 **전** 상태(pending), 고친 서버는 'cancelled', 이미
+// 끝났으면 'done'. 읽는 규칙은 lib/jobCancel.ts (ISSUES Q-26).
+export type CancelJobResult = { ok: boolean; status?: string }
+
+export const cancelAIOptimizeJob = async (jobId: string): Promise<CancelJobResult> =>
   (await api.delete(`/api/optimizer/ai-optimize-job/${jobId}`)).data
 
 // ── Macro AI ───────────────────────────────────────────────────────────────────
@@ -230,7 +246,7 @@ export const getMacroJob = async (jobId: string): Promise<{
   message?: string
 }> => (await api.get(`/api/macro/job/${jobId}`)).data
 
-export const cancelMacroJob = async (jobId: string): Promise<{ ok: boolean }> =>
+export const cancelMacroJob = async (jobId: string): Promise<CancelJobResult> =>
   (await api.delete(`/api/macro/job/${jobId}`)).data
 
 export const startEquityReport = async (body: {
@@ -252,7 +268,7 @@ export const getReportJob = async (jobId: string): Promise<{
   stage?: string
 }> => (await api.get(`/api/reports/job/${jobId}`)).data
 
-export const cancelReportJob = async (jobId: string): Promise<{ ok: boolean }> =>
+export const cancelReportJob = async (jobId: string): Promise<CancelJobResult> =>
   (await api.delete(`/api/reports/job/${jobId}`)).data
 
 export const getMacroReportHistory = async (): Promise<{ name: string; event: string; mode: string; created_at: string }[]> =>
@@ -275,10 +291,12 @@ export const getAnalystFeedback = async (metrics?: {
 // 전날 브리핑은 잡이다 — 시작하면 job_id 를 받고 getReportJob 으로 폴링한다.
 // 한 요청으로 만들던 예전 방식은 운영 경로(Firebase Hosting → Cloud Run)의 60초
 // 제한에 걸렸다 (backend/routers/reports.py `daily_brief_start`).
-export const startDailyBrief = async (): Promise<{ job_id: string }> =>
+/** 보유 주식이 없으면 잡을 만들지 않고 `{job_id: null, is_empty: true, detail}` (200). */
+export const startDailyBrief = async (): Promise<{ job_id: string | null; is_empty?: boolean; detail?: string }> =>
   (await api.post('/api/reports/daily-brief/start')).data
 
-export const getDailyBriefHistory = async (): Promise<{ name: string; path: string; size: number }[]> =>
+/** `title` — 서버가 붙이는 사람이 읽는 제목 (없으면 파일명에서 만든다, lib/reportHistory.ts). */
+export const getDailyBriefHistory = async (): Promise<{ name: string; path: string; size: number; title?: string | null }[]> =>
   (await api.get('/api/reports/daily-brief/history')).data
 
 export const getDailyBriefFile = async (filename: string): Promise<{ content: string; name: string }> =>

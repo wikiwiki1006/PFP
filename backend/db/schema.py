@@ -178,8 +178,8 @@ END $$;
 CREATE TABLE IF NOT EXISTS holdings (
     user_id     TEXT NOT NULL DEFAULT 'default',
     ticker      TEXT NOT NULL,
-    qty         DOUBLE PRECISION NOT NULL DEFAULT 0,
-    avg_cost    DOUBLE PRECISION NOT NULL DEFAULT 0,
+    qty         NUMERIC NOT NULL DEFAULT 0,
+    avg_cost    NUMERIC NOT NULL DEFAULT 0,
     sector      TEXT NOT NULL DEFAULT 'Other',
     updated_at  TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY (user_id, ticker)
@@ -192,13 +192,46 @@ CREATE TABLE IF NOT EXISTS trade_log (
     trade_date  DATE NOT NULL,
     ticker      TEXT NOT NULL,
     trade_type  TEXT NOT NULL,
-    qty         DOUBLE PRECISION NOT NULL,
-    price       DOUBLE PRECISION,
+    qty         NUMERIC NOT NULL,
+    price       NUMERIC,
     memo        TEXT,
     created_at  TIMESTAMPTZ DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_trade_log_user_date
     ON trade_log(user_id, trade_date DESC);
+
+-- 금액·수량 컬럼을 NUMERIC 으로 (ISSUES P-15, 2026-11-27).
+--   재생(cash_ledger)은 Decimal 로 계산·반올림하는데 float8 에 저장하면 그 값이 다시
+--   이진수로 깎였다 — ₩10조 입출금 뒤 현금이 1755999.099609375 로 남았던 컬럼이다.
+--   옛 값은 **가장 짧은 십진 표기**(float8 → text, extra_float_digits=1 이면 PG12+ 의
+--   기본 출력)로 옮긴다. 파이썬 `cash_ledger.dec()`(`repr`)와 같은 규칙이라 화면이
+--   보던 값 그대로다. `::numeric` 직접 캐스트는 15자리로 잘라 다른 값을 만든다.
+--   이미 NUMERIC 이면 아무것도 안 한다 (멱등). 이 컬럼에 기대는 뷰·인덱스는 없다
+--   (인덱스는 user_id·market·trade_date·id 뿐 — 2026-11-27 dev 에서 확인).
+DO $$
+DECLARE
+    c record;
+BEGIN
+    PERFORM set_config('extra_float_digits', '1', true);
+    FOR c IN
+        SELECT table_name AS t, column_name AS col FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND ((table_name = 'holdings'  AND column_name IN ('qty', 'avg_cost'))
+            OR (table_name = 'trade_log' AND column_name IN ('qty', 'price')))
+          AND data_type = 'double precision'
+    LOOP
+        EXECUTE format('ALTER TABLE %I ALTER COLUMN %I TYPE NUMERIC USING %I::text::numeric',
+                       c.t, c.col, c.col);
+    END LOOP;
+END $$;
+
+-- 거래 행의 출처 표식 (2026-11-27). 서버가 만든 행을 **메모 문자열이 아니라** 이 값으로
+-- 알아본다 — 메모는 사용자가 고칠 수 있고, 사용자가 같은 글자를 직접 쓸 수도 있다.
+--   'user'          사용자 입력으로 생긴 행 (매수·매도·입출금·✎ 정정·/setup)
+--   'registration'  보유 등록의 현금 중립 짝 (POST /holdings/{티커} 의 입금 + 매수)
+--   'reconcile'     옛 계정 정합화 (`cash_ledger.reconciliation_records`)
+--   NULL            표식이 생기기 전의 행 — 읽는 쪽이 메모로 판정한다 (price_series)
+ALTER TABLE trade_log ADD COLUMN IF NOT EXISTS origin TEXT;
 
 -- 시장 가격 캐시 (일별 종가) — 공통 데이터
 CREATE TABLE IF NOT EXISTS market_prices (

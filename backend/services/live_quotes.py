@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
+import time
 from typing import Iterable, Optional
 
 logger = logging.getLogger(__name__)
@@ -329,8 +330,8 @@ def _poll_yf(tickers: list[str], batch_size: int = 200, interval: str = "1m") ->
     """yfinance 일괄 다운로드로 현재가·거래량 수집 (예전 poll_quotes 본체)."""
     import yfinance as yf
     from backend.db.market_cache import _yf_sem
-
     out: dict[str, dict] = {}
+    days: dict[str, object] = {}      # 티커 → 1분봉의 마지막 세션 날짜 (한국 일봉 보정용)
     for i in range(0, len(tickers), batch_size):
         chunk = tickers[i:i + batch_size]
         try:
@@ -362,18 +363,413 @@ def _poll_yf(tickers: list[str], batch_size: int = 200, interval: str = "1m") ->
                 today = s[is_last]
                 q = {"price": px, "prev_close": prev,
                      "day_high": float(today.max()), "day_low": float(today.min())}
+                days[t] = last_day
                 if prev:
                     q["change_1d"] = px - prev
                     q["change_1d_pct"] = (px / prev - 1) * 100
                 if vol is not None and t in vol.columns:
                     v = vol[t].dropna()
                     v = v[[ts.date() == last_day for ts in v.index]]   # 당일 거래량만
-                    if not v.empty:
+                    # 합이 0 이면 '거래가 없었다' 가 아니라 '분봉이 거래량을 싣지 않았다' 다 —
+                    # 가격이 찍힌 날의 거래량 0 은 관측이 아니다 (지수·환율 분봉이 0 을 준다).
+                    # 0.0 으로 저장하면 화면·API 가 '거래 없음' 으로 읽는다 (§2.3). 모름은 None.
+                    if not v.empty and float(v.sum()) > 0:
                         q["volume"] = float(v.sum())
                 out[t] = q
         except Exception as e:
             logger.warning(f"poll_quotes 배치 실패 ({chunk[:3]}...): {e}")
+    _settle_kr_with_daily(out, days)
     return out
+
+
+# 같은 날 일봉 종가를 공식 종가로 믿는 시각 (KST). 정규장은 15:30 동시호가로 끝나지만
+# Yahoo 의 한국 시세는 약 20분 늦어, 그 전의 일봉은 동시호가 전 값일 수 있다.
+_KR_SETTLE_AT = (16, 0)
+# 같은 종목의 일봉을 다시 받는 최소 간격. 전일종가는 하루 내내 같고 확정 종가는 한 번
+# 받으면 끝이다 — 매 조회마다 받으면 IP 단위로 막히는 yfinance 호출이 두 배가 된다.
+# 메타데이터 재시도도 같은 간격이다 (`_kr_close_from_meta`).
+_KR_DAILY_REFETCH_SEC = 300
+_KR_DAILY_MAX_AGE_SEC = 12 * 3600
+# 한 번의 정산에서 메타데이터를 새로 묻는 종목 수 상한. 메타는 종목당 요청 1회라,
+# 일괄 갱신(refresh_tier1) 이 한국 종목 수백 개를 한꺼번에 넘기면 그만큼 두드린다.
+# 넘친 종목은 이번에 1분봉 값으로 남고(pending) 다음 조회에서 이어 받는다.
+_KR_META_MAX_PER_CALL = 20
+# 티커 → {"at": 받은 시각, "rows": {날짜: (종가|None, 고가, 저가, 거래량)}} — 미조정 일봉.
+# 종가가 None 인 행은 '그날 거래는 있었지만 공식 종가를 아직 모른다' 이다:
+#   · 야후가 막 끝난 세션의 Close 를 NaN 으로 내려 준 행 (2026-11-24 실측 — 아래 메타 주석)
+#   · 받은 시각에 아직 확정되지 않은 날(장중)의 행. 그 Close 는 그 순간의 현재가라
+#     공식 종가로 남기면 마감 뒤에도 장중 값이 '종가' 로 나간다 (캐시가 12시간 산다).
+#     고저·거래량도 장중 부분 값이라 함께 버린다.
+_kr_daily: dict[str, dict] = {}
+_kr_daily_lock = threading.Lock()
+# (티커, 세션 날짜) → 메타데이터에서 읽은 공식 종가 기록 (`session_close_from_meta` 모양).
+# 한 세션의 공식 종가는 바뀌지 않으므로 한 번 받으면 끝이다. 열흘 넘은 것은 지운다.
+_kr_meta_close: dict[tuple, dict] = {}
+# (티커, 세션 날짜) → 마지막 메타데이터 시도 시각. 실패해도 `_KR_DAILY_REFETCH_SEC` 안에는
+# 다시 묻지 않는다.
+_kr_meta_tried: dict[tuple, float] = {}
+
+
+def _kr_day_is_settled(day) -> bool:
+    """그 날의 일봉 종가를 공식 종가로 믿어도 되는가."""
+    from backend.services.market_calendar import now_kst
+    n = now_kst()
+    return day < n.date() or (day == n.date() and (n.hour, n.minute) >= _KR_SETTLE_AT)
+
+
+def _kr_settle_epoch(day) -> float:
+    """그 날의 확정 시각(16:00 KST) — epoch 초."""
+    from datetime import datetime, time as _t
+    from backend.services.market_calendar import KST
+    return datetime.combine(day, _t(*_KR_SETTLE_AT), KST).timestamp()
+
+
+def _fv(v) -> Optional[float]:
+    """유한한 0 이상 값만 값으로 친다 (NaN·음수는 '모름')."""
+    f = _finite(v)
+    return f if f is not None and f >= 0 else None
+
+
+def _fetch_kr_daily(tickers: list[str]) -> None:
+    """미조정 일봉 10일치를 받아 캐시에 넣는다. 실패는 로그만 — 호출자는 1분봉 값으로 남는다."""
+    import time
+    import pandas as pd
+    import yfinance as yf
+    from backend.db.market_cache import _yf_sem
+    try:
+        with _yf_sem:
+            # threads=False — _yf_sem 아래에서는 스레드를 늘리지 않는다 (market_cache 주석).
+            d = yf.download(tickers, period="10d", interval="1d", progress=False,
+                            auto_adjust=False, threads=False)
+    except Exception as e:
+        logger.warning(f"한국 일봉 수집 실패 ({tickers[:3]}...): {e}")
+        return
+    if d is None or d.empty:
+        logger.warning(f"한국 일봉 수집 실패 — 빈 응답 ({tickers[:3]}...)")
+        return
+    multi = hasattr(d.columns, "levels")
+    now = time.time()
+    with _kr_daily_lock:
+        for t in tickers:
+            try:
+                bars = d.xs(t, axis=1, level=1) if multi else d
+            except KeyError:
+                continue
+            rows = {}
+            for ts, r in bars.iterrows():
+                day = ts.date()
+                close = r.get("Close")
+                hi, lo, vol = r.get("High"), r.get("Low"), r.get("Volume")
+                if not _kr_day_is_settled(day):
+                    # 장중 행 — Close 는 그 순간의 현재가다. 날짜(거래가 있었다는 사실)만 남긴다.
+                    rows[day] = (None, None, None, None)
+                elif pd.notna(close):
+                    rows[day] = (float(close), hi, lo, vol)
+                elif any(pd.notna(x) for x in (hi, lo, vol)):
+                    # 확정 뒤인데 Close 만 비었다 — 고저·거래량은 그날 값이다 (종가는 메타로 채운다).
+                    rows[day] = (None, _fv(hi), _fv(lo), _fv(vol))
+            _kr_daily[t] = {"at": now, "rows": rows}
+
+
+def session_close_from_meta(meta: "dict | None") -> Optional[dict]:
+    """야후 차트 메타데이터(`regularMarket*`) → 마지막 정규장 세션의 종가 기록. 못 만들면 None.
+
+    돌려주는 모양: {"day": 거래소 현지 날짜, "at": 체결 시각, "close", "high", "low", "volume"}.
+    고가·저가·거래량은 없으면 None 이다 (0 으로 채우지 않는다 — §2.3).
+
+    **종가 메타데이터를 읽는 곳은 여기 하나다.** 종목 상세(`routers/ticker._bar_from_meta`)
+    와 시세 정산(`_settle_kr_with_daily`)이 같은 규칙을 쓴다.
+
+    왜 메타인가: 한국 종목은 막 끝난 세션의 일봉 Close 가 몇 시간씩 NaN 이다.
+      · 2026-10-02 01:12 KST — 005930.KS 의 10-01 행이 OHLC 전부 NaN, Volume 만 있었다.
+      · 2026-11-25 01:47 KST — 11-24 행이 Open·High·Low·Volume 은 있고 Close 만 NaN.
+        같은 시각 메타는 코스피 5,006.03 · 코스닥 665.88 · 삼성전자 189,400 ·
+        SK하이닉스 1,158,000 (네이버 공식 종가와 같다, 삼성전자 체결 시각 15:30:09)을 줬다.
+    1분봉은 14:59 에서 끝나 동시호가가 빠진다 (그날 코스피 1분봉 마지막 값 5,038.81).
+    """
+    if not meta:
+        return None
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    price = _finite(meta.get("regularMarketPrice"))
+    ts = meta.get("regularMarketTime")
+    if price is None or price <= 0 or ts is None:
+        return None
+    try:
+        tz = ZoneInfo(meta.get("exchangeTimezoneName") or "UTC")
+    except Exception:
+        tz = ZoneInfo("UTC")
+    try:
+        # yfinance 가 메타를 '정리' 하면 이 값이 Timestamp 가 되기도 한다 (format_history_metadata).
+        at = ts.astimezone(tz) if hasattr(ts, "astimezone") else datetime.fromtimestamp(int(ts), tz)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    hi, lo = _finite(meta.get("regularMarketDayHigh")), _finite(meta.get("regularMarketDayLow"))
+    # 거래량도 고저처럼 0 은 '모름' 이다. 2026-11-25 02:30 KST 부터 야후가 한국 일봉에서
+    # 막 끝난 세션(11-24) 행을 통째로 빼면서 메타의 regularMarketDayHigh/Low/Volume 을
+    # 전부 0 으로 줬다 — 같은 메타가 그 세션의 공식 종가(189,400)와 체결 시각은 줬다.
+    # 체결이 있었던 세션의 거래량 0 은 관측이 아니다. 0.0 으로 넘기면 시세 정산이 그 값을
+    # 스냅샷 거래량으로 써서 마감 뒤 한국 시세가 '거래량 0' 으로 나갔다 (§2.3).
+    vol = _fv(meta.get("regularMarketVolume"))
+    return {
+        "day": at.date(), "at": at, "close": price,
+        "high": hi if hi is not None and hi > 0 else None,
+        "low": lo if lo is not None and lo > 0 else None,
+        "volume": vol if vol is not None and vol > 0 else None,
+    }
+
+
+def fetch_session_close(ticker: str) -> Optional[dict]:
+    """야후 차트 요청 **한 번**으로 메타데이터를 받아 `session_close_from_meta` 로 읽는다.
+
+    `range=1d, interval=1h` 를 쓴다. 일봉 요청 뒤 `history_metadata` 를 읽으면 yfinance 가
+    거래 시간표(tradingPeriods)를 채우려고 요청을 하나 더 보낸다 — 분봉 요청은 그것을
+    같이 주므로 한 번에 끝난다 (2026-11-25 실측: 요청 1회). 예외는 호출자에게 올린다.
+    """
+    import yfinance as yf
+    from backend.db.market_cache import _yf_sem
+    with _yf_sem:
+        t = yf.Ticker(ticker)
+        t.history(period="1d", interval="1h", auto_adjust=False)
+        meta = dict(t.history_metadata or {})
+    return session_close_from_meta(meta)
+
+
+def remember_official_close(ticker: str, rec: "dict | None") -> bool:
+    """다른 경로(종목 상세)가 받은 메타 종가를 시세 정산과 나눠 쓴다. 저장했으면 True.
+
+    한국 종목이고 그 날이 확정(16:00 KST 이후)된 기록만 받는다 — 장중 메타의
+    regularMarketPrice 는 현재가라 종가가 아니다.
+    """
+    from backend.services.market_calendar import uses_kr_session_calendar
+    if not rec or not uses_kr_session_calendar(ticker):
+        return False
+    day = rec.get("day")
+    if day is None or rec.get("close") is None or not _kr_day_is_settled(day):
+        return False
+    with _kr_daily_lock:
+        _kr_meta_close[(str(ticker).upper(), day)] = dict(rec)
+    return True
+
+
+def _kr_close_record(t: str, day) -> Optional[tuple]:
+    """(종가, 고가, 저가, 거래량) — 그 날의 **공식** 종가를 알면. 모르면 None.
+
+    일봉 종가가 먼저다. 없으면 메타 기록 — 고저·거래량은 일봉 행에 있으면 그 값을 쓴다
+    (2026-11-24 삼성전자 거래량: 일봉 18,443,412 · 메타 17,079,045. 일봉이 하루 전체다).
+    """
+    c = _kr_daily.get(t)
+    r = c["rows"].get(day) if c else None
+    if r is not None and r[0] is not None:
+        return r
+    m = _kr_meta_close.get((t, day))
+    if m is None:
+        return None
+    p = r if r is not None else (None, None, None, None)
+
+    def pick(daily, meta):
+        v = _fv(daily)
+        return v if v is not None else meta
+    return (m["close"], pick(p[1], m.get("high")), pick(p[2], m.get("low")),
+            pick(p[3], m.get("volume")))
+
+
+def _kr_close_from_meta(t: str, day, budget: list, failed: list) -> None:
+    """일봉에 공식 종가가 없는 확정된 날 → 메타데이터로 받아 `_kr_meta_close` 에 넣는다.
+
+    (티커, 날짜) 마다 `_KR_DAILY_REFETCH_SEC` 에 한 번만 묻는다. 메타의 체결 시각이 그
+    세션 날짜가 아니면(다음 장이 이미 시작됐다 등) 쓰지 않는다. 실패하면 1분봉 값이
+    남고 `kr_official_close_pending` 이 True 로 남는다 — 호출자가 모아서 로그를 남긴다.
+    """
+    import time
+    key = (t, day)
+    if key in _kr_meta_close:
+        return
+    now = time.time()
+    with _kr_daily_lock:
+        last = _kr_meta_tried.get(key)
+        if last is not None and now - last < _KR_DAILY_REFETCH_SEC:
+            return
+        if budget[0] <= 0:
+            failed.append((t, "이번 정산의 메타 조회 상한"))
+            return
+        budget[0] -= 1
+        _kr_meta_tried[key] = now
+    try:
+        rec = fetch_session_close(t)
+    except Exception as e:
+        failed.append((t, f"{type(e).__name__}: {str(e)[:120]}"))
+        return
+    if rec is None:
+        failed.append((t, "메타데이터에 regularMarketPrice/Time 이 없다"))
+        return
+    if rec["day"] != day:
+        failed.append((t, f"메타 체결일 {rec['day']} ≠ 세션 {day}"))
+        return
+    with _kr_daily_lock:
+        _kr_meta_close[key] = rec
+        # 열흘 넘은 기록은 정리한다 (일봉 캐시 창과 같은 길이).
+        cutoff = day.toordinal() - 10
+        for k in [k for k in _kr_meta_close if k[1].toordinal() < cutoff]:
+            _kr_meta_close.pop(k, None)
+            _kr_meta_tried.pop(k, None)
+
+
+def _kr_daily_needs_fetch(t: str, day) -> bool:
+    import time
+    c = _kr_daily.get(t)
+    if c is None:
+        return True
+    age = time.time() - c["at"]
+    if age >= _KR_DAILY_MAX_AGE_SEC:
+        return True
+    if age < _KR_DAILY_REFETCH_SEC or day is None:
+        return False
+    rows = c["rows"]
+    missing_prev = not any(d < day and r[0] is not None for d, r in rows.items())
+    # 메타로 공식 종가를 이미 알면 일봉을 다시 받을 이유가 없다.
+    missing_close = _kr_day_is_settled(day) and _kr_close_record(t, day) is None
+    return missing_prev or missing_close
+
+
+def kr_latest_official_close(ticker: str) -> Optional[tuple]:
+    """이 프로세스가 아는 가장 최근 **확정** 세션의 (날짜, 공식 종가). 모르면 None."""
+    t = str(ticker).upper()
+    c = _kr_daily.get(t)
+    days = set(c["rows"]) if c else set()
+    days |= {d for (k, d) in list(_kr_meta_close) if k == t}
+    for d in sorted(days, reverse=True):
+        if not _kr_day_is_settled(d):
+            continue
+        rec = _kr_close_record(t, d)
+        if rec is not None:
+            return d, float(rec[0])
+    return None
+
+
+def kr_session_record(ticker: str, day) -> Optional[dict]:
+    """이 프로세스가 아는 그 날(확정 세션)의 공식 기록 {close, high, low, volume}. 모르면 None.
+
+    종목 상세(`routers/ticker._bar_from_meta`)가 막 끝난 세션의 봉을 만들 때 쓴다. 시세 정산이
+    이미 받은 값(일봉 행의 고저·거래량, 메타의 종가)을 다시 요청하지 않고 나눠 쓴다 —
+    2026-11-25 02:30 KST 에 야후가 일봉에서 11-24 행을 빼고 메타의 고저를 0 으로 줬는데,
+    이 프로세스는 01:47 에 받은 행(Close 만 빈 행)의 고저·거래량을 들고 있었다.
+
+    네트워크를 쓰지 않는다. 값이 없는 칸(NaN·0 이하)은 None 이다 — 0 으로 채우지 않는다 (§2.3).
+    """
+    t = str(ticker).upper()
+    try:
+        if not _kr_day_is_settled(day):
+            return None
+    except Exception:
+        logger.warning("한국 세션 확정 판정 실패 (%s, %s) — 공식 기록을 쓰지 않는다", t, day,
+                       exc_info=True)
+        return None
+    rec = _kr_close_record(t, day)
+    if rec is None:
+        return None
+
+    def _pos(v) -> Optional[float]:
+        f = _finite(v)
+        return f if f is not None and f > 0 else None
+    close = _pos(rec[0])
+    if close is None:
+        return None
+    return {"close": close, "high": _pos(rec[1]), "low": _pos(rec[2]), "volume": _pos(rec[3])}
+
+
+def kr_official_close_pending(ticker: str) -> bool:
+    """마지막 확정 세션의 공식 종가를 아직 받지 못했는가 (일봉에도 메타에도 없다).
+
+    그 동안 스냅샷은 1분봉 값(동시호가 전)이다. 기록 시각만 보면 확정 이후 값으로
+    보여 다음 장까지 그대로 나갈 수 있어, 받을 때까지 다시 조회하게 한다
+    (`_predates_last_close`). 재수집 간격은 `_KR_DAILY_REFETCH_SEC` 가 막는다.
+
+    캘린더(`last_completed_kr_session`)만 보지 않는다. KRX 캘린더는 시세의 Close 로
+    개장일을 세는데, 막 끝난 세션의 Close 가 NaN 인 동안 다시 만들어지면 그날이 빠진다
+    (2026-11-25 01:47 실측: 세 소스 모두 11-24 Close 가 NaN). 받은 일봉에 그 뒤의 거래
+    흔적(종가 없는 행)이 있으면 그 날을 기준으로 본다.
+    """
+    from backend.services.market_calendar import last_completed_kr_session
+    t = str(ticker).upper()
+    try:
+        day = last_completed_kr_session()
+    except Exception:
+        return False
+    c = _kr_daily.get(t)
+    if c:
+        later = [d for d, r in c["rows"].items()
+                 if d > day and r[0] is None and _kr_day_is_settled(d)]
+        if later:
+            day = max(later)
+    if not _kr_day_is_settled(day):
+        return False
+    return _kr_close_record(t, day) is None
+
+
+def _apply_change(q: dict) -> None:
+    prev = q.get("prev_close")
+    if prev:
+        q["change_1d"] = q["price"] - prev
+        q["change_1d_pct"] = (q["price"] / prev - 1) * 100
+
+
+def _settle_kr_with_daily(out: dict, days: dict) -> None:
+    """한국 티커의 전일종가·마감 후 가격을 **공식 종가**로 바로잡는다.
+
+    Yahoo 의 한국 1분봉은 14:59 KST 에서 끝난다 — 15:20–15:30 동시호가가 빠진다.
+    1분봉만으로 가격과 전일종가를 만들어서, 운영 상단 띠에 코스피가
+    4,853.85 −4.55% 로 나갔다 (공식 종가 4,869.96 −5.21%, 전일종가도 5,084.99 ←
+    실제 5,137.89). 같은 화면의 종목 상세는 일봉이라 −5.21% 였다 (ISSUES Q-1).
+
+    - 전일종가: 그 세션 날짜보다 앞선 **일봉** 종가.
+    - 가격·고저·거래량: 그 날이 확정됐으면(`_kr_day_is_settled`) 그날의 공식 종가.
+      ① 미조정 일봉 종가. ② 확정 **뒤에** 받은 일봉인데도 Close 가 비었으면 차트
+      메타데이터(`session_close_from_meta`). 2026-11-25 01:05~01:45 KST 에 11-24 일봉
+      Close 가 NaN 이라 ①이 없었고, 상단 띠·현재가가 14:59 1분봉(코스피 5,038.81
+      +7.01%, 공식 5,006.03 +6.32%)으로 나갔다. 장중에는 1분봉 그대로 둔다.
+    일봉은 종목별로 캐시해 하루 몇 번만 받는다. 둘 다 못 받으면 1분봉 값이 남고
+    `kr_official_close_pending` 이 다음 조회에서 다시 받게 한다.
+    """
+    from backend.services.market_calendar import uses_kr_session_calendar
+    kr = [t for t in out if uses_kr_session_calendar(t)]
+    if not kr:
+        return
+    need = [t for t in kr if _kr_daily_needs_fetch(t, days.get(t))]
+    if need:
+        _fetch_kr_daily(need)
+    budget, failed = [_KR_META_MAX_PER_CALL], []
+    for t in kr:
+        c = _kr_daily.get(t)
+        if not c or not c["rows"]:
+            continue
+        rows, q = c["rows"], out[t]
+        day = days.get(t) or max(rows)
+        prevs = [d for d, r in rows.items() if d < day and r[0] is not None]
+        if prevs:
+            q["prev_close"] = rows[max(prevs)][0]
+        if _kr_day_is_settled(day):
+            rec = _kr_close_record(t, day)
+            # 확정 전에 받은 일봉에 종가가 없는 것은 당연하다 — 위에서 다시 받는다.
+            # 확정 뒤에 받은 일봉에도 없을 때만 메타를 묻는다 (종목당 요청 1회).
+            if rec is None and c["at"] >= _kr_settle_epoch(day):
+                _kr_close_from_meta(t, day, budget, failed)
+                rec = _kr_close_record(t, day)
+            if rec is not None:
+                close, hi, lo, vol = rec
+                q["price"] = float(close)
+                for k, v in (("day_high", hi), ("day_low", lo), ("volume", vol)):
+                    # NaN·0 이하는 값이 아니다 — 공식 값을 모르면 덮지 않는다. 메타가 0 을 줄 때
+                    # (session_close_from_meta 주석) 0.0 으로 덮어 '거래량 0' 이 나갔다.
+                    if v is not None and v == v and float(v) > 0:
+                        q[k] = float(v)               # 거래량은 동시호가 포함 일 거래량
+        _apply_change(q)
+    if failed:
+        # 종목·날짜마다 `_KR_DAILY_REFETCH_SEC` 에 한 번만 시도하므로 이 로그도 그만큼만 난다.
+        logger.warning(
+            "한국 공식 종가를 못 받은 종목 %d개 — 1분봉 값(동시호가 전)으로 남고 %d초 뒤 다시 "
+            "묻는다 (예: %s)", len(failed), _KR_DAILY_REFETCH_SEC,
+            "; ".join(f"{t}: {why}" for t, why in failed[:3]))
 
 
 def refresh_round_the_clock() -> int:
@@ -441,23 +837,107 @@ def _tickers_missing_last_close(tickers: list[str]) -> list[str]:
     갱신하지 않으므로 흔한 상황). 이 경우 '변하지 않는다'와 '최신이다'는 다르다.
     → 확정 종가 보유 여부를 별도로 확인해 누락된 종목만 수집 대상으로 돌린다.
     """
-    from backend.db import get_conn, is_available
     from backend.services.market_calendar import (
         last_completed_session, uses_us_session_calendar,
     )
     us = [t for t in tickers if uses_us_session_calendar(t)]
-    if not us or not is_available():
+    if not us:
+        return []
+    have = last_stored_dates(us)
+    if have is None:
         return []
     target = last_completed_session()
+    return [t for t in us if have.get(t) is None or have[t] < target]
+
+
+def last_stored_dates(tickers: list[str]) -> "dict | None":
+    """market_prices 에 저장된 티커별 마지막 종가 날짜. DB 가 없으면 None (모름 ≠ 비어 있음)."""
+    from backend.db import get_conn, is_available
+    if not tickers:
+        return {}
+    if not is_available():
+        return None
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """SELECT ticker, MAX(price_date) FROM market_prices
                    WHERE ticker = ANY(%s) GROUP BY ticker""",
-                (us,),
+                (list(tickers),),
             )
-            have = {r[0]: r[1] for r in cur.fetchall()}
-    return [t for t in us if have.get(t) is None or have[t] < target]
+            return {r[0]: r[1] for r in cur.fetchall()}
+
+
+# (티커, 세션 날짜) → 확인된 확정 종가. 한 세션의 종가는 바뀌지 않으므로 한 번 확인하면
+# 다음 세션까지 그대로 쓴다 — 스냅샷 조회가 한 번 실패했다고 평가 프레임에서 그 날이
+# 빠졌다 들어왔다 하지 않게 (같은 요청 두 번에 1W 가 갈리던 것과 같은 모양이 된다).
+_settled_seen: dict[tuple, float] = {}
+
+
+def settled_closes(tickers: list[str]) -> dict[str, tuple]:
+    """가격이 더는 움직이지 않는 종목의 **마지막 확정 세션** 종가. {티커: (날짜, 종가)}.
+
+    보유 평가(`live_prices`)가 'DB 에 아직 그 세션 행이 없는' 동안 쓰는 값이다. 실시간
+    주입은 `price_can_move` 로 막혀 있어서, 장이 닫힌 뒤 수집기가 그 날 종가를 DB 에
+    넣기 전까지는 보유·1DAY 가 전 세션 종가에 머물렀다 — 같은 화면의 상단 띠·현재가는
+    이미 그 세션 종가였다 (2026-11-25 01:05 KST, 한국 11-24 세션: 보유 표는 11-23).
+
+    대상은 확정 종가가 있는 종목(`uses_session_calendar`) 중 지금 움직일 수 없는 것.
+      · 한국 — 이 프로세스가 받은 공식 종가 기록(일봉 또는 메타)의 날짜와 값.
+        캘린더가 아니라 기록의 날짜를 쓴다 (`kr_official_close_pending` 주석).
+      · 미국 — 스냅샷이 그 세션 확정(16:20 ET) **뒤에** 기록됐을 때만 그 값.
+    스냅샷이 옛 값이면 `get_quotes` 가 그 규칙대로 한 번 다시 받는다 (세션마다 한 번).
+    """
+    from backend.services.market_calendar import (
+        last_completed_kr_session, last_completed_session, price_can_move,
+        uses_kr_session_calendar, uses_session_calendar,
+    )
+    syms = sorted({str(t).upper().strip() for t in tickers if t})
+    syms = [t for t in syms if uses_session_calendar(t) and not price_can_move(t)]
+    if not syms:
+        return {}
+    out: dict[str, tuple] = {}
+    try:
+        us_day = last_completed_session()
+    except Exception:
+        logger.warning("미국 마지막 확정 세션 판정 실패 — 미국 확정 종가를 쓰지 않는다", exc_info=True)
+        us_day = None
+    try:
+        kr_day = last_completed_kr_session()
+    except Exception:
+        logger.warning("한국 마지막 확정 세션 판정 실패 — 기록 날짜만으로 본다", exc_info=True)
+        kr_day = None
+    # 이미 확인한 것은 다시 묻지 않는다.
+    ask = []
+    for t in syms:
+        if uses_kr_session_calendar(t):
+            ask.append(t)                         # 프로세스 기록을 읽으면 된다 (아래)
+        elif us_day is not None and (t, us_day) in _settled_seen:
+            out[t] = (us_day, _settled_seen[(t, us_day)])
+        else:
+            ask.append(t)
+    quotes = get_quotes(ask, backfill=False, interval="5m") if ask else {}
+    for t in ask:
+        if uses_kr_session_calendar(t):
+            rec = kr_latest_official_close(t)
+            if rec is None:
+                continue
+            day, close = rec
+            if kr_day is not None and day < kr_day:
+                continue                          # 그 세션 공식 종가를 아직 모른다 (pending)
+            out[t] = (day, close)
+            continue
+        q = quotes.get(t)
+        if not q or us_day is None:
+            continue
+        px = _finite(q.get("price"))
+        if px is None or px <= 0 or _predates_last_close(t, q):
+            continue
+        out[t] = (us_day, px)
+        _settled_seen[(t, us_day)] = px
+    if len(_settled_seen) > 5000:                 # 세션이 바뀐 옛 항목 정리
+        for k in [k for k in _settled_seen if k[1] != us_day]:
+            _settled_seen.pop(k, None)
+    return out
 
 
 def backfill_last_close(tickers: list[str]) -> int:
@@ -539,7 +1019,6 @@ def _backfill_download_yf(tickers: list[str]):
 
 # 종가가 확정됐다고 보는 시각 — 정규장 마감 뒤 여유를 둔다 (마감 직후 값은 수정될 수 있다).
 _US_CLOSE_SETTLED = (16, 20)     # ET
-_KR_CLOSE_SETTLED = (15, 45)     # KST
 _OTHER_MAX_IDLE_SEC = 6 * 3600   # 시장 캘린더가 없는 심볼(해외 지수 등)이 닫혀 있을 때의 상한
 
 
@@ -555,8 +1034,8 @@ def _predates_last_close(ticker: str, snap: dict) -> bool:
     """
     from datetime import datetime, time as _t, timedelta, timezone
     from backend.services.market_calendar import (
-        ET, KST, last_completed_session, last_completed_kr_session,
-        uses_kr_session_calendar, uses_us_session_calendar,
+        ET, KST, fx_weekend_closed_since, is_fx_ticker, last_completed_session,
+        last_completed_kr_session, uses_kr_session_calendar, uses_us_session_calendar,
     )
     age = snap.get("age_sec")
     if age is None:
@@ -564,7 +1043,15 @@ def _predates_last_close(ticker: str, snap: dict) -> bool:
     written = datetime.now(timezone.utc) - timedelta(seconds=float(age))
     try:
         if uses_kr_session_calendar(ticker) and KST is not None:
-            settled = datetime.combine(last_completed_kr_session(), _t(*_KR_CLOSE_SETTLED), KST)
+            if kr_official_close_pending(ticker):
+                return True           # 공식 종가를 아직 못 받았다 — 1분봉 값은 확정값이 아니다
+            settled = datetime.combine(last_completed_kr_session(), _t(*_KR_SETTLE_AT), KST)
+        elif is_fx_ticker(ticker):
+            # 주말 휴장 중이면 휴장 시작(금 17:00 ET) 전에 기록된 값만 다시 받는다 (Q-4).
+            closed_at = fx_weekend_closed_since()
+            if closed_at is None:
+                return float(age) > _OTHER_MAX_IDLE_SEC
+            settled = closed_at
         elif uses_us_session_calendar(ticker) and ET is not None:
             settled = datetime.combine(last_completed_session(), _t(*_US_CLOSE_SETTLED), ET)
         else:
@@ -593,6 +1080,59 @@ def _can_move(ticker: str) -> bool:
     """
     from backend.services.market_calendar import price_can_move
     return price_can_move(ticker)
+
+
+# ── 받는 중인 티커 (프로세스 안 단일 수집) ────────────────────────────────────
+#
+# market_snapshot 이 60초 공용 캐시라 사용자가 늘어도 출처 호출은 심볼 수에 비례한다.
+# 다만 60초가 지나는 순간 같은 티커를 여는 요청 N 개는 모두 '오래됨' 을 보고 N 번 받았다
+# (FMP quote 는 종목당 1회 호출이라 그대로 분당 한도를 깎는다). 같은 프로세스에서 이미
+# 받는 중인 티커는 그 요청이 끝나기를 기다렸다가 스냅샷을 다시 읽는다.
+# 인스턴스 사이 중복은 남는다 — 최대 인스턴스 수만큼, 60초에 한 번. 그 이상을 막으려면
+# 요청마다 DB 표식을 잡아야 해서 시세 경로가 느려진다.
+_POLL_WAIT_SEC = 15
+_poll_inflight: dict[str, threading.Event] = {}
+_poll_inflight_lock = threading.Lock()
+
+
+def _poll_dedup_begin(stale: list[str]) -> tuple[list[str], dict[str, threading.Event]]:
+    """(내가 받을 티커, 남이 받는 중인 티커 → 끝남 신호)."""
+    ev = threading.Event()
+    mine: list[str] = []
+    waited: dict[str, threading.Event] = {}
+    with _poll_inflight_lock:
+        for t in stale:
+            other = _poll_inflight.get(t)
+            if other is not None:
+                waited[t] = other
+            else:
+                _poll_inflight[t] = ev
+                mine.append(t)
+    return mine, waited
+
+
+def _poll_dedup_end(mine: list[str]) -> None:
+    evs = set()
+    with _poll_inflight_lock:
+        for t in mine:
+            ev = _poll_inflight.pop(t, None)
+            if ev is not None:
+                evs.add(ev)
+    for ev in evs:
+        ev.set()
+
+
+def _poll_dedup_wait(waited: dict[str, threading.Event]) -> list[str]:
+    """남이 받는 티커를 기다린다. 제때 끝난 티커 목록 (그 스냅샷을 다시 읽는다)."""
+    deadline = time.monotonic() + _POLL_WAIT_SEC
+    done = []
+    for t, ev in waited.items():
+        if ev.wait(timeout=max(0.0, deadline - time.monotonic())):
+            done.append(t)
+        else:
+            logger.warning("다른 요청의 시세 조회가 %ds 안에 안 끝났다 (%s) — 있는 스냅샷으로 응답한다",
+                           _POLL_WAIT_SEC, t)
+    return done
 
 
 def get_quotes(
@@ -643,15 +1183,25 @@ def get_quotes(
             stale.append(t)
 
     if stale:
-        fresh = poll_quotes(stale, interval=interval)
-        if fresh:
-            save_quotes(fresh, source="poll", session=None)
-            for t, q in fresh.items():
-                q = dict(q)
-                q["age_sec"] = 0.0
-                q["source"] = "poll"
-                q["session"] = market_session(t)
-                cached[t] = q
+        # 같은 프로세스의 다른 요청이 지금 받고 있는 티커는 다시 받지 않는다 — 그 요청이
+        # market_snapshot 에 쓰기를 기다렸다가 읽는다 (_poll_dedup).
+        mine, waited = _poll_dedup_begin(stale)
+        try:
+            fresh = poll_quotes(mine, interval=interval) if mine else {}
+            if fresh:
+                save_quotes(fresh, source="poll", session=None)
+                for t, q in fresh.items():
+                    q = dict(q)
+                    q["age_sec"] = 0.0
+                    q["source"] = "poll"
+                    q["session"] = market_session(t)
+                    cached[t] = q
+        finally:
+            _poll_dedup_end(mine)
+        if waited:
+            got = _poll_dedup_wait(waited)
+            if got:
+                cached.update(_read_snapshot(got))
 
     # 확정 종가 누락분 백필 (market_prices + snapshot 동시 갱신).
     # 위의 poll_quotes 는 분봉 기반이라 market_snapshot 만 채운다 — 일별 확정 종가

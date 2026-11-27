@@ -108,8 +108,10 @@ def _usdkrw() -> Optional[float]:
 
 
 def get_korea_macro(ttl: int = 3600) -> dict[str, Any]:
-    """한국 거시지표 묶음. market_data 의 캐시를 그대로 쓴다."""
-    from backend.services.market_data import _cached
+    """한국 거시지표 묶음. 공용 캐시(DB)를 거친다 (services/shared_cache) — 예전에는
+    프로세스 메모리에만 있어 인스턴스마다 한 시간에 ECOS 4번·FRED·야후를 따로 불렀고,
+    전부 실패한 묶음(source='unavailable')도 한 시간 동안 박혔다."""
+    from backend.services import shared_cache
 
     def _fetch() -> dict[str, Any]:
         cpi_series = _ecos_series(*_CPI)
@@ -128,10 +130,23 @@ def get_korea_macro(ttl: int = 3600) -> dict[str, Any]:
             "usdkrw":       _usdkrw(),
         }
         got = sum(1 for v in out.values() if v is not None)
-        out["source"] = "ECOS+FRED" if got else "unavailable"
+        if not got:
+            return None           # 전부 실패 — 값으로 남기지 않는다 (2분만 기억)
+        out["source"] = "ECOS+FRED"
         return out
 
-    return _cached("korea_macro", ttl, _fetch)
+    out = shared_cache.get_or_fetch(
+        "korea_macro:v1:KR", _fetch, ttl=ttl, neg_ttl=120,
+        # 일부 지표가 비었으면 10분만 둔다 — 빈칸이 한 시간 동안 박히지 않게.
+        ttl_of=lambda v: ttl if all(v.get(k) is not None for k in _FIELDS) else min(ttl, 600),
+        label="한국 거시지표")
+    if out is None:
+        return {**{k: None for k in _FIELDS}, "source": "unavailable"}
+    return dict(out)
+
+
+_FIELDS = ("base_rate", "cpi_yoy", "cpi_index", "y3", "y10", "spread_10y3y",
+           "unemployment", "usdkrw")
 
 
 def format_for_prompt(macro: dict[str, Any]) -> str:

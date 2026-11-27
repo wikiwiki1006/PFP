@@ -24,8 +24,10 @@ import {
   type IChartApi, type ISeriesApi, type MouseEventParams, type Time,
 } from 'lightweight-charts'
 import type { OHLCVPoint } from '@/types'
-import { formatAxisPrice, formatPrice, type Market } from '@/lib/market'
 import { MA_PERIODS, type ChartOverlays } from '@/lib/chartProvider'
+import {
+  formatAxisTicks, formatUnitPrice, positiveBottomMargin, seriesExtent, type PriceUnit,
+} from '@/lib/priceAxis'
 
 export type DailyChartPalette = {
   bg: string; grid: string; text: string; muted: string; border: string
@@ -36,8 +38,9 @@ export type DailyChartPalette = {
 
 type Props = {
   ohlcv: OHLCVPoint[]
-  /** 가격 표기 통화. 티커에서 정한다 — 화면의 시장 설정이 아니다. */
-  market: Market
+  /** 가격 표기 단위. 티커에서 정한다 — 화면의 시장 설정이 아니다 (lib/priceAxis
+   *  `priceUnitOf`). 지수는 'INDEX' — 통화 기호 없이 적는다 (Q-15). */
+  unit: PriceUnit
   palette: DailyChartPalette
   /** 겹쳐 그릴 지표 — 이평선은 기간마다 따로 켠다. 스토캐스틱은 항상 나온다. */
   overlays: ChartOverlays
@@ -45,7 +48,19 @@ type Props = {
   liveDate?: string | null
   /** 최신 시세를 받지 못했으면 true — 범례에 그 사실을 적는다. */
   stale?: boolean
+  /** stale 일 때 받지 못한 세션 날짜 — 있으면 범례가 "11-24 세션 일봉을 아직 받지 못해" 라고
+   *  무엇이 빠졌는지까지 적는다 (ISSUES R-1: 막 끝난 한국 세션이 몇 시간씩 일봉에 없다). */
+  missingDate?: string | null
+  /** 범례 끝에 붙이는 작은 표지 (예: '수정주가' — ISSUES D-2). 마우스를 올리면 `badgeTitle`.
+   *  문자열로 받는다 — 객체면 부모가 렌더할 때마다 새 값이라 차트가 매번 다시 만들어진다. */
+  badgeText?: string | null
+  badgeTitle?: string
 }
+
+// 가격 패널 위 여백(높이 비율). 아래 여백은 0 밑의 눈금이 생기지 않는 만큼만 준다.
+const TOP_MARGIN = 0.1
+const BOTTOM_MARGIN = 0.1
+const esc = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!))
 
 // 값이 없는 칸(이평선 초반 등)은 점을 찍지 않는다. 0 으로 채우면 선이
 // 바닥으로 꺾여 '가격 0' 이라는 거짓 값이 그려진다 (CLAUDE.md §1.3(a)).
@@ -55,7 +70,7 @@ const line = (rows: OHLCVPoint[], key: keyof OHLCVPoint) =>
     return typeof v === 'number' && Number.isFinite(v) ? [{ time: r.date as Time, value: v }] : []
   })
 
-export default function LightweightDailyChart({ ohlcv, market, palette: P, overlays, liveDate, stale }: Props) {
+export default function LightweightDailyChart({ ohlcv, unit, palette: P, overlays, liveDate, stale, missingDate, badgeText, badgeTitle = '' }: Props) {
   const hostRef   = useRef<HTMLDivElement>(null)
   const legendRef = useRef<HTMLDivElement>(null)
   const chartRef  = useRef<IChartApi | null>(null)
@@ -65,17 +80,21 @@ export default function LightweightDailyChart({ ohlcv, market, palette: P, overl
   const bbRef  = useRef<ISeriesApi<'Line'>[]>([])
   const overlaysRef = useRef(overlays)
   const repaintRef = useRef<(() => void) | null>(null)
+  const fitBottomRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
 
-    // 원화는 소수점이 없다 (호가 단위 1원, §1.4). 축 라벨은 사이트의 다른
-    // 차트와 같은 formatAxisPrice 를 쓴다 — 100만원 이상만 '만' 으로 줄인다.
+    // 원화는 소수점이 없다 (호가 단위 1원, §1.4).
+    // 축 눈금은 **한 벌을 같은 규칙으로** 적는다 (tickmarksFormatter). 값마다 따로
+    // formatAxisPrice 를 부르면 100만을 걸친 축에 `₩120만` 과 `₩800,000` 이 섞였다
+    // (SK하이닉스 — Q-15). 십자선·현재가 표지는 값 하나라 정확한 가격으로 적는다.
     const priceFormat = {
       type: 'custom' as const,
-      formatter: (v: number) => formatAxisPrice(v, market),
-      minMove: market === 'KR' ? 1 : 0.01,
+      formatter: (v: number) => formatUnitPrice(v, unit),
+      tickmarksFormatter: (vs: number[]) => formatAxisTicks(vs, unit),
+      minMove: unit === 'KR' ? 1 : 0.01,
     }
 
     const chart = createChart(host, {
@@ -130,9 +149,11 @@ export default function LightweightDailyChart({ ohlcv, market, palette: P, overl
     const vol = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false,
     }, 1)
-    vol.setData(ohlcv.map(r => ({
-      time: r.date as Time, value: r.volume, color: r.close >= r.open ? P.volUp : P.volDn,
-    })))
+    // 거래량을 모르는 봉(null — 막 끝난 한국 세션을 메타·5분봉으로 만든 봉)은 막대를 그리지
+    // 않는다(빈 칸). 0 으로 그리면 '거래 없음' 이라는 거짓 관측이 된다 (§2.3).
+    vol.setData(ohlcv.map(r => (r.volume == null
+      ? { time: r.date as Time }
+      : { time: r.date as Time, value: r.volume, color: r.close >= r.open ? P.volUp : P.volDn })))
 
     // ── 2번 패널: 스토캐스틱(14,3,3) ──────────────────────────────────────
     const stochFmt = { type: 'price' as const, precision: 0, minMove: 1 }
@@ -154,6 +175,24 @@ export default function LightweightDailyChart({ ohlcv, market, palette: P, overl
       k.createPriceLine({ price, color, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false })
     }
 
+    // ── 가격 패널 아래 여백 — 축 바닥이 0 밑으로 가지 않게 (Q-15) ─────────
+    // 자동 맞춤의 아래 여백은 가격 범위에 비례한다. NVDA 5년($10 → $200)처럼 범위가
+    // 최소값보다 훨씬 크면 축에 음수 가격 눈금이 생긴다. 보이는 지표까지 포함한
+    // 최소·최대로 여백을 줄인다 (lib/priceAxis positiveBottomMargin).
+    const fitBottom = () => {
+      const on = overlaysRef.current
+      const keys: (keyof OHLCVPoint)[] = ['low', 'high']
+      if (on.bb) keys.push('bb_upper', 'bb_mid', 'bb_lower')
+      if (on.ma[20]) keys.push('ma20')
+      if (on.ma[50]) keys.push('ma50')
+      if (on.ma[200]) keys.push('ma200')
+      const ext = seriesExtent(ohlcv, keys)
+      candle.priceScale().applyOptions({ scaleMargins: {
+        top: TOP_MARGIN,
+        bottom: ext ? positiveBottomMargin(ext.min, ext.max, TOP_MARGIN, BOTTOM_MARGIN) : BOTTOM_MARGIN,
+      } })
+    }
+
     const panes = chart.panes()
     panes[0]?.setStretchFactor(0.62)
     panes[1]?.setStretchFactor(0.16)
@@ -166,10 +205,13 @@ export default function LightweightDailyChart({ ohlcv, market, palette: P, overl
       const el = legendRef.current
       const r = ohlcv[i]
       if (!el || !r) return
-      const prev = i > 0 ? ohlcv[i - 1].close : null
+      // 바로 앞 봉과의 변동률 — 그 사이 세션이 빠졌으면(missingDate 가 두 봉 사이) 두 세션 변동이라
+      // 하루 등락처럼 적지 않는다 (서버 `_day_change` 와 같은 규칙, 2026-11-25 검토 correctness:1).
+      const gap = i > 0 && !!missingDate && ohlcv[i - 1].date < missingDate && missingDate < r.date
+      const prev = i > 0 && !gap ? ohlcv[i - 1].close : null
       const chg = prev ? (r.close - prev) / prev * 100 : null
       const c = r.close >= r.open ? P.up : P.down
-      const f = (v: number) => formatPrice(v, market)
+      const f = (v: number) => formatUnitPrice(v, unit)
       const ma = (label: string, v: number | null, color: string) =>
         v == null ? '' : `<span style="color:${color};margin-right:10px">${label} ${f(v)}</span>`
       el.innerHTML =
@@ -180,9 +222,14 @@ export default function LightweightDailyChart({ ohlcv, market, palette: P, overl
         ` <span style="color:${P.muted}">저</span><span style="color:${c}">${f(r.low)}</span>` +
         ` <span style="color:${P.muted}">종</span><span style="color:${c}">${f(r.close)}</span>` +
         (chg == null ? '' : ` <span style="color:${c}">(${chg > 0 ? '+' : ''}${chg.toFixed(2)}%)</span>`) +
+        (badgeText ? ` <span title="${esc(badgeTitle)}" style="margin-left:6px;padding:0 4px;border:1px solid ${P.border};border-radius:3px;color:${P.muted};font-size:10px;pointer-events:auto;cursor:help">${esc(badgeText)}</span>` : '') +
         `</div>` +
         (stale && i === ohlcv.length - 1
-          ? `<div style="color:${P.ma20}">최신 시세를 받지 못해 ${r.date} 까지 표시합니다</div>` : '') +
+          ? `<div style="color:${P.ma20}">${missingDate && missingDate > r.date
+              ? `${esc(missingDate)} 세션 일봉을 아직 받지 못해 ${r.date} 까지 표시합니다`
+              : missingDate
+                ? `${esc(missingDate)} 세션 일봉을 받지 못해 그 날 봉이 비어 있습니다`
+                : `최신 시세를 받지 못해 ${r.date} 까지 표시합니다`}</div>` : '') +
         (() => {
           const on = overlaysRef.current.ma
           const parts = (on[20] ? ma('MA20', r.ma20, P.ma20) : '') + (on[50] ? ma('MA50', r.ma50, P.ma50) : '')
@@ -200,15 +247,17 @@ export default function LightweightDailyChart({ ohlcv, market, palette: P, overl
     paint(lastIdx)
     chart.subscribeCrosshairMove(onMove)
     chart.timeScale().fitContent()
+    fitBottomRef.current = fitBottom
+    fitBottom()
 
     return () => {
       chart.unsubscribeCrosshairMove(onMove)
       chart.remove()
       chartRef.current = null
-      maRef.current = []; bbRef.current = []; repaintRef.current = null
+      maRef.current = []; bbRef.current = []; repaintRef.current = null; fitBottomRef.current = null
     }
     // overlays 는 일부러 뺐다 — 아래 effect 가 선만 숨긴다.
-  }, [ohlcv, market, P, liveDate, stale])
+  }, [ohlcv, unit, P, liveDate, stale, missingDate, badgeText, badgeTitle])
 
   useEffect(() => {
     overlaysRef.current = overlays
@@ -216,7 +265,8 @@ export default function LightweightDailyChart({ ohlcv, market, palette: P, overl
     maRef.current.forEach((s, i) => s.applyOptions({ visible: overlays.ma[MA_PERIODS[i]] }))
     bbRef.current.forEach(s => s.applyOptions({ visible: overlays.bb }))
     repaintRef.current?.()
-  }, [overlays, ohlcv, market, P])
+    fitBottomRef.current?.()
+  }, [overlays, ohlcv, unit, P, badgeText, badgeTitle])
 
   return (
     <div style={{ position: 'relative', width: '100%', height: '100%' }}>

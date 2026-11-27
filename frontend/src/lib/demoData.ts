@@ -252,7 +252,7 @@ const DEMO_HOLDINGS_DETAIL_KR: HoldingDetail[] = [
   { ticker: '005380.KS', name: '현대차',     qty: 120, avg_cost: 198_500, current_price: 241_000,
     market_value: 28_920_000, pnl:  5_100_000, pnl_pct:  21.41, sector: 'Consumer Cyclical', weight: 0.169, chg_pct:  0.62 },
   { ticker: '035420.KS', name: 'NAVER',      qty: 150, avg_cost: 186_000, current_price: 268_500,
-    market_value: 40_275_000, pnl: 12_375_000, pnl_pct:  44.35, sector: 'Communication',     weight: 0.236, chg_pct: -1.03 },
+    market_value: 40_275_000, pnl: 12_375_000, pnl_pct:  44.35, sector: 'Communication Services', weight: 0.236, chg_pct: -1.03 },
   { ticker: 'CASH', qty: 13_500_000, avg_cost: 1, current_price: 1, market_value: 13_500_000,
     pnl: 0, pnl_pct: 0, sector: 'Cash', weight: 0.079, chg_pct: 0 },
 ]
@@ -261,13 +261,13 @@ const DEMO_HOLDINGS_RAW_KR: HoldingsMap = {
   '005930.KS': { q: 200,        avg:  71_900, sector: 'Technology' },
   '000660.KS': { q:  20,        avg: 245_000, sector: 'Technology' },
   '005380.KS': { q: 120,        avg: 198_500, sector: 'Consumer Cyclical' },
-  '035420.KS': { q: 150,        avg: 186_000, sector: 'Communication' },
+  '035420.KS': { q: 150,        avg: 186_000, sector: 'Communication Services' },
   CASH:        { q: 13_500_000, avg: 1,       sector: 'Cash' },
 }
 
 const DEMO_SECTOR_WEIGHTS_KR: SectorWeights = {
   Technology:          0.517,   // 비율 — 삼성전자 0.305 + SK하이닉스 0.212
-  Communication:       0.236,
+  'Communication Services': 0.236,
   'Consumer Cyclical': 0.169,
   Cash:                 0.079,
 }

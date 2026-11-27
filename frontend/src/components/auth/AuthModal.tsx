@@ -20,12 +20,17 @@ import {
 } from 'lucide-react'
 import {
   loginWithGoogle, loginWithCustomToken, authErrorMessage, setRememberMe, abortSignIn,
-  discardSignIn,
+  discardSignIn, auth,
 } from '@/lib/firebase'
+import { markSignupWelcome, pendingSignupWelcome, clearSignupWelcome } from '@/lib/signupWelcome'
 import { checkPassword, checkEmail, checkPasswordConfirm } from '@/lib/credentials'
 import { useAuth } from '@/lib/AuthContext'
 import { useTour } from '@/lib/TourContext'
 import { api } from '@/api'
+import {
+  socialButtonState, isSocialPending, PROVIDERS_ERROR_TEXT,
+  type ProvidersStatus, type SocialButtonState,
+} from './providerState'
 
 type Mode = 'login' | 'signup' | 'reset'
 
@@ -50,7 +55,7 @@ function apiError(e: unknown, fallback: string): string {
 }
 
 export default function AuthModal({ open, onClose, initialMode = 'login' }: Props) {
-  const { refreshProfile } = useAuth()
+  const { refreshProfile, profile } = useAuth()
   const [mode, setMode]         = useState<Mode>(initialMode)
   const [email, setEmail]       = useState('')
   const [password, setPassword] = useState('')
@@ -59,6 +64,8 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
   const [error, setError]       = useState('')
   const [notice, setNotice]     = useState('')
   const [providers, setProviders] = useState<Providers | null>(null)
+  const [providersStatus, setProvidersStatus] = useState<ProvidersStatus>('loading')
+  const [providersRetry, setProvidersRetry] = useState(0)
   const [mailState, setMailState] = useState<'idle' | 'checking' | 'ok' | 'taken'>('idle')
   const [mailReason, setMailReason] = useState('')
   const { start: startTour } = useTour()
@@ -79,10 +86,39 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
     if (!open) return
     setError(''); setNotice('')
     firstFieldRef.current?.focus()
-    api.get<Providers>('/api/auth/providers')
-      .then((r) => setProviders(r.data))
-      .catch(() => setProviders(null))
   }, [open])
+
+  // 소셜 로그인 설정 — 오기 전에는 '모름' 이다 (ISSUES Q-26, providerState.ts).
+  // 이미 한 번 받았으면 다시 열 때 그 값을 보여 주며 조용히 갱신한다 (깜빡임 없음).
+  // 그때의 실패는 받아 둔 값을 지우지 않는다 — 몇 분 전의 확인이 '모름' 보다 낫다.
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    const hadData = providersStatus === 'ready'
+    if (!hadData) setProvidersStatus('loading')
+    api.get<Providers>('/api/auth/providers')
+      .then((r) => {
+        if (cancelled) return
+        setProviders(r.data); setProvidersStatus('ready')
+      })
+      .catch((e) => {
+        if (cancelled) return
+        console.warn('소셜 로그인 설정을 불러오지 못했습니다', e)
+        if (!hadData) setProvidersStatus('error')
+      })
+    return () => { cancelled = true }
+    // providersStatus 는 일부러 뺀다 — 결과가 바뀔 때마다 다시 묻게 된다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, providersRetry])
+
+  // 가입 완료 창을 확인하지 않은 채 페이지가 다시 열렸으면 다시 띄운다 (ISSUES Q-30).
+  // 서버가 이 계정을 확인한 뒤(profile)에만 — 세션만 있고 가입 확인 전이면 띄우지 않는다.
+  const profileUid = profile?.uid ?? null
+  useEffect(() => {
+    if (signedUpAs !== null || !profileUid) return
+    const pending = pendingSignupWelcome(profileUid)
+    if (pending !== null) setSignedUpAs(pending)
+  }, [profileUid, signedUpAs])
 
   // 이메일 중복 확인 — 입력이 멈춘 뒤에만 물어본다(타이핑마다 호출하지 않는다).
   useEffect(() => {
@@ -138,6 +174,8 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
           setBusy(null)
         }
       }
+      // 확인했다 — 다시 열려도 이 창을 또 띄우지 않는다 (signupWelcome.ts).
+      clearSignupWelcome()
       setSignedUpAs(null)
       onClose()
       // 가입 직후 한 번만 — 화면별 기능을 순서대로 안내하고
@@ -262,7 +300,9 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
           const { data } = await api.post<{ custom_token: string; email: string }>(
             '/api/auth/signup', { email: email.trim(), password })
           await setRememberMe(remember)
-          await loginWithCustomToken(data.custom_token)
+          const u = await loginWithCustomToken(data.custom_token)
+          // 완료 창을 확인하기 전에 페이지가 다시 열려도 창·투어가 사라지지 않게 (Q-30).
+          markSignupWelcome(u.uid, data.email)
           await refreshProfile()
           setSignedUpAs(data.email)
         } catch (e) {
@@ -325,6 +365,8 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
       try {
         const { data: reg } = await api.post<{ email: string | null; username?: string | null }>(
           '/api/auth/social/register')
+        // 완료 창을 확인하기 전에 페이지가 다시 열려도 창·투어가 사라지지 않게 (Q-30).
+        if (auth.currentUser) markSignupWelcome(auth.currentUser.uid, reg.email)
         // 가입 전 /auth/me 가 403 이라 프로필이 비어 있다 — 지금 다시 받는다.
         await refreshProfile()
         // 네이버·구글이 알려준 이름을 닉네임 칸에 미리 채워 둔다.
@@ -608,11 +650,11 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
           {mode !== 'reset' && (
             <>
               <div className="my-4 h-px bg-[#1e2d40]" />
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-2" aria-busy={providersStatus === 'loading'}>
                 <SocialButton
                   label={mode === 'signup' ? '네이버로 가입' : '네이버 로그인'}
                   icon={<NaverIcon />}
-                  enabled={!!providers?.naver}
+                  state={socialButtonState(providersStatus, providers, 'naver')}
                   busy={busy === 'naver'}
                   disabled={!!busy}
                   onClick={naverLogin}
@@ -620,30 +662,36 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
                 <SocialButton
                   label={mode === 'signup' ? '카카오로 가입' : '카카오 로그인'}
                   icon={<KakaoIcon />}
-                  enabled={!!providers?.kakao}
+                  state={socialButtonState(providersStatus, providers, 'kakao')}
                   busy={busy === 'kakao'}
                   disabled={!!busy}
                   onClick={kakaoLogin}
                 />
               </div>
-              <button
-                onClick={() => providers && !providers.google
-                  ? setError('Google 로그인이 아직 설정되지 않았습니다.')
-                  : googleAuth()}
+              <SocialButton
+                wide
+                label={mode === 'signup' ? 'Google로 가입' : 'Google 로그인'}
+                icon={<GoogleIcon />}
+                state={socialButtonState(providersStatus, providers, 'google')}
+                busy={busy === 'google'}
                 disabled={!!busy}
-                className={`mt-2 flex w-full items-center justify-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-medium transition disabled:opacity-50 ${
-                  providers && !providers.google
-                    ? 'border-[#1e2d40] bg-[#0d1526] text-[#374151]'
-                    : 'border-[#1e2d40] bg-[#0d1526] text-[#cbd5e1] hover:bg-[#111c2e]'
-                }`}
-              >
-                {busy === 'google'
-                  ? <Loader2 size={15} className="animate-spin" />
-                  : <GoogleIcon />}
-                {mode === 'signup' ? 'Google로 가입' : 'Google 로그인'}
-                {providers && !providers.google &&
-                  <span className="text-[10px] text-[#2a3444]">준비중</span>}
-              </button>
+                onClick={() => providers?.google
+                  ? googleAuth()
+                  : setError('Google 로그인이 아직 설정되지 않았습니다.')}
+              />
+              {providersStatus === 'error' && (
+                <div className="mt-2 flex items-start gap-2 rounded-lg border border-[#f59e0b]/40 bg-[#f59e0b]/10 px-3 py-2 text-xs text-[#f59e0b]" role="status">
+                  <AlertCircle size={14} className="mt-0.5 shrink-0" />
+                  <span className="flex-1">{PROVIDERS_ERROR_TEXT}</span>
+                  <button
+                    type="button"
+                    onClick={() => setProvidersRetry(n => n + 1)}
+                    className="shrink-0 font-semibold underline underline-offset-2 hover:opacity-80"
+                  >
+                    다시 시도
+                  </button>
+                </div>
+              )}
             </>
           )}
 
@@ -738,26 +786,41 @@ function LabeledInput({
 }
 
 function SocialButton({
-  label, icon, enabled, busy, disabled, onClick,
+  label, icon, state, busy, disabled, onClick, wide = false,
 }: {
-  label: string; icon: React.ReactNode; enabled: boolean; busy: boolean
-  disabled: boolean; onClick: () => void
+  label: string; icon: React.ReactNode; state: SocialButtonState; busy: boolean
+  disabled: boolean; onClick: () => void; wide?: boolean
 }) {
+  const enabled = state === 'enabled'
+  // 확인 중·확인 실패는 '준비중' 이 아니다 — 누를 수 없게만 하고 중립으로 그린다
+  // (ISSUES Q-26). '준비중' 은 서버가 꺼져 있다고 답한 경우에만 붙인다.
+  const pending = isSocialPending(state)
+  const title = enabled ? label
+    : state === 'unconfigured' ? `${label}은 아직 설정되지 않았습니다`
+    : state === 'loading' ? '로그인 방법을 확인하는 중입니다'
+    : '로그인 방법을 확인하지 못했습니다'
   return (
     <button
       type="button"
       onClick={onClick}
-      disabled={disabled}
-      title={enabled ? label : `${label}은 아직 설정되지 않았습니다`}
-      className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-sm font-medium transition disabled:opacity-50 ${
+      disabled={disabled || pending}
+      title={title}
+      data-provider-state={state}
+      className={`flex items-center justify-center gap-2 rounded-lg border text-sm font-medium transition ${
+        wide ? 'mt-2 w-full px-4 py-2.5' : 'px-3 py-2.5'
+      } ${
         enabled
-          ? 'border-[#1e2d40] bg-[#0d1526] text-[#e2e8f0] hover:bg-[#111c2e]'
-          : 'border-[#1e2d40] bg-[#0d1526] text-[#374151]'
+          ? 'border-[#1e2d40] bg-[#0d1526] text-[#e2e8f0] hover:bg-[#111c2e] disabled:opacity-50'
+          : pending
+            ? `${state === 'loading' ? 'cursor-wait' : 'cursor-not-allowed'} border-[#1e2d40] bg-[#0d1526] text-[#4a5568]`
+            : 'border-[#1e2d40] bg-[#0d1526] text-[#374151] disabled:opacity-50'
       }`}
     >
-      {busy ? <Loader2 size={15} className="animate-spin" /> : <span className={enabled ? '' : 'opacity-40'}>{icon}</span>}
+      {busy || state === 'loading'
+        ? <Loader2 size={15} className={`animate-spin ${state === 'loading' ? 'opacity-60' : ''}`} />
+        : <span className={enabled ? '' : 'opacity-40'}>{icon}</span>}
       <span className="truncate">{label}</span>
-      {!enabled && <span className="text-[10px] text-[#2a3444]">준비중</span>}
+      {state === 'unconfigured' && <span className="text-[10px] text-[#2a3444]">준비중</span>}
     </button>
   )
 }

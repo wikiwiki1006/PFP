@@ -82,11 +82,15 @@ def _load_from_db() -> dict[str, Any] | None:
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT key, value FROM site_settings")
+                # jsonb 를 **텍스트로** 받아 정확히 한 번만 디코드한다. 예전에는
+                # psycopg2 가 이미 풀어 준 값을 json.loads 로 한 번 더 풀었고, 개발
+                # DB 표식 `db_role`("dev" → 'dev')에서 예외가 나 테이블 전체 읽기가
+                # 실패했다 — dev 에서 관리자 스위치가 저장돼도 기본값만 나갔다 (ISSUES Q-42).
+                # 두 번 풀면 jsonb 문자열 "true" 가 bool 로 바뀌는 문제도 있다.
+                cur.execute("SELECT key, value::text FROM site_settings")
                 rows = cur.fetchall()
-        out: dict[str, Any] = {}
-        for key, value in rows:
-            out[key] = value if not isinstance(value, str) else json.loads(value)
+        # 이 모듈이 아는 키만 남긴다 — 같은 테이블에 다른 용도의 행(db_role)이 있다.
+        out: dict[str, Any] = {key: json.loads(text) for key, text in rows if key in DEFAULTS}
         return out
     except Exception as e:
         logger.error(f"site_settings 조회 실패: {e}")
@@ -142,7 +146,7 @@ def get_settings(force: bool = False) -> dict[str, Any]:
             _cache_at = time.time()
             return dict(_cache)
 
-    merged = {**DEFAULTS, **{k: v for k, v in stored.items() if k in DEFAULTS}}
+    merged = {**DEFAULTS, **stored}      # stored 는 이미 아는 키만 담는다
     with _lock:
         if _degraded:
             logger.info("site_settings 조회가 복구됐다. DB 값으로 돌아간다.")
@@ -177,9 +181,15 @@ def set_flag(key: str, value: Any, updated_by: str) -> bool:
                     (key, json.dumps(value), updated_by),
                 )
             conn.commit()
-        # 관리자가 방금 내린 스위치는 즉시 반영돼야 한다.
-        get_settings(force=True)
-        return True
     except Exception as e:
         logger.error(f"site_settings 저장 실패: {e}")
         return False
+    # 관리자가 방금 내린 스위치는 즉시 반영돼야 한다. **다시 읽어 확인한다** —
+    # 쓰기는 됐는데 읽기가 실패하면 마지막 성공값이 나가고, 예전에는 그 상태로
+    # 200 을 돌려줘 화면이 '저장됨' 인데 스위치는 그대로였다 (Q-42).
+    now = get_settings(force=True)
+    if now.get(key) != value or _degraded:
+        logger.error(f"site_settings 저장 후 재조회 불일치: {key} 요청={value!r} "
+                     f"현재={now.get(key)!r} (조회 실패={_degraded})")
+        return False
+    return True

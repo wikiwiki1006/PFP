@@ -337,7 +337,9 @@ def test_technical_chart_ohlc_comes_from_price_source(monkeypatch, key, no_yfina
     def fake_ohlcv(t, start, end=None):
         calls.append((t, start))
         return _ohlcv(start, today)
-    monkeypatch.setattr(price_source, "ohlcv", fake_ohlcv)
+    # 캔들은 이제 미조정 일봉(market_data.unadjusted_ohlcv — ISSUES D-2)에서 온다. 그 함수의
+    # FMP 경로는 test_unadjusted_candles.py 가 잰다.
+    monkeypatch.setattr(md, "unadjusted_ohlcv", fake_ohlcv)
     df = sig._fetch_ohlc("AAPL")
     assert list(df.columns) == ["Open", "High", "Low", "Close"]
     assert calls and calls[0][0] == "AAPL"

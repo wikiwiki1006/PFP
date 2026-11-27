@@ -77,6 +77,28 @@ def touch_login(uid: str) -> bool:
         return False
 
 
+def user_exists(uid: str) -> bool:
+    """users 행이 있는가. **DB 를 읽지 못하면 `DBUnavailable`(→ 503) 을 올린다.**
+
+    `get_user` 는 'DB 를 못 읽음' 과 '행이 없음' 을 둘 다 None 으로 돌려준다.
+    가입 확인이 그걸 '미가입' 으로 읽어, DB 가 잠깐 흔들리면 로그인한 사용자가
+    403 "가입되지 않은 계정" 을 받고 화면에서 로그아웃됐다 (ISSUES Q-41).
+    `find_by_email` 과 같은 관례다 — 실패는 예외, False 는 진짜 '없음' 이다.
+    """
+    from backend.db import DBUnavailable
+    if not uid:
+        return False
+    if not is_available():
+        raise DBUnavailable("지금 계정을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM users WHERE id = %s", (uid,))
+                return cur.fetchone() is not None
+    except Exception as e:
+        raise DBUnavailable("지금 계정을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.") from e
+
+
 def get_user(uid: str) -> Optional[dict]:
     if not is_available() or not uid:
         return None

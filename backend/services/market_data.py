@@ -31,7 +31,7 @@ _logger = logging.getLogger(__name__)
 # news_*/earnings_* 마다 새 엔트리가 생긴다. 값은 수 MB짜리 DataFrame 이므로
 # 상한이 없으면 프로세스 메모리가 무한정 증가한다.
 _CACHE_MAX_ENTRIES = 256
-_cache: "OrderedDict[str, tuple[float, Any]]" = OrderedDict()
+_cache: "OrderedDict[str, tuple[float, Any, float | None]]" = OrderedDict()   # (넣은 시각, 값, 수명 상한)
 _cache_lock = threading.Lock()
 
 # 백그라운드 stale 갱신 중복 방지
@@ -44,25 +44,73 @@ _BG_COOLDOWN = 900   # 15분
 
 
 def _cache_get(key: str, ttl: int):
-    """TTL 내면 값 반환하고 최근 사용으로 승격. 없거나 만료면 None."""
+    """TTL 내면 값 반환하고 최근 사용으로 승격. 없거나 만료면 None.
+
+    넣을 때 수명 상한(`_cache_put(max_age=)`)을 줬으면 읽는 쪽 ttl 과 그 상한 중 짧은 쪽이다.
+    """
     with _cache_lock:
         hit = _cache.get(key)
         if hit is None:
             return None
-        ts, val = hit
-        if time.time() - ts >= ttl:
+        ts, val, max_age = hit
+        life = ttl if max_age is None else min(ttl, max_age)
+        if time.time() - ts >= life:
             _cache.pop(key, None)
             return None
         _cache.move_to_end(key)
         return val
 
 
-def _cache_put(key: str, val) -> None:
+def _cache_put(key: str, val, max_age: "float | None" = None) -> None:
+    """max_age — 읽는 쪽 ttl 과 무관하게 이 값이 살 수 있는 최대 초 (None 이면 읽는 쪽 ttl 만)."""
     with _cache_lock:
-        _cache[key] = (time.time(), val)
+        _cache[key] = (time.time(), val, max_age)
         _cache.move_to_end(key)
         while len(_cache) > _CACHE_MAX_ENTRIES:
             _cache.popitem(last=False)   # 가장 오래 안 쓴 항목 제거
+
+
+# ── 종가 프레임 캐시의 무효화 ─────────────────────────────────────────────────
+#
+# get_close_df 는 DB 프레임을 호출자의 ttl(보유 상세·지표는 1800초) 동안 메모리에 둔다.
+# 그런데 그 프레임이 마지막 확정 세션보다 뒤처져 있으면 같은 호출이 백그라운드 갱신을
+# 시작하고, 갱신은 몇 초 뒤 그 세션을 DB 에 쓴다. 캐시는 그 사실을 몰라서 30분 동안 옛
+# 프레임이 나갔다 — 2026-11-25 KRX 장중, 보유 행 삼성전자의 일변동률이 11-24(189,400)가
+# 아니라 11-23 종가 대비 −3.32% 로 나갔다 (스냅샷은 −9.40%). 11-24 행은 첫 요청 중
+# 03:33:15 UTC 에 이미 기록됐다. 미국에서도 같은 꼴(META 가 11-20 대비 +6.22%, 실제 −0.32%)
+# 이 9분 동안 보였다 (2026-11-25 3차 재검증 confirm:us-portfolio:2 의 'NEW medium').
+#
+# 그래서 ① 백그라운드 갱신이 행을 쓰면 그 티커가 든 종가 프레임 캐시를 지운다
+# ② 뒤처진 채로 넣는 프레임은 수명을 짧게(`_BEHIND_FRAME_MAX_AGE`) 둔다 — 갱신이 아무것도
+# 못 쓰거나 다른 기록자(수집기·확정 종가 백필)가 쓴 경우에도 오래 남지 않게
+# ③ DB 를 읽는 동안 다른 갱신이 썼으면(세대 번호가 바뀌었으면) 그 프레임은 캐시하지 않는다.
+_BEHIND_FRAME_MAX_AGE = 120
+_close_keys: dict[str, frozenset] = {}     # 종가 프레임 캐시 키 → 그 프레임의 티커들
+_prices_written_gen = 0                     # 이 프로세스의 갱신이 market_prices 에 쓸 때마다 +1
+
+
+def _remember_close_key(key: str, tickers) -> None:
+    with _cache_lock:
+        _close_keys[key] = frozenset(tickers)
+        if len(_close_keys) > 4 * _CACHE_MAX_ENTRIES:       # LRU 로 빠진 키 정리
+            for k in [k for k in _close_keys if k not in _cache]:
+                _close_keys.pop(k, None)
+
+
+def _note_prices_written(tickers) -> int:
+    """이 프로세스가 market_prices 에 새 행을 썼다 — 그 티커가 든 종가 프레임 캐시를 지운다.
+
+    돌려주는 값은 지운 캐시 항목 수.
+    """
+    global _prices_written_gen
+    written = {str(t) for t in tickers}
+    with _cache_lock:
+        _prices_written_gen += 1
+        keys = [k for k, ts in _close_keys.items() if ts & written]
+        for k in keys:
+            _cache.pop(k, None)
+            _close_keys.pop(k, None)
+    return len(keys)
 
 
 def _cached(key: str, ttl: int, fn):
@@ -184,7 +232,14 @@ def _bg_refresh_tickers(stale: list[str], period: str) -> None:
         try:
             res = refresh_prices(new_stale, period=period, with_volume=False,
                                  inter_batch_sleep=1.0)
-            _logger.debug(f"백그라운드 갱신 완료: {len(new_stale)}개 티커 · {res['written']}셀")
+            written = (res or {}).get("written") or 0
+            _logger.debug(f"백그라운드 갱신 완료: {len(new_stale)}개 티커 · {written}셀")
+            if written > 0:
+                # 이 갱신을 부른 요청이 방금 캐시한 (뒤처진) 프레임을 지운다 — 다음 요청이
+                # 새 세션을 읽는다 (위 '종가 프레임 캐시의 무효화').
+                n = _note_prices_written(new_stale)
+                _logger.info("백그라운드 갱신이 %d개 티커에 %d셀을 썼다 — 종가 프레임 캐시 %d개를 비웠다",
+                             len(new_stale), written, n)
         except Exception as e:
             _logger.warning(f"백그라운드 갱신 실패: {e}")
         finally:
@@ -192,6 +247,99 @@ def _bg_refresh_tickers(stale: list[str], period: str) -> None:
                 _bg_in_progress.difference_update(new_stale)
 
     threading.Thread(target=_worker, daemon=True).start()
+
+
+# ── DB 에 없는 티커의 즉시 수집 — 중복·반복 막기 ──────────────────────────────────
+#
+# get_close_df 는 DB 에 행이 전혀 없는 티커를 **요청 안에서** 받는다 (방금 산 종목).
+# 예전에는 그 경로에 중복 방지가 없어서 ① 같은 새 종목을 동시에 연 요청 N 개가 N 번 받았고
+# ② 출처가 빈 응답을 주는 티커(상장폐지·오타·야후 구멍)는 메모리 캐시가 빌 때마다,
+# 인스턴스마다, 티커 조합마다 다시 받았다 (페어 탐색은 후보 200개가 한 번에 이 경로를 탄다).
+#   ① 같은 프로세스에서 받는 중인 티커는 다시 받지 않고 끝나기를 기다린다.
+#   ② 받았는데도 DB 에 안 들어온 티커는 5분 동안(메모리 + DB 표식 — 인스턴스 공유)
+#      다시 받지 않는다. 그동안 그 열은 프레임에서 빠진다 — 받아도 없던 것과 같은 결과다.
+_MISSING_SYNC_COOLDOWN = 300
+_sync_inflight: dict = {}
+_sync_lock = threading.Lock()
+# 모듈 import 때 묶는다 — 시험이 md.threading 을 가짜(Thread 만 동기)로 바꾼다.
+_Event = threading.Event
+
+
+def _miss_key(t: str) -> str:
+    return f"close_refresh_empty:v1:{t}"
+
+
+def _recently_unfetchable(tickers: list[str]) -> set[str]:
+    from backend.services import shared_cache as sc
+    out: set[str] = set()
+    ask: list[str] = []
+    for t in tickers:
+        hit = sc._mem_get(_miss_key(t), _MISSING_SYNC_COOLDOWN)
+        if hit is sc._NEG:
+            out.add(t)
+        elif hit is None:
+            ask.append(t)
+    if ask:
+        from backend.db.market_cache import get_common_entries
+        rows = get_common_entries([_miss_key(t) + sc.NEG_SUFFIX for t in ask]) or {}
+        for t in ask:
+            e = rows.get(_miss_key(t) + sc.NEG_SUFFIX)
+            if e is not None:
+                out.add(t)
+                sc._mem_put(_miss_key(t), sc._NEG, e[1] if e[1] is not None else 60.0)
+    return out
+
+
+def _mark_unfetchable(fetched: list[str], present) -> None:
+    """방금 받았는데도 DB 프레임에 열이 없는 티커 — 5분 동안 다시 받지 않는다."""
+    from backend.services import shared_cache as sc
+    empty = [t for t in fetched if t not in set(present)]
+    for t in empty:
+        sc.store_failure(_miss_key(t), neg_ttl=_MISSING_SYNC_COOLDOWN)
+    if empty:
+        _logger.warning("즉시 수집했는데도 시세가 없는 티커 %d개 — %d초 동안 다시 받지 않는다: %s",
+                        len(empty), _MISSING_SYNC_COOLDOWN, empty[:10])
+
+
+def _sync_refresh(tickers: list[str], period: str) -> list[str]:
+    """DB 에 없는 티커를 지금 받아 DB 에 넣는다 (price_source.refresh_prices). 실패는 예외.
+
+    돌려주는 값은 **이 호출이 직접 받은** 티커 — 호출자가 DB 를 다시 읽은 뒤 그래도 없는 것을
+    `_mark_unfetchable` 로 표시한다.
+    """
+    from backend.services import shared_cache as sc
+    from backend.services.price_source import refresh_prices
+
+    skip = _recently_unfetchable(tickers)
+    if skip:
+        _logger.info("방금 받아도 시세가 없던 티커 %d개는 %d초 동안 다시 받지 않는다: %s",
+                     len(skip), _MISSING_SYNC_COOLDOWN, sorted(skip)[:10])
+    want = [t for t in tickers if t not in skip]
+    ev = _Event()
+    with _sync_lock:
+        mine = [t for t in want if t not in _sync_inflight]
+        theirs = {_sync_inflight[t] for t in want if t in _sync_inflight}
+        for t in mine:
+            _sync_inflight[t] = ev
+    try:
+        if mine:
+            try:
+                refresh_prices(mine, period=canonical_period(period),
+                               with_volume=False, inter_batch_sleep=0.5)
+            except Exception:
+                for t in mine:          # 출처 장애 — 1분만 기억한다 (5분은 '없는 티커' 용)
+                    sc.store_failure(_miss_key(t), neg_ttl=60)
+                raise
+    finally:
+        with _sync_lock:
+            for t in mine:
+                if _sync_inflight.get(t) is ev:
+                    _sync_inflight.pop(t, None)
+        ev.set()
+    for other in theirs:
+        if not other.wait(timeout=30):
+            _logger.warning("다른 요청의 신규 티커 수집이 30초 안에 안 끝났다 — 있는 데이터로 응답한다")
+    return mine
 
 
 def get_close_df(
@@ -232,18 +380,35 @@ def get_close_df(
 
     # ② DB 우선 경로 — 데이터 있으면 즉시 반환, stale은 백그라운드 갱신
     if is_available():
+        gen0 = _prices_written_gen          # DB 를 읽는 동안 다른 갱신이 썼는지 본다 (③)
+        # stale = 마지막 확정 세션까지 오지 않은(또는 오래된) 티커 — get_stale_tickers 는
+        # 기록 시각뿐 아니라 데이터 날짜를 본다. (max_age 22h: daily 업데이트 주기 기준)
+        #
+        # 프레임을 **읽기 전에** 잰다. 예전에는 읽은 뒤에 쟀다 — 그 사이 수집기(Cloud Scheduler·
+        # 다른 인스턴스의 갱신·확정 종가 백필)가 새 세션을 커밋하면, 그 세션이 없는 프레임이
+        # '신선' 판정을 받아 호출자의 ttl(보유 상세 1800초) 동안 캐시됐다 (2026-11-25 적대적 검토
+        # verify:rules-ui:4 · regression:2 — 세대 번호 ③은 이 프로세스의 백그라운드 갱신만 잡는다).
+        # 먼저 재면 사이에 끼어든 기록은 프레임을 '실제보다 낡게' 보이게 할 뿐이다 — 짧게
+        # 캐시되고(②) 곧 다시 읽는다. 반대 방향(뒤처진 프레임을 오래 캐시)은 생기지 않는다.
+        stale = get_stale_tickers(all_tickers, max_age_hours=22)
         db_df = get_prices_from_db(all_tickers, period, fill=fill)
         if db_df is not None and not db_df.empty:
             # DB에 전혀 없는 신규 티커(예: 방금 매수한 종목)는 즉시 동기 수집
             missing = [t for t in all_tickers if t not in db_df.columns]
             if missing:
                 try:
-                    from backend.services.price_source import refresh_prices
                     # 호출자가 짧은 기간을 요청했더라도 DB 에는 깊게 적재한다
                     # (FMP 경로는 보관 기간 5년 전체, yfinance 경로는 최소 2년).
-                    refresh_prices(missing, period=canonical_period(period),
-                                   with_volume=False, inter_batch_sleep=0.5)
+                    # 중복·반복 수집 방지는 _sync_refresh (위).
+                    fetched = _sync_refresh(missing, period)
+                    # 방금 받은 티커의 신선도는 받은 **뒤에**, 그 행을 읽기 **전에** 다시 잰다 —
+                    # 읽기 전에 잰 위의 stale 은 그 티커를 '행 없음' 으로 들고 있다. 그대로 두면
+                    # 방금 받은 티커를 백그라운드에서 한 번 더 받는다. 받았어도 마지막 세션이
+                    # 없으면(야후에 아직 없음) 여기서 다시 stale 로 남는다.
+                    still = set(get_stale_tickers(missing, max_age_hours=22))
+                    stale = [t for t in stale if t not in missing or t in still]
                     fresh = get_prices_from_db(missing, period, fill=fill)
+                    _mark_unfetchable(fetched, fresh.columns if fresh is not None else [])
                     if fresh is not None and not fresh.empty:
                         db_df = pd.concat([db_df, fresh], axis=1)
                         db_df = db_df.loc[:, ~db_df.columns.duplicated()]
@@ -255,27 +420,41 @@ def get_close_df(
             # fill=False 뷰는 실제 관측치만 담고 있으므로 주말 행(암호화폐·환율의 진짜 거래)을 보존한다.
             if fill:
                 db_df = db_df[db_df.index.dayofweek < 5]
-            _cache_put(mem_key, db_df)
-            # stale 티커를 백그라운드에서 비동기 갱신 (max_age 22h: daily 업데이트 주기 기준)
-            stale = get_stale_tickers(all_tickers, max_age_hours=22)
+            if _prices_written_gen != gen0:
+                # 읽는 사이 갱신이 새 행을 썼다 — 이 프레임은 이미 낡았을 수 있다. 캐시하지
+                # 않고 이번 응답에만 쓴다 (다음 요청이 새 행을 읽는다).
+                _logger.info("종가 프레임을 읽는 동안 시세가 갱신됐다 — 캐시하지 않는다 (%d티커)",
+                             len(all_tickers))
+            else:
+                # 뒤처진 프레임은 짧게만 둔다 — 백그라운드 갱신이 곧 그 세션을 쓴다 (위 주석).
+                _cache_put(mem_key, db_df, max_age=_BEHIND_FRAME_MAX_AGE if stale else None)
+                _remember_close_key(mem_key, all_tickers)
+            # 캐시에 넣은 **뒤에** 갱신을 시작한다 — 갱신이 쓰면 방금 넣은 항목을 지울 수 있게.
             if stale:
                 _bg_refresh_tickers(stale, period)
             return db_df
 
         # DB에 데이터 없음 → 최초 수집 (blocking, 이후엔 DB에서 서빙)
-        all_stale = get_stale_tickers(all_tickers, max_age_hours=22)
+        all_stale = stale
+        fetched: list[str] = []
         if all_stale:
             try:
-                from backend.services.price_source import refresh_prices
-                refresh_prices(all_stale, period=canonical_period(period),
-                               with_volume=False, inter_batch_sleep=0.5)
+                fetched = _sync_refresh(all_stale, period)
             except Exception as e:
                 _logger.warning(f"최초 시세 수집 실패: {e}")
+            # 받은 뒤·읽기 전에 다시 잰다 (위와 같은 순서) — 받았어도 마지막 세션이 없으면
+            # 뒤처진 프레임이다. 예전에는 이 경로가 무조건 호출자의 ttl 로 캐시했다.
+            all_stale = get_stale_tickers(all_tickers, max_age_hours=22)
+        gen0 = _prices_written_gen
         db_df = get_prices_from_db(all_tickers, period, fill=fill)
+        if fetched:
+            _mark_unfetchable(fetched, db_df.columns if db_df is not None else [])
         if db_df is not None and not db_df.empty:
             if fill:
                 db_df = db_df[db_df.index.dayofweek < 5]
-            _cache_put(mem_key, db_df)
+            if _prices_written_gen == gen0:
+                _cache_put(mem_key, db_df, max_age=_BEHIND_FRAME_MAX_AGE if all_stale else None)
+                _remember_close_key(mem_key, all_tickers)
             return db_df
 
     # ③ DB 없음 → 출처에서 직접 수집 (폴백 — 미국은 FMP, 나머지는 yfinance)
@@ -293,7 +472,130 @@ def get_close_df(
     if fill and isinstance(result.index, pd.DatetimeIndex):
         result = result[result.index.dayofweek < 5]
     _cache_put(mem_key, result)
+    _remember_close_key(mem_key, all_tickers)
     return result
+
+
+# ── 데이터 기준일 ─────────────────────────────────────────────────────────────
+#
+# 일봉으로 그리는 화면(시장 국면·기술 차트·페어·신호 점수·종목 상세)은 **마지막 행이
+# 며칠인지**를 응답에 싣는다. 한국은 장 마감 뒤 몇 시간 동안 야후 일봉에 막 끝난 세션이
+# 없어 market_prices 에도 그날 행이 없다 (2026-11-25 02:40 KST: 11-24 행은 KODEX ETF 9종뿐,
+# 삼성전자·코스피는 11-23 에서 끝) — 그동안 이 화면들이 +6.32% 세션을 빼고 조용히 11-23
+# 에서 끝났고, 같은 앱의 상단 띠는 11-24 공식 종가를 보였다 (ISSUES R-5).
+# 행을 지어내지 않는다 (market_prices 기록은 save_prices_to_db 한 곳 — §2.6). 기준일과
+# '마지막 확정 세션보다 뒤처졌는가' 를 함께 실어 화면이 "11/23 종가 기준" 이라고 밝힌다.
+
+# 미국 세션을 따르는 지수 — 이름으로 안다. '^' 지수는 이름에 거래소가 드러나지 않아,
+# `uses_us_session_calendar` 의 '모르면 미국' 폴백이 대만(^TWII)·인도(^BSESN) 지수까지 NYSE
+# 세션으로 쟀다 (그 나라 휴장일에 '세션 미반영' 경고가 떴다 — 2026-11-25 적대적 검토 correctness:2).
+_US_SESSION_INDEXES = frozenset({
+    "^GSPC", "^SPX", "^IXIC", "^NDX", "^DJI", "^DJT", "^DJU", "^RUT", "^NYA", "^XAX", "^OEX",
+    "^MID", "^SP400", "^SP600", "^W5000", "^SOX", "^VIX", "^VXN",
+    "^TNX", "^IRX", "^FVX", "^TYX",
+})
+# 미국 클래스 주식의 점 표기 (BRK.B · BF.B · HEI.A). 그 밖의 점 접미사는 해외 거래소다
+# (.TW · .NS · .SI · .BO …) — 야후·FMP 의 미국 클래스 주식은 보통 하이픈(BRK-B)이다.
+_US_CLASS_DOT = (".A", ".B", ".C")
+
+
+def session_calendar_of(ticker: str) -> "str | None":
+    """확정 세션을 무엇으로 재는가 — 'KR' · 'US' · '24H' · None.
+
+      'KR'   KRX (.KS · .KQ · ^KS11 · ^KQ11 · ^KS200)
+      'US'   NYSE — **미국 모양으로 알아본 것만** (점 없는 티커·하이픈 클래스 주식·점 클래스 주식,
+             위 미국 지수). '모르면 미국' 으로 넘기지 않는다.
+      '24H'  암호화폐(-USD)·환율(=X)·선물(=F) — 확정 종가라는 개념이 없다
+      None   세션은 있는데 이 리포에 그 캘린더가 없다 (도쿄·홍콩·유럽·대만·인도 …) — 잴 수 없다
+
+    순서는 `market_calendar.price_can_move` 와 같다 — 구체적으로 알아보는 것부터 묻고, 폴백을 쓰지 않는다.
+    """
+    from backend.services.market_calendar import (
+        uses_jp_session_calendar, uses_kr_session_calendar, uses_us_session_calendar,
+    )
+    t = str(ticker).upper().strip()
+    if uses_kr_session_calendar(t):
+        return "KR"
+    if uses_jp_session_calendar(t):
+        return None                  # 도쿄 — 휴장일 캘린더가 이 리포에 없다 (jp_market_status 주석)
+    if t.endswith(("-USD", "=X", "=F")):
+        return "24H"
+    if not uses_us_session_calendar(t):
+        return None                  # 등록된 해외 접미사·지수 (.HK · .L · ^HSI · ^FTSE …)
+    if t.startswith("^"):
+        return "US" if t in _US_SESSION_INDEXES else None
+    if "." in t:
+        return "US" if t.count(".") == 1 and t.endswith(_US_CLASS_DOT) else None
+    return "US"
+
+
+def _kr_last_settled_session():
+    """한국의 마지막 **확정** 세션 — 오늘은 16:00 KST(`live_quotes._KR_SETTLE_AT`)를 지나야 든다.
+
+    `last_completed_kr_session` 은 15:30(정규장 마감)에 오늘로 넘어간다. 그런데 야후 한국 시세는
+    약 20분 늦어 그 사이의 같은 날 일봉은 동시호가 전 값일 수 있다 — 시세 정산·종목 상세는 이미
+    16:00 을 기준으로 쓴다 (`_kr_day_is_settled`). 15:30~16:00 의 일봉을 '확정' 으로 읽으면 기술
+    차트가 동시호가 전 종가를 12시간 캐시에 넣고 '11/25 종가 기준' 이라고 적었다 (2026-11-25 검토).
+    """
+    from backend.services.live_quotes import _kr_day_is_settled
+    from backend.services.market_calendar import KST, last_completed_kr_session, now_kst
+    n = now_kst()
+    d = last_completed_kr_session(n)
+    if d == n.date() and not _kr_day_is_settled(d):
+        # 그날 09:00 에 물으면 '직전에 끝난 세션' 이다 (`routers/ticker._official_header` 와 같은 방법)
+        from datetime import time as _time
+        d = last_completed_kr_session(datetime.combine(d, _time(9, 0), KST))
+    return d
+
+
+def last_session_for(ticker: str):
+    """티커가 속한 거래소의 마지막 **확정** 세션 날짜. 판정할 수 없으면 None.
+
+    시장은 화면이 아니라 티커로 정한다 (한국 화면에서 미국 종목을 열어도 미국 세션).
+      한국  오늘은 16:00 KST 뒤에만 (`_kr_last_settled_session`) — 그 전에는 직전 KRX 세션
+      미국  `market_calendar.last_completed_session` (16:00 ET)
+      그 밖 None — 24시간 자산(확정 종가 없음)과 캘린더가 없는 거래소. 둘의 차이는
+            `session_calendar_of` 가 말한다 (`data_freshness` 가 False / None 으로 가른다).
+
+    **확정 세션 판정은 이 함수 하나를 거친다** — 기준일 표지(`data_freshness`), 기술 차트 캔들
+    캐시의 확정 행 자르기(`routers/signals._fetch_ohlc`), 종목 상세의 세션 확인(`routers/ticker`).
+    """
+    cal = session_calendar_of(ticker)
+    if cal == "KR":
+        return _kr_last_settled_session()
+    if cal == "US":
+        from backend.services.market_calendar import last_completed_session
+        return last_completed_session()
+    return None
+
+
+def data_freshness(ticker: str, as_of) -> dict:
+    """응답에 싣는 기준일 표지 — {"as_of", "expected_as_of", "behind"}.
+
+      as_of           데이터의 마지막 날짜 (YYYY-MM-DD). 데이터가 없으면 None.
+      expected_as_of  그 티커 시장의 마지막 확정 세션. 판정 대상이 아니거나 모르면 None.
+      behind          as_of 가 expected_as_of 보다 앞서면 True. **모르면 None** —
+                      캘린더 판정이 실패한 것을 '최신' (False) 으로 말하지 않는다 (§2.3).
+                      False 는 '확인했다(또는 확정 세션이 없는 24시간 자산이다)' 는 뜻이다.
+    """
+    as_of_s = str(as_of)[:10] if as_of is not None and str(as_of) else None
+    try:
+        exp = last_session_for(ticker)
+    except Exception:
+        _logger.warning("마지막 확정 세션 판정 실패 (%s) — 뒤처짐을 모른다고 적는다", ticker,
+                        exc_info=True)
+        return {"as_of": as_of_s, "expected_as_of": None, "behind": None}
+    if exp is None:
+        # 24시간 자산(암호화폐·환율·선물)은 '확정 세션' 이 없다 — 뒤처질 것이 없다 (False).
+        # 캘린더가 없는 거래소(.T · .HK · ^N225 · .TW …)는 세션이 있는데 잴 수 없다 — 모름(None).
+        # 예전에는 둘 다 False 라, 며칠 묵은 7203.T 국면에 화면이 '마지막으로 끝난 세션' 이라고
+        # 적었다 (2026-11-25 적대적 검토 correctness:2, §2.3).
+        behind = False if session_calendar_of(ticker) == "24H" else None
+        return {"as_of": as_of_s, "expected_as_of": None, "behind": behind}
+    exp_s = exp.isoformat()
+    if as_of_s is None:
+        return {"as_of": None, "expected_as_of": exp_s, "behind": None}
+    return {"as_of": as_of_s, "expected_as_of": exp_s, "behind": as_of_s < exp_s}
 
 
 def _get_sector_etf_df_1mo(ttl: int = 300, market: str = "US") -> pd.DataFrame:
@@ -319,11 +621,26 @@ def _get_sector_etf_df_1mo(ttl: int = 300, market: str = "US") -> pd.DataFrame:
         # 주말(토·일) 행 제거 — ffill로 채워진 주말 행이 0% 변동률을 만드는 버그 방지
         return df[df.index.dayofweek < 5]
 
-    def _fetch():
-        return _sector_etf_df_from_db(tickers, ttl) if via_db else _fetch_yf()
+    if via_db:
+        # 캐시 키에 시장을 넣지 않으면 미국 섹터 값이 한국 화면에 그대로 나온다.
+        return _cached(f"sector_etf_1mo:{market}", ttl,
+                       lambda: _sector_etf_df_from_db(tickers, ttl))
 
-    # 캐시 키에 시장을 넣지 않으면 미국 섹터 값이 한국 화면에 그대로 나온다.
-    return _cached(f"sector_etf_1mo:{market}", ttl, _fetch)
+    # yfinance 경로(한국): 모든 사용자에게 같은 9종목 1개월 — 공용 캐시(DB)로 인스턴스를
+    # 넘어 나눠 쓰고, 동시에 열린 요청은 한 번만 받는다 (services/shared_cache). 예전에는
+    # 인스턴스마다 5분에 한 번, 만료 순간엔 요청 수만큼 yf.download 를 불렀다.
+    # 빈 응답(레이트리밋)은 값으로 남기지 않는다 — 1분만 기억하고 빈 프레임을 준다.
+    from backend.services import shared_cache
+
+    def _fetch_ok():
+        df = _fetch_yf()
+        return df if df is not None and not df.empty else None
+
+    got = shared_cache.get_or_fetch(
+        f"sector_etf_1mo:v1:{market}", _fetch_ok, ttl=ttl, neg_ttl=60,
+        encode=shared_cache.encode_frame, decode=shared_cache.decode_frame,
+        label=f"섹터 ETF 1개월 ({market})")
+    return got if got is not None else pd.DataFrame()
 
 
 def _sector_etf_df_from_db(tickers: list[str], ttl: int = 300) -> pd.DataFrame:
@@ -484,7 +801,12 @@ def get_sector_table(market: str = "US") -> list[dict]:
 
 # ── FRED 거시경제 ────────────────────────────────────────────────────────────────
 
+_FRED_FAIL_TTL = 120     # 실패는 2분만 기억한다 — 예전에는 실패 dict 가 1시간 메모리에 박혔다
+
+
 def get_fred_macro(ttl: int = 3600) -> dict:
+    """미국 거시지표 (FRED). 공용 캐시(DB) 를 거친다 — 인스턴스마다 한 시간에 한 번씩
+    따로 받지 않는다 (services/shared_cache). 실패하면 값 없는 dict(source='fallback')."""
     def _fetch():
         try:
             import pandas_datareader.data as web
@@ -551,11 +873,19 @@ def get_fred_macro(ttl: int = 3600) -> dict:
             # 화면은 그 숫자를 그대로 그렸다 — 조회가 실패한 날에도 "기준금리
             # 5.33%" 가 정상처럼 떴다. 그럴듯한 가짜 숫자가 빈칸보다 나쁘다.
             _logger.warning(f"FRED 거시지표 조회 실패 — 값 없이 반환: {e}")
-            keys = ["fed_rate", "unemployment", "cpi", "gdp",
-                    "y10", "y2", "t10y2y", "bamlh0a0hym2"]
-            return {**{k: None for k in keys}, "source": "fallback", "missing": keys}
+            return None
 
-    return _cached("fred_macro", ttl, _fetch)
+    from backend.services import shared_cache
+    out = shared_cache.get_or_fetch(
+        "fred_macro:v1:US", _fetch, ttl=ttl, neg_ttl=_FRED_FAIL_TTL,
+        # 일부만 받았으면(시리즈 하나가 비었다) 10분만 둔다 — 한 시간 동안 빈칸으로 박히지 않게.
+        ttl_of=lambda v: min(ttl, 600) if v.get("missing") else ttl,
+        label="FRED 거시지표")
+    if out is None:
+        keys = ["fed_rate", "unemployment", "cpi", "gdp",
+                "y10", "y2", "t10y2y", "bamlh0a0hym2"]
+        return {**{k: None for k in keys}, "source": "fallback", "missing": keys}
+    return dict(out)
 
 
 # ── 뉴스 ────────────────────────────────────────────────────────────────────────
@@ -569,6 +899,51 @@ _MACRO_NEWS_QUERIES = {
 # 미국 시장 뉴스는 FMP 키가 있으면 FMP 일반 뉴스(news/general-latest) 한 번으로
 # 받는다 — 야후 검색 세 번 대신. 키가 없으면 위의 야후 검색어를 쓴다.
 _FMP_GENERAL_NEWS = "__fmp_general_news__"
+
+# 한국 뉴스는 네이버 뉴스 검색이 먼저다 (ISSUES Q-3). 야후 검색어(위 KR 목록) 자리에
+# 쓸 네이버 검색어와 "제목에 이 말이 있어야 한다" 는 거름말. 네이버를 못 쓰면
+# (키·권한·네트워크) 그 자리는 위의 야후 검색어로 내려간다 — 예전 동작 그대로.
+_NAVER_MACRO_QUERY = {
+    "^KS11":    ("코스피", "코스피"),
+    "^KQ11":    ("코스닥", "코스닥"),
+    "USDKRW=X": ("원달러 환율", "환율"),
+}
+
+
+def _naver_news_items(symbol: str, tag: str, max_n: int) -> "list[dict] | None":
+    """한국 뉴스 한 자리를 네이버에서. **None 이면 야후로 내려가라는 뜻**이다.
+
+    빈 목록은 "네이버는 됐는데 그 종목 기사가 없다" 다 — 폴백하지 않는다.
+    종목은 **한국어 이름**으로 찾는다 (코드 '005930' 으로 찾으면 숫자가 든 아무 기사나
+    나온다). 이름을 모르면 None — 코드로 찾지 않는다.
+    """
+    from backend.services import naver_news
+    if tag == "MACRO":
+        spec = _NAVER_MACRO_QUERY.get(symbol)
+        if spec is None:
+            return None
+        query, needle = spec
+    else:
+        if not str(symbol).upper().endswith((".KS", ".KQ")):
+            return None
+        try:
+            from backend.services.korea_universe import news_query_name
+            query = news_query_name(symbol)
+        except Exception:
+            _logger.warning("한국 종목명 조회 실패 (%s) — 뉴스는 야후 경로로", symbol, exc_info=True)
+            return None
+        if not query:
+            return None
+        needle = query
+    try:
+        # 최신순 100건을 받아 **제목에** 이름이 든 기사만 남긴다. 최신순 상위는 본문에
+        # 이름이 지나가듯 나온 기사가 대부분이라 20건이면 제목 일치가 0–1건이었다
+        # (2026-11-23 실측: 100건 중 삼성전자 6 · SK하이닉스 9 · 코스피 13). 호출은 한 번이다.
+        hits = naver_news.search_news(query, display=100, market="KR", must_contain=needle)
+    except naver_news.NaverNewsUnavailable:
+        return None          # 경고는 naver_news 가 실패 창마다 한 번 남겼다
+    return [{"ticker": tag, "headline": n["title"], "url": n["url"], "datetime": n["datetime"]}
+            for n in hits[:max_n]]
 
 
 def _fmp_published_unix(s) -> "int | None":
@@ -598,8 +973,12 @@ def get_portfolio_news(tickers: list[str], max_per: int = 2, max_macro: int = 4,
     `yf.Ticker(t).news` 를 쓰지 않는다 — 그 엔드포인트가 404 를 `[]` 로 돌려줘서
     (2026-10) 이 탭이 늘 비어 있었다. 종목 뉴스는 데일리 브리프와 같은
     `daily_report._fetch_yf_news`(야후 검색 + 이 종목 기사만 거르기)를 쓴다.
+
+    캐시는 **자리(종목·시장 뉴스 검색어) 단위**의 공용 캐시(DB)다 (services/shared_cache).
+    예전에는 키가 '이 사용자의 보유 종목 조합' 이라 같은 AAPL 뉴스를 포트폴리오 조합마다,
+    인스턴스마다 다시 받았고, 한 종목이 실패하면 그 빈칸이 묶음째 10분 박혔다.
     """
-    key = f"news_{market}_{','.join(sorted(tickers))}"
+    from backend.services import shared_cache
 
     def _fetch():
         from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -632,6 +1011,10 @@ def get_portfolio_news(tickers: list[str], max_per: int = 2, max_macro: int = 4,
             return out
 
         def _fetch_one(symbol, tag, max_n):
+            if market == "KR":
+                naver = _naver_news_items(symbol, tag, max_n)
+                if naver is not None:
+                    return naver
             try:
                 if symbol == _FMP_GENERAL_NEWS:
                     from backend.services import fmp
@@ -653,8 +1036,16 @@ def get_portfolio_news(tickers: list[str], max_per: int = 2, max_macro: int = 4,
                         for n in _fetch_yf_news(symbol, max_items=max_n)]
             except Exception:
                 # 빈 목록은 '뉴스 없음' 과 같아 보인다 — 실패는 로그로 남긴다 (§1.3).
+                # None 은 '받지 못함' — 공용 캐시가 값으로 남기지 않고 2분만 기억한다.
                 _logger.warning("뉴스 조회 실패 (%s)", symbol, exc_info=True)
-                return []
+                return None
+
+        def _cached_one(symbol, tag, max_n):
+            # 키: 화면 시장(한국 화면은 네이버가 먼저라 결과가 다르다) + 자리 + 건수.
+            key = f"news:v1:{market}:{tag}:{symbol}:{max_n}"
+            got = shared_cache.get_or_fetch(key, lambda: _fetch_one(symbol, tag, max_n),
+                                            ttl=ttl, neg_ttl=120, label=f"뉴스 {symbol}")
+            return list(got or [])
 
         # 종목 뉴스 + 매크로 뉴스를 한 번에 병렬 조회
         from backend.services import fmp as _fmp
@@ -668,7 +1059,7 @@ def get_portfolio_news(tickers: list[str], max_per: int = 2, max_macro: int = 4,
 
         items = []
         with ThreadPoolExecutor(max_workers=min(len(tasks), 12)) as pool:
-            futures = {pool.submit(_fetch_one, sym, tag, mx): (sym, tag) for sym, tag, mx in tasks}
+            futures = {pool.submit(_cached_one, sym, tag, mx): (sym, tag) for sym, tag, mx in tasks}
             for fut in as_completed(futures):
                 items.extend(fut.result())
 
@@ -683,13 +1074,21 @@ def get_portfolio_news(tickers: list[str], max_per: int = 2, max_macro: int = 4,
             seen.add(k); uniq.append(it)
         return uniq[:18]
 
-    return _cached(key, ttl, _fetch)
+    return _fetch()
 
 
 # ── 실적/배당 ────────────────────────────────────────────────────────────────────
 
+_EARN_FAIL_TTL = 120     # 한 칸이라도 조회가 실패한 행은 2분만 둔다 ('N/A' 가 한 시간 박히지 않게)
+
+
 def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
-    key = f"earn_div_{','.join(sorted(tickers))}"
+    """종목별 다음 실적일·마지막 배당일·배당수익률.
+
+    캐시는 **종목 단위**의 공용 캐시(DB)다 (services/shared_cache). 예전 키는 '이 사용자의
+    보유 종목 조합' 이라 같은 종목을 조합마다·인스턴스마다 FMP 두 번(실적·배당)씩 다시 받았다.
+    """
+    from backend.services import shared_cache
 
     def _fetch_one(t: str) -> dict:
         from backend.services.price_source import fmp_symbol
@@ -699,6 +1098,7 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
         earn_date = "N/A"
         div_date  = "-"
         div_yield = None
+        failed = False
         try:
             tk = yf.Ticker(t)
             try:
@@ -712,10 +1112,23 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
                 # (ISSUES C). 값은 그대로 두되 종목별로 남긴다 — debug 는 운영에서
                 # 안 보인다.
                 _logger.warning("실적 일정 조회 실패 (%s) — N/A 로 나간다: %s", t, e)
+                failed = True
             try:
                 divs = tk.dividends
                 if len(divs) > 0:
                     div_date = divs.index[-1].strftime("%b %d")
+                if _is_kr_listed(t):
+                    # 한국 종목은 야후 dividendYield 를 쓰지 않는다 (ISSUES D-1). 야후가
+                    # 일회성 특별배당을 분기 배당처럼 ×4 로 연환산한다 — 삼성전자 10.05%
+                    # (dividendRate 18,404 = 특별배당 4,601 × 4). 최근 12개월 실지급 합을
+                    # 현재가로 나눈다 (약 5,913 / 183,100 ≈ 3.2%). 종목 상세와 같은 함수다.
+                    # 이력이 비면 현재가를 물으러 가지 않는다 — 어차피 '모름' 이다.
+                    has_divs = divs is not None and bool((pd.Series(divs).dropna() > 0).any())
+                    y = (ttm_dividend_yield(divs, _live_price(t), today=_kr_today())
+                         if has_divs else None)
+                    div_yield = None if y is None else f"{y:.2f}%"
+                    return {"ticker": t, "earn_date": earn_date, "div_date": div_date,
+                            "div_yield": div_yield, "_failed": failed}
                 # yfinance 의 dividendYield 는 **이미 퍼센트**다 (AAPL 0.34 = 0.34%).
                 # 예전에는 `dy * 100 if dy < 0.10 else dy` 로 추측했는데, 그건
                 # 지금 우연히 맞을 뿐이다 — 실제로 0.05% 를 주는 종목이 오면
@@ -733,23 +1146,35 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
                     div_yield = f"{float(dy):.2f}%"
             except Exception as e:
                 _logger.warning("배당 조회 실패 (%s) — 배당일·배당수익률이 비어 나간다: %s", t, e)
+                failed = True
         except Exception as e:
             # yf.Ticker(t) 자체가 터진 경우 (레이트리밋이면 이쪽). 행은 유지한다.
             _logger.warning("종목 객체 생성 실패 (%s) — 실적·배당이 전부 비어 나간다: %s", t, e)
-        return {"ticker": t, "earn_date": earn_date, "div_date": div_date, "div_yield": div_yield}
+            failed = True
+        return {"ticker": t, "earn_date": earn_date, "div_date": div_date, "div_yield": div_yield,
+                "_failed": failed}
 
-    def _fetch():
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        results: dict[str, dict] = {}
-        with ThreadPoolExecutor(max_workers=min(len(tickers), 8)) as pool:
-            futures = {pool.submit(_fetch_one, t): t for t in tickers}
-            for fut in as_completed(futures):
-                row = fut.result()
-                results[row["ticker"]] = row
-        # 원래 순서 유지
-        return [results[t] for t in tickers if t in results]
+    def _cached_one(t: str) -> dict:
+        key = f"earn_div:v1:{shared_cache.ticker_market(t)}:{t}"
+        row = shared_cache.get_or_fetch(
+            key, lambda: _fetch_one(t), ttl=ttl, neg_ttl=_EARN_FAIL_TTL,
+            ttl_of=lambda r: _EARN_FAIL_TTL if r.get("_failed") else ttl,
+            label=f"실적·배당 {t}")
+        if row is None:          # _fetch_one 자체가 터졌다 (로그는 shared_cache 가 남겼다)
+            row = {"ticker": t, "earn_date": "N/A", "div_date": "-", "div_yield": None}
+        return {k: v for k, v in row.items() if k != "_failed"}
 
-    return _cached(key, ttl, _fetch)
+    if not tickers:
+        return []
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    results: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=min(len(tickers), 8)) as pool:
+        futures = {pool.submit(_cached_one, t): t for t in tickers}
+        for fut in as_completed(futures):
+            row = fut.result()
+            results[row["ticker"]] = row
+    # 원래 순서 유지
+    return [results[t] for t in tickers if t in results]
 
 
 # 마지막 배당락이 이보다 오래됐으면 '지금의 배당수익률' 을 만들지 않는다 —
@@ -825,6 +1250,7 @@ def _earnings_dividends_fmp(t: str, sym: str) -> dict:
     from backend.services.market_calendar import now_et
     today = now_et().date()
     earn_date, div_date, div_yield = "N/A", "-", None
+    failed = False
 
     try:
         upcoming = []
@@ -841,6 +1267,7 @@ def _earnings_dividends_fmp(t: str, sym: str) -> dict:
             earn_date = min(upcoming).strftime("%b %d")
     except fmp.FMPError as e:
         _logger.warning("실적 일정 조회 실패 (%s, FMP) — N/A 로 나간다: %s", t, e)
+        failed = True
 
     try:
         rows = []
@@ -856,8 +1283,169 @@ def _earnings_dividends_fmp(t: str, sym: str) -> dict:
             div_yield = _fmp_dividend_yield(t, rows, today)
     except fmp.FMPError as e:
         _logger.warning("배당 조회 실패 (%s, FMP) — 배당일·배당수익률이 비어 나간다: %s", t, e)
+        failed = True
 
-    return {"ticker": t, "earn_date": earn_date, "div_date": div_date, "div_yield": div_yield}
+    return {"ticker": t, "earn_date": earn_date, "div_date": div_date, "div_yield": div_yield,
+            "_failed": failed}
+
+
+# ── 한국 배당수익률: 최근 12개월 실지급 ÷ 현재가 (ISSUES D-1) ──────────────────────
+
+def _is_kr_listed(t: str) -> bool:
+    return str(t).upper().endswith((".KS", ".KQ"))
+
+
+def _kr_today():
+    from backend.services.market_calendar import now_kst
+    return now_kst().date()
+
+
+def _live_price(t: str) -> "float | None":
+    """배당수익률 분모용 현재가 — live_quotes 공용 스냅샷 (60초 캐시). 없으면 None."""
+    try:
+        from backend.services.live_quotes import get_quotes
+        px = (get_quotes([t], backfill=False).get(t) or {}).get("price")
+        px = float(px) if px is not None else None
+    except Exception as e:
+        _logger.warning("배당수익률용 현재가 조회 실패 (%s): %s", t, e)
+        return None
+    return px if px is not None and px > 0 else None
+
+
+def ttm_dividend_yield(dividends: "pd.Series | None", price, *, today) -> "float | None":
+    """최근 12개월(배당락일 기준, `today` 포함 365일) 실지급 배당 합 ÷ 현재가 × 100.
+
+    `dividends` 는 배당락일 → 주당 배당 (yfinance `Ticker.dividends` 또는 history 의
+    `Dividends` 열 — 0 인 날은 배당이 없는 날이다).
+
+      None         배당 이력을 못 받았거나(None) 이력에 배당이 한 번도 없다 — '모름'.
+                   0% 로 적지 않는다 (§2.3: 무배당과 모름은 다르다. 야후가 한국 종목의
+                   배당 이력을 비워 주는 일이 있다).
+      0.0          이력에 배당은 있는데 최근 12개월에는 없다 — 측정된 0 이다.
+      그 밖        퍼센트 (3.23 = 3.23%).
+
+    야후 `dividendYield`·`dividendRate` 를 쓰지 않는 이유: 마지막 배당을 연 횟수만큼
+    곱해 연환산한다. 일회성 특별배당이 마지막이면 그것이 ×4 가 된다 (삼성전자 10.05%).
+    """
+    if dividends is None:
+        return None
+    try:
+        px = float(price) if price is not None else None
+    except (TypeError, ValueError):
+        px = None
+    if px is None or not (px > 0) or px != px:
+        return None
+    d = pd.Series(dividends).dropna()
+    if d.empty:
+        return None
+    idx = pd.DatetimeIndex(pd.to_datetime(d.index))
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)          # 거래소 현지 날짜 그대로
+    d = pd.Series(pd.to_numeric(d.values, errors="coerce"), index=idx.normalize()).dropna()
+    d = d[d > 0]
+    if d.empty:
+        return None
+    end = pd.Timestamp(today)
+    ttm = d[(d.index > end - pd.Timedelta(days=365)) & (d.index <= end)]
+    return round(float(ttm.sum()) / px * 100, 4)
+
+
+# ── 없는 티커 기억 (ISSUES D-3) ──────────────────────────────────────────────────
+#
+# 비로그인 시세 경로는 임의 티커를 받는다. 없는 티커는 공급원이 빈 응답을 주는데,
+# 그걸 기억하지 않으면 같은 오타를 다시 칠 때마다(화면의 4xx 재시도 포함) FMP·야후를
+# 또 부른다. 프로세스 안에 10분 기억한다.
+#
+# **상장 목록에 있는 티커는 기억하지 않는다.** 빈 응답이 일시 장애일 수 있는데, 진짜
+# 종목을 10분 동안 '없음' 으로 굳히면 그게 더 나쁘다. 지수·환율·암호화폐·선물(^ = -USD)
+# 도 목록이 없어서 판정할 수 없으므로 기억하지 않는다 — 레이트 리밋만 건다.
+
+_MISSING_TTL = 600
+_MISSING_MAX = 5000
+_missing: "OrderedDict[str, float]" = OrderedDict()
+_missing_lock = threading.Lock()
+
+
+def _missing_cacheable(sym: str) -> bool:
+    s = (sym or "").upper().strip()
+    if not s or s.startswith("^") or "=" in s or s.endswith("-USD"):
+        return False
+    try:
+        from backend.services.markets import universe_lookup
+        return universe_lookup(s) is None
+    except Exception as e:
+        _logger.warning("없는 티커 판정용 상장 목록 조회 실패 (%s) — 기억하지 않는다: %s", s, e)
+        return False
+
+
+def remember_missing_ticker(sym: str) -> bool:
+    """공급원이 '데이터 없음' 을 준 티커를 기억한다. 기억했으면 True."""
+    s = (sym or "").upper().strip()
+    if not _missing_cacheable(s):
+        return False
+    with _missing_lock:
+        _missing[s] = time.monotonic()
+        _missing.move_to_end(s)
+        while len(_missing) > _MISSING_MAX:
+            _missing.popitem(last=False)
+    _logger.info("없는 티커로 기억한다 (%s, %d분) — 그동안 공급원을 다시 부르지 않는다",
+                 s, _MISSING_TTL // 60)
+    return True
+
+
+def is_known_missing(sym: str) -> bool:
+    s = (sym or "").upper().strip()
+    with _missing_lock:
+        ts = _missing.get(s)
+        if ts is None:
+            return False
+        if time.monotonic() - ts >= _MISSING_TTL:
+            _missing.pop(s, None)
+            return False
+        return True
+
+
+def forget_missing_tickers() -> None:
+    with _missing_lock:
+        _missing.clear()
+
+
+# ── 차트 캔들: 미조정 일봉 (ISSUES D-2, 운영자 결정 2026-11-23) ───────────────────
+
+def unadjusted_ohlcv(ticker: str, start, end=None) -> pd.DataFrame:
+    """차트 캔들용 **배당 미반영** 일봉 — 실제로 체결된 가격 (분할만 반영된 값).
+
+    columns = Open, High, Low, Close, Volume · index = 날짜(tz 없음). 실패는 예외로 올린다.
+
+    DB(`market_prices`)와 `price_source.ohlcv` 는 배당 반영 수정주가다 — 수익률·변동성·
+    VaR 는 그걸로 계산해야 맞다. 그런데 차트 캔들을 그걸로 그리면 과거 봉이 호가 단위가
+    아닌, 체결된 적 없는 값이 된다 (삼성전자 ₩286,041). 캔들만 여기서 따로 받는다.
+
+      미국 주식·ETF  FMP `historical-price-eod/full` (`fmp.eod(adjusted=False)`)
+      지수·환율 등   FMP 경로는 원래 미조정이다 (배당이 없다) — 같은 호출
+      국채 금리      price_source 그대로 (배당 개념이 없다)
+      한국·그 밖     yfinance `auto_adjust=False` 의 Open/High/Low/Close
+    """
+    from datetime import timedelta as _td
+    from backend.services import fmp, price_source
+
+    r = price_source.route(ticker)
+    if r[0] == "fmp":
+        df = fmp.eod(r[1], start, end, adjusted=False)
+        return df.rename(columns={"open": "Open", "high": "High", "low": "Low",
+                                  "close": "Close", "volume": "Volume"})
+    if r[0] == "treasury":
+        return price_source.ohlcv(ticker, start, end)
+    from backend.db.market_cache import _yf_sem
+    with _yf_sem:
+        h = yf.Ticker(ticker).history(start=start, end=(end + _td(days=1)) if end else None,
+                                      auto_adjust=False)
+    if h is None or h.empty:
+        return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
+    if getattr(h.index, "tz", None) is not None:
+        h.index = h.index.tz_localize(None)
+    h.index = h.index.normalize()
+    return h[[c for c in ("Open", "High", "Low", "Close", "Volume") if c in h.columns]]
 
 
 # ── 시장 스냅샷 ─────────────────────────────────────────────────────────────────

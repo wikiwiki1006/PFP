@@ -15,6 +15,10 @@ import { useMarket } from '@/lib/useMarket'
 import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
 import { stringDetail } from '@/components/serverError'
 import { DISCLAIMER_TEXT, AI_LABEL_SCENARIO, AiGeneratedNote } from '@/components/Disclaimer'
+import { MARKETS, type Market } from '@/lib/market'
+import { scenarioPresets, parseScenarioTickers } from '@/lib/macroScenario'
+import { MACRO_MODE_LABELS, macroModeLabel, prettyReportName, pdfFileName, localDateStamp } from '@/lib/reportHistory'
+import { cancelOutcome, cancelErrorOutcome, cancelNote, type CancelOutcome } from '@/lib/jobCancel'
 
 // ── sessionStorage 키 ──────────────────────────────────────────────────────────
 const SK_PENDING   = 'macro_pending'
@@ -44,26 +48,19 @@ function stageLabel(elapsedMs: number, mode: string): string {
 }
 
 // ── 상수 ──────────────────────────────────────────────────────────────────────
-const MODE_LABELS: Record<string, string> = {
-  fast: '빠름', standard: '표준', full: '전체',
-}
+// 모드 라벨은 과거 목록과 같이 쓴다 (lib/reportHistory.ts) — 목록만 'fast'/'standard'
+// 원문으로 보였다 (ISSUES Q-26).
+const MODE_LABELS = MACRO_MODE_LABELS
 
+// 설명에도 모드 코드('fast +')를 쓰지 않는다 — 버튼 이름과 같은 한글로 (ISSUES Q-26).
 const MODE_DESCRIPTIONS: Record<string, string> = {
   fast:     '이벤트분석·투자전략·최종판정',
-  standard: 'fast + 시장반응·종목별 영향',
-  full:     'standard + 과거 유사사례 분석·리스크 분석',
+  standard: '빠름 + 시장반응·종목별 영향',
+  full:     '표준 + 과거 유사사례 분석·리스크 분석',
 }
 
-const PRESETS = [
-  { label: 'Fed 긴축 충격',   event: '인플레이션이 잡히지 않아 중앙은행이 기준금리를 큰 폭으로 올리고 추가 인상까지 시사했습니다. 시장 금리가 전반적으로 뛰면서 차입 비용이 오르고, 대출과 주택 시장이 함께 식고 있습니다.' },
-  { label: '대만 해협 봉쇄',   event: '대만 해협의 해상 통행이 막혀 아시아 물류가 광범위하게 지연되고 있습니다. 첨단 반도체 조달이 어려워지면서 이를 쓰는 산업 전반으로 생산 차질이 번지고 있습니다.' },
-  { label: '은행 위기',       event: '부동산 대출 손실이 불거지며 일부 은행이 잇달아 무너지고 예금 이탈이 번지고 있습니다. 금융권이 대출을 조이면서 기업과 가계가 돈을 구하기 어려워졌습니다.' },
-  { label: 'OPEC+ 감산',     event: '주요 산유국이 원유 생산을 크게 줄이면서 유가가 지속적으로 오르고 있습니다. 에너지 비용 상승이 물가 전반으로 번져, 성장은 둔한데 물가만 오르는 국면이 우려됩니다.' },
-  { label: '무역 전쟁',       event: '주요국이 서로 높은 관세와 수출 제한을 주고받으며 갈등이 확산되고 있습니다. 국가 간 교역이 위축되고 기업들이 공급망을 급하게 재편하면서 비용이 늘고 있습니다.' },
-  { label: 'AI 버블 붕괴',    event: 'AI 주요 기업들의 매출 증가세가 꺾이고 감소가 이어지면서 투자 축소가 잇따르고 있습니다. AI 관련 종목과 반도체·데이터센터 등 연관 섹터 주가가 전반적으로 하락하고 있습니다.' },
-  { label: '부채 한도 위기', event: '정부 부채 한도 협상이 교착되면서 국채 상환 능력에 의문이 제기되고 있습니다. 국가 신용에 대한 불안으로 달러 자산에서 자금이 빠지고 안전자산 선호가 강해지고 있습니다.' },
-  { label: '연착륙',         event: '물가가 목표 수준으로 안정되고 고용도 크게 나빠지지 않은 채 중앙은행이 금리 인하로 돌아섰습니다. 경기 침체 없이 성장세가 유지되면서 위험자산에 대한 투자 심리가 개선되고 있습니다.' },
-]
+// 프리셋은 시장마다 다르다 (lib/macroScenario.ts). 한국 화면에 "Fed 긴축 충격"
+// "부채 한도 위기" 가 그대로 나왔다 (ISSUES Q-26, CLAUDE.md §2.1).
 
 // Agent 8 은 JSON 원문 대신 ImpactTable 표로 렌더링
 const IMPACT_AGENT_ID  = 8
@@ -309,6 +306,7 @@ function mdToHtml(raw: string): string {
 function buildPdfHtml(
   result: MacroAnalysisResult, dateStr: string,
   nameOf: (ticker: string) => string = t => t, tickerHeader = '티커',
+  market?: Market,
 ): string {
   // AI 가 쓴 값을 innerHTML 로 넣는다 — 종목명 'KT&G' 의 & 같은 글자가 태그·엔티티로
   // 읽히지 않게 칸마다 이스케이프한다.
@@ -423,7 +421,7 @@ function buildPdfHtml(
   </style></head><body>
   <div class="hdr">
     <div class="brand">ZOOPZOOP</div>
-    <div class="title">매크로 시나리오 분석 · ${dateStr}</div>
+    <div class="title">매크로 시나리오 분석${market ? ` · ${MARKETS[market].label}` : ''} · ${dateStr}</div>
     <div class="ev">${(result.event ?? '').replace(/</g, '&lt;').replace(/>/g, '&gt;').slice(0, 200)}</div>
   </div>
   <div class="body">
@@ -480,6 +478,8 @@ export default function MacroScenario() {
   // PDF / 히스토리 상태
   const [pdfBusy,  setPdfBusy]  = useState(false)
   const [showHist, setShowHist] = useState(false)
+  // 중단 결과 (lib/jobCancel.ts) — 조용히 처음 화면으로 돌아가면 멈췄는지 알 수 없다.
+  const [cancelState, setCancelState] = useState<CancelOutcome | null>(null)
 
   const modesQ    = useQuery({ queryKey: ['macro-modes'], queryFn: getMacroModes })
   // 보유 종목 조회를 없앴다. 이 화면은 개인 데이터를 읽지 않는다 —
@@ -500,13 +500,16 @@ export default function MacroScenario() {
     },
   })
 
-  // 입력한 티커를 목록으로. 쉼표·공백·줄바꿈 아무거나 구분자로 받는다.
-  const tickerList = useMemo(
-    () => Array.from(new Set(
-      tickersRaw.split(/[,\s]+/).map(t => t.trim().toUpperCase()).filter(Boolean),
-    )),
-    [tickersRaw],
+  // 입력 → 티커 목록 (lib/macroScenario.ts). 미국은 쉼표·공백·줄바꿈 구분 그대로.
+  // 한국은 예시가 이름(`삼성전자, SK하이닉스`)이라 이름·6자리 코드를 여기서 티커로
+  // 바꾼다 — 서버는 받은 문자열을 그대로 티커로 쓴다. 못 찾은 이름은 그대로 보내고
+  // 입력칸 아래에 알린다 (ISSUES Q-15·Q-26: 예시가 코드 `005930.KS` 였다).
+  const parsedTickers = useMemo(
+    () => parseScenarioTickers(tickersRaw, pageMarket, pageNames),
+    [tickersRaw, pageMarket, pageNames],
   )
+  const tickerList = parsedTickers.tickers
+  const presets = scenarioPresets(pageMarket)
 
   // POST가 응답 오기 전에 사용자가 중단을 눌렀는지 추적
   const wantCancelRef = useRef(false)
@@ -525,7 +528,12 @@ export default function MacroScenario() {
     onSuccess: ({ job_id }) => {
       if (wantCancelRef.current) {
         wantCancelRef.current = false
-        cancelMacroJob(job_id).catch(() => {})
+        // 시작 응답 전에 누른 중단. 실패를 삼키지 않는다 — 취소가 안 닿으면 분석이
+        // 끝까지 돌아 과거 레포트에 남는데, 화면이 '중단됨' 이라 하면 거짓이다.
+        cancelMacroJob(job_id).then(
+          () => setCancelState('cancelled'),
+          err => setCancelState(cancelErrorOutcome(err)),
+        )
         marketSession.remove(SK_PENDING)
         marketSession.remove(SK_JOB_ID)
         return
@@ -552,14 +560,26 @@ export default function MacroScenario() {
     retry: false,
   })
 
-  // 잡 취소 뮤테이션
+  // 잡 취소 뮤테이션 — 응답으로 상태를 정한다 (lib/jobCancel.ts).
+  // 'cancelled'(예전 서버는 'pending') → 멈춤. 'done' → 취소가 닿기 전에 끝났으니
+  // 결과를 받으러 한 번 더 조회한다. 요청 실패 → '확인 못 함' (계속 돌았을 수 있다).
+  const clearJob = () => {
+    marketSession.remove(SK_PENDING)
+    marketSession.remove(SK_JOB_ID)
+    setJobId(null)
+    setProgress(0)
+  }
   const cancelMut = useMutation({
     mutationFn: (id: string) => cancelMacroJob(id),
-    onSettled: () => {
-      marketSession.remove(SK_PENDING)
-      marketSession.remove(SK_JOB_ID)
-      setJobId(null)
-      setProgress(0)
+    onSuccess: (res) => {
+      const o = cancelOutcome(res)
+      if (o === 'finished') { pollQ.refetch(); return }
+      clearJob()
+      setCancelState(o)
+    },
+    onError: (err) => {
+      clearJob()
+      setCancelState(cancelErrorOutcome(err))
     },
   })
 
@@ -589,6 +609,7 @@ export default function MacroScenario() {
       setJobId(null)
       histQ.refetch()
     } else if (pollQ.data.status === 'error' || pollQ.data.status === 'cancelled') {
+      if (pollQ.data.status === 'cancelled') setCancelState('cancelled')
       marketSession.remove(SK_PENDING)
       marketSession.remove(SK_JOB_ID)
       setProgress(0)
@@ -647,6 +668,7 @@ export default function MacroScenario() {
     marketSession.remove(SK_RESULT)
     marketSession.remove(SK_JOB_ID)
     wantCancelRef.current = false
+    setCancelState(null)
     setResult(null)
     setJobId(null)
     setProgress(0)
@@ -668,6 +690,7 @@ export default function MacroScenario() {
         displayResult, dateStr,
         t => displayTicker(t, pageNames),
         pageMarket === 'KR' ? '종목' : '티커',
+        pageMarket,
       )
 
       const container = document.createElement('div')
@@ -700,7 +723,9 @@ export default function MacroScenario() {
         srcY += rowH
         page++
       }
-      pdf.save(`macro_scenario_${new Date().toISOString().slice(0, 10)}.pdf`)
+      // 파일 이름에 시장을 넣는다 — 미·한 시나리오가 같은 `macro_scenario_<날짜>.pdf` 였다
+      // (ISSUES Q-26). 날짜는 로컬 (toISOString 은 UTC 라 한국 오전에는 어제가 된다).
+      pdf.save(pdfFileName('macro_scenario', pageMarket, localDateStamp()))
     } catch (e) {
       console.error('PDF 생성 실패:', e)
     } finally {
@@ -726,20 +751,33 @@ export default function MacroScenario() {
             </div>
             <div className="overflow-y-auto flex-1 divide-y divide-[#1e2d40]">
               {histQ.isLoading && <p className="text-center text-[#64748b] py-8 text-sm">로딩 중...</p>}
+              {/* 조회 실패와 "저장된 게 없음" 을 구분한다 (AI 리서치 이력과 같은 규칙) —
+                  예전에는 실패하면 목록 자리가 그냥 비었다. */}
+              {histQ.isError && (
+                <p className="text-center text-[#ef4444] py-8 text-sm">
+                  {stringDetail(histQ.error) || '레포트 목록을 불러오지 못했습니다.'}
+                </p>
+              )}
               {histQ.data?.length === 0 && <p className="text-center text-[#64748b] py-8 text-sm">저장된 레포트 없음</p>}
-              {histQ.data?.map(r => (
+              {histQ.data?.map(r => {
+                // 제목: 서버 title → 이벤트 → 파일명 풀이. 모드는 한글 (예전엔 'fast'/'standard').
+                const row = r as typeof r & { title?: string | null }
+                const title = row.title?.trim() || r.event || prettyReportName(r.name)
+                const modeText = macroModeLabel(r.mode)
+                const when = r.created_at ? new Date(r.created_at).toLocaleString('ko-KR') : ''
+                return (
                 <button
                   key={r.name}
                   onClick={() => loadHistMut.mutate(r.name)}
                   disabled={loadHistMut.isPending}
                   className="w-full text-left px-4 py-3 hover:bg-[#0f172a] transition-colors"
                 >
-                  <div className="text-xs font-medium text-[#e2e8f0] truncate">{r.event || r.name}</div>
+                  <div className="text-xs font-medium text-[#e2e8f0] truncate">{title}</div>
                   <div className="text-[10px] text-[#475569] mt-0.5">
-                    {r.created_at ? new Date(r.created_at).toLocaleString('ko-KR') : ''} · {r.mode}
+                    {[when, modeText && `${modeText} 모드`].filter(Boolean).join(' · ')}
                   </div>
                 </button>
-              ))}
+              )})}
             </div>
           </div>
         </div>
@@ -789,7 +827,7 @@ export default function MacroScenario() {
       <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3">
         <div className="text-[10px] text-[#4a5568] font-bold tracking-wider mb-2">프리셋 시나리오</div>
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-          {PRESETS.map(p => (
+          {presets.map(p => (
             <button key={p.label} onClick={() => setEvent(p.event)} disabled={isRunning}
               className={cn(
                 'text-left p-2 rounded border transition-all text-xs disabled:opacity-40 disabled:cursor-not-allowed',
@@ -824,12 +862,19 @@ export default function MacroScenario() {
             value={tickersRaw}
             onChange={e => setTickersRaw(e.target.value)}
             readOnly={isRunning}
-            placeholder={pageMarket === 'KR' ? '예: 005930.KS, 000660.KS' : '예: AAPL, MSFT, NVDA'}
+            placeholder={pageMarket === 'KR' ? '예: 삼성전자, SK하이닉스' : '예: AAPL, MSFT, NVDA'}
             className={cn(
               'w-full bg-[#0b0f1a] border border-[#1e2d40] rounded px-3 py-2 text-sm text-[#e2e8f0] focus:outline-none focus:border-[#10b981] placeholder-[#374151]',
               isRunning && 'opacity-50 cursor-not-allowed',
             )}
           />
+          {parsedTickers.unresolved.length > 0 && (
+            <div data-testid="unresolved-tickers" className="text-[10px] text-[#fbbf24] mt-1">
+              {Object.keys(pageNames).length === 0
+                ? '종목 이름 목록을 불러오는 중입니다…'
+                : `종목을 찾지 못했습니다: ${parsedTickers.unresolved.join(', ')} — 정확한 종목명이나 6자리 코드를 입력하세요. 찾지 못한 이름은 입력한 그대로 분석에 보냅니다.`}
+            </div>
+          )}
           <div className="text-[10px] text-[#374151] mt-1">
             입력한 종목에 이 이벤트가 어떤 영향을 주는지 분석합니다. 보유 종목은 사용하지 않습니다.
           </div>
@@ -906,6 +951,11 @@ export default function MacroScenario() {
           <ErrorMessage
             message={(startMut.isError && stringDetail(startMut.error)) || '분석 실패. 다시 시도해주세요.'}
             retry={startAnalysis} />
+        )}
+        {!isRunning && !displayResult && cancelNote(cancelState, '분석') && (
+          <div data-testid="cancel-note" className={cn('text-[10px]', cancelState === 'unconfirmed' ? 'text-[#fbbf24]' : 'text-[#94a3b8]')}>
+            {cancelNote(cancelState, '분석')}
+          </div>
         )}
       </div>
 

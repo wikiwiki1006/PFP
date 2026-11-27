@@ -18,15 +18,21 @@ import { getTickerDetail, searchTickers } from '@/api'
 import type { TickerDetail, TickerDetailQuant } from '@/types'
 import { useTheme } from '@/lib/ThemeContext'
 import { useIsMobile } from '@/lib/useIsMobile'
-import { formatPrice } from '@/lib/market'
 import { useMarket } from '@/lib/useMarket'
 import { useTickerNames } from '@/lib/useTickerNames'
-import { pickOnEnter, moveHighlight, selectionLabel, type Suggestion } from '@/lib/suggestions'
+import {
+  pickOnEnter, moveHighlight, selectionLabel, resolveTickerInput, type Suggestion,
+} from '@/lib/suggestions'
 import SuggestionList from './SuggestionList'
 import TradingViewChart from './TradingViewChart'
-import { tradingViewSymbol, priceMarketOf,
+import { tradingViewSymbol,
          MA_PERIODS, NO_OVERLAYS, type ChartOverlays, type MaPeriod } from '@/lib/chartProvider'
+import { formatUnitPrice, priceUnitOf } from '@/lib/priceAxis'
+import { toKoSector } from '@/lib/sectors'
+import { indexDisplayName } from '@/lib/indexNames'
+import { panicRows, PANIC_SCALE_NOTE, ohlcAdjustedBadge } from '@/lib/tickerDetailLabels'
 import LightweightDailyChart, { type DailyChartPalette } from './LightweightDailyChart'
+import { detailLag, headerStaleness, lagText } from './timing/asOf'
 
 // ── 색상 팔레트 ──────────────────────────────────────────────────────────────
 /**
@@ -123,6 +129,15 @@ const PERIODS = ['1m', '3m', '6m', '1y', '2y', '5y'] as const
 type Period = typeof PERIODS[number]
 
 // ── 숫자 포맷 헬퍼 ────────────────────────────────────────────────────────────
+/** 가격 표기. 통화는 화면 시장이 아니라 **티커**로 정한다 (CLAUDE.md §2.4) —
+ *  미국 화면에서 삼성전자가 `$183,100.00`, 한국 화면에서 AAPL 이 `₩343` 으로
+ *  나왔다 (ISSUES Q-10). 지수(`^GSPC`, `^KS11`)는 통화가 아니므로 기호 없이 적는다.
+ *  규칙은 차트 축·범례와 같은 것을 쓴다 (lib/priceAxis — 차트가 지수를 원화로
+ *  그리던 것도 같은 원인이었다, Q-15). */
+function priceFor(ticker: string, v: number | null | undefined): string {
+  return formatUnitPrice(v, priceUnitOf(ticker))
+}
+
 const fp = (v: number | null | undefined, d = 2) =>
   v == null ? 'N/A' : `${v >= 0 ? '+' : ''}${v.toFixed(d)}%`
 const fn = (v: number | null | undefined, d = 2) =>
@@ -135,8 +150,28 @@ const fvol = (v: number | null | undefined) => {
   if (v >= 1e3) return `${(v / 1e3).toFixed(0)}K`
   return `${v}`
 }
+/** 한 줄 — 넘치면 말줄임. 한글은 글자 사이 어디서나 줄이 바뀌어 '삼성 / 전자' 가 됐다. */
+const oneLine: React.CSSProperties = {
+  whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0, wordBreak: 'keep-all',
+}
 const perfColor = (v: number | null | undefined, C: Palette) =>
   v == null ? C.muted : v >= 0 ? C.up : C.down
+
+// 기준일 표지 (ISSUES R-1) — 서버(`routers/ticker._with_freshness`)가 bars_refresh 에
+// behind·expected_date·missing_date·price_as_of·stats_as_of·quant_as_of·perf_as_of 를 준다.
+// 확정 세션의 봉이 빠지면 behind=true 다. 그때도 헤더는 공식 종가(아는 경우)라 최신일 수 있고,
+// 위험 지표·성과표·하단 바(퀀트·국면·패닉·VaR)는 봉이 있는 날까지다 — 칸마다 그 날짜를 적는다.
+// 문구 규칙은 timing/asOf.ts (`detailLag` — 단위 검사가 있다).
+
+/** 계산값 칸의 기준일 한 줄 (detailLag 가 null 이면 그리지 않는다). */
+function LagNote({ lag, subject, color }: { lag: ReturnType<typeof detailLag>; subject: string; color: string }) {
+  if (!lag) return null
+  return (
+    <div style={{ fontSize: 10, color, marginBottom: 4 }} title={lag.title}>
+      {lagText(subject, lag)}
+    </div>
+  )
+}
 
 // ── Quant 게이지 (반원 SVG) ───────────────────────────────────────────────────
 // score 가 null 이면 바늘을 그리지 않는다. 예전에는 호출부가 `?? 0` 으로
@@ -335,6 +370,12 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
   const searchRef = useRef<HTMLInputElement>(null)
   const sugTimer  = useRef<ReturnType<typeof setTimeout> | null>(null)   // 자동완성 디바운스
   const shownQuery = query ?? selectionLabel(market, ticker, names[ticker])
+  // 한국 화면의 이름: 이름 사전(한글) → 지수 사전(^KS11 → 코스피) → 야후 이름 → 티커.
+  // 지수는 이름 사전에 없어 야후 영문명 "KOSPI Composite Index" 가 제목이 됐다.
+  const krName = (t: string, infoName?: string | null) => {
+    const idx = indexDisplayName(t)
+    return names[t] || (idx !== t ? idx : '') || infoName || t
+  }
   // null 이면 lightweight-charts (한국 종목·지수·암호화폐 등). 세 번째 경로는 없다 — lib/chartProvider.ts.
   const tvSymbol = data ? tradingViewSymbol(data.ticker) : null
   // 차트가 매 렌더마다 새로 만들어지지 않게 팔레트 객체를 고정한다.
@@ -351,27 +392,36 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
   const cellFlex = isMobile ? '0 0 auto' : '1 1 320px'
 
   // ── 데이터 로드 ──────────────────────────────────────────────────────────
+  // 늦게 온 응답이 새 요청의 결과를 덮지 않게 — 기간 버튼을 빠르게 누르면 순서가 뒤집힌다.
+  const reqSeq = useRef(0)
   const load = useCallback(async (sym: string, p: Period) => {
     if (!sym.trim()) return
+    const my = ++reqSeq.current
     setLoading(true); setError(null)
     try {
-      setData(await getTickerDetail(sym, p))
+      const d = await getTickerDetail(sym, p)
+      if (my === reqSeq.current) setData(d)
     } catch (e: any) {
-      setError(e?.response?.data?.detail || '데이터 로드 실패')
+      if (my === reqSeq.current) setError(e?.response?.data?.detail || '데이터 로드 실패')
     } finally {
-      setLoading(false)
+      if (my === reqSeq.current) setLoading(false)
     }
   }, [])
 
-  // TradingView 위젯 종목은 기간 버튼을 숨긴다(위젯에 자체 기간 막대가 있다). 그런데
-  // 기간은 차트 범위만이 아니라 오른쪽 성과·VaR·변동성·퀀트 계산의 데이터 범위이기도
-  // 해서, 한국 종목에서 고른 1M 이 남아 있으면 미국 종목의 YTD·52주 저가가 1개월치로
-  // 계산된 그럴듯한 오답이 됐다(§1.3b). 위젯 종목은 항상 기본 기간(1Y)으로 받는다.
-  const reqPeriod: Period = tradingViewSymbol(ticker) ? '1y' : period
-  useEffect(() => { if (ticker) load(ticker, reqPeriod) }, [ticker, reqPeriod, load])
+  // 기간 버튼은 **두 경로 모두** 보인다. 기간은 차트 범위만이 아니라 아래·오른쪽의
+  // 변동성·RSI·VaR·퀀트·패닉 계산 범위다. 예전에는 TradingView 위젯 종목(미국 보통주)
+  // 에서 버튼을 숨기고 1Y 로 고정해, 미국 종목만 그 통계 기간을 바꿀 수 없었다 (Q-15).
+  // 버튼을 숨겼던 이유(보이지 않는 1M 이 남아 YTD·52주가 1개월치로 계산됨, §1.3b)는
+  // 성과표가 차트 기간과 따로 5년치로 계산되면서(routers/ticker.py `_performance`)
+  // 사라졌고, 버튼이 보이면 지금 어느 기간인지도 보인다.
+  useEffect(() => { if (ticker) load(ticker, period) }, [ticker, period, load])
+  // 같은 종목의 기간만 바꾸는 중이면 화면을 비우지 않는다 — 비우면 TradingView 위젯이
+  // 통째로 다시 뜬다. 다른 종목을 여는 중일 때만 로딩 화면.
+  const switching = loading && (!data || data.ticker.toUpperCase() !== ticker.trim().toUpperCase())
 
   // ── 자동완성 ─────────────────────────────────────────────────────────────
   const onQueryChange = (v: string) => {
+    resolveSeq.current++          // 해석 중이던 옛 입력은 버린다
     setQuery(v)
     setSugIdx(-1)
     if (sugTimer.current) clearTimeout(sugTimer.current)
@@ -388,14 +438,23 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
   }
 
   /** Enter 와 검색 버튼이 같이 쓴다. 목록이 보이면 목록에서 고른다 —
-   *  예전에는 "하이닉스" 를 그대로 티커로 불러 "데이터 없음" 이 떴다. */
-  const onSearch = () => {
+   *  예전에는 "하이닉스" 를 그대로 티커로 불러 "데이터 없음" 이 떴다.
+   *  목록이 아직 안 왔거나 닫혔으면 입력을 푼다 (6자리 코드·정확한 이름·검색 —
+   *  lib/suggestions resolveTickerInput, Q-12). 한국 검색은 3~6초라(Q-14) 목록이
+   *  뜨기 전에 Enter 를 치면 "삼성전자 데이터 없음" 이 떴다. 후보만 있으면 목록을
+   *  펼쳐 고르게 한다 — 첫 줄을 몰래 고르지 않는다. */
+  const resolveSeq = useRef(0)
+  const onSearch = async () => {
     const typed = query ?? ''
     const pick = showSug && suggests.length > 0 ? pickOnEnter(typed, suggests, sugIdx) : null
     if (pick) { selectSuggest(pick); return }
-    const sym = typed.trim().toUpperCase()
-    if (!sym) return
-    setQuery(null); setTicker(sym); setSuggests([]); setShowSug(false); setSugIdx(-1)
+    if (!typed.trim()) return
+    const my = ++resolveSeq.current
+    if (sugTimer.current) clearTimeout(sugTimer.current)
+    const r = await resolveTickerInput(typed, names, suggests, searchTickers)
+    if (my !== resolveSeq.current || !r) return
+    if (r.kind === 'ticker') selectSuggest({ ticker: r.ticker, name: r.name ?? '' })
+    else { setSuggests(r.items); setShowSug(true); setSugIdx(-1); searchRef.current?.focus() }
   }
 
   // ── 렌더 ─────────────────────────────────────────────────────────────────
@@ -432,8 +491,11 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
           rowGap: isMobile ? 6 : undefined,
           overflowX: 'visible',
         }}>
+          {/* 휴대폰: 제목·닫기를 첫 줄에 두고(order) 검색·기간·지표를 그 아래에 쌓는다.
+              예전에는 제목이 지표 버튼 뒤에 끼어 남은 폭이 좁아 '삼성 / 전자' 처럼 글자
+              중간에서 꺾였다 (Q-15). 데스크탑은 예전 순서 그대로다. */}
           {/* 검색창 */}
-          <div style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: 0 }}>
+          <div style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: 0, order: isMobile ? 2 : undefined }}>
             <input
               ref={searchRef}
               value={shownQuery}
@@ -449,7 +511,7 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                   setShowSug(false); setSugIdx(-1)
                 } else if (e.key === 'Enter') {
                   e.preventDefault()
-                  onSearch()
+                  void onSearch()
                 }
               }}
               onFocus={() => setShowSug(true)}
@@ -466,7 +528,7 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
               // 포커스를 입력칸에 남긴다 — blur 가 목록을 닫는 타이머와 클릭이
               // 경쟁하면 같은 입력이 Enter 와 다르게 처리될 수 있다.
               onMouseDown={e => e.preventDefault()}
-              onClick={onSearch}
+              onClick={() => void onSearch()}
               style={{
                 background: C.btn, border: 'none', borderRadius: '0 6px 6px 0',
                 color: '#fff', padding: '5px 10px', cursor: 'pointer', display: 'flex',
@@ -486,8 +548,14 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
             />
           </div>
 
-          {/* 기간 버튼 — TradingView 위젯은 자체 기간 막대(1D~전체)가 있어 숨긴다 */}
-          {!tvSymbol && <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+          {/* 기간 버튼 — 차트와 통계(변동성·RSI·VaR·퀀트·패닉)의 데이터 기간.
+              TradingView 위젯은 차트 기간을 자체 막대로 바꾸므로, 거기서는 이 버튼이
+              통계 기간만 바꾼다는 것을 라벨로 밝힌다. */}
+          <div style={{ display: 'flex', gap: 4, flexShrink: 0, alignItems: 'center', order: isMobile ? 3 : undefined }}
+               title={tvSymbol ? '차트 기간은 차트 위의 기간 막대로 바꿉니다. 이 버튼은 아래·오른쪽 통계(변동성·RSI·VaR·퀀트·패닉)를 계산하는 데이터 기간입니다. VaR 가 실제로 쓴 거래일 수는 VaR 제목에 있습니다.' : undefined}>
+            {tvSymbol && (
+              <span style={{ fontSize: 10, color: C.muted, whiteSpace: 'nowrap', marginRight: 2 }}>통계 기간</span>
+            )}
             {PERIODS.map(p => (
               <button key={p} onClick={() => setPeriod(p)}
                 style={{
@@ -500,12 +568,15 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                 {p.toUpperCase()}
               </button>
             ))}
-          </div>}
+            {loading && !switching && (
+              <span style={{ fontSize: 10, color: C.accent, whiteSpace: 'nowrap', marginLeft: 4 }}>계산 중…</span>
+            )}
+          </div>
 
           {/* 지표 토글 — 기본은 스토캐스틱만. 이평선은 기간마다, 볼린저는 따로 더한다.
               버튼 색은 선 색과 같다. TradingView 위젯은 선 색을 바꿀 수 없어(세 이평선이
               같은 색) 위젯일 때는 버튼을 중립색으로 두고 툴팁으로 알린다. */}
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', order: isMobile ? 4 : undefined }}>
             {MA_PERIODS.map(n => {
               const on = overlays.ma[n]
               const col = tvSymbol ? C.accent : ({ 20: C.ma20, 50: C.ma50, 200: C.ma200 } as const)[n]
@@ -529,43 +600,65 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
               }}>BB</button>
           </div>
 
-          {/* 타이틀 */}
-          {data && (
-            <div style={{ flex: 1, display: 'flex', alignItems: 'baseline', gap: 10 }}>
+          {/* 타이틀 — 이름은 한 줄. 넘치면 말줄임(…)이고 글자 중간에서 꺾지 않는다.
+              가격·등락률은 줄지 않는다. 휴대폰은 데이터가 오기 전에도 자리를 잡아
+              닫기 버튼이 첫 줄 오른쪽에 머문다. */}
+          {(data || isMobile) && (
+            // 휴대폰은 첫 줄을 통째로 쓴다 (닫기 버튼 자리만 남기고) — 검색칸이 같은 줄로
+            // 올라오면 이름이 폭 0 으로 눌린다.
+            <div style={{ flex: isMobile ? '1 1 calc(100% - 44px)' : 1, minWidth: 0, display: 'flex', alignItems: 'baseline', gap: 10,
+                          overflow: 'hidden', order: isMobile ? 0 : undefined }}>
+              {data && (<>
               {/* 한국은 **종목명만** — 코드는 붙이지 않는다. 이름은 사전(한글)을 먼저
                   본다: data.info.name 은 야후가 준 영문명("Samsung Electronics Co.,
                   Ltd.")이라 화면의 다른 곳과 이름이 달라진다. 둘 다 없으면 티커.
                   미국은 티커가 곧 이름이라 티커가 주, 회사명이 보조. */}
               {market === 'KR' ? (
-                <span style={{ color: C.text, fontSize: 15, fontWeight: 700 }}>
-                  {names[data.ticker] || data.info.name || data.ticker}
+                <span style={{ ...oneLine, color: C.text, fontSize: 15, fontWeight: 700 }}
+                      title={krName(data.ticker, data.info.name)}>
+                  {krName(data.ticker, data.info.name)}
                 </span>
               ) : (
                 <>
-                  <span style={{ color: C.text, fontSize: 15, fontWeight: 700, fontFamily: 'monospace' }}>
+                  <span style={{ ...oneLine, flexShrink: 0, color: C.text, fontSize: 15, fontWeight: 700, fontFamily: 'monospace' }}>
                     {data.ticker}
                   </span>
-                  <span style={{ color: C.muted, fontSize: 12 }}>{data.info.name}</span>
+                  <span style={{ ...oneLine, color: C.muted, fontSize: 12 }} title={data.info.name}>{data.info.name}</span>
                 </>
               )}
-              <span style={{ color: perfColor(data.risk.change_pct, C), fontSize: 13, fontWeight: 700, fontFamily: 'monospace' }}>
-                {formatPrice(data.risk.current_price)}
+              <span style={{ flexShrink: 0, whiteSpace: 'nowrap', color: perfColor(data.risk.change_pct, C), fontSize: 13, fontWeight: 700, fontFamily: 'monospace' }}>
+                {priceFor(data.ticker, data.risk.current_price)}
               </span>
-              <span style={{ color: perfColor(data.risk.change_pct, C), fontSize: 12 }}>
+              <span style={{ flexShrink: 0, whiteSpace: 'nowrap', color: perfColor(data.risk.change_pct, C), fontSize: 12 }}>
                 {fp(data.risk.change_pct)}
               </span>
+              {/* 헤더 가격이 마지막으로 끝난 세션의 것이 아니면 며칠 종가인지 밝힌다 (ISSUES R-1).
+                  예전에는 11-23 종가가 아무 표시 없이 현재가로 보였고, 같은 화면의 보유 행·상단
+                  띠는 11-24 공식 종가였다. 서버가 공식 종가를 알면 헤더는 그 값이라 표지가 없다. */}
+              {(() => {
+                const s = headerStaleness(data.bars_refresh)
+                return s && (
+                  <span title={s.title}
+                    style={{ flexShrink: 0, whiteSpace: 'nowrap', color: C.warn, fontSize: 10, fontWeight: 700,
+                             border: `1px solid ${C.warn}`, borderRadius: 3, padding: '0 4px' }}>
+                    {s.text}
+                  </span>
+                )
+              })()}
+              </>)}
             </div>
           )}
 
           {/* 닫기 */}
-          <button onClick={onClose}
-            style={{ background: 'none', border: 'none', color: C.muted, cursor: 'pointer', padding: 4 }}>
+          <button onClick={onClose} aria-label="닫기"
+            style={{ background: 'none', border: 'none', color: C.muted, cursor: 'pointer', padding: 4,
+                     flexShrink: 0, order: isMobile ? 1 : undefined }}>
             <X size={18} />
           </button>
         </div>
 
         {/* ── 로딩/에러 ────────────────────────────────────────────────────── */}
-        {loading && (
+        {switching && (
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: C.muted }}>
             <div style={{ textAlign: 'center' }}>
               <div style={{ width: 36, height: 36, border: `3px solid ${C.track}`, borderTopColor: C.accent, borderRadius: '50%', animation: 'spin 0.8s linear infinite', margin: '0 auto 12px' }} />
@@ -573,12 +666,12 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
             </div>
           </div>
         )}
-        {!loading && error && (
+        {!switching && error && (
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: C.down }}>
             {error}
           </div>
         )}
-        {!loading && !error && !data && (
+        {!switching && !error && !data && (
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: C.muted, flexDirection: 'column', gap: 12 }}>
             <Search size={36} opacity={0.3} />
             <div style={{ fontSize: 13 }}>티커를 검색하세요</div>
@@ -586,7 +679,7 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
         )}
 
         {/* ── 메인 콘텐츠 ─────────────────────────────────────────────────── */}
-        {!loading && !error && data && (
+        {!switching && !error && data && (
           <div style={{
             flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column',
             // 모바일에서는 내용이 화면보다 길다 — 잘라내지 말고 세로로 스크롤시킨다.
@@ -631,11 +724,15 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                   <div style={{ flex: isMobile ? '0 0 auto' : 1, height: isMobile ? 460 : undefined, minHeight: 0 }}>
                     <LightweightDailyChart
                       ohlcv={data.ohlcv}
-                      market={priceMarketOf(data.ticker)}
+                      unit={priceUnitOf(data.ticker)}
                       palette={lwcPalette}
+                      badgeText={ohlcAdjustedBadge(data.ohlc_adjusted)?.text ?? null}
+                      badgeTitle={ohlcAdjustedBadge(data.ohlc_adjusted)?.title}
                       overlays={overlays}
                       liveDate={data.bars_refresh?.live ? data.bars_refresh.last_date : null}
                       stale={data.bars_refresh?.ok === false}
+                      missingDate={data.bars_refresh?.behind === true
+                        ? (data.bars_refresh.missing_date ?? data.bars_refresh.expected_date ?? null) : null}
                     />
                   </div>
                 )}
@@ -659,8 +756,9 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                   {[
                     // 한국은 코드 줄을 빼고 이름만 둔다 (제목과 같은 사전 이름).
                     ...(market === 'KR' ? [] : [['티커', data.ticker]]),
-                    ['종목명',      market === 'KR' ? (names[data.ticker] || data.info.name) : data.info.name],
-                    ['섹터',        data.info.sector],
+                    ['종목명',      market === 'KR' ? krName(data.ticker, data.info.name) : data.info.name],
+                    // 섹터는 두 시장 모두 한글 — 페어는 "기술", 여기는 "Technology" 였다 (Q-15).
+                    ['섹터',        toKoSector(data.info.sector) || data.info.sector],
                     ['산업',        data.info.industry],
                     ['시가총액',    data.info.market_cap],
                     ['P/E',         data.info.pe != null ? fn(data.info.pe, 1) : 'N/A'],
@@ -683,6 +781,11 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                   <div style={{ fontSize: 10, color: C.muted, fontWeight: 700, letterSpacing: 1, textTransform: 'uppercase', marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
                     <TrendingUp size={11} /> 성과
                   </div>
+                  {/* 성과표가 헤더와 다른 날 종가 기준이면 밝힌다 — 막 끝난 세션의 봉이 없으면 1W·1M·
+                      YTD·52주가 그 앞 세션 종가를 '현재' 로 쟀다 (검토 rules-ui:5). 성과는 양 끝 종가만
+                      쓰므로 중간 구멍(hole)은 표시하지 않는다. */}
+                  <LagNote lag={detailLag(data.bars_refresh, 'perf_as_of', { hole: false })}
+                           subject="성과는" color={C.warn} />
                   {[
                     ['1W',   data.performance['1w']],
                     ['1M',   data.performance['1m']],
@@ -700,8 +803,8 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                   ))}
                   <div style={{ borderTop: `1px solid ${C.border}`, marginTop: 4, paddingTop: 4 }}>
                     {[
-                      ['52W 고가', formatPrice(data.performance.s52w_high)],
-                      ['52W 저가', formatPrice(data.performance.s52w_low)],
+                      ['52W 고가', priceFor(data.ticker, data.performance.s52w_high)],
+                      ['52W 저가', priceFor(data.ticker, data.performance.s52w_low)],
                     ].map(([k, v]) => (
                       <div key={k} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 2, fontSize: 11 }}>
                         <span style={{ color: C.muted }}>{k}</span>
@@ -716,12 +819,16 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                   <div style={{ fontSize: 10, color: C.muted, fontWeight: 700, letterSpacing: 1, textTransform: 'uppercase', marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
                     <TrendingDown size={11} /> 리스크/기술적 지표
                   </div>
+                  {/* 막 끝난 세션의 봉이 없어 RSI·변동성·평균 거래량이 그 앞 세션까지로 잰 값이면
+                      밝힌다 — 헤더·현재가는 공식 종가일 수 있어 두 날짜가 다르다 (ISSUES R-1). */}
+                  <LagNote lag={detailLag(data.bars_refresh, 'stats_as_of')}
+                           subject="변동성·RSI·평균 거래량은" color={C.warn} />
                   {[
                     ['Beta',          fn(data.risk.beta)],
                     ['변동성',        data.risk.volatility != null ? `${fn(data.risk.volatility, 1)}%` : 'N/A'],
                     ['평균 거래량',   fvol(data.risk.avg_volume)],
                     ['RSI(14)',       data.risk.rsi14 != null ? fn(data.risk.rsi14, 1) : 'N/A'],
-                    ['현재가',        formatPrice(data.risk.current_price)],
+                    ['현재가',        priceFor(data.ticker, data.risk.current_price)],
                     ['등락률',        null],
                   ].map(([k, v]) => (
                     <div key={k as string} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 3, fontSize: 11 }}>
@@ -751,6 +858,26 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
               alignItems: isMobile ? 'stretch' : 'flex-start',
               borderTop: `1px solid ${C.border}`, background: C.panel,
             }}>
+
+              {/* 하단 바의 기준일 — 퀀트·국면·패닉은 quant_as_of, VaR 는 위험 지표와 같은 stats_as_of.
+                  막 끝난 세션의 봉이 없으면 이 칸들이 그 앞 세션 종가로 잰 값인데 아무 표시가 없었다
+                  (헤더는 공식 종가라 최신이었다 — 검토 rules-ui:5). 둘이 같은 말이면 한 번만 적는다. */}
+              {(() => {
+                const q = detailLag(data.bars_refresh, 'quant_as_of')
+                const v = detailLag(data.bars_refresh, 'stats_as_of')
+                if (!q && !v) return null
+                const same = q && v && q.kind === v.kind && q.day === v.day
+                const parts = same
+                  ? [{ l: q!, s: '퀀트·국면·패닉·VaR 는' }]
+                  : [q && { l: q, s: '퀀트·국면·패닉 점수는' }, v && { l: v, s: 'VaR 는' }]
+                      .filter((p): p is { l: NonNullable<typeof q>; s: string } => !!p)
+                return (
+                  <div style={{ flex: '0 0 100%', width: '100%', padding: '6px 14px 0', fontSize: 10, color: C.warn }}
+                       title={parts.map(p => p.l.title).join(' ')}>
+                    {parts.map(p => lagText(p.s, p.l)).join(' · ')}
+                  </div>
+                )
+              })()}
 
               {/* 퀀트 스코어보드 */}
               <div style={{ flex: cellFlex, minWidth: 0, padding: '10px 14px', ...cellBorder }}>
@@ -860,19 +987,25 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                   <span style={{ fontSize: 11, color: C.muted }}>/100</span>
                 </div>
                 <PanicBar score={data.quant.panic_score ?? null} />
-                {data.quant.panic_components && (
-                  <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
-                    {([['RSI','rsi'],['낙폭','drawdown'],['고점대비','vs_52w_high'],['거래량','volume'],['변동성','volatility']] as const).map(([ko,k]) => {
-                      const v = (data.quant.panic_components as any)?.[k]
-                      if (v == null) return null
-                      return (
-                        <span key={k} style={{ fontSize: 9, color: C.muted }}>
-                          {ko} <span style={{ color: C.text, fontFamily: 'monospace' }}>{v}</span>
-                        </span>
-                      )
-                    })}
-                  </div>
-                )}
+                {/* 구성 요소는 원래 지표가 아니라 **0–100 점수**다 (높을수록 공포가 적음).
+                    `RSI 68` `고점대비 0` 으로 적으면 원 지표로 읽혀, 같은 창의 RSI(14)
+                    53.4 와 어긋나 보이고 52주 고점 −49% 종목이 '고점대비 0' 이 됐다 (Q-11).
+                    무엇을 잰 점수인지는 마우스를 올리면 나온다. */}
+                {(() => {
+                  const rows = panicRows(data.quant.panic_components as Record<string, unknown> | undefined)
+                  return rows.length > 0 && (
+                    <>
+                      <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
+                        {rows.map(r => (
+                          <span key={r.key} title={r.title} style={{ fontSize: 9, color: C.muted, whiteSpace: 'nowrap', cursor: 'help' }}>
+                            {r.label} <span style={{ color: C.text, fontFamily: 'monospace' }}>{r.value}</span>
+                          </span>
+                        ))}
+                      </div>
+                      <div style={{ fontSize: 9, color: C.dim, marginTop: 3 }}>{PANIC_SCALE_NOTE}</div>
+                    </>
+                  )
+                })()}
                 <div style={{ fontSize: 10, color: C.down, marginTop: 6, fontWeight: 600 }}>
                   시그널 상태: {data.quant.panic_status}
                 </div>
@@ -881,7 +1014,13 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
               {/* VaR */}
               <div style={{ flex: cellFlex, minWidth: 0, padding: '10px 14px' }}>
                 <div style={{ fontSize: 10, color: C.muted, fontWeight: 700, letterSpacing: 1, textTransform: 'uppercase', marginBottom: 4 }}>
-                  95% VaR (Historical)
+                  {/* 실제로 쓴 거래일 수를 같이 적는다 — 기간 버튼이 바꾸지만 기간과 같지는
+                      않다(서버가 최근 1년까지만 쓴다). 그래서 기간 이름이 아니라 히스토그램의
+                      표본 수(응답 그대로)를 적는다 — 규칙을 여기서 베끼면 서버와 갈린다. */}
+                  95% VaR (Historical{(() => {
+                    const n = data.var.return_dist.reduce((a, d) => a + d.count, 0)
+                    return n > 0 ? ` · 최근 ${n}거래일` : ''
+                  })()})
                 </div>
                 <VarChart dist={data.var.return_dist} var95={data.var.var95} />
                 {data.var.var95 != null && (

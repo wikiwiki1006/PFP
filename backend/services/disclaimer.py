@@ -56,6 +56,11 @@ AI_LABEL_REPORT = "※ 이 리포트는 생성형 AI가 작성한 AI 생성물�
 # 전날 브리핑은 본문 전체를 모델이 쓴다 (2026-10 에 '계산 사실 + AI 서술' 방식으로
 # 바꿨다가 사용자 요청으로 되돌렸다). 문구도 '전체' 로 적는다.
 AI_LABEL_BRIEF = "※ 이 브리핑은 생성형 AI가 작성한 AI 생성물입니다."
+# AI 피드백(터미널의 포트폴리오 섹터 코멘트)만 고지와 표기가 없었다 (ISSUES L-2,
+# 운영자 결정 2026-11-23: 기능은 유지하고 빠진 고지만 붙인다). 카드가 짧아 본문에
+# 붙이지 않고 응답 필드(`disclaimer`·`ai_label`)로 준다 — routers/macro.py.
+# 프론트 사본(Disclaimer.tsx)에 같은 문장의 `AI_LABEL_FEEDBACK` 을 둔다.
+AI_LABEL_FEEDBACK = "※ 이 피드백은 생성형 AI가 작성한 AI 생성물입니다."
 
 
 def append_disclaimer(markdown: str, ai_label: str | None = None) -> str:

@@ -269,6 +269,7 @@ def _rows_for(fmp_on, earnings, dividends, price=342.56) -> dict:
     fmp_on.setattr(fmp, "earnings", lambda sym, limit=8: earnings)
     fmp_on.setattr(fmp, "dividends", lambda sym, limit=12: dividends)
     fmp_on.setattr(md, "_cached", lambda key, ttl, f: f())
+    fmp_on.setattr("backend.services.shared_cache.get_or_fetch", lambda key, fetch, **kw: fetch())   # 공용 캐시도 거치지 않는다
     fmp_on.setattr("backend.services.live_quotes.get_quotes",
                    lambda tickers, **kw: {t: {"price": price} for t in tickers} if price else {})
     with mock.patch("yfinance.Ticker", side_effect=AssertionError("미국인데 yfinance")):
@@ -333,6 +334,7 @@ def test_an_fmp_failure_keeps_the_row_and_logs(fmp_on, caplog):
     fmp_on.setattr(fmp, "earnings", mock.Mock(side_effect=fmp.FMPError("down")))
     fmp_on.setattr(fmp, "dividends", mock.Mock(side_effect=fmp.FMPRateLimited("429")))
     fmp_on.setattr(md, "_cached", lambda key, ttl, f: f())
+    fmp_on.setattr("backend.services.shared_cache.get_or_fetch", lambda key, fetch, **kw: fetch())   # 공용 캐시도 거치지 않는다
     with caplog.at_level(logging.WARNING):
         row = md.get_earnings_dividends(["AAPL"])[0]
     assert row == {"ticker": "AAPL", "earn_date": "N/A", "div_date": "-", "div_yield": None}
@@ -343,13 +345,20 @@ def test_an_fmp_failure_keeps_the_row_and_logs(fmp_on, caplog):
 def test_korean_tickers_stay_on_yfinance_for_earnings(fmp_on):
     fmp_on.setattr(fmp, "earnings", mock.Mock(side_effect=AssertionError("한국인데 FMP")))
     fmp_on.setattr(md, "_cached", lambda key, ttl, f: f())
+    fmp_on.setattr("backend.services.shared_cache.get_or_fetch", lambda key, fetch, **kw: fetch())   # 공용 캐시도 거치지 않는다
+    # 한국 배당수익률은 야후 dividendYield 가 아니라 최근 12개월 실지급 합 ÷ 현재가다
+    # (ISSUES D-1 — 야후가 특별배당을 ×4 로 연환산해 삼성전자 10.05% 가 나왔다).
+    # 그래서 info 의 10.05 는 무시되고, 지급 이력 1,000 + 1,000 원 ÷ 100,000 원 = 2.00%.
     tk = mock.Mock()
     tk.calendar = {}
-    tk.dividends = pd.Series(dtype=float)
-    tk.info = {"dividendYield": 2.1}
+    tk.dividends = pd.Series([1000.0, 1000.0],
+                             index=pd.to_datetime(["2026-05-01", "2026-08-01"]))
+    tk.info = {"dividendYield": 10.05}
+    fmp_on.setattr(md, "_live_price", lambda t: 100_000.0)
+    fmp_on.setattr(md, "_kr_today", lambda: pd.Timestamp("2026-11-20").date())
     with mock.patch("yfinance.Ticker", lambda t: tk):
         row = md.get_earnings_dividends(["005930.KS"])[0]
-    assert row["div_yield"] == "2.10%"
+    assert row["div_yield"] == "2.00%"
 
 
 # ── market_data: VIX ────────────────────────────────────────────────────────────
@@ -409,6 +418,7 @@ def test_us_sector_frame_is_db_plus_todays_live_price(fmp_on, status, today, exp
     fmp_on.setattr(md, "sector_etfs_for", lambda market="US": _ETFS)
     fmp_on.setattr(md, "get_close_df", lambda *a, **kw: _sector_frame())
     fmp_on.setattr(md, "_cached", lambda key, ttl, f: f())
+    fmp_on.setattr("backend.services.shared_cache.get_or_fetch", lambda key, fetch, **kw: fetch())   # 공용 캐시도 거치지 않는다
     fmp_on.setattr("backend.services.market_calendar.us_market_status", lambda *a, **k: status)
     fmp_on.setattr("backend.services.market_calendar.now_et",
                    lambda: datetime.fromisoformat(today + "T12:00:00").replace(tzinfo=_ET))
@@ -432,6 +442,7 @@ def test_us_sector_frame_keeps_the_db_close_after_collection(fmp_on):
     fmp_on.setattr(md, "sector_etfs_for", lambda market="US": [("Technology", "XLK")])
     fmp_on.setattr(md, "get_close_df", lambda *a, **kw: frame)
     fmp_on.setattr(md, "_cached", lambda key, ttl, f: f())
+    fmp_on.setattr("backend.services.shared_cache.get_or_fetch", lambda key, fetch, **kw: fetch())   # 공용 캐시도 거치지 않는다
     fmp_on.setattr("backend.services.market_calendar.us_market_status", lambda *a, **k: "post")
     fmp_on.setattr("backend.services.market_calendar.now_et",
                    lambda: datetime(2026, 11, 20, 18, 0, tzinfo=_ET))
@@ -444,6 +455,7 @@ def test_us_sector_frame_keeps_the_db_close_after_collection(fmp_on):
 
 def test_korean_sector_frame_stays_on_yfinance(fmp_on):
     fmp_on.setattr(md, "_cached", lambda key, ttl, f: f())
+    fmp_on.setattr("backend.services.shared_cache.get_or_fetch", lambda key, fetch, **kw: fetch())   # 공용 캐시도 거치지 않는다
     fmp_on.setattr(md, "get_close_df", mock.Mock(side_effect=AssertionError("한국 섹터를 DB 경로로")))
     etfs = [e for _, e in md.sector_etfs_for("KR")]
     data = pd.DataFrame({e: [1.0, 2.0] for e in etfs}, index=_DAYS[:2])
@@ -465,6 +477,7 @@ def test_us_macro_news_comes_from_fmp_general_news(fmp_on):
 
     fmp_on.setattr(fmp, "general_news", fake_general)
     fmp_on.setattr(md, "_cached", lambda key, ttl, f: f())
+    fmp_on.setattr("backend.services.shared_cache.get_or_fetch", lambda key, fetch, **kw: fetch())   # 공용 캐시도 거치지 않는다
     with mock.patch("yfinance.Search", side_effect=AssertionError("미국 시장 뉴스를 야후 검색으로")), \
          mock.patch("backend.services.daily_report._fetch_yf_news", lambda sym, max_items=2: []):
         out = md.get_portfolio_news(["AAPL"], market="US")
@@ -479,6 +492,7 @@ def test_us_macro_news_comes_from_fmp_general_news(fmp_on):
 def test_korean_macro_news_does_not_use_fmp(fmp_on):
     fmp_on.setattr(fmp, "general_news", mock.Mock(side_effect=AssertionError("한국 시장 뉴스를 FMP 로")))
     fmp_on.setattr(md, "_cached", lambda key, ttl, f: f())
+    fmp_on.setattr("backend.services.shared_cache.get_or_fetch", lambda key, fetch, **kw: fetch())   # 공용 캐시도 거치지 않는다
     searched: list[str] = []
 
     def fake_search(sym, *a, **kw):
@@ -544,6 +558,7 @@ def test_ticker_exists_falls_back_to_fmp_quote(fmp_on):
     from backend.routers import portfolio as pr
     _universe(fmp_on, None)
     fmp_on.setattr(md, "_cached", lambda key, ttl, f: f())
+    fmp_on.setattr("backend.services.shared_cache.get_or_fetch", lambda key, fetch, **kw: fetch())   # 공용 캐시도 거치지 않는다
     fmp_on.setattr(fmp, "quote", lambda sym: {"price": 12.0} if sym == "ZZETF" else None)
     with mock.patch("yfinance.Ticker", side_effect=AssertionError("미국인데 yfinance")):
         assert pr.ticker_exists("zzetf", market="US")["exists"] is True

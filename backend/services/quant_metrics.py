@@ -176,24 +176,46 @@ def compute_quant_score(close: pd.Series, info: dict, er: Optional[float] = None
     }
 
 
+# 공포 패널 하위 항목의 뜻. **원 지표가 아니라 0–100 점수이고, 높을수록 덜 공포**다
+# (ISSUES Q-11). 화면이 '낙폭 87' '고점대비 0' 처럼 원 지표 이름만 붙여 그려서,
+# 52주 고점 대비 −49% 인 삼성전자가 '고점대비 0' 으로 읽혔다 (−25% 이하면 점수 0).
+# 원래 값은 `raw` 에 따로 싣는다. 키(`components` 의 rsi·drawdown…)는 그대로 둔다 —
+# 화면·캐시된 본문이 그 키를 읽는다.
+PANIC_COMPONENT_SCALE = {"min": 0, "max": 100, "higher_means": "less_fear"}
+PANIC_COMPONENT_LABELS = {
+    "rsi":         "RSI(14) 점수",
+    "drawdown":    "낙폭 점수",
+    "vs_52w_high": "52주 고점 근접 점수",
+    "volume":      "거래량 안정 점수",
+    "volatility":  "변동성 안정 점수",
+}
+
+
 def compute_panic_score(close: pd.Series, volume: Optional[pd.Series] = None) -> dict:
     """패닉/탐욕 점수 (0=극단적 공포, 100=탐욕).
 
     CNN Fear & Greed 의 구성을 종목 단위로 옮긴 것. 가격·거래량만 쓰므로
     어떤 종목에서도 계산 가능하다.
     낮을수록 과매도 → 역발상 매수 구간, 높을수록 과열.
+
+    하위 항목(`components`)은 전부 0–100 점수이고 **높을수록 덜 공포**다
+    (`component_scale`·`component_labels`). 원 지표는 `raw` 에 있다.
     """
+    from backend.services.trading_signals import latest_wilder_rsi
+
     c = close.dropna().astype(float)
     if len(c) < 30:
         return {"score": None, "status": "데이터 부족", "components": {}}
 
     ret = c.pct_change().dropna()
 
-    # ① RSI(14) — 과매수/과매도
-    r = ret.tail(14)
-    up = float(r[r > 0].mean()) if (r > 0).any() else 0.0
-    dn = float(-r[r < 0].mean()) if (r < 0).any() else 1e-9
-    rsi = 100 - 100 / (1 + up / max(dn, 1e-9))
+    # ① RSI(14) — 과매수/과매도. 종목 상세의 RSI(14) 와 **같은 함수**다 (ISSUES Q-11).
+    # 예전 식은 최근 14일 중 상승일끼리·하락일끼리만 평균해 일수 비중을 무시했다 —
+    # 상승 3일·하락 11일이어도 평균 폭만 같으면 50 이 나왔다 (AAPL 패널 68 vs RSI 53.4).
+    # RSI 값이 곧 점수다 (높을수록 과열 = 덜 공포).
+    rsi = latest_wilder_rsi(c, 14)
+    if rsi is None:
+        return {"score": None, "status": "데이터 부족", "components": {}}
 
     # ② 현재 낙폭 — 고점 대비 -30% 를 공포 바닥으로
     dd = float((c / c.cummax() - 1).iloc[-1])
@@ -204,7 +226,8 @@ def compute_panic_score(close: pd.Series, volume: Optional[pd.Series] = None) ->
     hi_score = _clip100((1 + hi / 0.25) * 100)
 
     # ④ 거래량 급증 — 패닉 매도 때 거래량이 튄다
-    if volume is not None and len(volume.dropna()) >= 60:
+    vol_measured = volume is not None and len(volume.dropna()) >= 60
+    if vol_measured:
         v = volume.dropna().astype(float)
         vr = float(v.tail(5).mean() / max(float(v.tail(60).mean()), 1e-9))
     else:
@@ -236,8 +259,13 @@ def compute_panic_score(close: pd.Series, volume: Optional[pd.Series] = None) ->
         "score":      round(_clip100(score)),
         "status":     status,
         "components": comps,
-        "raw": {"drawdown_pct": round(dd * 100, 2), "vs_52w_high_pct": round(hi * 100, 2),
-                "volume_ratio": round(vr, 2)},
+        "component_scale":  PANIC_COMPONENT_SCALE,
+        "component_labels": PANIC_COMPONENT_LABELS,
+        # 원 지표. 거래량 자료가 없으면 거래량 점수는 중립(배율 1.0 가정)이라 원값은 None.
+        "raw": {"rsi14": rsi,
+                "drawdown_pct": round(dd * 100, 2), "vs_52w_high_pct": round(hi * 100, 2),
+                "volume_ratio": round(vr, 2) if vol_measured else None,
+                "volatility_ratio": round(vz, 2)},
     }
 
 

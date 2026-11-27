@@ -68,7 +68,8 @@ def test_list_reports_queries_only_own(monkeypatch):
 
 def test_own_shared_report_still_listed(monkeypatch):
     """내가 만든 리포트는 공용으로 저장됐어도 내 목록에 남아야 한다."""
-    rows = [("lens_AAPL.md", "equity_research", {}, datetime(2026, 8, 21), "shared", "alice")]
+    # 뒤의 두 열은 본문 바이트 수(octet_length(content))와 브리핑 본문 머리(브리핑이 아니면 NULL)
+    rows = [("lens_AAPL.md", "equity_research", {}, datetime(2026, 8, 21), "shared", "alice", 1234, None)]
     _patch(monkeypatch, rows)
 
     out = repo.list_reports("alice")

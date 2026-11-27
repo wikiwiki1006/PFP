@@ -143,7 +143,7 @@ def test_registration_cache_expires(monkeypatch):
     import backend.services.auth as A
     import backend.db.users_repo as ur
 
-    monkeypatch.setattr(ur, "get_user", lambda uid: None)
+    monkeypatch.setattr(ur, "user_exists", lambda uid: False)   # 행 없음
     monkeypatch.setattr(A, "_REGISTRATION_TTL_SECONDS", 0.05)
     A._registered.clear()
 
@@ -161,14 +161,17 @@ def test_valid_cache_survives_db_outage(monkeypatch):
     import backend.db.users_repo as ur
 
     def _boom(uid): raise RuntimeError("DB 끊김")
-    monkeypatch.setattr(ur, "get_user", _boom)
+    monkeypatch.setattr(ur, "user_exists", _boom)
     monkeypatch.setattr(A, "_REGISTRATION_TTL_SECONDS", 0.0)   # 항상 재확인
     A._registered.clear()
 
     A._registered["u"] = time.time()
     assert A.is_registered("u") is True           # 캐시가 있으면 통과
     A._registered.clear()
-    assert A.is_registered("u") is False          # 근거가 없으면 막는다
+    # 근거가 없으면 막는다 — '미가입(False → 403)' 이 아니라 '확인 불가(503)' 로 (ISSUES Q-41)
+    from backend.db import DBBusy
+    with pytest.raises(DBBusy):
+        A.is_registered("u")
 
 
 def test_local_run_never_deletes_an_auth_account(env, monkeypatch):

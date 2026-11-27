@@ -332,7 +332,9 @@ def _krx_trading_days_fetch() -> frozenset:
     # 2시간 동안 계속 나온다 — 실제로 소스를 하나에서 셋으로 늘린 직후 옛
     # 484일 목록(09-10 이 빠진 것)이 그대로 반환됐다. 키가 구성을 담으면
     # 코드 변경이 곧 캐시 무효화가 된다.
-    key = "krx_trading_days:" + ",".join(_KRX_CALENDAR_SOURCES)
+    # v2: 개장일 판정에 Open·Volume 도 쓴다 (Close 가 비는 마감 직후 창). 규칙이 바뀌면
+    # 옛 판정으로 만든 목록이 2시간 남지 않게 키를 바꾼다.
+    key = "krx_trading_days:v2:" + ",".join(_KRX_CALENDAR_SOURCES)
 
     cached = get_common(key)
     if cached:
@@ -348,9 +350,20 @@ def _krx_trading_days_fetch() -> frozenset:
     for tkr in _KRX_CALENDAR_SOURCES:
         try:
             hist = yf.Ticker(tkr).history(period="2y")
-            # Close 가 있는 날만 센다. 값이 없는 행(거래정지·데이터 공백)은
-            # 그 소스에게는 개장일의 증거가 되지 못한다. 다른 소스가 메운다.
-            got = {d.date() for d in hist.index[hist["Close"].notna()]}
+            # 체결 흔적이 있는 날을 센다 — Close·Open 중 하나라도 있거나 거래량이 있으면.
+            # 값이 전부 없는 행(거래정지·데이터 공백)은 개장일의 증거가 되지 못한다.
+            #
+            # Close 만 보면 안 된다: 야후는 한국 장 마감 뒤 몇 시간 동안 당일 봉을
+            # Open·High·Low·Volume 은 채우고 **Close 만 NaN** 으로 둔다 (2026-11-25
+            # 02:17 KST 실측, 세 소스 모두 11-24). 그 사이 캐시가 다시 만들어지면 그날이
+            # 휴장일로 빠져 last_completed_kr_session 이 하루 뒤로 물러나고, 그날 종가가
+            # save_prices_to_db 에서 '비거래일' 로 거부된다 (2026-09-10 사고와 같은 꼴).
+            evidence = hist["Close"].notna()
+            if "Open" in hist.columns:
+                evidence |= hist["Open"].notna()
+            if "Volume" in hist.columns:
+                evidence |= hist["Volume"].fillna(0) > 0
+            got = {d.date() for d in hist.index[evidence]}
             if got:
                 per_source[tkr] = got
             else:
@@ -366,11 +379,32 @@ def _krx_trading_days_fetch() -> frozenset:
 
     days = set().union(*per_source.values())
 
+    # 방금 끝난 세션이 일봉에 아직 없을 수 있다. 야후는 마감 뒤 몇 시간 동안 그날
+    # 행을 Close 만 비우거나(→ 위 판정이 Open·Volume 으로 잡는다) **행 자체를 빼고**
+    # 준다 (2026-11-25 02:28 KST 실측: history·download 모두 11-24 행 없음). 그동안
+    # 캘린더가 그날을 휴장으로 보면 last_completed_kr_session 이 하루 물러나고 그날
+    # 종가가 DB 쓰기 가드에서 거부된다. 지수의 차트 메타(`regularMarketTime`)가 가리키는
+    # 세션 날짜를 개장일 증거로 더한다 — 그 날 체결이 있었다는 직접 증거다.
+    meta_added = None
+    try:
+        from backend.services.live_quotes import fetch_session_close
+        rec = fetch_session_close(_KRX_CALENDAR_SOURCES[0])
+        meta_day = rec.get("day") if rec else None
+        if (meta_day is not None and meta_day.weekday() < 5
+                and meta_day <= now_kst().date() and meta_day not in days
+                and (not days or meta_day > max(days))):
+            days.add(meta_day)
+            meta_added = meta_day
+            logger.info("KRX 캘린더: 일봉에 아직 없는 세션 %s 를 차트 메타로 더했다", meta_day)
+    except Exception as e:
+        logger.warning("KRX 캘린더: 차트 메타로 최근 세션 확인 실패 (일봉만 쓴다): %s", e)
+
     # 합집합이 메워 준 구멍을 남긴다. 최근 30일만 본다 — 2년 전 거래정지까지
     # 전부 찍으면 신호가 아니라 소음이 된다.
     recent = now_kst().date() - timedelta(days=30)
     for tkr, got in per_source.items():
-        gaps = sorted(d for d in days - got if d >= recent)
+        # 메타로 더한 날은 '다른 소스가 메운 구멍' 이 아니다 — 세 소스 모두 아직 그 행이 없다.
+        gaps = sorted(d for d in days - got if d >= recent and d != meta_added)
         if gaps:
             logger.warning(
                 "KRX 캘린더: %s 에 최근 개장일 %d일이 없습니다 (%s%s) — 다른 소스로 메웠습니다",
@@ -598,7 +632,8 @@ def price_can_move(ticker: str) -> bool:
       · 미국 주식  → 프리·정규·애프터마켓 (04:00~20:00 ET, 거래일만)
       · 한국 주식  → 시간외 포함 08:30~18:00 KST, 평일만
       · 일본 지수  → 08:30~16:00 JST, 평일만 (^N225 는 마퀴에 실린다)
-      · 그 외      → 항상 True (암호화폐·환율·선물)
+      · 환율       → 주말 휴장(금 17:00 → 일 17:00 ET) 밖에서만
+      · 그 외      → 항상 True (암호화폐·선물)
 
     **시장 하나로 뭉뚱그리면 안 된다.** live_prices 는
     `is_us_market_open()` 하나로 전 종목을 게이트하고 있었다. KRX 정규장
@@ -617,9 +652,32 @@ def price_can_move(ticker: str) -> bool:
         return is_kr_extended_hours()
     if uses_jp_session_calendar(ticker):
         return is_jp_extended_hours()
+    if is_fx_ticker(ticker):
+        return fx_weekend_closed_since() is None
     if uses_us_session_calendar(ticker):
         return is_us_extended_hours()
     return True
+
+
+def is_fx_ticker(ticker: str) -> bool:
+    """야후 환율 티커 (`USDKRW=X`, `JPYKRW=X`)."""
+    return str(ticker).upper().strip().endswith("=X")
+
+
+def fx_weekend_closed_since(now=None):
+    """외환시장 주말 휴장(금 17:00 ET → 일 17:00 ET) 중이면 그 시작 시각, 아니면 None.
+
+    휴장 중에는 가격이 변하지 않으므로 다시 조회하지 않고(`price_can_move`), 휴장
+    시작 전에 기록된 캐시는 한 번 다시 받는다(`live_quotes._predates_last_close`).
+    """
+    if ET is None:
+        return None
+    n = (now or now_et()).astimezone(ET)
+    wd = n.weekday()                     # 월 0 … 금 4, 토 5, 일 6
+    fri = (n - timedelta(days=(wd - 4) % 7)).replace(hour=17, minute=0, second=0, microsecond=0)
+    if (wd == 4 and n >= fri) or wd == 5 or (wd == 6 and n.hour < 17):
+        return fri
+    return None
 
 
 def uses_session_calendar(ticker: str) -> bool:
@@ -656,6 +714,8 @@ def market_session(ticker: str) -> str:
         return kr_market_status()
     if uses_jp_session_calendar(ticker):
         return jp_market_status()
+    if is_fx_ticker(ticker):
+        return "closed" if fx_weekend_closed_since() is not None else "open"
     if uses_us_session_calendar(ticker):
         return us_market_status()
     return "open"

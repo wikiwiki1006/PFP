@@ -75,6 +75,82 @@ class WriteLockUnavailable(DBBusy):
     """
 
 
+class DBUnavailable(DBBusy):
+    """DB 에 연결할 수 없다 (풀이 없거나 재연결에 실패했다).
+
+    예전에는 `RuntimeError("DB 풀 미초기화")` 였고 500 으로 나갔다. 일시 장애는
+    다시 시도하면 되는 상태이므로 503 이다 (`main.py` 핸들러).
+    """
+
+
+# ── 자동 재연결 ───────────────────────────────────────────────────────────────
+#
+# 풀을 한 번 잃으면(기동 때 연결 실패, 재초기화 실패) `_pool` 이 None 으로
+# 굳고, 그 뒤로는 DB 가 돌아와도 프로세스를 재시작할 때까지 "DB 미연결" 이었다
+# (2026-11-22 23:20–23:49 Neon 장애 뒤 실측, ISSUES Q-40). 이제 요청이 올 때
+# 일정 간격으로 다시 붙어 본다.
+#
+# 앱 기동(main.on_startup)이 켤 때만 동작한다. pytest 의 대부분은 DB 없이
+# `is_available() == False` 에 기대고, 소켓 가드는 libpq 를 못 막아서
+# (CLAUDE.md §4) 여기서 몰래 붙으면 느려지거나 실DB 에 닿는다.
+_auto_reconnect = False
+_on_reconnect: Optional[Any] = None
+_last_reconnect_try = 0.0
+_RECONNECT_EVERY = float(os.getenv("DB_RECONNECT_EVERY", "15"))
+# 죽은 호스트에 붙느라 요청이 수십 초 멈추지 않게 한다 (장애 중 /api/health 가
+# 60초 넘게 응답하지 않았다). TCP keepalive 는 이미 열린 커넥션이 죽은 것을
+# 약 1분 안에 알아채게 한다.
+_CONNECT_KW = {
+    "connect_timeout": int(os.getenv("DB_CONNECT_TIMEOUT", "5")),
+    "keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3,
+}
+
+
+def enable_auto_reconnect(on_reconnect=None) -> None:
+    """앱 기동 때 한 번 부른다. `on_reconnect` 는 풀을 새로 얻었을 때 부를 함수
+    (기동 때 못 한 스키마 적용 등 — 이미 했으면 그 함수가 알아서 건너뛴다).
+    예외는 로그만 남긴다."""
+    global _auto_reconnect, _on_reconnect
+    _auto_reconnect = True
+    _on_reconnect = on_reconnect
+
+
+def _maybe_reconnect() -> bool:
+    """풀이 있으면 True. 없으면 간격을 지켜 **한 스레드만** 다시 만들어 본다.
+
+    다른 스레드가 이미 연결을 시도 중이면 기다리지 않고 False 를 돌려준다.
+    기다리게 하면 장애 중 모든 요청이 connect_timeout 만큼 줄을 서고, 앞사람이
+    실패하면 다음 사람이 또 시도해 스레드풀이 마른다 — 이 기능이 고치려던 '장애 중
+    서버 정지' 를 다시 만든다. 시도 시각은 연결을 시도하기 전에 찍는다.
+    """
+    global _last_reconnect_try
+    if _pool is not None:
+        return True
+    if not _auto_reconnect or not _PSYCOPG2_OK:
+        return False
+    import time
+    now = time.time()
+    if now - _last_reconnect_try < _RECONNECT_EVERY:
+        return False
+    if not _reinit_lock.acquire(blocking=False):
+        return False
+    try:
+        if _pool is not None:
+            return True
+        _last_reconnect_try = now
+        if not init_pool():
+            return False
+    finally:
+        _reinit_lock.release()
+    logger.warning("DB 연결 복구 — 풀을 다시 만들었다.")
+    if _on_reconnect is not None:
+        try:
+            _on_reconnect()
+        except Exception as e:
+            logger.error(f"DB 재연결 후속 작업 실패: {e}")
+    return True
+
+
 def _dsn() -> str:
     """psycopg2 연결 문자열.
 
@@ -101,10 +177,10 @@ def _dsn() -> str:
         f"dbname={os.getenv('DB_NAME', 'postgres')} "
         f"user={os.getenv('DB_USER', 'postgres')} "
         f"password={os.getenv('DB_PASSWORD', '')} "
-        f"connect_timeout=10 "
         f"{ssl_part}"
-        f"keepalives=1 keepalives_idle=60 keepalives_interval=10 keepalives_count=5"
-    )
+        # connect_timeout·keepalive 는 _CONNECT_KW 한 곳에서만 정한다 (풀을 만들 때
+        # kwargs 가 DSN 값을 덮으므로 여기 적은 값은 효과가 없었다).
+    ).strip()
 
 
 def _dsn_label() -> str:
@@ -129,16 +205,17 @@ def init_pool(minconn: int = 2, maxconn: Optional[int] = None) -> bool:
     동시 접속이 늘수록 그 대기가 그대로 응답 지연이 된다.
     DB(Neon) 는 900 연결까지 받으므로 5 인스턴스 × 80 = 400 은 여유가 있다.
 
-    **두 배인 이유는 쓰기 요청이 커넥션을 두 개 쥐기 때문이다.**
-    `portfolio_repo.user_write_lock` 이 advisory lock 용으로 하나를 잡아
-    핸들러가 끝날 때까지 놓지 않고, 그 안의 실제 쿼리가 `get_conn()` 으로
-    또 하나를 꺼낸다 (실측으로 확인: 요청 1건 = 커넥션 2개).
-    예전 값 40 은 "1요청 = 1커넥션" 을 가정한 값이었고, 락이 들어오면서 그
-    가정이 깨졌는데 숫자는 그대로였다. 그래서 쓰기 20건이면 40개가 다 나갔다.
+    **두 배를 정한 근거는 이제 없다 (2026-11-23).** 예전에는 쓰기 요청이
+    커넥션을 두 개 쥐었다 — `portfolio_repo.user_write_lock` 이 advisory lock 용
+    하나를 블록 끝까지 쥐고, 그 안의 쿼리가 `get_conn()` 으로 또 하나를 꺼냈다
+    (실측: 요청 1건 = 커넥션 2개). 지금은 락 커넥션이 그 요청의 **트랜잭션
+    자체**다 (아래 "요청 단위 트랜잭션"): 블록 안의 `get_conn()` 은 같은 커넥션을
+    세이브포인트로 돌려준다. 그래서 쓰기도 1요청 = 1커넥션이다.
 
-    락과 본문 쿼리가 같은 커넥션을 쓰도록 바꾸면(그게 근본 해법이다) 다시
-    1요청 = 1커넥션이 되므로 **이 두 배도 같이 되돌려야 한다.** 그때 이 주석을
-    고치지 않으면 80 이 근거를 잃은 채 굳는다 — 지금 40 이 그랬던 것처럼.
+    값(80)은 아직 되돌리지 않았다. 요청 밖에서 커넥션을 쓰는 것(잡 스레드·섹터
+    조회 스레드·수집기)이 얼마나 되는지 잰 적이 없어서, 줄였을 때 고갈이 나는지
+    모른다. 줄이려면 `pg_stat_activity` 로 인스턴스당 동시 커넥션을 먼저 잰다 —
+    그 전까지 80 은 "근거 있는 값" 이 아니라 "여유" 다.
     """
     global _pool
     if maxconn is None:
@@ -147,7 +224,7 @@ def init_pool(minconn: int = 2, maxconn: Optional[int] = None) -> bool:
         logger.warning("psycopg2 미설치 → 파일 폴백 모드")
         return False
     try:
-        _pool = ThreadedConnectionPool(minconn, maxconn, dsn=_dsn())
+        _pool = ThreadedConnectionPool(minconn, maxconn, dsn=_dsn(), **_CONNECT_KW)
         logger.info(
             f"PostgreSQL 연결 풀 초기화 완료 ({_dsn_label()}, 최대 {maxconn} 커넥션)"
         )
@@ -189,8 +266,128 @@ def require_uid(user_id: "str | None") -> str:
 
 
 def is_available() -> bool:
-    """DB 풀이 활성 상태인지 확인."""
-    return _pool is not None
+    """DB 풀이 활성 상태인지 확인. 풀을 잃었으면 간격을 두고 다시 붙어 본다
+    (앱 기동이 `enable_auto_reconnect` 를 켠 경우).
+
+    이 스레드가 이미 트랜잭션 커넥션을 쥐고 있으면(아래 "요청 단위 트랜잭션")
+    그걸로 충분하다 — 블록 도중 다른 스레드가 풀을 갈아끼워도 이 요청의 쿼리는
+    쥐고 있는 커넥션으로 간다."""
+    return _pool is not None or ambient_connection() is not None or _maybe_reconnect()
+
+
+# ── 요청 단위 트랜잭션 (ambient) ──────────────────────────────────────────────
+#
+# 포트폴리오 쓰기는 "거래 기록 → 원장 재생 → 검증 → 보유 갱신" 이 **한
+# 트랜잭션**이어야 한다 (ISSUES P-9, 운영자 결정 2026-11-23 원장 단일화).
+# 예전에는 repo 함수마다 `get_conn()` 으로 커넥션을 따로 꺼내 각자 커밋했다.
+# 그래서 등록 도중 끊기면 시드 입금만 남은 반쪽 포트폴리오가 남았고, 등록 중에
+# 다른 요청이 그 반쪽을 읽었다 (P-9 재현: 현금 = 입금 전액, 거래는 SPY 하나).
+#
+# repo 함수의 시그니처를 전부 바꾸지 않고 묶는 방법이 이것이다: 트랜잭션을 연
+# 쪽이 커넥션을 **스레드 로컬**에 등록하고, 그 스레드의 `get_conn()` 은 새
+# 커넥션 대신 그 커넥션을 **세이브포인트**로 감싸 돌려준다.
+#   · 블록이 성공하면 RELEASE, 예외면 ROLLBACK TO — 그리고 예외는 그대로 올린다.
+#     repo 함수가 예외를 잡아 False 를 돌려주는 경우(`update_holding_sector`)에도
+#     바깥 트랜잭션은 계속 쓸 수 있는 상태로 남는다.
+#   · 바깥 트랜잭션의 COMMIT/ROLLBACK 은 **연 쪽만** 한다. repo 코드가 직접
+#     `conn.commit()` 을 불러도(settings_repo 등) 바깥을 커밋하지 않도록 프록시가
+#     그 호출을 세이브포인트 단위로 바꾼다.
+# 스레드 로컬이라 백그라운드 스레드(섹터 조회)는 합류하지 않는다 — 그쪽은 자기
+# 커넥션으로 커밋된 행만 본다. 그래서 새 행을 고치는 백그라운드 작업은 바깥
+# 트랜잭션이 **커밋된 뒤에** 시작해야 한다 (routers/portfolio.py 참고).
+_ambient = threading.local()
+
+
+def ambient_connection():
+    """이 스레드가 지금 쥐고 있는 트랜잭션 커넥션. 없으면 None."""
+    return getattr(_ambient, "conn", None)
+
+
+def _enter_ambient(conn) -> None:
+    """트랜잭션 커넥션을 이 스레드에 등록한다. 이미 있으면 거부 — 두 트랜잭션이
+    한 스레드에서 엇갈리면 어느 쪽이 무엇을 커밋하는지 알 수 없다."""
+    if getattr(_ambient, "conn", None) is not None:
+        raise RuntimeError("이 스레드에는 이미 열린 트랜잭션이 있다")
+    _ambient.conn = conn
+    _ambient.depth = 0
+
+
+def _exit_ambient() -> None:
+    _ambient.conn = None
+    _ambient.depth = 0
+
+
+class _JoinedConn:
+    """바깥 트랜잭션에 합류한 커넥션의 대리자.
+
+    `commit()` 은 바깥을 커밋하지 않는다 — 이 블록의 세이브포인트를 확정하고
+    새로 연다(이후 `rollback()` 은 그 지점까지만 되돌린다). `rollback()` 은 이
+    블록의 세이브포인트로 되돌린다. 나머지 속성은 실제 커넥션으로 넘긴다.
+    """
+
+    def __init__(self, conn, savepoint: str):
+        self._conn = conn
+        self._sp = savepoint
+
+    def commit(self) -> None:
+        with self._conn.cursor() as cur:
+            cur.execute(f"RELEASE SAVEPOINT {self._sp}")
+            cur.execute(f"SAVEPOINT {self._sp}")
+
+    def rollback(self) -> None:
+        with self._conn.cursor() as cur:
+            cur.execute(f"ROLLBACK TO SAVEPOINT {self._sp}")
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+@contextmanager
+def _joined(conn):
+    """바깥 트랜잭션 안의 한 블록. 세이브포인트로 감싼다."""
+    depth = getattr(_ambient, "depth", 0) + 1
+    _ambient.depth = depth
+    sp = f"pfp_sp_{depth}"
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"SAVEPOINT {sp}")
+        try:
+            yield _JoinedConn(conn, sp)
+        except BaseException:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    cur.execute(f"RELEASE SAVEPOINT {sp}")
+            except Exception as e:
+                # 되돌리기도 실패했으면 커넥션이 상한 것이다. 바깥 트랜잭션은 어차피
+                # 커밋에 실패해 전체가 롤백된다 — 원래 예외를 덮지 않고 남긴다.
+                logger.warning(f"세이브포인트 {sp} 되돌리기 실패: {e}")
+            raise
+        else:
+            with conn.cursor() as cur:
+                cur.execute(f"RELEASE SAVEPOINT {sp}")
+    finally:
+        _ambient.depth = depth - 1
+
+
+@contextmanager
+def transaction():
+    """블록 전체를 한 트랜잭션으로 묶는다. 성공하면 COMMIT, 예외면 ROLLBACK.
+
+    블록 안에서 부르는 repo 함수의 `get_conn()` 은 전부 이 커넥션으로 간다.
+    이미 이 스레드에 트랜잭션이 있으면(예: `user_write_lock` 안) 새로 열지 않고
+    세이브포인트로 합류한다 — 커밋은 바깥이 한다.
+    """
+    if ambient_connection() is not None:
+        with get_conn() as conn:
+            yield conn
+        return
+    with get_conn() as conn:          # 커밋·롤백·반납은 get_conn 이 한다
+        _enter_ambient(conn)
+        try:
+            yield conn
+        finally:
+            _exit_ambient()
 
 
 # ── 개발 DB 표식 ───────────────────────────────────────────────────────────────
@@ -299,6 +496,11 @@ def _try_reinit_pool() -> bool:
             f"DB 연결 풀 재초기화 시도 중... 옛 풀은 닫지 않는다 "
             f"(나가 있는 커넥션 {in_use}개는 각 요청이 끝나면 반납된다)."
         )
+        # 이것도 '재연결 시도' 다 — 시각을 찍어 두지 않으면 실패 직후 다른 요청들이
+        # _maybe_reconnect 로 곧바로 또 붙어 본다 (장애 중 연결 시도가 겹친다).
+        global _last_reconnect_try
+        import time
+        _last_reconnect_try = time.time()
         try:
             _pool = None
             return init_pool()
@@ -328,13 +530,25 @@ def get_conn():
 
     커넥션 장애는 재시도하고, 마지막엔 풀을 새로 만든다. **고갈은 그 경로로
     보내지 않고 PoolExhausted 로 올린다** — 이유는 그 예외의 설명에 있다.
+
+    이 스레드에 열린 트랜잭션이 있으면(`transaction()`·`user_write_lock`) 새
+    커넥션을 꺼내지 않고 **그 커넥션을 세이브포인트로** 돌려준다. 커밋은 그
+    트랜잭션을 연 쪽이 한다 (위 "요청 단위 트랜잭션").
     """
+    amb = ambient_connection()
+    if amb is not None:
+        with _joined(amb) as joined:
+            yield joined
+        return
+
     import time
     pool = _pool          # 이 요청이 쓸 풀을 고정한다. 도중에 다른 스레드가
                           # 재초기화하면 전역 _pool 이 바뀌는데, 그때 새 풀에
                           # 옛 커넥션을 반납하면 "unkeyed connection" 이 난다.
+    if pool is None and _maybe_reconnect():
+        pool = _pool
     if pool is None:
-        raise RuntimeError("DB 풀 미초기화 (is_available() == False)")
+        raise DBUnavailable("데이터베이스에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.")
     conn = None
     for attempt in range(3):
         try:
@@ -418,7 +632,10 @@ def executemany(sql: str, params_list: list):
 
 
 def close_pool():
-    global _pool
+    """풀을 닫는다. 자동 재연결도 끈다 — 끄지 않으면 종료 중에 남은 잡 스레드가
+    `is_available()` 을 부르는 순간 새 풀을 열고 스키마 DDL 까지 돌린다."""
+    global _pool, _auto_reconnect
+    _auto_reconnect = False
     if _pool:
         _pool.closeall()
         _pool = None

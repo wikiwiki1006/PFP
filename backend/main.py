@@ -13,6 +13,7 @@ import math
 import os
 
 import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -112,6 +113,22 @@ except ImportError:
 except Exception as _e:
     logger.warning(f"fd 한도 상향 실패: {_e}")
 
+# ── 기동·종료 ─────────────────────────────────────────────────────────────────
+#
+# `@app.on_event("startup"/"shutdown")` 은 deprecated 라 lifespan 으로 옮겼다
+# (ISSUES O-4). 기동·종료의 내용은 아래 `on_startup()`/`on_shutdown()` 에 그대로
+# 있고 여기서는 순서만 정한다 — Starlette 의 기본 lifespan 이 on_event 핸들러를
+# 부르던 것과 같다: 기동(예외는 그대로 올라가 기동 실패) → 서비스 → 종료.
+# 기동이 실패하면 종료 단계는 돌지 않는다 (on_event 때와 같다).
+# 두 함수는 부를 때 모듈 전역에서 이름으로 찾는다 — 테스트가 직접 부르거나
+# 바꿔 끼울 수 있다.
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    on_startup()
+    yield
+    on_shutdown()
+
+
 app = FastAPI(
     title="ZOOPZOOP API",
     description="포트폴리오 관리 · 시장 데이터 · AI 거시경제 분석 · 매매 신호",
@@ -121,6 +138,7 @@ app = FastAPI(
     redoc_url=None if _is_prod else "/redoc",
     openapi_url=None if _is_prod else "/openapi.json",
     default_response_class=SafeJSONResponse,
+    lifespan=_lifespan,
 )
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
@@ -187,15 +205,16 @@ app.include_router(ticker.router)
 # 그대로 띄우므로 여기서 준 문장이 화면에 보인다.
 @app.exception_handler(DBBusy)
 async def _db_busy_handler(request, exc: DBBusy):
-    logger.warning(f"DB 사용량 초과로 요청 거절: {request.url.path} — {exc}")
+    # 원인이 셋이다(커넥션 부족·쓰기 락·연결 불가). 예전 문구는 연결 불가도
+    # "사용량 초과" 로 적어 장애 원인을 잘못 가리켰다 (ISSUES Q-41).
+    logger.warning(f"DB 일시 불가로 503 ({type(exc).__name__}): {request.url.path} — {exc}")
     return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
-# ── 시작 이벤트 ────────────────────────────────────────────────────────────────
-@app.on_event("startup")
+# ── 시작 (lifespan 이 부른다) ─────────────────────────────────────────────────
 def on_startup():
     """DB 연결 풀 초기화 → 스키마 생성 → 스케줄러 시작 → 초기 프리패치."""
-    from backend.db import init_pool
+    from backend.db import enable_auto_reconnect, init_pool
     from backend.db.schema import init_schema
     from backend.db import scheduler
 
@@ -203,19 +222,36 @@ def on_startup():
     from backend.services import fmp
     fmp.log_status()
 
+    schema_applied = False
+
+    def _apply_schema() -> None:
+        # 이 프로세스에서 한 번 성공하면 다시 돌리지 않는다. 재연결마다 DDL
+        # (ALTER TABLE 수십 개, 각각 잠깐 배타 락)을 사용자 요청 안에서 다시 돌릴
+        # 이유가 없다 — 장애 중 끊겼다 붙은 것이지 스키마가 바뀐 게 아니다.
+        nonlocal schema_applied
+        if schema_applied:
+            return
+        # 실패해도 기동은 계속하지만(가용성), 그 사실이 로그에 분명히 남아야
+        # 한다. 스키마가 안 맞으면 저장 경로가 통째로 죽고 증상은 한참 뒤에
+        # 나타난다 — 원인과 증상이 멀어서 신호가 없으면 아무도 못 찾는다.
+        if init_schema():
+            schema_applied = True
+        else:
+            logger.error(
+                "DB 스키마 적용 실패 — 새 코드가 옛 스키마 위에서 돕니다. "
+                "저장 경로가 실패할 수 있습니다 (CLAUDE.md §7.4)."
+            )
+
+    # 풀을 잃거나(장애) 기동 때 못 붙었어도 요청이 오면 다시 붙는다. 늦게 붙은
+    # 경우에도 스키마는 적용해야 하므로 같은 함수를 넘긴다 (ISSUES Q-40).
+    enable_auto_reconnect(on_reconnect=_apply_schema)
+
     db_ok = init_pool()
     if not db_ok:
-        logger.warning("DB 미연결 — 파일 폴백 모드로 동작합니다.")
+        logger.warning("DB 미연결 — 요청이 오면 다시 연결을 시도합니다.")
         return
 
-    # 실패해도 기동은 계속하지만(가용성), 그 사실이 로그에 분명히 남아야
-    # 한다. 스키마가 안 맞으면 저장 경로가 통째로 죽고 증상은 한참 뒤에
-    # 나타난다 — 원인과 증상이 멀어서 신호가 없으면 아무도 못 찾는다.
-    if not init_schema():
-        logger.error(
-            "DB 스키마 적용 실패 — 새 코드가 옛 스키마 위에서 돕니다. "
-            "저장 경로가 실패할 수 있습니다 (CLAUDE.md §7.4)."
-        )
+    _apply_schema()
 
     # 완료된 잡은 DB 에 계속 쌓인다. 폴링은 길어야 몇 분이면 끝나므로
     # 하루 지난 것은 지운다. 기동 때 한 번이면 충분하다 — 인스턴스가 자주
@@ -263,8 +299,7 @@ def _prefetch_common_tickers():
     logger.info("백그라운드 프리패치 완료")
 
 
-# ── 종료 이벤트 ────────────────────────────────────────────────────────────────
-@app.on_event("shutdown")
+# ── 종료 (lifespan 이 부른다) ─────────────────────────────────────────────────
 def on_shutdown():
     from backend.db import close_pool
     from backend.db import scheduler

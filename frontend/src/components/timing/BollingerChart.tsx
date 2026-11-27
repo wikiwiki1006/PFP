@@ -1,19 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import {
-  ComposedChart, Line, Area, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
-  ResponsiveContainer, ReferenceDot, ReferenceLine,
-} from 'recharts'
 import { getTechnicalChart } from '@/api'
 import type { TechnicalChartPoint } from '@/types'
 import { COLOR_UP, COLOR_DOWN } from './colors'
 import { useTheme } from '@/lib/ThemeContext'
-import { useTouchDismissTooltip } from '@/lib/useTouchDismissTooltip'
 import { useIsMobile } from '@/lib/useIsMobile'
-import { formatAxisPrice, formatPrice } from '@/lib/market'
 import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
-import { priceMarketOf } from '@/lib/chartProvider'
+import { priceUnitOf } from '@/lib/priceAxis'
+import { retryUnlessClientError } from '@/lib/queryRetry'
+import { stringDetail } from '@/components/serverError'
 import TechLwcChart, { type TechOverlays } from './TechLwcChart'
+import AsOfBadge from './AsOfBadge'
 
 // ── debounce hook ─────────────────────────────────────────────────────────────
 function useDebounced<T>(value: T, ms = 700): T {
@@ -24,8 +21,6 @@ function useDebounced<T>(value: T, ms = 700): T {
   }, [value, ms])
   return v
 }
-
-// ── candlestick renderer (used inside component to capture yDomain via closure) ─
 
 // ── weekly aggregation ────────────────────────────────────────────────────────
 function weekMonday(d: Date): string {
@@ -105,33 +100,6 @@ const MA_COLORS: Record<string, string> = { ma5: '#f59e0b', ma30: '#a78bfa', ma6
 const MA_LABELS: Record<string, string> = { ma5: '5일', ma30: '30일', ma60: '60일', ma120: '120일' }
 const MA_ORDER  = ['ma5', 'ma30', 'ma60', 'ma120'] as const
 
-// ── tooltip ───────────────────────────────────────────────────────────────────
-function ChartTooltip({ active, payload, label }: any) {
-  if (!active || !payload?.length) return null
-  const p = payload[0]?.payload as TechnicalChartPoint
-  if (!p) return null
-  const isUp = (p.price ?? 0) >= (p.open ?? p.price ?? 0)
-  return (
-    <div className="bg-[#1a2035] border border-[#1e2d40] rounded-lg p-3 text-[11px] shadow-xl min-w-[148px] space-y-0.5">
-      <p className="text-[#64748b] mb-1">{label}</p>
-      {p.price != null && <>
-        {p.open  != null && <p className="font-mono text-[#94a3b8]">O  {formatPrice(p.open)}</p>}
-        {p.high  != null && <p className="font-mono" style={{ color: COLOR_UP }}>H  {formatPrice(p.high)}</p>}
-        {p.low   != null && <p className="font-mono" style={{ color: COLOR_DOWN }}>L  {formatPrice(p.low)}</p>}
-        <p className="font-mono font-bold" style={{ color: isUp ? COLOR_UP : COLOR_DOWN }}>C  {formatPrice(p.price)}</p>
-      </>}
-      {p.mid        != null && <p className="font-mono text-[#64748b]">BB mid  {formatPrice(p.mid)}</p>}
-      {p.upper      != null && <p className="font-mono text-[#64748b]">BB 상단 {formatPrice(p.upper)}</p>}
-      {p.lower      != null && <p className="font-mono text-[#64748b]">BB 하단 {formatPrice(p.lower)}</p>}
-      {p.resistance != null && <p className="font-mono" style={{ color: '#ef4444' }}>저항선  {formatPrice(p.resistance)}</p>}
-      {p.zscore     != null && <p className="font-mono text-[#64748b]">Z-Score {p.zscore.toFixed(2)}</p>}
-      {MA_ORDER.filter(k => p[k] != null).map(k => (
-        <p key={k} className="font-mono" style={{ color: MA_COLORS[k] }}>MA{MA_LABELS[k].replace('일', '')}  {formatPrice(p[k] as number)}</p>
-      ))}
-    </div>
-  )
-}
-
 // ── small numeric input ────────────────────────────────────────────────────────
 function NumInput({ label, value, min, max, step, onChange }: {
   label: string; value: number; min: number; max: number; step: number
@@ -201,7 +169,6 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
   // 값은 light-theme.css 가 bg-[#0b0f1a] 에 적용하는 색과 반드시 같아야 한다.
   const { theme } = useTheme()
   const panelBg = theme === 'light' ? '#f6f8fb' : '#0b0f1a'
-  const { tooltipActive, onPointerDown: onTooltipPointerDown, onPointerUp: onTooltipPointerUp } = useTouchDismissTooltip()
 
   // ── BB params (trigger API refetch when debounced) ────────────────────────
   const [bbPeriod,       setBBPeriod]       = useState(20)
@@ -231,6 +198,8 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
     queryFn:  () => getTechnicalChart(ticker, '3y', bbPeriodD, bbStdD, resistD),
     staleTime: 600_000,
     enabled:  !!ticker,
+    // 없는 종목(400)을 다시 불러 공급원 한도를 쓰지 않는다 (Q-12).
+    retry: retryUnlessClientError,
   })
 
   const series    = q.data?.series     ?? []
@@ -287,25 +256,6 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
     border: theme === 'light' ? '#dfe5ee' : '#1e2d40', up: COLOR_UP, down: COLOR_DOWN,
   }), [panelBg, theme])
 
-  // ── y-axis domain: include high/low/bands ────────────────────────────────
-  const yDomain = useMemo<[number, number] | ['auto', 'auto']>(() => {
-    const vals: number[] = []
-    displayData.forEach(d => {
-      if (d.high  != null) vals.push(d.high)
-      else if (d.price != null) vals.push(d.price)
-      if (d.low   != null) vals.push(d.low)
-      if (d.upper != null) vals.push(d.upper)
-      if (d.lower != null) vals.push(d.lower)
-      if (tpEnabled && tpPrice > 0) vals.push(tpPrice)
-      if (slEnabled && slPrice > 0) vals.push(slPrice)
-    })
-    if (!vals.length) return ['auto', 'auto']
-    const mn  = Math.min(...vals)
-    const mx  = Math.max(...vals)
-    const pad = (mx - mn) * 0.08
-    return [mn - pad, mx + pad]
-  }, [displayData, tpEnabled, tpPrice, slEnabled, slPrice])
-
   // ── key points within visible range ──────────────────────────────────────
   const visibleKPs = useMemo(() => {
     if (!visible.length) return keyPoints
@@ -340,52 +290,6 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
     return crosses
   }, [displayData, activeMAs])
 
-  // ── candlestick shape ────────────────────────────────────────────────────
-  // useCallback captures yDomain so we can build a fallback scale without yAxis.scale
-  const CandleShape = useCallback((props: any) => {
-    const { x, width, payload, background } = props
-    if (!payload?.price || payload.open == null) return <g />
-
-    const close = payload.price as number
-    const open  = payload.open  as number
-    const high  = (payload.high  ?? close) as number
-    const low   = (payload.low   ?? close) as number
-
-    // 1) Recharts may inject yAxis.scale (version-dependent)
-    let ys: ((v: number) => number) | null = props.yAxis?.scale ?? null
-
-    // 2) Fallback: reconstruct linear scale from background rect + captured yDomain
-    if (!ys && background && Array.isArray(yDomain) && typeof yDomain[0] === 'number') {
-      const [minP, maxP] = yDomain as [number, number]
-      const range = maxP - minP
-      if (range > 0) {
-        ys = (v: number) => background.y + background.height * (1 - (v - minP) / range)
-      }
-    }
-    if (!ys) return <g />
-
-    const highPx  = ys(high)
-    const lowPx   = ys(low)
-    const openPx  = ys(open)
-    const closePx = ys(close)
-
-    const isUp    = close >= open
-    const color   = isUp ? COLOR_UP : COLOR_DOWN
-    const cx      = x + width / 2
-    const bodyTop = Math.min(openPx, closePx)
-    const bodyH   = Math.max(1, Math.abs(openPx - closePx))
-    const bodyW   = Math.max(2, width - 2)
-
-    return (
-      <g>
-        <line x1={cx} y1={highPx}         x2={cx} y2={bodyTop}        stroke={color} strokeWidth={1} />
-        <line x1={cx} y1={bodyTop + bodyH} x2={cx} y2={lowPx}         stroke={color} strokeWidth={1} />
-        <rect x={cx - bodyW / 2} y={bodyTop} width={bodyW} height={bodyH}
-          fill={color} stroke={color} strokeWidth={0.5} />
-      </g>
-    )
-  }, [yDomain])
-
   // ── handlers ─────────────────────────────────────────────────────────────
   function toggleMA(k: string) { setActiveMAs(p => ({ ...p, [k]: !p[k as keyof typeof p] })) }
 
@@ -419,8 +323,12 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
             <span className="text-[10px] text-[#374151]">({isWeekly ? '주봉' : '일봉'})</span>
           )}
           {q.isFetching && <span className="text-[10px] text-[#10b981]">계산 중…</span>}
-          <span className="ml-auto font-mono font-bold" style={{ color: zColor }}>
-            {q.data && `Z ${q.data.current_z.toFixed(2)}`}
+          {/* 차트가 며칠 종가까지인가 — 막 끝난 세션의 일봉이 아직 없으면 주황 (R-5). */}
+          <span className="ml-auto flex items-center gap-2">
+            <AsOfBadge data={q.data} />
+            <span className="font-mono font-bold" style={{ color: zColor }}>
+              {q.data && `Z ${q.data.current_z.toFixed(2)}`}
+            </span>
           </span>
         </div>
 
@@ -456,21 +364,18 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
       )}
       {q.isError && (
         <div className="flex items-center justify-center" style={{ height }}>
-          <span className="text-sm text-[#ef4444]">{displayTicker(ticker, names)} 데이터를 찾을 수 없습니다.</span>
+          {/* 서버가 이유를 말하면 그 문장을 쓴다 — 지어낸 일반 문구로 바꾸지 않는다 (Q-12). */}
+          <span className="text-sm text-[#ef4444]">{stringDetail(q.error) ?? `${displayTicker(ticker, names)} 데이터를 찾을 수 없습니다.`}</span>
         </div>
       )}
 
       {/* ── chart ───────────────────────────────────────────────────────── */}
-      {/* 휴대폰 폭에 1년치 캔들을 다 넣으면 하나가 1~2px 이 되어 형태를 알아볼 수
-          없다. 좁은 화면에서는 차트를 화면보다 넓게 그리고 좌우로 밀어 보게 한다
-          (chart-hscroll — 실제 폭 지정은 styles/mobile.css). */}
-      {/* 터치로 짚어 값을 보다가 손을 떼면 팝업이 안 사라지는 문제 — onPointerDown/Up 으로 강제 정리 */}
       {/* 그리기는 lightweight-charts (TechLwcChart.tsx). 2026-10 에 recharts 에서 바꿨다 —
           확대·이동은 차트가 스스로 하므로 예전 모바일 가로 스크롤 래퍼는 없다. */}
       {q.data && chartData.length > 0 && (
         <TechLwcChart
           data={chartData}
-          market={priceMarketOf(ticker)}
+          unit={priceUnitOf(ticker)}
           height={height}
           rightOffset={rightOffset}
           overlays={lwcOverlays}

@@ -158,7 +158,14 @@ def list_reports(
         return []
     try:
         sql = (
-            "SELECT filename, report_type, metadata, created_at, scope, user_id "
+            # 크기는 본문 바이트 수다. 예전에는 `len(filename)` 을 크기로 실어 이력에
+            # `size: 28`, `0.0 KB` 가 떴다 (ISSUES Q-26).
+            # 브리핑은 본문 머리(첫 줄의 기준 세션)도 싣는다. 2026-11-24 전 브리핑은
+            # metadata 에 session 이 없어 이력 제목에 날짜가 빠졌다 — 머리말에서 읽는다
+            # (routers/reports.report_title). 다른 종류는 본문을 읽지 않는다.
+            "SELECT filename, report_type, metadata, created_at, scope, user_id, "
+            "octet_length(content), "
+            "CASE WHEN report_type='daily_brief' THEN left(content, 300) END "
             "FROM reports WHERE user_id=%s AND market=%s"
         )
         params: list = [user_id, market]
@@ -178,10 +185,11 @@ def list_reports(
                 "type":       r[1],
                 "metadata":   r[2] if isinstance(r[2], dict) else json.loads(r[2] or "{}"),
                 "created_at": r[3].isoformat() if r[3] else None,
-                "size":       len(r[0]),
+                "size":       r[6],
                 "scope":      r[4] or "private",
                 "shared":     (r[4] == "shared"),
                 "mine":       (r[5] == user_id),
+                "head":       r[7],
             }
             for r in rows
         ]

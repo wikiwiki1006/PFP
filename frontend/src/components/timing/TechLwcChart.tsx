@@ -23,7 +23,9 @@ import {
   type MouseEventParams, type Time,
 } from 'lightweight-charts'
 import type { TechnicalChartPoint } from '@/types'
-import { formatAxisPrice, formatPrice, type Market } from '@/lib/market'
+import {
+  formatAxisTicks, formatUnitPrice, positiveBottomMargin, seriesExtent, type PriceUnit,
+} from '@/lib/priceAxis'
 
 export type TechOverlays = {
   bands: boolean
@@ -36,7 +38,7 @@ type Cross = { date: string; price: number; type: 'golden' | 'dead' }
 
 type Props = {
   data: TechnicalChartPoint[]           // 실제 캔들만 (price != null)
-  market: Market
+  unit: PriceUnit                       // 티커가 정한다 (lib/priceAxis priceUnitOf) — 지수는 기호 없이
   height: number
   rightOffset: number                   // 우측 여백 (봉 수)
   overlays: TechOverlays
@@ -50,6 +52,22 @@ type Props = {
 
 const MA_KEYS = ['ma5', 'ma30', 'ma60', 'ma120'] as const
 
+// 가격축 위 여백(높이 비율). 아래 여백은 축 바닥이 0 밑으로 가지 않는 만큼만 준다 —
+// 기본 여백이면 PLTR 3년($11.98 → $207)의 축이 `-$20` 까지 내려갔다 (ISSUES Q-15).
+const TOP_MARGIN = 0.1
+const BOTTOM_MARGIN = 0.1
+
+/** 지금 보이는 선(캔들 고저 + 켜진 지표)으로 아래 여백을 잰다. */
+function bottomMargin(data: TechnicalChartPoint[], o: TechOverlays): number {
+  const keys: (keyof TechnicalChartPoint)[] = ['low', 'high', 'price']
+  if (o.bands) keys.push('upper', 'lower')
+  if (o.mid) keys.push('mid')
+  if (o.resist) keys.push('resistance')
+  for (const k of MA_KEYS) if (o.mas[k]) keys.push(k)
+  const ext = seriesExtent(data, keys)
+  return ext ? positiveBottomMargin(ext.min, ext.max, TOP_MARGIN, BOTTOM_MARGIN) : BOTTOM_MARGIN
+}
+
 const pts = (rows: TechnicalChartPoint[], key: keyof TechnicalChartPoint, gaps = false) =>
   rows.flatMap(r => {
     const v = r[key]
@@ -59,7 +77,7 @@ const pts = (rows: TechnicalChartPoint[], key: keyof TechnicalChartPoint, gaps =
   })
 
 export default function TechLwcChart({
-  data, market, height, rightOffset, overlays, maColors, maLabels, crosses, tp, sl, colors: K,
+  data, unit, height, rightOffset, overlays, maColors, maLabels, crosses, tp, sl, colors: K,
 }: Props) {
   const hostRef   = useRef<HTMLDivElement>(null)
   const legendRef = useRef<HTMLDivElement>(null)
@@ -79,10 +97,13 @@ export default function TechLwcChart({
   useEffect(() => {
     const host = hostRef.current
     if (!host || !data.length) return
+    // 축 눈금은 한 벌을 같은 규칙으로 (₩120만 밑에 ₩800,000 이 오지 않게 — Q-15).
+    // 십자선·현재가 표지는 값 하나라 정확한 가격으로.
     const priceFormat = {
       type: 'custom' as const,
-      formatter: (v: number) => formatAxisPrice(v, market),
-      minMove: market === 'KR' ? 1 : 0.01,
+      formatter: (v: number) => formatUnitPrice(v, unit),
+      tickmarksFormatter: (vs: number[]) => formatAxisTicks(vs, unit),
+      minMove: unit === 'KR' ? 1 : 0.01,
     }
     const chart = createChart(host, {
       autoSize: true,
@@ -131,7 +152,7 @@ export default function TechLwcChart({
     const paint = (i: number) => {
       const el = legendRef.current, r = data[i]
       if (!el || !r) return
-      const f = (v: number | null) => (v == null ? '—' : formatPrice(v, market))
+      const f = (v: number | null) => formatUnitPrice(v, unit)
       const c = r.price >= (r.open ?? r.price) ? K.up : K.down
       const o = overlaysRef.current
       const parts = [
@@ -163,7 +184,7 @@ export default function TechLwcChart({
       lineRef.current = {}; priceLinesRef.current = []; repaint.current = null
     }
     // overlays·crosses·tp/sl 은 아래 effect 들이 다룬다 — 차트를 새로 만들면 확대가 풀린다.
-  }, [data, market, rightOffset, K, maColors, maLabels])
+  }, [data, unit, rightOffset, K, maColors, maLabels])
 
   // ── 지표 켜고 끄기 ──────────────────────────────────────────────────────
   useEffect(() => {
@@ -174,6 +195,9 @@ export default function TechLwcChart({
     L.mid?.applyOptions({ visible: overlays.mid })
     L.resistance?.applyOptions({ visible: overlays.resist })
     for (const k of MA_KEYS) L[k]?.applyOptions({ visible: overlays.mas[k] })
+    candleRef.current?.priceScale().applyOptions({
+      scaleMargins: { top: TOP_MARGIN, bottom: bottomMargin(data, overlays) },
+    })
     repaint.current?.()
   }, [overlays, data, gen])
 

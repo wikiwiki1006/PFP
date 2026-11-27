@@ -96,6 +96,13 @@ interface TourValue {
   prev: () => void
   skip: () => void
   start: () => void
+  /**
+   * 진행 중인 투어를 버린다 ('끝냄' 표시는 남기지 않는다). 로그아웃·계정 전환 때
+   * AuthContext 가 부른다 — 투어 단계는 localStorage 라 계정에 묶여 있지 않아, 예전에는
+   * 앞 계정이 하다 만 투어가 로그아웃한 화면과 다음 사람에게 그대로 떠 화면을 막았다
+   * (ISSUES Q-30 점검 중 발견).
+   */
+  abandon: () => void
   /** 마지막 단계에서 '등록 시작'을 눌렀는지 — 포트폴리오 화면이 마법사를 연다. */
   wantsSetup: boolean
   clearWantsSetup: () => void
@@ -165,12 +172,17 @@ export function TourProvider({ children }: { children: ReactNode }) {
     write(KEY_DONE, null)
     setStep(0)
   }, [])
+  const abandon = useCallback(() => {
+    setStep(-1)
+    setWantsSetup(false)
+    write(KEY_STEP, null)
+  }, [])
 
   const value = useMemo<TourValue>(() => ({
     active, step, total: TOUR_STEPS.length, current,
-    next, prev, skip, start,
+    next, prev, skip, start, abandon,
     wantsSetup, clearWantsSetup: () => setWantsSetup(false),
-  }), [active, step, current, next, prev, skip, start, wantsSetup])
+  }), [active, step, current, next, prev, skip, start, abandon, wantsSetup])
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
 }

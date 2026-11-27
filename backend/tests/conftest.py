@@ -271,6 +271,40 @@ def _no_fmp_key_by_default(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_naver_search_key_by_default(monkeypatch):
+    """네이버 뉴스 검색 키를 지운 채로 테스트한다 — 한국 뉴스가 야후 경로로 돈다.
+
+    `services/naver_news.py` 는 NAVER API HUB 키, 없으면 개발자센터 검색 키, 그것도
+    없으면 로그인 앱 키(NAVER_CLIENT_ID/SECRET)를 쓴다. backend/.env 에 로그인 앱 키가
+    있어서 그대로 두면 한국 뉴스를 지나는 테스트가 openapi.naver.com 으로 나가려 한다
+    (위 네트워크 가드에 막힌다). 로그인 라우터(routers/auth.py)는 import 할 때 상수로
+    읽어 두므로 여기서 지워도 영향이 없다. 네이버 경로를 재는 테스트는 직접
+    `monkeypatch.setenv(...)` 하고 `requests.get` 을 대역으로 바꾼다.
+
+    실패 창(10분)도 테스트마다 닫는다 — 앞 테스트의 실패가 뒤 테스트로 새지 않게.
+    """
+    for name in ("NAVER_API_HUB_CLIENT_ID", "NAVER_API_HUB_CLIENT_SECRET",
+                 "NAVER_SEARCH_CLIENT_ID", "NAVER_SEARCH_CLIENT_SECRET",
+                 "NAVER_CLIENT_ID", "NAVER_CLIENT_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    from backend.services import naver_news
+    naver_news.reset_state()
+    yield
+    naver_news.reset_state()
+
+
+@pytest.fixture(autouse=True)
+def _no_db_auto_reconnect(monkeypatch):
+    """DB 자동 재연결은 앱 기동(`main.on_startup`)이 켠다. 기동 경로를 직접
+    부르는 테스트가 있어서, 그대로 두면 이후 테스트의 `is_available()` 이
+    실DB 에 몰래 붙으려 한다 (소켓 가드는 libpq 를 못 막는다). 매 테스트를
+    꺼진 상태로 시작한다."""
+    from backend import db as _db
+    monkeypatch.setattr(_db, "_auto_reconnect", False)
+    monkeypatch.setattr(_db, "_on_reconnect", None)
+
+
+@pytest.fixture(autouse=True)
 def _outbound_attempt_fails_the_test():
     start = len(_ATTEMPTS)
     yield

@@ -13,7 +13,7 @@ import re
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 import anthropic
 import yfinance as yf
@@ -68,6 +68,19 @@ def _as_of(market: str) -> str:
 
 # ── 시스템 프롬프트 ──────────────────────────────────────────────────────────────
 
+# 규칙 7~10 은 2026-11-23 첫 사용자 점검에서 나온 것이다 (ISSUES Q-21·Q-22·Q-23):
+#   7  산업 리포트가 제목 줄("lens capital research", "2026년 11월 22일 — 산업 보고서")을
+#      먼저 쓰고, 심층 두 번째 묶음이 "# 회사명 / ## 기업분석 보고서 (섹션 VI–X)" 를 썼다.
+#   8  HEADER 를 표(`| **의견** | OVERWEIGHT |`)나 굵게로 써서 '핵심 지표' 카드가 못 읽었다.
+#   9  Bear 목표주가가 현재가보다 높았다 (AMD Bear $550 = +29.6%, SK하이닉스 Bear +62%).
+#   10 원화에 bn 을 썼다 (₩130.5bn). 시장별 상세 규칙은 `_market_stance` 에 있다.
+# 사후 검사(`check_report`)가 같은 규칙을 잰다 — 규칙을 바꾸면 둘을 같이 바꾼다.
+_COMMON_RULES = """
+7. Begin directly with the first `##` section heading. Do not write a document title, publisher name or date line, and never restate a part title such as "sections VI–X".
+8. In `## HEADER`, write exactly one `label: value` line per field, in the template's order and wording — no table, no bold, no bullets, no code block.
+9. Use the market currency's own units. For KRW: 조/억/만 only, never B/bn/billion/M/mn/million/K.
+"""
+
 EQUITY_SYSTEM_PROMPT = """You are the lead analyst at LENS CAPITAL RESEARCH.
 
 **Write the entire report in Korean.** Only these instructions are in English.
@@ -78,7 +91,7 @@ Rules — follow strictly:
 3. Tables must be markdown (`| h | h |\n| --- | --- |\n| v | v |`).
 4. Tag every figure with [A] (disclosed) or [E] (estimated).
 5. Quote the provided market-data figures verbatim; tag only your own estimates with [E].
-6. Finish through the last section. If tokens run short, shorten the content but keep every section.
+6. Finish through the last section. If tokens run short, shorten the content but keep every section.""" + _COMMON_RULES + """10. Price targets must satisfy Bear target < current price < Bull target, and every section that states a target must use the same Bull/Bear values as `## HEADER`.
 """
 
 INDUSTRY_SYSTEM_PROMPT = """You are the lead industry analyst at LENS CAPITAL RESEARCH.
@@ -91,7 +104,7 @@ Rules — follow strictly:
 3. Tables must be markdown (`| h | h |\n| --- | --- |\n| v | v |`).
 4. Tag every figure with [A] (disclosed) or [E] (estimated).
 5. Quote the provided market-data figures verbatim; tag only your own estimates with [E].
-6. Finish through the last section. If tokens run short, shorten the content but keep every section.
+6. Finish through the last section. If tokens run short, shorten the content but keep every section.""" + _COMMON_RULES + """10. The Bull scenario return must be positive and the Bear scenario return negative, and later sections must use the same values as `## HEADER`.
 """
 
 # ── 산업 목록 ────────────────────────────────────────────────────────────────────
@@ -343,10 +356,11 @@ def _fmt_amount(value, currency: str) -> str:
     # 어느 구간이 자리구분을 쓰는지가 프론트에서 갈린다 — 조·억·T·B·M·K 는
     # `toFixed` 라 안 쓰고, 만·원 단위는 `toLocaleString` 이라 쓴다.
     if currency == "KRW":
+        # 조·억은 정수부에 자리구분을 넣는다 (`₩1192.33조` → `₩1,192.33조`).
         if a >= 1e12:
-            return f"{sign}₩{_to_fixed(a / 1e12, 2)}조"
+            return f"{sign}₩{_quantize(a / 1e12, 2):,f}조"
         if a >= 1e8:
-            return f"{sign}₩{_to_fixed(a / 1e8, 2)}억"
+            return f"{sign}₩{_quantize(a / 1e8, 2):,f}억"
         if a >= 1e4:
             # 만 구간만 자릿수 규칙이 다르다. 정수로 반올림하면 12,340 이
             # ₩1만(19% 오차), 14,999 가 ₩1만(33% 오차)이 된다. 소수 1자리를
@@ -386,6 +400,192 @@ def _fmt_price(value, currency: str) -> str:
     if currency and currency != "USD":
         return f"{currency} {v:,.2f}"
     return f"${v:,.2f}"
+
+
+# ── 원화 영문 단위 정리 (ISSUES Q-22) ─────────────────────────────────────────────
+#
+# SK하이닉스 리포트가 "₩130.5bn" 을 쓰고, 조선 산업 리포트는 KPI 표에 "₩437.7bn",
+# 본문에 "437.7억 원" 을 썼다 — 같은 숫자가 **10배** 어긋났다 (437.7bn = 4,377억).
+# 출처는 우리 데이터 블록이 아니라 **영문 뉴스**다. Perplexity 결과는 비용 때문에
+# 영어로 받는데(gather_equity_perplexity), 영문 기사는 원화를 "KRW 437.7 billion"
+# "W437.7bn" 으로 적는다. 모델은 그걸 그대로 옮기거나(bn) billion 을 억으로 잘못
+# 옮긴다(10배 오차). 모델에게 넘기기 **전에** 조·억·만으로 바꿔 둔다 — 그러면 옮길
+# 영문 단위도, 잘못 환산할 여지도 없다. 포맷은 `_fmt_amount` 하나만 쓴다 (§2.4).
+
+_EN_UNIT_MULT = {
+    "trillion": 1e12, "tn": 1e12, "t": 1e12,
+    "billion": 1e9, "bn": 1e9, "b": 1e9,
+    "million": 1e6, "mn": 1e6, "m": 1e6,
+    "thousand": 1e3, "k": 1e3,
+}
+
+# (a) 원화 표지가 앞: ₩130.5bn · KRW 437.7 billion · W1.2 trillion
+#     한 글자 단위(B·M·T·K)는 바로 붙었거나 공백 하나 뒤일 때만, 뒤에 글자·& 가 오지
+#     않을 때만 — "₩71,900 M&A" 를 백만으로 읽지 않는다.
+# (b) 원화 표지가 뒤: 437.7 billion won · 437.7bn 원
+_KRW_EN_AMOUNT = re.compile(
+    r"(?:₩|\bKRW\s?|(?<![A-Za-z])W(?=\d))\s?(?P<num>\d[\d,]*(?:\.\d+)?)"
+    r"(?:\s?(?P<word>trillion|billion|million|thousand|tn|bn|mn)|\s?(?P<letter>[TBMK]))(?![A-Za-z&])"
+    r"|(?P<num2>\d[\d,]*(?:\.\d+)?)\s?(?P<word2>trillion|billion|million|tn|bn|mn)"
+    r"\s?(?:원|(?:Korean\s)?won\b|KRW\b)",
+    re.IGNORECASE,
+)
+
+
+def normalize_krw_amounts(text: str) -> str:
+    """영문 단위가 붙은 원화 금액을 `_fmt_amount` 의 조·억·만 표기로 바꾼다.
+
+    `$3.2 billion` 같은 달러 금액과 단위 없는 `₩71,900` 은 건드리지 않는다.
+    모델 입력(뉴스)에 쓴다 — `perplexity.search` 가 모든 결과에 적용한다.
+    """
+    if not text:
+        return text
+
+    def _sub(m: re.Match) -> str:
+        num = m.group("num") or m.group("num2")
+        unit = (m.group("word") or m.group("letter") or m.group("word2") or "").lower()
+        try:
+            v = float(num.replace(",", "")) * _EN_UNIT_MULT[unit]
+        except (KeyError, ValueError):
+            return m.group(0)
+        return _fmt_amount(v, "KRW")
+
+    return _KRW_EN_AMOUNT.sub(_sub, text)
+
+
+# ── 재무 입력 정리 (ISSUES Q-23 — 운영자 결정: 규칙 검사기 + 입력 정리) ─────────────
+#
+# SK하이닉스 리포트의 핵심 논거가 "Forward P/E 2.1x … 역사적 저평가" 였다. yfinance 의
+# 한국 종목 `forwardPE` 가 2.069 였고(EPS 약 ₩53만을 뜻한다), 우리가 그 값을 그대로
+# 넘겼다. 2026-09~10 에 저장된 한국 리포트의 입력을 보면 같은 결함이 반복된다 —
+# 삼성전자 3.67x · SK하이닉스 3.07x, 둘 다 trailingPE 는 None 이었다. 받은 값이
+# 그럴듯하지 않으면 **넘기지 않고** '확인 불가' 라고 적는다. 모델에게 틀린 숫자를 주고
+# 조심하라고 하는 것보다 숫자를 안 주는 쪽이 확실하다.
+#
+# 경계는 **이 표 한 곳**에만 둔다 (test_report_quality.py 가 표를 직접 잰다).
+# 단위는 `gather_equity_yfinance` 의 raw_dict 와 같다 — 배당수익률은 퍼센트, 마진·
+# 성장률은 분수 (위 FMP 표 참고).
+
+class _Bound(NamedTuple):
+    label: str
+    lo: Optional[float]          # None = 하한 없음
+    hi: Optional[float]          # None = 상한 없음
+    lo_open: bool = True         # True: v > lo · False: v >= lo
+    hi_open: bool = False        # True: v < hi · False: v <= hi
+
+
+FUNDAMENTAL_BOUNDS: dict[str, _Bound] = {
+    "currentPrice":      _Bound("현재주가", 0, None),
+    "marketCap":         _Bound("시가총액", 0, None),
+    # 음수 P/E 는 적자라는 뜻이라 배수로 읽을 수 없다. 1000배 이상은 이익이 0 에
+    # 가까운 경우로, 배수가 아니라 잡음이다.
+    "trailingPE":        _Bound("Trailing P/E", 0, 1000, hi_open=True),
+    "forwardPE":         _Bound("Forward P/E", 0, 1000, hi_open=True),
+    "dividendYield":     _Bound("배당수익률", 0, 25, lo_open=False),        # 퍼센트
+    "beta":              _Bound("베타", -5, 5),
+    "grossMargins":      _Bound("매출총이익률", -1, 1, lo_open=False),      # 분수
+    "operatingMargins":  _Bound("영업이익률", -10, 1, lo_open=False),
+    "profitMargins":     _Bound("순이익률", -10, 1, lo_open=False),
+    "revenueGrowth":     _Bound("매출성장률", -1, 10, lo_open=False),       # 분수, +1000% 까지
+    "fiftyTwoWeekHigh":  _Bound("52주 최고", 0, None),
+    "fiftyTwoWeekLow":   _Bound("52주 최저", 0, None),
+    "targetMeanPrice":   _Bound("애널리스트 평균목표주가", 0, None),
+    "targetHighPrice":   _Bound("애널리스트 최고목표주가", 0, None),
+    "targetLowPrice":    _Bound("애널리스트 최저목표주가", 0, None),
+    "fullTimeEmployees": _Bound("직원수", 0, None),
+}
+
+# 교차 규칙 — 값 하나로는 판단할 수 없는 것.
+#   Forward P/E 가 Trailing P/E 의 이 비율보다 작으면 버린다. 0.3 배면 이익이 1년 새
+#   3.3배가 된다는 컨센서스다. Trailing 이 없으면(한국 종목은 yfinance 가 자주 비운다)
+#   시가총액 ÷ 최근 연간 순이익으로 대신한다 — 삼성전자 3.67x·SK하이닉스 3.07x 가 여기서
+#   걸린다 (둘 다 시총÷순이익 20배 이상).
+FORWARD_PE_MIN_RATIO = 0.3
+#   애널리스트 목표주가가 현재가의 이 배수를 넘거나 그 역수에 못 미치면 버린다.
+TARGET_PRICE_MAX_RATIO = 5.0
+
+
+def _in_bounds(field: str, value) -> bool:
+    """FUNDAMENTAL_BOUNDS 의 경계 안인가. 표에 없는 필드·None 은 True (판단하지 않는다)."""
+    b = FUNDAMENTAL_BOUNDS.get(field)
+    v = _num(value)
+    if b is None or v is None:
+        return True
+    if b.lo is not None and (v <= b.lo if b.lo_open else v < b.lo):
+        return False
+    if b.hi is not None and (v >= b.hi if b.hi_open else v > b.hi):
+        return False
+    return True
+
+
+def _bound_text(b: _Bound) -> str:
+    lo = "" if b.lo is None else f"{b.lo:g}{'<' if b.lo_open else '≤'}"
+    hi = "" if b.hi is None else f"{'<' if b.hi_open else '≤'}{b.hi:g}"
+    return f"{lo}값{hi}"
+
+
+def _sanitize_fundamentals(raw: dict, annual_data: Optional[dict] = None) -> list[dict]:
+    """비현실적인 재무 값을 `None` 으로 바꾸고, 바꾼 것을 [{field,label,value,reason}] 로 돌려준다.
+
+    `raw` 를 **제자리에서** 고친다 — 프롬프트 줄과 화면(`market_data`)이 같은 값을
+    보게 하려는 것이다. 원래 값은 돌려주는 목록에만 남는다(로그·응답용, 프롬프트에는
+    싣지 않는다 — 실으면 모델이 그 숫자를 인용한다).
+    """
+    dropped: list[dict] = []
+
+    def _drop(field: str, reason: str) -> None:
+        if raw.get(field) is None:
+            return
+        b = FUNDAMENTAL_BOUNDS.get(field)
+        dropped.append({"field": field, "label": b.label if b else field,
+                        "value": raw.get(field), "reason": reason})
+        raw[field] = None
+
+    for field, b in FUNDAMENTAL_BOUNDS.items():
+        if field in raw and raw.get(field) is not None and not _in_bounds(field, raw[field]):
+            _drop(field, f"허용 범위({_bound_text(b)}) 밖")
+
+    # Forward P/E — Trailing(없으면 시총 ÷ 최근 연간 순이익)과 비교
+    fwd = _num(raw.get("forwardPE"))
+    if fwd is not None:
+        ref = _num(raw.get("trailingPE"))
+        ref_label = "Trailing P/E"
+        if ref is None and annual_data and raw.get("currency") == raw.get("financialCurrency"):
+            mcap = _num(raw.get("marketCap"))
+            latest = max(annual_data) if annual_data else None
+            ni = _num((annual_data.get(latest) or {}).get("net_income")) if latest else None
+            if mcap and ni and ni > 0:
+                ref, ref_label = mcap / ni, f"시가총액÷{latest}년 순이익"
+        if ref is not None and ref > 0 and fwd < FORWARD_PE_MIN_RATIO * ref:
+            _drop("forwardPE", f"{ref_label} 기준의 {FORWARD_PE_MIN_RATIO:g}배 미만 — "
+                               "이익이 1년 새 3배 넘게 는다는 뜻이라 공급자 오류로 본다")
+
+    lo52, hi52 = _num(raw.get("fiftyTwoWeekLow")), _num(raw.get("fiftyTwoWeekHigh"))
+    if lo52 is not None and hi52 is not None and lo52 > hi52:
+        _drop("fiftyTwoWeekLow", "52주 최저가 최고보다 높다")
+        _drop("fiftyTwoWeekHigh", "52주 최저가 최고보다 높다")
+
+    price = _num(raw.get("currentPrice"))
+    if price:
+        for f in ("targetMeanPrice", "targetHighPrice", "targetLowPrice"):
+            t = _num(raw.get(f))
+            if t is not None and not (price / TARGET_PRICE_MAX_RATIO <= t <= price * TARGET_PRICE_MAX_RATIO):
+                _drop(f, f"현재가의 1/{TARGET_PRICE_MAX_RATIO:g}~{TARGET_PRICE_MAX_RATIO:g}배 밖")
+
+    for d in dropped:
+        logger.warning("재무 입력 제외 (%s %s=%r): %s", raw.get("ticker") or "?",
+                       d["field"], d["value"], d["reason"])
+    return dropped
+
+
+def _dropped_block(dropped: list[dict]) -> list[str]:
+    """프롬프트에 넣을 '확인 불가' 블록. 원래 값은 적지 않는다."""
+    if not dropped:
+        return []
+    out = ["", "【확인 불가 항목 — 공급자 값이 비현실적이라 제외했습니다. 이 항목은 추정하거나 "
+               "다른 값으로 대신하지 말고 '확인 불가' 로 적으세요】"]
+    out += [f"  {d['label']}: 확인 불가 ({d['reason']})" for d in dropped]
+    return out
 
 
 # ── FMP 재무 (미국 종목) ─────────────────────────────────────────────────────────
@@ -715,6 +915,9 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
         if src == "yfinance":
             t = yf.Ticker(ticker)
             info = t.info
+            # 한국 종목: P/E·추정PER·PBR 은 네이버, 야후 forwardPE·pegRatio 는 버린다.
+            from backend.services.kr_valuation import apply_kr_valuation
+            info = apply_kr_valuation(ticker, info)
 
         # 시세와 재무제표의 통화는 다를 수 있다(해외 상장·ADR). yfinance 가
         # 알려 주면 그 값을 쓰고, 없을 때만 시장 기본 통화로 돌아간다.
@@ -797,6 +1000,12 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
             # 재무제표가 빠지면 리포트가 얇아지는데 어디서 빠졌는지 알 길이
             # 없었다 (ISSUES C). 리포트는 계속 쓰되 남긴다.
             logger.warning("연간 재무제표 조회 실패 (%s) — 실적 표 없이 리포트를 쓴다: %s", ticker, e)
+
+        # 비현실적인 값은 여기서 걷어낸다 (Q-23). 아래 줄들은 None 이면 쓰지 않고,
+        # 걷어낸 항목은 '확인 불가' 블록으로 이름과 이유만 남긴다.
+        dropped = _sanitize_fundamentals(raw_dict, annual_data)
+        if dropped:
+            raw_dict["data_quality"] = dropped
 
         # 텍스트 포매팅
         lines = [f"【{company_name} ({ticker}) {src} 실제 데이터】  기준: {_as_of(market)}"]
@@ -901,6 +1110,8 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
                     parts.append(f"순이익 {_fmt_amount(data['net_income'], fin_cur)}")
                 lines.append(" | ".join(parts))
 
+        lines += _dropped_block(dropped)
+
         if raw_dict.get("missing"):
             # 받지 못한 항목을 적는다. 줄이 빠지기만 하면 모델은 '해당 없음' 으로
             # 읽거나 기억으로 채운다 (§2.3).
@@ -949,13 +1160,21 @@ def gather_industry_yfinance(meta: dict, market: str = "US") -> tuple[str, dict]
         elif len(w) <= 5 and w not in etf_tickers:
             etf_tickers.append(w)
 
+    market_fallback = not etf_tickers
     if not etf_tickers:
         # 벤치마크가 없으면 그 시장의 대표 지수를 쓴다.
         # 한국 종목에 SPY 를 붙이면 통화·시장이 다른 것과 비교하게 된다.
         etf_tickers = ["SPY"] if market == "US" else ["^KS11"]
 
     lines.append("")
-    lines.append("【벤치마크 ETF 1년 수익률】")
+    if market_fallback:
+        # 한국 산업의 벤치마크("KRX 조선")는 조회할 티커가 없어 시장 지수로 대신한다.
+        # 그 사실을 적지 않으면 모델이 KOSPI 수익률을 그 산업의 벤치마크 성과로 쓴다 —
+        # 조선 리포트가 KOSPI +40.7% 를 "조선 섹터" 벤치마크로 적었다 (Q-23).
+        lines.append(f"【시장 전체 지수 1년 수익률 — '{benchmark_str}' 를 조회할 수 없어 대신 싣는다. "
+                     "이 산업의 벤치마크 성과로 쓰지 말 것】")
+    else:
+        lines.append("【벤치마크 ETF 1년 수익률】")
     bench = etf_tickers[:2]
     closes = None
     try:
@@ -1003,7 +1222,8 @@ def gather_industry_yfinance(meta: dict, market: str = "US") -> tuple[str, dict]
                 except _fmp.FMPError as e:
                     logger.warning("FMP 커버리지 종목 조회 실패 (%s) — yfinance 로 받는다: %s", ct, e)
             if info is None:
-                info = yf.Ticker(ct).info
+                from backend.services.kr_valuation import apply_kr_valuation
+                info = apply_kr_valuation(ct, yf.Ticker(ct).info)   # 한국 P/E 는 네이버
                 sources.append("yfinance")
             # 주가·시가총액은 거래 통화(`currency`) 기준이다. 재무제표 통화
             # (`financialCurrency`)와 다를 수 있으나 여기서는 쓰지 않는다.
@@ -1023,7 +1243,24 @@ def gather_industry_yfinance(meta: dict, market: str = "US") -> tuple[str, dict]
                     if kr_row and kr_row.get("name"):
                         name = kr_row["name"]
                 except Exception:
-                    pass
+                    # 예전에는 `pass` 였다 — 이름이 빠지면 모델이 코드로 회사를 지어낸다.
+                    logger.warning("한국 커버리지 종목명 조회 실패 (%s) — 코드로 쓴다", ct, exc_info=True)
+
+            # 종목 리포트와 같은 경계로 비현실적인 값을 거른다 (Q-23, FUNDAMENTAL_BOUNDS).
+            unknown: list[str] = []
+            for fld, val in (("currentPrice", price), ("marketCap", mktcap),
+                             ("trailingPE", pe), ("revenueGrowth", rev_growth)):
+                if val is not None and not _in_bounds(fld, val):
+                    logger.warning("커버리지 입력 제외 (%s %s=%r)", ct, fld, val)
+                    unknown.append(FUNDAMENTAL_BOUNDS[fld].label)
+                    if fld == "currentPrice":
+                        price = None
+                    elif fld == "marketCap":
+                        mktcap = None
+                    elif fld == "trailingPE":
+                        pe = None
+                    else:
+                        rev_growth = None
 
             parts = [f"  {ct} ({name})" if name and name != ct else f"  {ct}"]
             if price:
@@ -1034,6 +1271,8 @@ def gather_industry_yfinance(meta: dict, market: str = "US") -> tuple[str, dict]
                 parts.append(f"P/E {float(pe):.1f}x")
             if rev_growth is not None:
                 parts.append(f"매출성장 {float(rev_growth)*100:.1f}%")
+            if unknown:
+                parts.append(f"확인 불가: {', '.join(unknown)} (공급자 값이 비현실적)")
             lines.append(" | ".join(parts))
 
             coverage_data[ct] = {
@@ -1135,6 +1374,7 @@ def _equity_prompt(ticker: str, company_name: str, market: str = "US") -> str:
     return f"""{_market_stance(market)}
 오늘은 {today}입니다. {company_name} ({ticker}) 종목 리서치 레포트를 아래 10개 섹션 순서대로 빠짐없이 작성하세요.
 제공된 시장 데이터 수치는 그대로 인용[A], 추정치는 [E] 표시. 마지막 섹션(X)까지 반드시 완성하세요.
+{_HEADER_RULES_EQUITY}
 
 ## HEADER
 투자의견: [BUY/HOLD/SELL]
@@ -1187,6 +1427,12 @@ KEY_HIGHLIGHT_5: [수치 포함 핵심 지표 5]
 
 ## IX. 적정주가 산출 (Valuation)
 [DCF 가정 테이블 + 민감도 분석 5×5 테이블]
+| 시나리오 | 주당 적정가 |
+| --- | --- |
+| Bull | {price_ex} |
+| Base | {price_ex} |
+| Bear | {price_ex} |
+[Bull·Bear 주당 적정가는 HEADER 의 Bull·Bear 목표주가와 같은 값, Base 는 그 사이 값]
 
 ## X. 종합 결론 (Conclusion)
 [결론 3~4문장]
@@ -1209,6 +1455,7 @@ def _equity_prompt_part1(ticker: str, company_name: str, market: str = "US") -> 
     return f"""{_market_stance(market)}
 오늘은 {today}입니다. {company_name} ({ticker}) 레포트의 **HEADER와 섹션 II~V만** 작성하세요.
 아래 5개 블록을 모두 완성해야 합니다. 섹션 VI 이후는 쓰지 마세요.
+{_HEADER_RULES_EQUITY}
 
 ## HEADER
 투자의견: [BUY/HOLD/SELL]
@@ -1252,8 +1499,22 @@ KEY_HIGHLIGHT_5: [수치 포함 핵심 지표 5]
 """
 
 
-def _equity_prompt_part2(ticker: str, company_name: str, market: str = "US") -> str:
-    """Haiku Phase-2: VI~X."""
+def _decided_header_note(header: Optional[str]) -> str:
+    """2단계 프롬프트에 붙이는 '1단계가 정한 HEADER'.
+
+    두 단계는 같은 자료로 **따로** 쓴다. 예전에는 2단계가 1단계 결과를 못 봐서 X 의
+    "최종 목표주가" 와 IX 의 적정가치가 HEADER 의 Bull/Bear 와 다른 값으로 나올 수
+    있었다 (Q-23). HEADER 만 넘긴다 — 수백 토큰이고, 본문 전체를 넘길 이유는 없다.
+    """
+    if not header or not header.strip():
+        return ""
+    return ("\n앞 단계에서 확정한 HEADER 입니다. 투자의견·목표주가는 이 값을 그대로 따르고, "
+            "이 블록은 다시 쓰지 마세요:\n```\n" + header.strip() + "\n```\n")
+
+
+def _equity_prompt_part2(ticker: str, company_name: str, market: str = "US",
+                         header: Optional[str] = None) -> str:
+    """Haiku Phase-2: VI~X. `header` 는 1단계가 쓴 HEADER 본문 (있으면)."""
     from backend.services.markets import get_market
     spec = get_market(market)
     exchange_hint = "NYSE/NASDAQ" if market == "US" else "KOSPI/KOSDAQ"
@@ -1267,7 +1528,8 @@ def _equity_prompt_part2(ticker: str, company_name: str, market: str = "US") -> 
     return f"""{_market_stance(market)}
 오늘은 {today}입니다. {company_name} ({ticker}) 레포트의 **섹션 VI~X만** 작성하세요.
 아래 5개 블록을 모두 완성해야 합니다. 섹션 I~V는 이미 작성됐으므로 반복하지 마세요.
-
+제목 줄 없이 `## VI.` 로 바로 시작하세요.
+{_decided_header_note(header)}
 ## VI. 재무제표 & KPI 분석 (Financials)
 [제공된 연간 실적 3개년 테이블 + 분기 실적 테이블 + 업종 KPI 6개]
 
@@ -1279,11 +1541,32 @@ def _equity_prompt_part2(ticker: str, company_name: str, market: str = "US") -> 
 
 ## IX. 적정주가 산출 (Valuation)
 [DCF 가정 테이블 + 민감도 분석 5×5 테이블]
+| 시나리오 | 주당 적정가 |
+| --- | --- |
+| Bull | {price_ex} |
+| Base | {price_ex} |
+| Bear | {price_ex} |
+[Bull·Bear 주당 적정가는 HEADER 의 Bull·Bear 목표주가와 같은 값, Base 는 그 사이 값]
 
 ## X. 종합 결론 (Conclusion)
 [결론 3~4문장]
 **최종 투자의견: [BUY/HOLD/SELL] | 목표주가: {price_ex} (Bull) / {price_ex} (Bear)**
 """
+
+
+# HEADER 작성 규칙 — 프롬프트 본문에 박는다 (시스템 프롬프트 규칙 8·10 과 같은 말).
+# '핵심 지표' 카드(LensReport)와 사후 검사(`header_fields`)가 `라벨: 값` 줄을 읽는다.
+# 산업 리포트가 HEADER 를 표로 써서 카드가 비었다 (Q-21, 2026-11-22 화면).
+_HEADER_RULES_EQUITY = (
+    "HEADER 규칙: 아래 형식 그대로 `라벨: 값` 한 줄씩 씁니다 (표·굵게·코드블록 없이). "
+    "현재주가·시가총액은 위 시장 데이터의 값을 그대로 옮깁니다. "
+    "**Bear 목표주가 < 현재주가 < Bull 목표주가** 여야 합니다 — 두 목표주가는 시나리오별 "
+    "적정가치이고, 애널리스트 목표가를 그대로 옮긴 값이 아닙니다."
+)
+_HEADER_RULES_INDUSTRY = (
+    "HEADER 규칙: 아래 형식 그대로 `라벨: 값` 한 줄씩 씁니다 (표·굵게·코드블록 없이). "
+    "Bull 은 플러스(+), Bear 는 마이너스(−) 수익률입니다."
+)
 
 
 def _market_stance(market: str) -> str:
@@ -1298,6 +1581,12 @@ def _market_stance(market: str) -> str:
             "**분석 관점: 한국 주식시장.** 상장 시장은 KOSPI/KOSDAQ 기준이고 금액은 원화(₩)로 씁니다.\n"
             "비교 대상·경쟁사·예시는 **국내 상장 종목만** 사용하세요. 미국 기업을 예로 들지 마세요.\n"
             "환율(원/달러), 수출 실적, 외국인·기관 수급처럼 한국 시장에서 실제로 작동하는 변수를 우선 다루세요.\n"
+            # Q-22: 표·KPI 에서 bn 이 나왔고(₩437.7bn), 본문은 billion 을 억으로 옮겨
+            # 10배 어긋났다(437.7억). 규칙을 표·HEADER 까지 명시하고 환산을 적어 둔다.
+            "**원화 표기 (표·KPI·HEADER 포함 전부):** 큰 금액은 조·억·만 단위로만 씁니다 "
+            "(예: ₩4,377억, ₩1.20조, ₩850만). B·bn·billion·M·mn·million·K 같은 영문 단위를 "
+            "원화에 붙이지 마세요. 영문 자료의 '437.7 billion' 원은 ₩4,377억입니다 — "
+            "billion 은 10억이지 억이 아닙니다. 주가는 원 단위 정수로 씁니다 (예: ₩71,900).\n"
         )
     return (
         "**분석 관점: 미국 주식시장.** 상장 시장은 NYSE/NASDAQ 기준이고 금액은 달러($)로 씁니다.\n"
@@ -1315,6 +1604,7 @@ def _industry_prompt(meta: dict, market: str = "US") -> str:
     return f"""{_market_stance(market)}
 오늘은 {today}입니다. **{meta['name_kr']} ({meta['name_en']})** 산업 레포트를 아래 9개 섹션 순서대로 빠짐없이 작성하세요.
 제공된 시장 데이터 수치는 그대로 인용[A], 추정치는 [E] 표시. 마지막 섹션(IX)까지 반드시 완성하세요.
+{_HEADER_RULES_INDUSTRY}
 
 ## HEADER
 의견: [OVERWEIGHT/NEUTRAL/UNDERWEIGHT]
@@ -1370,6 +1660,7 @@ def _industry_prompt_part1(meta: dict, market: str = "US") -> str:
     return f"""{_market_stance(market)}
 오늘은 {today}입니다. **{meta['name_kr']}** 산업 레포트의 **HEADER와 섹션 II~V만** 작성하세요.
 아래 5개 블록을 모두 완성해야 합니다. 섹션 VI 이후는 쓰지 마세요.
+{_HEADER_RULES_INDUSTRY}
 
 ## HEADER
 의견: [OVERWEIGHT/NEUTRAL/UNDERWEIGHT]
@@ -1403,8 +1694,9 @@ KEY_HIGHLIGHT_5: [최신 수치 포함 핵심 지표 5]
 """
 
 
-def _industry_prompt_part2(meta: dict, market: str = "US") -> str:
-    """Haiku Phase-2: VI~IX."""
+def _industry_prompt_part2(meta: dict, market: str = "US",
+                           header: Optional[str] = None) -> str:
+    """Haiku Phase-2: VI~IX. `header` 는 1단계가 쓴 HEADER 본문 (있으면)."""
     from backend.services.markets import get_market
     spec = get_market(market)
     exchange_hint = "NYSE/NASDAQ" if market == "US" else "KOSPI/KOSDAQ"
@@ -1413,7 +1705,8 @@ def _industry_prompt_part2(meta: dict, market: str = "US") -> str:
     return f"""{_market_stance(market)}
 오늘은 {today}입니다. **{meta['name_kr']}** 산업 레포트의 **섹션 VI~IX만** 작성하세요.
 아래 4개 블록을 모두 완성해야 합니다. 섹션 I~V는 이미 작성됐으므로 반복하지 마세요.
-
+제목 줄 없이 `## VI.` 로 바로 시작하세요.
+{_decided_header_note(header)}
 ## VI. 산업 KPI 대시보드
 [KPI 5개 항목 테이블 — 현재값/추세/해석]
 
@@ -1441,9 +1734,16 @@ _PHASE_MAX_TOKENS = {
 }
 
 
-def _phase_tokens(model_tier: str) -> int:
+# 2단계(VI~끝)는 재무표·동종비교·적정주가 민감도 표가 몰려 1단계보다 길다. 같은 한도를
+# 쓰면 한국 기본 리포트의 X(결론)가 매번 잘려 수정 호출이 한 번씩 더 나갔다 (2026-11-23
+# 실측, ISSUES Q-23). 잘린 뒤 다시 부르는 것(컨텍스트 재전송)보다 처음에 넉넉히 주는 쪽이 싸다.
+_PHASE2_MULTIPLIER = 1.5
+
+
+def _phase_tokens(model_tier: str, phase: int = 1) -> int:
     """단계당 최대 토큰. 모르는 등급은 기본값 — 조용히 더 큰 값으로 가지 않는다."""
-    return _PHASE_MAX_TOKENS.get(model_tier, _PHASE_MAX_TOKENS_BASIC)
+    base = _PHASE_MAX_TOKENS.get(model_tier, _PHASE_MAX_TOKENS_BASIC)
+    return round(base * _PHASE2_MULTIPLIER) if phase == 2 else base
 
 
 def write_equity_report(
@@ -1487,15 +1787,30 @@ def write_equity_report(
     )
 
     _write = _call_haiku if model_tier == "basic" else _call_sonnet
+    tokens = _phase_tokens(model_tier)
     p1 = _write(
         f"{context_deep}\n\n{_equity_prompt_part1(ticker, company_name, market)}",
-        EQUITY_SYSTEM_PROMPT, max_tokens=_phase_tokens(model_tier), should_cancel=should_cancel,
+        EQUITY_SYSTEM_PROMPT, max_tokens=tokens, should_cancel=should_cancel,
     )
+    # 2단계에 1단계의 HEADER 를 넘긴다 — IX·X 의 목표주가가 HEADER 와 갈리지 않게 (Q-23).
+    header1 = dict(section_list(p1 or "")).get("header")
     p2 = _write(
-        f"{context_deep}\n\n{_equity_prompt_part2(ticker, company_name, market)}",
-        EQUITY_SYSTEM_PROMPT, max_tokens=_phase_tokens(model_tier), should_cancel=should_cancel,
+        f"{context_deep}\n\n{_equity_prompt_part2(ticker, company_name, market, header=header1)}",
+        EQUITY_SYSTEM_PROMPT, max_tokens=_phase_tokens(model_tier, phase=2),
+        should_cancel=should_cancel,
     )
     raw = p1.strip() + "\n\n" + p2.strip()
+
+    # 규칙 검사 → 필요하면 한 번 고쳐 쓰기 → 남은 문제는 경고로 (Q-22·Q-23).
+    _check()
+    templates = _template_blocks(_equity_prompt_part1(ticker, company_name, market) + "\n"
+                                 + _equity_prompt_part2(ticker, company_name, market))
+    raw, warnings, repaired = _quality_pass(
+        raw, kind="equity", market=market, facts=report_facts(raw_dict), templates=templates,
+        repair=lambda prompt: _write(f"{context_deep}\n\n{prompt}", EQUITY_SYSTEM_PROMPT,
+                                     max_tokens=tokens, should_cancel=should_cancel),
+        label=f"equity {ticker} {market} {model_tier}",
+    )
 
     sections = _parse_sections(raw)
 
@@ -1513,6 +1828,13 @@ def write_equity_report(
         "market_data":  raw_dict,
         "model_tier":   model_tier,
         "market":       market,
+        # 규칙 검사 결과. 비어 있지 않으면 본문 끝에도 같은 문장이 경고 블록으로 있다.
+        "quality_warnings": warnings,
+        "quality_repaired": repaired,
+        # 공용 캐시 재사용 결과(`routers/reports._cached_shared_result`)와 같은 키를 둔다.
+        "from_cache":   False,
+        "cached_at":    None,
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
 
@@ -1554,15 +1876,28 @@ def write_industry_report(
     )
 
     _write = _call_haiku if model_tier == "basic" else _call_sonnet
+    tokens = _phase_tokens(model_tier)
     p1 = _write(
         f"{context}\n\n{_industry_prompt_part1(meta, market)}",
-        INDUSTRY_SYSTEM_PROMPT, max_tokens=_phase_tokens(model_tier), should_cancel=should_cancel,
+        INDUSTRY_SYSTEM_PROMPT, max_tokens=tokens, should_cancel=should_cancel,
     )
+    header1 = dict(section_list(p1 or "")).get("header")
     p2 = _write(
-        f"{context}\n\n{_industry_prompt_part2(meta, market)}",
-        INDUSTRY_SYSTEM_PROMPT, max_tokens=_phase_tokens(model_tier), should_cancel=should_cancel,
+        f"{context}\n\n{_industry_prompt_part2(meta, market, header=header1)}",
+        INDUSTRY_SYSTEM_PROMPT, max_tokens=_phase_tokens(model_tier, phase=2),
+        should_cancel=should_cancel,
     )
     raw = p1.strip() + "\n\n" + p2.strip()
+
+    _check()
+    templates = _template_blocks(_industry_prompt_part1(meta, market) + "\n"
+                                 + _industry_prompt_part2(meta, market))
+    raw, warnings, repaired = _quality_pass(
+        raw, kind="industry", market=market, facts=None, templates=templates,
+        repair=lambda prompt: _write(f"{context}\n\n{prompt}", INDUSTRY_SYSTEM_PROMPT,
+                                     max_tokens=tokens, should_cancel=should_cancel),
+        label=f"industry {industry_id} {market} {model_tier}",
+    )
 
     sections = _parse_sections(raw)
 
@@ -1580,29 +1915,947 @@ def write_industry_report(
         "sections":         {k: v for k, v in sections.items() if not k.startswith("_")},
         "market_data":      raw_dict,
         "model_tier":       model_tier,
+        "market":           market,
+        "quality_warnings": warnings,
+        "quality_repaired": repaired,
+        "from_cache":       False,
+        "cached_at":        None,
+        "generated_at":     datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
 
 # ── 공통 유틸 ────────────────────────────────────────────────────────────────────
 
-def _parse_sections(raw: str) -> dict:
-    sections: dict = {}
-    cur = "header"
+_SECTION_HEAD_RE = re.compile(r"^(HEADER\b|[IVX]+\.\s)", re.IGNORECASE)
+_HEADER_RE = re.compile(r"^HEADER\b", re.IGNORECASE)
+_FRAGMENT_MAX = 40
+
+
+def section_list(raw: str) -> list[tuple[str, str]]:
+    """리포트 마크다운 → **순서 있는** [(키, 본문)].
+
+    프론트 `lib/reportSections.ts::parseSectionList` 와 같은 규칙이다 (둘을 같이
+    고친다 — tests/test_report_sections.py 가 같은 입력을 node 로 돌려 대조한다).
+
+    예전 파서의 결함 (ISSUES Q-20·Q-21, 2026-11-22 화면):
+    - 첫 `##` 앞의 제목 블록을 `header` 로 담았다. 그래서 모델이 쓴 진짜
+      `## HEADER`(투자의견·목표가 표)가 "이미 내용이 있는 섹션" 으로 버려지고,
+      '종목 핵심 지표' 카드에 `**기준일` 타일 하나만 나왔다.
+    - 키를 소문자로 바꿨다 ("ii. executive summary", "재무제표 & kpi").
+    - 순서를 dict 에만 담았다. jobs.result 가 JSONB 라 Postgres 가 키를 길이순으로
+      다시 정렬해, 화면에 viii, vi, vii, ix … 순으로 나왔다.
+    - 심층 등급은 두 번에 나눠 쓰는데, 두 번째 묶음 머리의 `# 회사명` ·
+      `## 기업분석 보고서 (섹션 VI–X)` 가 섹션이 됐다.
+
+    규칙: 첫 `##` 앞은 제목 블록이라 섹션이 아니다. 섹션 안의 `# ` 줄은 **제목
+    블록의 `# ` 줄이 다시 나온 것만** 버린다 (본문의 `# 소제목` 은 남긴다).
+    ``` 코드블록 안은 전부 본문이다. `## HEADER…` 는 키 `header`. 로마 숫자도
+    HEADER 도 아닌 제목인데 본문이 짧으면(구분선 제외 40자 미만) 제목 조각으로
+    보고 버린다. 같은 키가 또 나오면 본문을 잇는다.
+    """
+    out: dict[str, str] = {}
+    titles: set[str] = set()
+    cur: Optional[str] = None
     buf: list[str] = []
-    for line in raw.split("\n"):
-        if line.startswith("## "):
-            if buf:
-                content = "\n".join(buf).strip()
-                # 이미 내용이 있는 섹션은 빈 내용으로 덮어쓰지 않음
-                if cur not in sections or (content and not sections[cur]):
-                    sections[cur] = content
-            cur = line[3:].strip().lower().replace(" ", "_")
-            buf = []
-        else:
+    fenced = False
+
+    def _flush():
+        if cur is None:
+            return
+        body = "\n".join(l for l in buf if l.strip() != "---").strip()
+        if not _SECTION_HEAD_RE.match(cur) and len(body) < _FRAGMENT_MAX:
+            return
+        key = "header" if _HEADER_RE.match(cur) else cur.replace(" ", "_")
+        out[key] = f"{out[key]}\n\n{body}".strip() if key in out else body
+
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        if not fenced and line.startswith("## "):
+            _flush()
+            cur, buf = line[3:].strip(), []
+        elif not fenced and line.startswith("# ") and (cur is None or line.strip() in titles):
+            titles.add(line.strip())          # 제목 블록 · 두 번째 묶음의 같은 제목
+        elif cur is not None:
             buf.append(line)
-    if buf:
-        content = "\n".join(buf).strip()
-        if cur not in sections or (content and not sections[cur]):
-            sections[cur] = content
+    _flush()
+    return list(out.items())
+
+
+def _parse_sections(raw: str) -> dict:
+    """하위 호환용 dict (순서는 보장하지 않는다 — 화면은 `section_list` 를 쓴다)."""
+    sections: dict = dict(section_list(raw))
     sections["_raw"] = raw
     return sections
+
+
+# ── 리포트 규칙 검사 (ISSUES Q-22·Q-23 — 운영자 결정 2026-11-23) ─────────────────
+#
+# 운영자 결정: 사실 확인용 두 번째 LLM 패스는 하지 않는다. 대신 (1) 입력을 정리하고
+# (`FUNDAMENTAL_BOUNDS`·`normalize_krw_amounts`) (2) 출력에 **기계적으로 잴 수 있는
+# 규칙**만 건다. 첫 사용자 점검(2026-11-22)에서 실제로 나온 것들이다:
+#
+#   krw_unit          원화에 영문 단위 — SK하이닉스 "₩130.5bn", 조선 KPI 표 "₩437.7bn"
+#                     (생성 직후 `_quality_pass` 가 그 자리에서 조·억·만으로 바꾼다 — 환산이
+#                      정확하다. 검사는 그래도 남은 것과 옛 저장본을 잡는다.)
+#   target_order      Bear 목표주가 ≥ 현재가 — AMD Bear $550(현재 $424), SK하이닉스 Bear +62%
+#   missing_section   한국 종목 리포트에 "IX. 적정주가 산출" 이 없는데 목표주가를 제시
+#   price/mcap        HEADER 의 현재주가·시가총액이 넘겨준 시세와 다름
+#   valuation_mismatch IX 의 Bull/Bear 주당 적정가 ≠ HEADER 목표주가, Base 가 Bear~Bull 밖
+#                     (삼성전자 HEADER Bull ₩520,000 vs IX ₩420,000 — `ix_fair_values` 머리말)
+#
+# 검사에 걸리면 **한 번만** 고쳐 쓰게 한다 — 문제가 된 섹션만, 최대
+# `_REPAIR_MAX_SECTIONS` 개. 그보다 많이 깨졌으면 고쳐 쓰기가 아니라 재생성이라 비용
+# 한도를 넘는다. 고친 뒤에도 남으면 결과의 `quality_warnings` 와 본문 끝 경고 블록으로
+# **보이게** 내보낸다. 조용히 내보내지 않는다 (§2.3).
+#
+# 섹션 목록은 아래 표가 단일 출처다. 프롬프트 템플릿의 제목과 같은지는
+# test_report_quality.py 가 잰다 — 템플릿 제목을 바꾸면 여기도 바꾼다.
+
+EQUITY_SECTIONS: tuple[tuple[str, str], ...] = (
+    ("HEADER", "HEADER"),
+    ("II",   "II. 투자의견 요약 (Executive Summary)"),
+    ("III",  "III. 기업 개요 (Company Overview)"),
+    ("IV",   "IV. 시황·업종·산업 분석 (Top-down Analysis)"),
+    ("V",    "V. 투자 근거 (Investment Points)"),
+    ("VI",   "VI. 재무제표 & KPI 분석 (Financials)"),
+    ("VII",  "VII. 동종업체 비교 분석 (Peer Analysis)"),
+    ("VIII", "VIII. 리스크 요인 (Risk Factors)"),
+    ("IX",   "IX. 적정주가 산출 (Valuation)"),
+    ("X",    "X. 종합 결론 (Conclusion)"),
+)
+INDUSTRY_SECTIONS: tuple[tuple[str, str], ...] = (
+    ("HEADER", "HEADER"),
+    ("II",   "II. Executive Summary (투자요약)"),
+    ("III",  "III. 현재 시황 & 산업 동향 (Market Context)"),
+    ("IV",   "IV. 밸류체인 맵 & 수혜/소외 매트릭스"),
+    ("V",    "V. 핵심 동인 분석 (Key Drivers)"),
+    ("VI",   "VI. 산업 KPI 대시보드"),
+    ("VII",  "VII. Bull/Bear 시나리오 & 종목 워치리스트"),
+    ("VIII", "VIII. 리스크 요인 (Risk Factors)"),
+    ("IX",   "IX. 투자 결론 (Conclusion)"),
+)
+
+# 본문 끝 경고 블록의 표지. 프론트가 이 문자열로 블록을 찾아 따로 그릴 수 있다.
+QUALITY_WARNING_MARKER = "[자동 검사 경고]"
+
+_REPAIR_MAX_SECTIONS = 4
+_PRICE_TOLERANCE = 0.02      # HEADER 현재주가 ↔ 넘겨준 시세 (그대로 옮기라고 했으니 반올림만 허용)
+_MCAP_TOLERANCE = 0.05       # 시가총액은 조·B 두 자리 반올림이 있다
+_TARGET_TOLERANCE = 0.01     # 결론의 목표주가 ↔ HEADER
+# IX 시나리오 주당 적정가 ↔ HEADER 목표주가. 결론(1%)보다 넓다 — IX 는 DCF 계산 결과라
+# 끝자리를 안 다듬은 값($112.50)을 쓰고 HEADER 는 다듬은 값($112.00)을 쓴다 (KO 저장본).
+_VALUATION_TOLERANCE = 0.02
+
+_KR_UNIT_MULT = {"조": 1e12, "억": 1e8, "만": 1e4}
+# 주가 자리에 오면 안 되는 단위 (1주 가격에 조·억·B 는 없다). 만은 드물지만 값으로는 읽힌다.
+_BIG_UNITS = {"조", "억", "trillion", "billion", "million", "tn", "bn", "mn", "t", "b", "m"}
+
+
+def _sections_for(kind: str) -> tuple[tuple[str, str], ...]:
+    return EQUITY_SECTIONS if kind == "equity" else INDUSTRY_SECTIONS
+
+
+def _roman(s: str) -> int:
+    vals = {"I": 1, "V": 5, "X": 10}
+    total, prev = 0, 0
+    for ch in reversed(s.upper()):
+        v = vals.get(ch, 0)
+        total = total - v if v < prev else total + v
+        prev = max(prev, v)
+    return total
+
+
+def _key_id(key_or_title: Optional[str]) -> Optional[str]:
+    """섹션 키(`section_list`) 또는 제목 → 'HEADER' / 로마 숫자 / None."""
+    if not key_or_title:
+        return None
+    t = key_or_title.strip()
+    if re.match(r"^HEADER\b", t, re.IGNORECASE):
+        return "HEADER"
+    m = re.match(r"^([IVX]+)\.", t, re.IGNORECASE)
+    return m.group(1).upper() if m else None
+
+
+def _order_of(sid: str) -> int:
+    return 0 if sid == "HEADER" else _roman(sid)
+
+
+# ── HEADER 읽기 ─────────────────────────────────────────────────────────────────
+
+def _header_key(label: str) -> Optional[str]:
+    k = re.sub(r"\s+", "", label).lower()
+    if "bull" in k:
+        return "bull"
+    if "bear" in k:
+        return "bear"
+    if k.startswith(("현재주가", "현재가")):
+        return "price"
+    if k.startswith(("시가총액", "시총")):
+        return "mcap"
+    if k in ("투자의견", "의견"):
+        return "opinion"
+    if k.startswith("12m") or "12개월" in k:
+        return "ret12m"
+    return None
+
+
+def header_fields(header: str) -> dict[str, str]:
+    """HEADER 본문 → {'opinion','price','mcap','bull','bear','ret12m': 값 문자열}.
+
+    모델이 실제로 쓴 모양을 전부 받는다 — `라벨: 값` · `**라벨:** 값` · `**라벨**: 값` ·
+    `- 라벨: 값` · 표 `| **라벨** | 값 |` · 코드펜스 안의 `라벨:     값`.
+    (프론트 `headerMetrics` 는 콜론 줄만 읽는다. 프롬프트가 콜론 줄로 쓰게 한다.)
+    같은 키가 두 번 나오면 첫 값을 쓴다.
+    """
+    out: dict[str, str] = {}
+    for line in (header or "").replace("\r\n", "\n").split("\n"):
+        s = line.strip()
+        if not s or s.startswith("```") or re.fullmatch(r"[|:\-\s]+", s):
+            continue
+        if s.startswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if len(cells) < 2:
+                continue
+            label, value = cells[0], cells[1]
+        else:
+            m = re.match(r"^[-*•\s]*(.+?)\s*[:：]\s*(.*)$", s)
+            if not m:
+                continue
+            label, value = m.group(1), m.group(2)
+        label = label.replace("*", "").strip().strip("-•").strip()
+        value = value.replace("*", "").strip()
+        key = _header_key(label) if label else None
+        if key and value and key not in out:
+            out[key] = value
+    return out
+
+
+class _Money(NamedTuple):
+    value: float
+    currency: Optional[str]      # 'KRW' | 'USD' | None
+    unit: Optional[str]          # '조' · 'B' · 'bn' … 붙은 단위 (없으면 None)
+
+
+def parse_money(text: Optional[str]) -> Optional[_Money]:
+    """'₩1,443,000 [A]' · '$4.20T' · '₩1,026.08조' · '₩1조 2,000억' · '1,443,000원' → _Money.
+
+    통화 기호가 붙은 첫 숫자를 우선한다 ("2026-10-13 기준 ₩1,443,000" 의 2026 을
+    주가로 읽지 않게). 없으면 첫 숫자.
+    """
+    if not text:
+        return None
+    s = text.replace("−", "-").replace("–", "-")
+    m = (re.search(r"(?P<sign0>-)?\s?(?P<cur>₩|\$)\s?(?P<sign>-)?\s?(?P<num>\d[\d,]*(?:\.\d+)?)", s)
+         or re.search(r"(?P<sign>-)?\s?(?P<num>\d[\d,]*(?:\.\d+)?)", s))
+    if not m:
+        return None
+    try:
+        v = float(m.group("num").replace(",", ""))
+    except ValueError:
+        return None
+    rest = s[m.end():]
+    unit: Optional[str] = None
+    km = re.match(r"\s?(조|억|만)", rest)
+    if km:
+        unit = km.group(1)
+        v *= _KR_UNIT_MULT[unit]
+        rest = rest[km.end():]
+        while True:                                   # 복합 표기: 1조 2,000억
+            cm = re.match(r"\s?(\d[\d,]*(?:\.\d+)?)\s?(억|만)", rest)
+            if not cm:
+                break
+            v += float(cm.group(1).replace(",", "")) * _KR_UNIT_MULT[cm.group(2)]
+            rest = rest[cm.end():]
+    else:
+        em = re.match(r"\s?(trillion|billion|million|thousand|tn|bn|mn)(?![A-Za-z])|([TBMK])(?![A-Za-z])",
+                      rest, re.IGNORECASE)
+        if em:
+            unit = em.group(1) or em.group(2)
+            v *= _EN_UNIT_MULT[unit.lower()]
+    if m.groupdict().get("sign") or m.groupdict().get("sign0"):
+        v = -v
+    cur_sym = m.groupdict().get("cur")
+    if cur_sym == "₩" or (cur_sym is None and ("₩" in s or "원" in s or "KRW" in s)):
+        currency = "KRW"
+    elif cur_sym == "$" or (cur_sym is None and ("$" in s or "USD" in s)):
+        currency = "USD"
+    else:
+        currency = None
+    return _Money(v, currency, unit)
+
+
+def parse_pct(text: Optional[str]) -> Optional[float]:
+    """'+72%' · '−31% [E]' · '+20~30%' → 첫 퍼센트 값 (부호 포함)."""
+    if not text:
+        return None
+    m = re.search(r"([+\-−–])?\s?(\d+(?:\.\d+)?)\s?%", text)
+    if not m:
+        return None
+    v = float(m.group(2))
+    return -v if m.group(1) in ("-", "−", "–") else v
+
+
+# ── IX 주당 적정가 읽기 (Q-23 나머지) ────────────────────────────────────────────
+#
+# HEADER 는 Bull/Bear 목표주가 둘만 적는다 (Base 칸이 없다 — 템플릿 그대로). 그래서 IX 와는
+#   IX Bull ↔ HEADER Bull · IX Bear ↔ HEADER Bear  같은 값 (±_VALUATION_TOLERANCE)
+#   IX Base (시나리오가 없으면 하나만 낸 'DCF 적정주가')  HEADER Bear~Bull 사이
+# 를 잰다. 읽는 모양은 dev DB 저장본(2026-08~11 종목 리포트 30여 건)에서 실제로 나온 것들이다:
+#   표, 열이 시나리오   | 가정 항목 | 기본(Base) | 낙관(Bull) | 보수(Bear) | + '**DCF 적정주가**' 행 (KO)
+#   표, 행이 시나리오   | 시나리오 | … | 주당 적정가 | · '목표주가 ($/주)' · 'DCF 가치' (삼성전자·CAT·COHR)
+#   줄                  > **Bull 시나리오** (WACC 8.0%, g 3.5%): 적정주가 **$164 [E]** (GDDY)
+#   하나만              DCF 기반 적정주가 = ₩627.26조 ÷ 706백만주 = ₩888,644원 (SK하이닉스)
+# 저장본의 실제 불일치: 삼성전자 HEADER Bull ₩520,000 vs IX ₩420,000, SK하이닉스 HEADER
+# Bear ₩1,200,000 vs IX 'DCF 목표주가' ₩582,700, ORCL Bull $260 vs IX $280.
+# 못 읽는 모양(시나리오마다 따로 나눈 표 등)은 검사를 건너뛴다 — 틀렸다고 하지 않는다.
+
+class _Price(NamedTuple):
+    lo: float
+    hi: float                    # 범위('₩180,000~200,000')가 아니면 lo 와 같다
+    currency: Optional[str]      # 'KRW' | 'USD' | None
+
+
+_SCENARIO_RES: tuple[tuple[str, "re.Pattern"], ...] = (
+    ("bull", re.compile(r"bull|낙관|강세|upside|optimis", re.IGNORECASE)),
+    ("bear", re.compile(r"bear|비관|약세|보수|downside|conservative|pessimis", re.IGNORECASE)),
+    ("base", re.compile(r"base|베이스|기본|기준|중립|중앙|중심", re.IGNORECASE)),
+)
+_SCENARIO_NAMES = {"bull": "Bull", "bear": "Bear", "base": "기준(Base)"}
+# 1주 적정가를 가리키는 말. 0순위(목표주가)가 있으면 그것을 쓴다 — 같은 표에 '주당 가치'
+# 와 '목표주가' 열이 같이 있었다 (ANET: $210.2 vs $155.00, HEADER 와 비교할 값은 목표주가).
+_FAIR_KEYS: tuple["re.Pattern", ...] = (
+    re.compile(r"목표\s?주가|목표가", re.IGNORECASE),
+    re.compile(r"적정\s?주가|적정가|적정\s?가치|주당|지분당|내재\s?가치|DCF\s?가치|산출\s?주가|[$₩원]\s?/\s?주",
+               re.IGNORECASE),
+)
+# 1주 적정가가 아닌데 같은 말을 품는 것 — 애널리스트 목표가, 현재가, EPS 같은 주당 지표.
+_FAIR_EXCLUDE = re.compile(r"애널리스트|컨센서스|consensus|analyst|현재|상승\s?여력|괴리|upside\s?%|"
+                           r"EPS|BPS|DPS|주당\s?순이익|주당\s?배당|주당\s?순자산|발행\s?주식", re.IGNORECASE)
+_BASE_QUALIFIER = re.compile(r"DCF|기준|기본|base|중앙|중심", re.IGNORECASE)
+_PNUM = r"\d[\d,]*(?:\.\d+)?"
+_PRICE_RE = re.compile(r"(?P<cur>[₩$])\s?(?P<num>" + _PNUM + r")|(?<![\d.,])(?P<num2>" + _PNUM + r")\s?원")
+_UNIT_AT = re.compile(r"\s?(?:(?P<kr>조|억|만)|(?P<en>trillion|billion|million|tn|bn|mn|[TBM])(?![A-Za-z]))",
+                      re.IGNORECASE)
+_RANGE_AT = re.compile(r"\s?~\s?[₩$]?\s?(?P<num>" + _PNUM + r")")
+
+
+def _unit_at(s: str, pos: int) -> tuple[Optional[float], int]:
+    """s[pos:] 이 단위로 시작하면 (배수 또는 총액이면 None, 끝 위치). 단위가 없으면 (1.0, pos).
+
+    조·억·B 처럼 1주 가격에 오지 않는 단위가 붙으면 총액(지분가치·EV)이라 None.
+    """
+    um = _UNIT_AT.match(s, pos)
+    if not um:
+        return 1.0, pos
+    if um.group("kr") == "만":
+        return 1e4, um.end()
+    return None, um.end()
+
+
+def _prices_in(text: Optional[str], default_cur: Optional[str] = None) -> list[_Price]:
+    """셀·줄 안의 1주 가격 (앞에서부터). 통화 표지(₩·$·원)가 있는 것만 읽는다 — 'WACC 7.5%'·
+    '2026E' 를 가격으로 읽지 않게. 셀 전체가 숫자 하나뿐이면 열 머리의 통화(`default_cur`)를 쓴다.
+    조·억·B 가 붙은 총액은 뺀다 ('₩627.26조 ÷ 706백만주 = ₩888,644원' → ₩888,644)."""
+    s = (text or "").replace("*", "").replace("−", "-").replace("–", "-").replace("～", "~")
+    out: list[_Price] = []
+    for m in _PRICE_RE.finditer(s):
+        num = m.group("num") or m.group("num2")
+        try:
+            lo = float(num.replace(",", ""))
+        except ValueError:
+            continue
+        mult, end = _unit_at(s, m.end()) if m.group("num") else (1.0, m.end())
+        hi = lo
+        rm = _RANGE_AT.match(s, end) if mult is not None else None
+        if rm:
+            try:
+                hi = float(rm.group("num").replace(",", ""))
+            except ValueError:
+                hi = lo
+            hmult, _ = _unit_at(s, rm.end())
+            if hmult is None:
+                mult = None                                   # '₩55~65조' — 총액 범위
+            elif mult == 1.0 and hmult != 1.0:
+                mult = hmult                                  # '₩2,000~2,500만'
+        if mult is None:
+            continue
+        cur = "USD" if m.group("cur") == "$" else "KRW"
+        lo, hi = lo * mult, hi * mult
+        out.append(_Price(min(lo, hi), max(lo, hi), cur))
+    if not out and default_cur:
+        bare = re.fullmatch(r"\s*(" + _PNUM + r")(?:\s?~\s?(" + _PNUM + r"))?\s*(?:\[[AE]\])?\s*", s)
+        if bare:
+            lo = float(bare.group(1).replace(",", ""))
+            hi = float(bare.group(2).replace(",", "")) if bare.group(2) else lo
+            out.append(_Price(min(lo, hi), max(lo, hi), default_cur))
+    return out
+
+
+def _scenario_of(cell: Optional[str]) -> Optional[str]:
+    """'**Bull Case [E]**' · '보수적 (Bear)' · '기준 시나리오' → 'bull'|'bear'|'base'. 둘 이상이면 None."""
+    t = re.sub(r"[*_`]", "", cell or "").strip()
+    if not t or len(t) > 40:
+        return None
+    hits = {k for k, rx in _SCENARIO_RES if rx.search(t)}
+    return hits.pop() if len(hits) == 1 else None
+
+
+def _fair_rank(label: Optional[str]) -> Optional[int]:
+    """1주 적정가를 가리키는 라벨이면 순위(0 이 우선), 아니면 None."""
+    t = (label or "").replace("*", "")
+    if not t or _FAIR_EXCLUDE.search(t):
+        return None
+    return next((i for i, rx in enumerate(_FAIR_KEYS) if rx.search(t)), None)
+
+
+def _header_currency(cell: str) -> Optional[str]:
+    if "$" in cell or "USD" in cell:
+        return "USD"
+    if "₩" in cell or "원" in cell or "KRW" in cell:
+        return "KRW"
+    return None
+
+
+def _md_tables(body: str) -> list[list[list[str]]]:
+    tables: list[list[list[str]]] = []
+    cur: list[list[str]] = []
+    for ln in (body or "").split("\n"):
+        s = ln.strip()
+        if s.startswith("|"):
+            if not re.fullmatch(r"[\s:|\-]+", s):          # 구분선은 건너뛴다
+                cur.append([c.strip() for c in s.strip("|").split("|")])
+            continue
+        if cur:
+            tables.append(cur)
+            cur = []
+    if cur:
+        tables.append(cur)
+    return tables
+
+
+def _table_scenarios(table: list[list[str]]) -> dict[str, _Price]:
+    """시나리오 표 하나 → {시나리오: 주당 적정가}. 시나리오가 둘 이상 읽혀야 시나리오 표로 친다."""
+    if len(table) < 2:
+        return {}
+    head = table[0]
+    found: dict[str, _Price] = {}
+    # (가) 열이 시나리오 — 적정가 라벨이 붙은 행을 읽는다
+    cols: dict[str, int] = {}
+    for idx, cell in enumerate(head[1:], start=1):
+        sc = _scenario_of(cell)
+        if sc and sc not in cols:
+            cols[sc] = idx
+    if len(cols) >= 2:
+        rows = [(r, row) for row in table[1:] if row
+                for r in [_fair_rank(row[0])] if r is not None]
+        if rows:
+            best = min(r for r, _ in rows)
+            row = [row for r, row in rows if r == best][-1]       # 같은 순위면 마지막 행 (결과 행)
+            for sc, idx in cols.items():
+                if idx < len(row):
+                    ps = _prices_in(row[idx], _header_currency(head[idx]))
+                    if ps:
+                        found[sc] = ps[0]
+        return found
+    # (나) 행이 시나리오 — 적정가 라벨이 붙은 열을 읽는다
+    vcols = [(r, idx) for idx, cell in enumerate(head[1:], start=1)
+             for r in [_fair_rank(cell)] if r is not None]
+    srows = [(sc, row) for row in table[1:] if row for sc in [_scenario_of(row[0])] if sc]
+    if not vcols or len({sc for sc, _ in srows}) < 2:
+        return {}
+    best = min(r for r, _ in vcols)
+    # 같은 순위면 마지막 열 — AAPB 표의 'AAPL 목표가' · 'AAPB 추정 목표가' 에서 이 종목 값은 뒤쪽이다.
+    idx = [i for r, i in vcols if r == best][-1]
+    for sc, row in srows:
+        if sc in found or idx >= len(row):
+            continue
+        ps = _prices_in(row[idx], _header_currency(head[idx]))
+        if ps:
+            found[sc] = ps[0]
+    return found if len(found) >= 2 else {}
+
+
+def _strip_line_marks(ln: str) -> str:
+    return re.sub(r"^[\s>#\-*•·]+", "", ln).replace("*", "").strip()
+
+
+def _first_price_after_key(t: str) -> Optional[_Price]:
+    """줄에서 적정가 라벨(애널리스트·현재가 따위가 앞에 붙지 않은 것) 다음의 첫 1주 가격."""
+    for rx in _FAIR_KEYS:
+        for km in rx.finditer(t):
+            if _FAIR_EXCLUDE.search(t[max(0, km.start() - 12):km.end() + 4]):
+                continue
+            ps = _prices_in(t[km.end():])
+            if ps:
+                return ps[0]
+    return None
+
+
+def _line_scenario(ln: str) -> Optional[tuple[str, _Price]]:
+    """'Bull 시나리오 (WACC 8.0%, g 3.5%): 적정주가 $164' · 'Bull 가정 (₩420,000):' ·
+    'Bull Case ($468.50): …' · 'Bull 시나리오 (…): $1,078' → (시나리오, 가격). 줄이 시나리오
+    이름으로 **시작**해야 한다 — 문장 중간의 'Bull' 은 읽지 않는다."""
+    t = _strip_line_marks(ln)
+    lm = re.match(r"([^:：(（]{1,30})", t)
+    if not lm:
+        return None
+    sc = _scenario_of(lm.group(1))
+    if not sc:
+        return None
+    rest = t[lm.end():]
+    if re.search(r"EPS|주당\s?순이익|애널리스트|컨센서스", rest[:40], re.IGNORECASE):
+        return None
+    p = _first_price_after_key(rest)
+    if p is None:
+        pm = re.match(r"\s?[(（]([^)）]*)[)）]", rest)          # 'Bull 가정 (₩420,000)'
+        if pm and re.match(r"\s?[₩$]", pm.group(1)):
+            ps = _prices_in(pm.group(1))
+            p = ps[0] if ps else None
+    if p is None:
+        # '…(WACC …): $1,078' · '…(WACC 6.5%, TGR 3.0%) → $125.0'
+        cm = re.match(r"(?:\s?[(（][^)）]*[)）])?\s?[:：→]\s?([₩$].*)$", rest)
+        if cm:
+            ps = _prices_in(cm.group(1))
+            p = ps[0] if ps else None
+    return (sc, p) if p else None
+
+
+def ix_fair_values(body: Optional[str]) -> dict[str, _Price]:
+    """IX 본문 → {'bull'|'base'|'bear': 주당 적정가}. 읽은 것만 담는다 (못 읽으면 빈 dict).
+
+    시나리오 표가 있으면 그 표(처음 나온 것)만 쓴다. 없으면 시나리오 이름으로 시작하는 줄을
+    읽는다. 그래도 Base 가 없으면 'DCF/기준/Base … 적정주가' 하나만 낸 값을 Base 로 본다.
+    """
+    if not body:
+        return {}
+    found: dict[str, _Price] = {}
+    for table in _md_tables(body):
+        found = _table_scenarios(table)
+        if found:
+            break
+    if not found:
+        for ln in body.split("\n"):
+            if ln.strip().startswith("|"):
+                continue
+            hit = _line_scenario(ln)
+            if hit and hit[0] not in found:
+                found[hit[0]] = hit[1]
+    if "base" not in found:
+        for ln in body.split("\n"):
+            s = ln.strip()
+            if s.startswith("|"):
+                cells = [c.strip() for c in s.strip("|").split("|")]
+                if len(cells) < 2 or not _BASE_QUALIFIER.search(cells[0]) \
+                        or _fair_rank(cells[0]) is None or _scenario_of(cells[0]) in ("bull", "bear"):
+                    continue
+                ps = next((p for c in cells[1:] for p in _prices_in(c)[:1]), None)
+            else:
+                t = _strip_line_marks(s)
+                if not _BASE_QUALIFIER.search(t) or re.search(r"\b(?:bull|bear)\b|낙관|비관", t, re.IGNORECASE):
+                    continue
+                ps = _first_price_after_key(t)
+            if ps:
+                found["base"] = ps
+                break
+    return found
+
+
+def _show_price(p: _Price, fallback_cur: str) -> str:
+    cur = p.currency or fallback_cur
+    if p.hi != p.lo:
+        return f"{_fmt_price(p.lo, cur)}~{_fmt_price(p.hi, cur)}"
+    return _fmt_price(p.lo, cur)
+
+
+def _check_valuation(ix_body: Optional[str], bull: Optional[_Money], bear: Optional[_Money],
+                     cur_code: str, ix_title: str) -> list[tuple[str, str]]:
+    """IX 주당 적정가 ↔ HEADER 목표주가 → [(code, message)]. HEADER 값이 없으면 그 비교는 건너뛴다."""
+    vals = ix_fair_values(ix_body)
+    if not vals:
+        return []
+    out: list[tuple[str, str]] = []
+    tol = _VALUATION_TOLERANCE
+    header = {"bull": bull, "bear": bear}
+    for sc in ("bull", "bear"):
+        p, hv = vals.get(sc), header[sc]
+        if p is None or hv is None or not hv.value or hv.value <= 0:
+            continue
+        name = _SCENARIO_NAMES[sc]
+        if p.currency and cur_code in ("KRW", "USD") and p.currency != cur_code:
+            out.append(("valuation_mismatch",
+                        f"'{ix_title}' 의 {name} 주당 적정가({_show_price(p, cur_code)})가 "
+                        f"{cur_code} 종목인데 다른 통화로 적혔습니다."))
+            continue
+        if not (p.lo * (1 - tol) <= hv.value <= p.hi * (1 + tol)):
+            out.append(("valuation_mismatch",
+                        f"'{ix_title}' 의 {name} 주당 적정가({_show_price(p, cur_code)})가 HEADER 의 "
+                        f"{name} 목표주가({_fmt_price(hv.value, cur_code)})와 다릅니다 — 같은 시나리오의 "
+                        "같은 값이어야 합니다."))
+    base = vals.get("base")
+    if base is not None and bull and bear and bear.value > 0 and bull.value > bear.value:
+        if base.currency and cur_code in ("KRW", "USD") and base.currency != cur_code:
+            out.append(("valuation_mismatch",
+                        f"'{ix_title}' 의 기준(Base) 주당 적정가({_show_price(base, cur_code)})가 "
+                        f"{cur_code} 종목인데 다른 통화로 적혔습니다."))
+        elif base.hi < bear.value * (1 - tol) or base.lo > bull.value * (1 + tol):
+            out.append(("valuation_mismatch",
+                        f"'{ix_title}' 의 기준(Base) 주당 적정가({_show_price(base, cur_code)})가 HEADER 의 "
+                        f"Bear~Bull 목표주가 범위({_fmt_price(bear.value, cur_code)}~"
+                        f"{_fmt_price(bull.value, cur_code)}) 밖입니다."))
+    return out
+
+
+# ── 검사 ────────────────────────────────────────────────────────────────────────
+
+def _strip_quality_block(raw: str) -> str:
+    """이전에 붙인 경고 블록을 걷는다 — 경고 문장 속 인용('₩130.5bn')을 다시 잡지 않게."""
+    out, skipping = [], False
+    for line in (raw or "").split("\n"):
+        if line.startswith("> **" + QUALITY_WARNING_MARKER):
+            skipping = True
+            continue
+        if skipping and line.startswith(">"):
+            continue
+        skipping = False
+        out.append(line)
+    return "\n".join(out)
+
+
+def _issue(code: str, section: Optional[str], message: str) -> dict:
+    return {"code": code, "section": section, "message": message}
+
+
+def check_report(raw: str, *, kind: str, market: str = "US",
+                 facts: Optional[dict] = None) -> list[dict]:
+    """규칙 위반 목록 [{code, section, message}]. 순수 함수 — 바깥을 보지 않는다.
+
+    `kind` 는 'equity' | 'industry'. `facts` 는 종목 리포트에 넘긴 시세
+    `{price, market_cap, currency}` (값이 없으면 그 비교를 건너뛴다).
+    `message` 는 사용자에게 그대로 보이는 문장이다.
+    """
+    from backend.services.markets import get_market
+    facts = facts or {}
+    text = _strip_quality_block(raw)
+    secs = section_list(text)
+    bodies: dict[str, str] = {}
+    for key, body in secs:
+        sid = _key_id(key)
+        if sid and sid not in bodies:
+            bodies[sid] = body
+
+    issues: list[dict] = []
+    seen: set = set()
+
+    def add(code: str, section: Optional[str], message: str) -> None:
+        if (code, section, message) not in seen:
+            seen.add((code, section, message))
+            issues.append(_issue(code, section, message))
+
+    # (1) 원화 영문 단위 — 입력 정리(`normalize_krw_amounts`)와 같은 정규식이다.
+    for key, body in secs:
+        for m in _KRW_EN_AMOUNT.finditer(body):
+            add("krw_unit", _key_id(key),
+                f"원화 금액에 영문 단위가 쓰였습니다 ('{m.group(0).strip()}') — 조·억·만으로 적어야 "
+                "하며, 그대로 읽으면 금액 크기가 틀릴 수 있습니다.")
+
+    # (3) 필수 섹션
+    for sid, title in _sections_for(kind):
+        if sid in bodies:
+            continue
+        if kind == "equity" and sid == "IX":
+            add("missing_section", sid, f"목표주가를 제시했지만 근거가 되는 '{title}' 섹션이 없습니다.")
+        else:
+            add("missing_section", sid, f"'{title}' 섹션이 없습니다.")
+
+    header = bodies.get("HEADER")
+    if header is None:
+        return issues
+    f = header_fields(header)
+
+    if kind != "equity":
+        for k, label in (("opinion", "의견"), ("bull", "Bull"), ("bear", "Bear")):
+            if k not in f:
+                add("header_missing_field", "HEADER", f"HEADER 에 '{label}' 값이 없습니다.")
+        bull, bear = parse_pct(f.get("bull")), parse_pct(f.get("bear"))
+        if bull is not None and bear is not None and not (bull > 0 > bear):
+            add("bull_bear_sign", "HEADER",
+                f"Bull 전망은 플러스, Bear 전망은 마이너스여야 하는데 Bull {bull:+g}% · Bear {bear:+g}% 입니다.")
+        return issues
+
+    # ── 종목 HEADER (2)·(4) ──
+    cur_code = facts.get("currency") or get_market(market).currency
+    labels = {"opinion": "투자의견", "price": "현재주가", "mcap": "시가총액",
+              "bull": "Bull 목표주가", "bear": "Bear 목표주가"}
+    for k, label in labels.items():
+        if k not in f:
+            add("header_missing_field", "HEADER", f"HEADER 에 '{label}' 값이 없습니다.")
+    parsed = {k: parse_money(f.get(k)) for k in ("price", "mcap", "bull", "bear")}
+
+    for k in ("price", "mcap", "bull", "bear"):
+        pm = parsed[k]
+        if pm is None:
+            continue
+        if pm.currency and cur_code in ("KRW", "USD") and pm.currency != cur_code:
+            add("currency_mismatch", "HEADER",
+                f"HEADER 의 {labels[k]}이(가) {cur_code} 종목인데 다른 통화로 적혔습니다 ('{f[k]}').")
+        if k != "mcap" and pm.unit and pm.unit.lower() in _BIG_UNITS:
+            add("price_unit", "HEADER",
+                f"{labels[k]} 자리에 '{pm.unit}' 단위가 쓰였습니다 ('{f[k]}') — 주가는 1주 가격입니다.")
+
+    def _show(v: float) -> str:
+        return _fmt_price(v, cur_code)
+
+    actual_price = _num(facts.get("price"))
+    if parsed["price"] and actual_price and \
+            abs(parsed["price"].value / actual_price - 1) > _PRICE_TOLERANCE:
+        add("price_mismatch", "HEADER",
+            f"HEADER 의 현재주가({f['price']})가 수집한 시세({_show(actual_price)})와 다릅니다.")
+    actual_mcap = _num(facts.get("market_cap"))
+    if parsed["mcap"] and actual_mcap and \
+            abs(parsed["mcap"].value / actual_mcap - 1) > _MCAP_TOLERANCE:
+        add("mcap_mismatch", "HEADER",
+            f"HEADER 의 시가총액({f['mcap']})이 수집한 값({_fmt_amount(actual_mcap, cur_code)})과 다릅니다.")
+
+    ref = actual_price or (parsed["price"].value if parsed["price"] else None)
+    bull, bear = parsed["bull"], parsed["bear"]
+    if ref and bull and bear and not (bull.value > ref > bear.value):
+        add("target_order", "HEADER",
+            f"목표주가 순서가 맞지 않습니다 (Bull {_show(bull.value)} · 현재 {_show(ref)} · "
+            f"Bear {_show(bear.value)}) — Bear 목표주가는 현재주가보다 낮고 Bull 목표주가는 높아야 합니다.")
+
+    # 결론의 목표주가가 HEADER 와 같은가 (두 단계가 따로 써서 갈릴 수 있다)
+    concl = bodies.get("X")
+    if concl and bull and bear:
+        for tag, hv in (("Bull", bull.value), ("Bear", bear.value)):
+            m = re.search(r"([₩$]\s?\d[\d,]*(?:\.\d+)?)\s*\(" + tag + r"\)", concl)
+            cv = parse_money(m.group(1)) if m else None
+            if cv and hv and abs(cv.value / hv - 1) > _TARGET_TOLERANCE:
+                add("conclusion_mismatch", "X",
+                    f"'X. 종합 결론' 의 {tag} 목표주가({m.group(1)})가 HEADER({_show(hv)})와 다릅니다.")
+
+    # IX 의 주당 적정가가 HEADER 목표주가와 같은가 (Q-23 나머지). HEADER 값 자체가 통화·단위
+    # 위반이면 그 값과는 비교하지 않는다 — 이미 위에서 걸렸고, 두 번 말하면 원인이 흐려진다.
+    def _usable(pm: Optional[_Money]) -> Optional[_Money]:
+        if pm is None or (pm.currency and cur_code in ("KRW", "USD") and pm.currency != cur_code) \
+                or (pm.unit and pm.unit.lower() in _BIG_UNITS):
+            return None
+        return pm
+    ix_title = dict(EQUITY_SECTIONS)["IX"]
+    for code, message in _check_valuation(bodies.get("IX"), _usable(bull), _usable(bear),
+                                          cur_code, ix_title):
+        add(code, "IX", message)
+    return issues
+
+
+# ── 한 번 고쳐 쓰기 ──────────────────────────────────────────────────────────────
+
+def _split_blocks(raw: str) -> tuple[list[str], list[list]]:
+    """원문 → (첫 `##` 앞 줄들, [[id, [줄…]], …]). `# ` 제목 줄은 앞 블록에 붙는다."""
+    pre: list[str] = []
+    blocks: list[list] = []
+    for ln in (raw or "").replace("\r\n", "\n").split("\n"):
+        if ln.startswith("## "):
+            blocks.append([_key_id(ln[3:]), [ln]])
+        elif blocks:
+            blocks[-1][1].append(ln)
+        else:
+            pre.append(ln)
+    return pre, blocks
+
+
+def _splice_sections(raw: str, fixed: str, targets: list[str]) -> str:
+    """`fixed` 에 담긴 섹션(id 가 `targets` 안인 것)으로 원문의 같은 섹션을 바꾼다.
+
+    원문에 없던 섹션은 순서 자리에 끼운다. 같은 id 가 원문에 둘 이상이면 첫 자리를
+    바꾸고 나머지는 지운다. `fixed` 에서 쓸 섹션을 못 찾으면 원문 그대로.
+    """
+    _, new_blocks = _split_blocks(fixed)
+    repl: dict[str, list[str]] = {}
+    for sid, lines in new_blocks:
+        if sid in targets and sid not in repl:
+            while lines and not lines[-1].strip():
+                lines = lines[:-1]
+            repl[sid] = lines + [""]
+    if not repl:
+        return raw
+    pre, blocks = _split_blocks(raw)
+    out: list[list] = []
+    done: set[str] = set()
+    for sid, lines in blocks:
+        if sid in repl:
+            if sid not in done:
+                out.append([sid, repl[sid]])
+                done.add(sid)
+            continue                                   # 같은 id 의 두 번째 블록은 버린다
+        out.append([sid, lines])
+    for sid in sorted(set(repl) - done, key=_order_of):
+        pos = next((i for i, (bid, _) in enumerate(out)
+                    if bid is not None and _order_of(bid) > _order_of(sid)), len(out))
+        out.insert(pos, [sid, repl[sid]])
+    lines = list(pre)
+    for _, bl in out:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.extend(bl)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _template_blocks(prompt_text: str) -> dict[str, str]:
+    """프롬프트 템플릿 → {섹션 id: '## 제목\\n[형식 안내]'} — 빠진 섹션을 새로 쓰게 할 때 쓴다."""
+    _, blocks = _split_blocks(prompt_text)
+    return {sid: "\n".join(lines).strip() for sid, lines in blocks if sid}
+
+
+def _repair_targets(issues: list[dict], kind: str, present: set[str],
+                    states_targets: frozenset = frozenset()) -> list[str]:
+    """`states_targets` 는 II·X 말고도 목표주가를 적은 섹션 — 종목 리포트의 IX 가 시나리오별
+    주당 적정가를 적었으면 'IX' (`ix_fair_values` 로 읽힌 경우)."""
+    t: set[str] = set()
+    for i in issues:
+        if i["section"]:
+            t.add(i["section"])
+        if i["code"] == "target_order":
+            # 목표주가는 HEADER 말고도 요약 표(II)·결론(X)에 다시 나온다 — 같이 고쳐야
+            # 고친 뒤에 서로 다른 값이 남지 않는다. IX 의 시나리오 적정가도 마찬가지다
+            # (HEADER 만 고치면 재검사에서 valuation_mismatch 로 다시 걸린다).
+            for extra in (("II", "X") if kind == "equity" else ("VII", "IX")):
+                if extra in present:
+                    t.add(extra)
+            if kind == "equity":
+                t.update(s for s in states_targets if s in present)
+    return sorted(t, key=_order_of)
+
+
+def _repair_prompt(raw: str, issues: list[dict], targets: list[str], *, kind: str,
+                   market: str, templates: dict[str, str]) -> str:
+    """고쳐 쓰기 지시. 위반 목록 + 고칠 섹션의 현재 본문(없으면 템플릿 형식)."""
+    _, blocks = _split_blocks(_strip_quality_block(raw))
+    current: dict[str, str] = {}
+    for sid, lines in blocks:
+        if sid in targets and sid not in current:
+            current[sid] = "\n".join(lines).strip()
+    rules = [
+        "각 섹션은 아래에 주어진 제목 줄(`## …`) 그대로 시작하고, 나열한 섹션 말고는 쓰지 마세요. "
+        "앞뒤 설명이나 제목 줄도 쓰지 마세요.",
+        "문제가 없는 문장·표는 그대로 두고, 문제가 된 값과 그 값에 기대는 서술만 고칩니다.",
+    ]
+    if kind == "equity":
+        rules.append("HEADER 는 `라벨: 값` 한 줄씩 씁니다 (표·굵게·코드블록 없이). 현재주가·시가총액은 "
+                     "위 시장 데이터의 값을 그대로 옮깁니다. Bear 목표주가 < 현재주가 < Bull 목표주가. "
+                     "다른 섹션에 적는 목표주가도 HEADER 와 같은 값으로 맞춥니다.")
+        if "IX" in targets:
+            rules.append("IX 의 Bull/Bear 시나리오 주당 적정가는 HEADER 의 Bull/Bear 목표주가와 같은 값으로, "
+                         "기준(Base) 적정가는 그 사이 값으로 씁니다. 그 값을 낸 계산 표(가정·결과)도 "
+                         "같은 값이 나오도록 함께 고칩니다.")
+    else:
+        rules.append("HEADER 는 `라벨: 값` 한 줄씩 씁니다 (표·굵게·코드블록 없이). "
+                     "Bull 은 플러스(+), Bear 는 마이너스(−) 수익률입니다.")
+    parts = [
+        _market_stance(market),
+        "아래는 방금 작성한 리포트 가운데 **자동 검사를 통과하지 못한 섹션**입니다. "
+        "나열한 섹션만 고쳐 다시 쓰세요.",
+        "",
+        "[검사에서 나온 문제]",
+        *[f"- {i['message']}" for i in issues],
+        "",
+        f"[다시 쓸 섹션] {', '.join(targets)}",
+        "[규칙]",
+        *[f"- {r}" for r in rules],
+        "",
+        "[현재 내용]",
+    ]
+    # HEADER 를 고치지 않을 때도 **참고로** 싣는다. 빠진 결론(X)만 새로 쓰게 했더니 모델이
+    # HEADER 를 못 보고 다른 목표주가(Bull ₩3,500,000 vs HEADER ₩2,800,000)를 썼다
+    # (2026-11-23 실측, SK하이닉스 기본 리포트).
+    if "HEADER" not in targets:
+        header_block = next(("\n".join(lines).strip() for sid, lines in blocks if sid == "HEADER"), None)
+        if header_block:
+            parts += ["[참고 — 확정된 HEADER. 다시 쓰지 말고, 투자의견·목표주가는 이 값을 그대로 쓰세요]",
+                      header_block, ""]
+    missing = []
+    for sid in targets:
+        if sid in current:
+            parts += [current[sid], ""]
+        else:
+            missing.append(sid)
+    if missing:
+        parts.append("[빠진 섹션 — 아래 제목과 형식으로 새로 쓰세요]")
+        titles = dict(_sections_for(kind))
+        for sid in missing:
+            parts += [templates.get(sid) or f"## {titles.get(sid, sid)}", ""]
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def _quality_warning_block(warnings: list[str]) -> str:
+    return ("> **" + QUALITY_WARNING_MARKER + "** 자동 검사에서 아래 문제가 남았습니다. "
+            "해당 수치·서술은 그대로 믿지 마세요.\n"
+            + "\n".join(f"> - {w}" for w in warnings))
+
+
+def _quality_pass(
+    raw: str, *, kind: str, market: str, facts: Optional[dict],
+    templates: dict[str, str], repair: Optional[Callable[[str], str]],
+    label: str = "",
+) -> tuple[str, list[str], bool]:
+    """검사 → (필요하면) 한 번 고쳐 쓰기 → 재검사. → (본문, 남은 경고 문장, 고쳐 썼는가).
+
+    남은 경고가 있으면 본문 끝(고지 앞)에 경고 블록을 붙인다. `repair` 는 프롬프트를
+    받아 모델 출력을 돌려주는 함수다 — 취소(JobCancelled)는 그대로 올라간다.
+
+    원화 영문 단위(₩130.5bn)는 모델에게 다시 묻지 않고 **그 자리에서** 조·억·만으로
+    바꾼다. bn = 10억이라 환산이 정확하고 비용이 0 이다 — 고쳐 쓰기 한 번을 단위 표기에
+    쓰면 정작 목표주가 같은 판단 오류를 고칠 몫이 줄어든다. 바꾼 사실은 로그에 남긴다.
+    """
+    def _fix_units(text: str) -> str:
+        fixed = normalize_krw_amounts(text)
+        if fixed != text:
+            logger.info("리포트의 원화 영문 단위 %d건을 조·억·만으로 바꿨다 (%s)",
+                        len(_KRW_EN_AMOUNT.findall(_strip_quality_block(text))), label)
+        return fixed
+
+    raw = _fix_units(raw)
+    issues = check_report(raw, kind=kind, market=market, facts=facts)
+    if not issues:
+        return raw, [], False
+    logger.warning("리포트 규칙 검사 위반 %d건 (%s): %s", len(issues), label,
+                   [f"{i['code']}:{i['section']}" for i in issues])
+
+    present = {sid for sid, _ in _split_blocks(raw)[1] if sid}
+    states: frozenset = frozenset()
+    if kind == "equity":
+        ix_body = next((b for k, b in section_list(_strip_quality_block(raw)) if _key_id(k) == "IX"), None)
+        states = frozenset({"IX"}) if ix_fair_values(ix_body) else frozenset()
+    targets = _repair_targets(issues, kind, present, states)
+    repaired = False
+    if repair is not None and 0 < len(targets) <= _REPAIR_MAX_SECTIONS:
+        try:
+            fixed = repair(_repair_prompt(raw, issues, targets, kind=kind, market=market,
+                                          templates=templates))
+            new_raw = _fix_units(_splice_sections(raw, fixed or "", targets))
+            if new_raw.strip() != raw.strip():
+                raw, repaired = new_raw, True
+            else:
+                logger.warning("고쳐 쓰기 출력에서 쓸 섹션을 못 찾았다 (%s) — 원문 그대로", label)
+        except JobCancelled:
+            raise
+        except Exception:
+            # 고쳐 쓰기가 실패해도 리포트는 낸다 — 대신 아래에서 경고가 그대로 붙는다.
+            logger.warning("리포트 고쳐 쓰기 실패 (%s) — 경고를 붙여 낸다", label, exc_info=True)
+        issues = check_report(raw, kind=kind, market=market, facts=facts)
+    elif targets:
+        logger.warning("고칠 섹션이 %d개라 고쳐 쓰지 않는다 (한도 %d, %s)",
+                       len(targets), _REPAIR_MAX_SECTIONS, label)
+
+    warnings = [i["message"] for i in issues]
+    if warnings:
+        logger.warning("리포트 규칙 검사 경고를 붙여 낸다 (%s): %s", label, warnings)
+        raw = raw.rstrip() + "\n\n" + _quality_warning_block(warnings) + "\n"
+    return raw, warnings, repaired
+
+
+def report_facts(market_data: Optional[dict]) -> dict:
+    """종목 리포트 검사에 쓰는 사실 — `gather_equity_yfinance` 의 raw_dict 에서."""
+    md = market_data or {}
+    return {"price": md.get("currentPrice"), "market_cap": md.get("marketCap"),
+            "currency": md.get("currency")}

@@ -698,21 +698,35 @@ def save_common(cache_type: str, data: Any, ttl_seconds: int = 3600):
     """JSON 직렬화 가능한 공통 데이터를 DB에 저장."""
     if not is_available():
         return
-    expires = datetime.now(tz=timezone.utc) + timedelta(seconds=ttl_seconds)
+    # 만료는 DB 시계로 — 읽는 쪽(get_common)이 `expires_at > NOW()` 로 비교한다. 인스턴스 시계로
+    # 잡으면 둘 사이 어긋남(실측 0.7초)만큼 수명이 늘거나 준다 — 짧은 실패 표식(60초)에서 티가 난다.
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """INSERT INTO common_cache(cache_type, data, updated_at, expires_at)
-                       VALUES(%s,%s,NOW(),%s)
+                       VALUES(%s,%s,NOW(),NOW() + make_interval(secs => %s))
                        ON CONFLICT(cache_type) DO UPDATE
                        SET data=EXCLUDED.data,
                            updated_at=NOW(),
                            expires_at=EXCLUDED.expires_at""",
-                    (cache_type, json.dumps(data), expires),
+                    (cache_type, json.dumps(data), float(ttl_seconds)),
                 )
     except Exception as e:
         logger.warning(f"DB save_common({cache_type}) 실패: {e}")
+
+
+def _decode_common(val: Any) -> Any:
+    # psycopg2가 JSONB를 이미 Python 객체로 파싱한 경우 그대로 반환
+    if isinstance(val, (dict, list, bool, int, float)):
+        return val
+    # str인 경우: 이미 파싱된 Python 문자열이거나 raw JSON 문자열일 수 있음
+    if isinstance(val, str):
+        try:
+            return json.loads(val)
+        except (json.JSONDecodeError, ValueError):
+            return val  # JSON 파싱 실패 → raw 문자열 그대로
+    return val
 
 
 def get_common(cache_type: str) -> Optional[Any]:
@@ -731,21 +745,92 @@ def get_common(cache_type: str) -> Optional[Any]:
                 row = cur.fetchone()
         if row is None or row[0] is None:
             return None
-        val = row[0]
-        # psycopg2가 JSONB를 이미 Python 객체로 파싱한 경우 그대로 반환
-        if isinstance(val, (dict, list, bool, int, float)):
-            return val
-        # str인 경우: 이미 파싱된 Python 문자열이거나 raw JSON 문자열일 수 있음
-        if isinstance(val, str):
-            try:
-                parsed = json.loads(val)
-                return parsed
-            except (json.JSONDecodeError, ValueError):
-                return val  # JSON 파싱 실패 → raw 문자열 그대로
-        return val
+        return _decode_common(row[0])
     except Exception as e:
         logger.warning(f"DB get_common({cache_type}) 실패: {e}")
     return None
+
+
+def get_common_entries(cache_types: list[str]) -> Optional[dict[str, tuple[Any, Optional[float]]]]:
+    """여러 키를 한 번에: {키: (값, 남은 수명 초 | None=무기한)}. 만료·없는 키는 빠진다.
+
+    DB 를 못 읽으면 None — '없음'(빈 dict)과 구별한다. services/shared_cache 가
+    메모리 사본의 수명을 DB 의 남은 수명보다 길게 잡지 않으려고 쓴다.
+    """
+    if not cache_types:
+        return {}
+    if not is_available():
+        return None
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT cache_type, data,
+                              EXTRACT(EPOCH FROM (expires_at - NOW()))
+                       FROM common_cache
+                       WHERE cache_type = ANY(%s)
+                         AND (expires_at IS NULL OR expires_at > NOW())""",
+                    (list(cache_types),),
+                )
+                rows = cur.fetchall()
+        return {r[0]: (_decode_common(r[1]), float(r[2]) if r[2] is not None else None)
+                for r in rows if r[1] is not None}
+    except Exception as e:
+        logger.warning(f"DB get_common_entries({cache_types[:3]}) 실패: {e}")
+        return None
+
+
+# ── 받는 중 표식 (인스턴스 사이 단일 수집) ─────────────────────────────────────
+#
+# Cloud Run 인스턴스가 여럿이면 프로세스 안의 락으로는 같은 키를 동시에 받는 것을
+# 못 막는다. common_cache 에 'lease:<키>' 행을 **문장 하나로** 잡는다 — 만료된 행만
+# 덮어쓰는 조건부 upsert 라 동시에 둘이 와도 한쪽만 RETURNING 을 받는다. 세션·트랜잭션을
+# 넘는 상태가 없어서 Neon pooler(PgBouncer 트랜잭션 모드)에서도 그대로 동작한다
+# (advisory lock 은 세션 락이면 요청에 안 붙고, xact 락이면 받는 동안 트랜잭션을 쥐고
+# 있어야 한다 — 외부 호출 몇 초 동안 커넥션을 붙잡는다).
+# 잡은 쪽이 죽어도 ttl 이 지나면 다음 사람이 잡는다.
+
+_LEASE_PREFIX = "lease:"
+
+
+def try_lease(name: str, ttl_seconds: float, token: str) -> Optional[bool]:
+    """True=잡았다 · False=다른 쪽이 쥐고 있다 · None=DB 를 못 써서 모른다."""
+    if not is_available():
+        return None
+    # 만료 시각은 DB 시계로 잡는다 — 인스턴스 시계가 DB 와 1초쯤 어긋나 있어도(실측 0.7초)
+    # 비교(expires_at <= NOW())가 같은 시계 위에서 이뤄지게.
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO common_cache(cache_type, data, updated_at, expires_at)
+                       VALUES(%s, %s, NOW(), NOW() + make_interval(secs => %s))
+                       ON CONFLICT(cache_type) DO UPDATE
+                       SET data=EXCLUDED.data, updated_at=NOW(), expires_at=EXCLUDED.expires_at
+                       WHERE common_cache.expires_at IS NOT NULL
+                         AND common_cache.expires_at <= NOW()
+                       RETURNING cache_type""",
+                    (_LEASE_PREFIX + name, json.dumps(token), float(ttl_seconds)),
+                )
+                return cur.fetchone() is not None
+    except Exception as e:
+        logger.warning(f"DB try_lease({name}) 실패: {e}")
+        return None
+
+
+def release_lease(name: str, token: str) -> None:
+    """자기가 잡은 표식만 지운다 (ttl 이 지나 남이 다시 잡은 표식은 건드리지 않는다)."""
+    if not is_available():
+        return
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM common_cache WHERE cache_type=%s AND data = %s::jsonb",
+                    (_LEASE_PREFIX + name, json.dumps(token)),
+                )
+    except Exception as e:
+        logger.warning(f"DB release_lease({name}) 실패 — ttl 이 지나면 풀린다: {e}")
 
 
 # ── 스타트업 프리패치 ──────────────────────────────────────────────────────────

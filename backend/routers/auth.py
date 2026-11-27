@@ -90,12 +90,16 @@ def signup_status(user: dict = Depends(verified_user)):
     여부만으로는 가입 여부를 알 수 없다. 프론트는 소셜 로그인 직후 이걸 물어
     가입 화면으로 보낼지 그대로 들여보낼지 정한다.
     """
-    row = users_repo.get_user(user["uid"])
+    # 가입 여부는 user_exists 로 판정한다 — DB 를 못 읽으면 503 이다. get_user 의 None 은
+    # '없음' 과 '못 읽음' 이 같아, 장애 중 소셜 로그인이 가입한 사람을 미가입으로
+    # 돌려보냈다 (ISSUES Q-41).
+    registered = users_repo.user_exists(user["uid"])
+    row = users_repo.get_user(user["uid"]) if registered else None
     return {
-        "registered": bool(row),
+        "registered": registered,
         "username":   (row or {}).get("username"),
         # 아이디 자동 제안 — 가입 화면의 기본값으로 쓴다.
-        "suggested_username": None if row else _auto_username(
+        "suggested_username": None if registered else _auto_username(
             user.get("name") or (user.get("email") or "").split("@")[0], user["uid"]),
         "email":      user.get("email"),
         "provider":   user.get("provider"),

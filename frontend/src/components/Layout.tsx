@@ -6,6 +6,7 @@ import Disclaimer from './Disclaimer'
 import ThemeToggle from './ThemeToggle'
 import MarketSwitch from './MarketSwitch'
 import logo from '@/assets/image_logo.png'
+import { useAuth } from '@/lib/AuthContext'
 
 // short 는 모바일 하단 탭에서 쓴다. 긴 이름은 탭 다섯 개가 나란히 놓이면
 // 줄바꿈되거나 잘려서 오히려 못 읽게 된다.
@@ -18,6 +19,7 @@ const navItems = [
 ]
 
 export default function Layout() {
+  const { user, serverUnreachable } = useAuth()
   return (
     // 모바일 브라우저는 주소창이 접히고 펴지면서 100vh 가 실제 보이는 높이와
     // 어긋난다. dvh 는 그 변화를 따라가므로 하단 탭이 화면 밖으로 밀리지 않는다.
@@ -102,6 +104,15 @@ export default function Layout() {
             <UserMenu />
           </div>
         </header>
+
+        {/* 서버가 계정을 확인하지 못하는 동안(503·네트워크)의 안내. 이게 없으면
+            로그인한 사람이 이유 없이 로그아웃된 화면을 본다 (ISSUES Q-41). */}
+        {user && serverUnreachable && (
+          <div role="status"
+               className="flex-shrink-0 border-b border-[#f59e0b]/30 bg-[#f59e0b]/10 px-3 py-1.5 text-center text-[11px] text-[#f59e0b]">
+            서버에 일시적으로 연결할 수 없습니다. 자동으로 다시 시도합니다.
+          </div>
+        )}
 
         <main className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden pb-[env(safe-area-inset-bottom)] md:pb-0">
           <Outlet />

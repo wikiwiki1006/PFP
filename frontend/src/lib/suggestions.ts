@@ -113,8 +113,117 @@ export function tickerByExactName(
 ): string | null {
   const q = norm(input)
   if (!q) return null
+  let hit: string | null = null
   for (const [ticker, name] of Object.entries(names)) {
-    if (norm(name) === q) return ticker
+    if (norm(name) !== q) continue
+    // 같은 이름의 다른 종목(코드가 다름)이 또 있으면 고르지 않는다 — 사용자 몫이다.
+    // 같은 코드의 .KS/.KQ 두 표기는 한 종목이다 (서버 `_kr_tickers_by_exact_name` 과 같다).
+    if (hit && codeOf(hit) !== codeOf(ticker)) return null
+    hit = hit ?? ticker
+  }
+  return hit
+}
+
+/** 같은 종목인지 볼 열쇠 — 한국은 6자리 코드, 그 밖은 티커. */
+function codeOf(ticker: string): string {
+  return krCode(ticker) ?? norm(ticker)
+}
+
+/**
+ * 목록에서 입력과 정확히 같은 항목 — **하나로 정해질 때만.** 같은 이름의 다른 종목이
+ * 둘 이상이면 null (사용자가 골라야 한다, 짐작하지 않는다). 없어도 null.
+ */
+export function uniqueExactMatch<T extends Suggestion>(input: string, list: readonly T[]): T | null {
+  const hits = list.filter(s => isExactMatch(input, s))
+  if (!hits.length) return null
+  const first = hits[0]
+  return hits.every(s => codeOf(s.ticker) === codeOf(first.ticker)) ? first : null
+}
+
+/**
+ * 손에 있는 것(받아 둔 제안 목록 · 이름 사전)만으로 입력을 **정확히** 푼다.
+ * 못 풀면 null — 서버에 물어야 한다 (`resolveTickerInput`).
+ *
+ * 6자리 코드는 사전에서 `.KS`·`.KQ` 를 붙여 찾는다. 사용자는 접미사를 모른다
+ * (`000660` → `000660.KS`). 사전에 없으면 짐작하지 않는다 — 코스닥 종목에
+ * `.KS` 를 붙이면 없는 종목을 조회한다.
+ */
+export function resolveLocally(
+  input: string,
+  names: Readonly<Record<string, string>>,
+  known: readonly Suggestion[] = [],
+): Suggestion | null {
+  const typed = input.trim()
+  if (!typed) return null
+  const hit = uniqueExactMatch(typed, known)
+  if (hit) return hit
+  const byName = tickerByExactName(typed, names)
+  if (byName) return { ticker: byName, name: names[byName] ?? '' }
+  if (/^\d{6}$/.test(typed)) {
+    for (const t of [`${typed}.KS`, `${typed}.KQ`]) {
+      if (names[t] != null) return { ticker: t, name: names[t] }
+    }
   }
   return null
+}
+
+/** 입력 해석 결과 — 종목 하나로 정해졌거나, 사용자가 목록에서 골라야 한다. */
+export type TickerResolution =
+  | { kind: 'ticker'; ticker: string; name?: string }
+  | { kind: 'choose'; items: Suggestion[] }
+
+/**
+ * 목록이 **안 보이는** 상태의 Enter — 입력을 종목으로 푼다 (ISSUES Q-12).
+ *
+ * 국면·페어 입력칸은 사전 이름과 정확히 같거나 접미사까지 붙은 티커만 받았다.
+ * `000660` 은 "데이터를 불러올 수 없습니다", `삼성` 은 페어에서 "삼성 는 현재
+ * 선택한 시장의 종목이 아닙니다" 로 끝났다 — 상단 검색은 둘 다 푸는데.
+ *
+ *   1. 손에 있는 것으로 정확히 풀리면 그것 (`resolveLocally`)
+ *   2. 아니면 상단 검색과 같은 검색(`search` = api `searchTickers`)에 묻는다
+ *      — 정확히 같은 항목이 있으면 그것
+ *      — 없고 후보가 있으면 `choose`: 호출자는 목록을 펼쳐 고르게 한다.
+ *        첫 줄을 몰래 고르지 않는다 (`삼성` → 삼성전자인지 삼성물산인지 사용자 몫)
+ *      — 후보도 없으면(지수 `^KS11`, 목록 밖 심볼, 검색 실패) 입력을 대문자 티커로
+ *   빈 입력은 null.
+ *
+ * `search` 를 인자로 받는다 — 이 파일은 api 를 import 하지 않는다 (node 검사).
+ */
+export async function resolveTickerInput(
+  input: string,
+  names: Readonly<Record<string, string>>,
+  known: readonly Suggestion[],
+  search: (q: string) => Promise<Suggestion[]>,
+): Promise<TickerResolution | null> {
+  const typed = input.trim()
+  if (!typed) return null
+  const local = resolveLocally(typed, names, known)
+  if (local) return { kind: 'ticker', ticker: local.ticker, name: local.name }
+  let found: Suggestion[] = []
+  try {
+    found = await search(typed)
+  } catch {
+    // 검색이 안 되면 입력을 그대로 보낸다 — 서버가 이유(detail)를 말해 준다.
+    found = []
+  }
+  const exact = uniqueExactMatch(typed, found)
+  if (exact) return { kind: 'ticker', ticker: exact.ticker, name: exact.name }
+  // 정확히 같은 이름이 둘 이상이어도 여기로 온다 — 그중 하나를 짐작하지 않고 고르게 한다.
+  if (found.length > 0) return { kind: 'choose', items: found }
+  return { kind: 'ticker', ticker: typed.toUpperCase() }
+}
+
+/**
+ * 제안 목록의 한 줄 위에서 마우스를 **뗐을 때** 그 줄을 고를지 (components/SuggestionList).
+ *
+ * 고르기는 mousedown 이 아니라 mouseup 이다 — 한국어 IME 의 조합 확정이 mousedown 뒤에
+ * 도착하면, mousedown 에서 바꾼 칸에 조합 글자가 다시 들어가 고른 것이 풀렸다 ('삼성화재성').
+ *
+ * @param pressedInside 목록이 열린 뒤 마지막 mousedown 이 목록 안이었나. `null` 은 누름을
+ *   못 봤다는 뜻(IME 가 첫 누름을 먹는 환경) — 뗀 자리를 고른다. `false`(목록 밖에서 눌러
+ *   끌고 온 것 — 칸의 글자를 드래그로 고르다 내려옴)는 고르지 않는다.
+ * @param button 뗀 버튼 (0 = 주 버튼).
+ */
+export function pickOnRelease(pressedInside: boolean | null, button: number): boolean {
+  return button === 0 && pressedInside !== false
 }

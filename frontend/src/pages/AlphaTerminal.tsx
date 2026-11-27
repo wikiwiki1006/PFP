@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient, type UseQueryOptions } from '@tanstack/react-query'
 import {
   AreaChart, Area, PieChart, Pie, Cell, Sector,
   XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine, ReferenceArea,
@@ -14,12 +14,13 @@ import {
   getPortfolioMetrics, getEquityCurve, getHoldingsDetail, getSectorWeights,
   getMarketSnapshot, getMarketNews, getMacroData, getEarnings,
   getAnalystFeedback, getMarketSectors,
-  postTrade, addHolding, updateHolding, deleteHolding, getHoldings,
+  postTrade, postCashFlow, updateHolding, deleteHolding, getHoldings, getHoldingDeletePreview,
   startDailyBrief, getReportJob, cancelReportJob, getDailyBriefHistory, getDailyBriefFile,
   getIndexPrices, getTrades, updateTrade, deleteTrade, getTickerPrice, searchTickers,
   autoDetectSectors,
 } from '@/api'
 import { cn } from '@/lib/utils'
+import { periodReturn } from '@/lib/periodReturn'
 import TickerDetailModal from '@/components/TickerDetailModal'
 import { FinancialTips } from '@/components/FinancialTips'
 import LockedPreview, { AuthOverlay } from '@/components/auth/LockedPreview'
@@ -40,19 +41,38 @@ import {
   demoMetrics, demoHoldingsDetail, demoHoldingsRaw, demoSectorWeights,
   demoEquityCurve, demoAnalystFeedback, demoNews, demoEarnings,
 } from '@/lib/demoData'
-import { formatPrice, formatCompact, formatMoney, marketSymbol,
-         MARKETS, moneyInputProps, type Market } from '@/lib/market'
+import { formatPrice, formatMoney,
+         MARKETS, marketSymbol, type Market } from '@/lib/market'
 import { useMarket } from '@/lib/useMarket'
 import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
 import TickerLabel from '@/components/TickerLabel'
 import EquityLwcChart, { EQUITY_LWC_ENABLED } from '@/components/EquityLwcChart'
 import { useTheme } from '@/lib/ThemeContext'
 import SuggestionList from '@/components/SuggestionList'
-import { errorText } from '@/components/serverError'
-import { AiGeneratedNote, AI_LABEL_BRIEF, endsWithAiLabel } from '@/components/Disclaimer'
-import { pickOnEnter, moveHighlight, selectionLabel, type Suggestion } from '@/lib/suggestions'
+import { errorText, stringDetail } from '@/components/serverError'
+import Disclaimer, {
+  AiGeneratedNote, AI_LABEL_BRIEF, AI_LABEL_FEEDBACK, endsWithAiLabel,
+} from '@/components/Disclaimer'
+import {
+  pickOnEnter, moveHighlight, selectionLabel, uniqueExactMatch, resolveTickerInput, type Suggestion,
+} from '@/lib/suggestions'
 import { marketSession } from '@/lib/marketStorage'
-import type { EquityCurvePoint, PortfolioMetrics } from '@/types'
+import { useTickerSearch } from '@/lib/useTickerSearch'
+import { toKoSector } from '@/lib/sectors'
+import {
+  marketToday, amountInputProps, serverChecksTyped, typedTickerMiss,
+  cashFlowTrade, blurShouldAskPrice, isCurrentPriceAnswer, isLatestPriceAsk, type PriceAsk,
+  priceLookupFailure,
+} from '@/lib/portfolioInput'
+import { historyRowTitle, reportStamp, reportStampRaw, pdfFileName, localDateStamp } from '@/lib/reportHistory'
+import { isMacroNews, newsTagLabel } from '@/lib/newsLabel'
+import { cancelOutcome, cancelErrorOutcome } from '@/lib/jobCancel'
+import {
+  tradeTypeLabel, tradeTypeColor, isBuyType, isSellType, adjustSummary, fmtQty,
+  moneyMarketOf, hasMarketPrice, shownPnlPct, shownChgPct, sortHoldings,
+  deletePreviewMessage, depositNoticeText, type HoldingSortKey, type SortDir,
+} from '@/lib/portfolioView'
+import type { EquityCurvePoint, HoldingDeletePreview, PortfolioMetrics } from '@/types'
 
 // 표시용 포맷터는 계산 불가를 '—'로 그린다. 0으로 위장하지 않는다.
 //
@@ -119,16 +139,30 @@ function realizedTitle(m: PortfolioMetrics): string {
   return `매도 ${m.realized_sales}건으로 확정한 손익. ${pct}`
 }
 
-// 거래 내역의 유형 색. 매수 초록 · 매도 빨강 · 입금 주황 · 출금 장미색.
-// 예전에는 매수가 아니면 전부 빨강이라 **입금(DEPOSIT)이 매도와 같은 색**이었다 —
-// 돈이 들어온 기록이 손실·처분처럼 읽힌다. 입출금 색은 자산 곡선의 입금·출금
-// 표식(◆)과 같은 색이다.
-const tradeTypeColor = (type: string) =>
-  type === 'ADD' || type === 'BUY'  ? '#10b981'
-  : type === 'SOLD' || type === 'SELL' ? '#ef4444'
-  : type === 'DEPOSIT'  ? '#f59e0b'
-  : type === 'WITHDRAW' ? '#f43f5e'
-  : '#94a3b8'
+
+type PortfolioQueryOptions<T> =Omit<UseQueryOptions<T, Error, T, readonly unknown[]>, 'queryKey' | 'queryFn'>
+
+/** 이 화면의 개인 데이터 쿼리 — `useDemoQuery` 에 **로그인 확인 중** 상태를 더한다.
+ *
+ *  `useDemoQuery` 는 로그인이 아니면 예시 데이터를 준다. 그런데 세션 복원·가입 확인 중
+ *  (`loading`)에도 로그인이 아니라서 예시가 나갔고, 그동안 `LockedPreview` 는 깜빡임을
+ *  막으려고 흐림을 걸지 않는다 — 가입 직후 `총 자산 $128,450.00` · AAPL $214.60 이
+ *  **흐림 없이 내 것처럼** 보였다가 "등록된 포트폴리오가 없습니다" 로 바뀌었다
+ *  (ISSUES Q-30). 확인이 끝날 때까지는 예시도 실제 값도 아닌 '불러오는 중' 이다.
+ *  확인 결과 비로그인이면 그때부터 예시(흐림)다. */
+function usePortfolioQuery<T>(
+  key: unknown[], fn: () => Promise<T>, demo: T, options?: PortfolioQueryOptions<T>,
+) {
+  const { loading, isAuthed } = useAuth()
+  const q = useDemoQuery<T>(key, fn, demo, options)
+  if (loading && !isAuthed) {
+    return { ...q, data: undefined, isLoading: true, isError: false, error: null } as unknown as typeof q
+  }
+  return q
+}
+
+// 거래 유형 이름·색은 lib/portfolioView.ts (tradeTypeLabel · tradeTypeColor) — 정정(ADJUST)이
+// 생기면서 규칙이 늘어 node 로 재는 자리로 옮겼다.
 
 // 상승 녹색 / 하락 빨강 / 정확히 0 또는 없음 → 회색 (0%를 녹색으로 칠하지 않는다)
 const chgColor = (v: number | null | undefined) =>
@@ -148,22 +182,11 @@ const SECTORS = [
   'Real Estate','Utilities','Communication Services','Other',
 ]
 
-const SECTOR_KO: Record<string, string> = {
-  'Technology':             '기술',
-  'Healthcare':             '헬스케어',
-  'Financials':             '금융',
-  'Consumer Discretionary': '경기소비재',
-  'Consumer Staples':       '필수소비재',
-  'Energy':                 '에너지',
-  'Industrials':            '산업재',
-  'Materials':              '소재',
-  'Real Estate':            '부동산',
-  'Utilities':              '유틸리티',
-  'Communication Services': '커뮤니케이션',
-  'Cash':                   '현금',
-  'Other':                  '기타',
-}
-const toKoSector = (s: string) => SECTOR_KO[s] ?? s
+// 섹터 표기는 lib/sectors.ts 한 곳의 규칙(두 시장 모두 한글, 현금·기타 포함)을 쓴다
+// (ISSUES Q-15·L-2 — 페어 "기술" · 상세 "Technology" · 데모 "Consumer Cyclical" 로 화면마다
+// 달랐다). 이 파일에 따로 있던 표는 'Consumer Cyclical' 같은 야후 이름을 몰라 데모 도넛에
+// 영문이 나갔다.
+const sectorLabel = (s: string): string => toKoSector(s)
 
 // 섹터 대표 ETF 의 표시 이름. 미국은 티커(XLK)가 널리 통용되지만 한국은
 // '091160.KS' 를 알아보는 사람이 없다 — 어느 ETF 로 잰 수치인지 알려면
@@ -227,10 +250,12 @@ function Marquee({ snapshot, exclude = [] }: { snapshot: any; exclude?: string[]
   if (!snapshot?.prices) return null
   const prices = snapshot.prices as Record<string, any>
 
+  // 통화 기호는 market.ts 의 포맷터가 붙인다 (§2.4). BTC·WTI 는 글로벌 지표라 어느 화면에서나
+  // 달러다. 예전에는 `$${toFixed}` 라 BTC 가 `$60583.94` 로 자리구분 없이 나왔다 (ISSUES Q-15).
   const fmtPrice = (price: number, fmt: 'usd' | 'krw' | 'krw100' | 'plain') => {
-    if (fmt === 'krw100') return `₩${(price * 100).toLocaleString('ko-KR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-    if (fmt === 'krw') return `₩${price.toLocaleString('ko-KR', { maximumFractionDigits: 0 })}`
-    if (fmt === 'usd') return `$${fn(price)}`
+    if (fmt === 'krw100') return marketSymbol('KR') + (price * 100).toLocaleString('ko-KR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    if (fmt === 'krw') return formatPrice(price, 'KR')
+    if (fmt === 'usd') return formatPrice(price, 'US')
     return price.toLocaleString('en-US', { maximumFractionDigits: 2 })
   }
 
@@ -238,11 +263,13 @@ function Marquee({ snapshot, exclude = [] }: { snapshot: any; exclude?: string[]
     MARQUEE_CONFIG.filter(c => !exclude.includes(c.ticker)).map(({ ticker, label, fmt }) => {
       const v = prices[ticker]
       if (!v) return null
-      // 변동률이 없으면 0%로 위장하지 않고 '—' 로 표시 (마퀴는 한국식 색상: 상승 적색)
+      // 변동률이 없으면 0%로 위장하지 않고 '—' 로 표시.
+      // 색은 앱 전체와 같은 **상승 초록 · 하락 빨강** (chgColor). 예전 마퀴만 한국식(상승 적색 ·
+      // 하락 청색)이라 바로 아래 표·차트와 빨강의 뜻이 반대였다 (ISSUES Q-15).
       const p: number | null =
         v?.change_1d_pct == null || !Number.isFinite(v.change_1d_pct)
           ? null : Number(v.change_1d_pct)
-      const col = p == null || p === 0 ? '#64748b' : p > 0 ? '#ef4444' : '#3b82f6'
+      const col = chgColor(p)
       const price = fv(v?.price)
       if (!price) return null
       return (
@@ -289,8 +316,8 @@ function IndexBar({ snapshot }: { snapshot: any }) {
     // 값이 없으면 0 으로 위장하지 않고 '—' (§1.3a). 스냅샷이 아직 안 왔을 때도 같다.
     const p: number | null =
       v?.change_1d_pct == null || !Number.isFinite(v.change_1d_pct) ? null : Number(v.change_1d_pct)
-    // 마퀴와 같은 한국식 색 (상승 적색 · 하락 청색) — 한 줄 안에서 색의 뜻이 같아야 한다.
-    const col = p == null || p === 0 ? '#64748b' : p > 0 ? '#ef4444' : '#3b82f6'
+    // 마퀴·앱 전체와 같은 색 (상승 초록 · 하락 빨강) — 한 화면 안에서 색의 뜻이 같아야 한다.
+    const col = chgColor(p)
     return (
       <div key={ticker} className="flex flex-col justify-center px-3 border-r border-[#1e2d40] font-mono min-w-0">
         <span className="text-[11px] font-bold text-[#94a3b8] tracking-wider">{label}</span>
@@ -440,7 +467,8 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
   // 갈라지면 화면이 다른 지수 이름으로 같은 선을 설명하게 된다.
   // 아직 안 왔으면 이름을 지어내지 말고 중립어를 쓴다.
   //
-  // **useDemoQuery 를 쓴다.** 평범한 useQuery 로 두면 비로그인 게이트가 없어
+  // **useDemoQuery 를 쓴다** (이 파일의 usePortfolioQuery 를 거쳐 — 로그인 확인 중 게이트,
+  // ISSUES Q-30). 평범한 useQuery 로 두면 비로그인 게이트가 없어
   // 방문자가 페이지를 열 때마다 /portfolio/metrics 에 401 이 나간다. 화면은
   // 안 깨지지만(라벨이 '벤치마크' 로 떨어진다) 인증 실패가 정상 트래픽에 섞인다.
   //
@@ -448,8 +476,8 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
   // 제거하므로, 게이트가 있는 쪽과 없는 쪽이 같은 캐시 항목을 두고 경쟁하면
   // 어느 쪽이 먼저 도느냐가 상태를 정한다. 둘 다 같은 훅으로 맞춰야 그 경쟁이
   // 없어진다.
-  const benchLabelQ = useDemoQuery(['portfolio-metrics'], getPortfolioMetrics,
-                                   demoMetrics(), { staleTime: 55_000 })
+  const benchLabelQ = usePortfolioQuery(['portfolio-metrics'], getPortfolioMetrics,
+                                        demoMetrics(), { staleTime: 55_000 })
   const benchLabel = benchLabelQ.data?.benchmark_label ?? '벤치마크'
   // 모바일에서는 드래그 확대(스와이프 줌)를 끈다 — 스크롤하려고 짚은 손가락이
   // 그대로 확대 영역 선택으로 잡혀 페이지 스크롤을 막았다.
@@ -500,7 +528,8 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
     if (range === '1M')      cutoff.setMonth(today.getMonth() - 1)
     else if (range === '3M') cutoff.setMonth(today.getMonth() - 3)
     else if (range === '1Y') cutoff.setFullYear(today.getFullYear() - 1)
-    const cutStr = cutoff.toISOString().split('T')[0]
+    // 곡선의 날짜는 시장 현지 날짜다 — UTC 로 자르면 경계가 하루 어긋난다 (P-12 와 같은 이유).
+    const cutStr = marketToday(market, cutoff)
     return all.filter((d: any) => d.date >= cutStr)
   }
 
@@ -620,25 +649,11 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
     return displayData[Math.max(0, Math.min(N - 1, i))]?.date ?? null
   }, [displayData])
 
-  // 오늘의 일간 변동: 전체 원본 데이터 마지막 2개 포인트 차이
-  const allRawData: EquityCurvePoint[] = curveQ.data || []
-  const portAll  = allRawData.filter((d: any) => d.port != null)
-  // 장 마감·휴장 시 ffill로 인한 0% 방지: 마지막 실제 변동값 반환
-  const lastChange = (arr: any[], key: string): number => {
-    for (let i = arr.length - 1; i >= 1; i--) {
-      const diff = (arr[i][key] as number) - (arr[i - 1][key] as number)
-      if (Math.abs(diff) > 0.001) return diff
-    }
-    return 0
-  }
-
-  const portPct = lastChange(portAll, 'port')
-
-  const benchRawAll = allRawData.filter(d => d.benchmark_pct != null)
-  const benchPct = lastChange(benchRawAll, 'benchmark_pct')
-
-  const nqFiltered = data.filter(d => d.nasdaq != null)
-  const nqPct = lastChange(nqFiltered, 'nasdaq')
+  // 헤더 수익률 = **보이는 구간**의 수익률 (선택한 기간·확대 범위). 예전에는 마지막
+  // 날의 누적 %p 변화라 기간을 바꿔도 같은 숫자였다 (ISSUES P-13). 값을 못 만들면 null → '—'.
+  const portPct  = periodReturn(displayData, 'port')
+  const benchPct = periodReturn(displayData, 'benchmark_pct')
+  const nqPct    = periodReturn(displayData, 'nasdaq')
 
   const BM_BTNS: { key: BenchmarkMode; label: string; color: string }[] = [
     { key: 'benchmark', label: benchLabel, color: '#dc143c' },
@@ -782,16 +797,22 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
         {d.trades?.length > 0 && (
           <div className="mt-2 pt-2 border-t border-[#1e2d40]">
             {d.trades.map((t, i) => {
-              const isBuy  = t.type === 'ADD' || t.type === 'BUY'
-              const color  = isBuy ? '#10b981' : '#ef4444'
+              // 매수·매도가 아닌 기록(정정 ADJUST 등)을 '매도 ▼' 로 그리지 않는다 — 예전에는
+              // 매수가 아니면 전부 매도였다. 정정의 price 는 단가가 아니라 총원가 변화다.
+              const isBuy  = isBuyType(t.type)
+              const isSell = isSellType(t.type)
+              const color  = tradeTypeColor(t.type)
+              const mk     = moneyMarketOf(t.ticker, market)
               return (
                 <div key={i} className="flex items-center justify-between gap-3 mt-0.5">
                   <span className="flex items-center gap-1" style={{ color }}>
-                    <span style={{ fontSize: 9 }}>{isBuy ? '▲' : '▼'}</span>
+                    <span style={{ fontSize: 9 }}>{isBuy ? '▲' : isSell ? '▼' : '✎'}</span>
                     <span className="font-bold text-[11px]">{displayTicker(t.ticker, names)}</span>
-                    <span className="text-[10px] opacity-70">{isBuy ? '매수' : '매도'}</span>
+                    <span className="text-[10px] opacity-70">{tradeTypeLabel(t.type)}</span>
                   </span>
-                  <span className="text-[#cbd5e1] text-[10px] font-mono">{t.q}주 @{formatPrice(t.price)}</span>
+                  <span className="text-[#cbd5e1] text-[10px] font-mono">
+                    {t.type === 'ADJUST' ? adjustSummary(t, mk) : `${fmtQty(t.q)}주 @${formatPrice(t.price, mk)}`}
+                  </span>
                 </div>
               )
             })}
@@ -802,8 +823,8 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
     // names 가 빠지면 안 된다. 이 콜백은 이름 사전이 오기 **전에** 한 번 만들어지고
     // bm 을 안 바꾸는 한 다시 만들어지지 않아서, 툴팁이 계속 빈 사전으로
     // `000660.KS` 를 그렸다 (실측 — 보유 표는 이름인데 툴팁만 코드였다).
-    // benchLabel·secondary.label 도 같은 이유로 넣는다.
-  }, [bm, names, benchLabel, secondary.label])
+    // benchLabel·secondary.label·market 도 같은 이유로 넣는다.
+  }, [bm, names, benchLabel, secondary.label, market])
 
   // ── 매매 / 입출금 포인트 dot 렌더러 ────────────────────────────────────────
   // recharts 가 이 렌더러의 반환을 **배열로** 그린다. key 가 없으면 React 가
@@ -838,9 +859,11 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
     }
 
     // 주식 매매 이벤트: 원형 ●
-    const hasBuy  = payload.trades.some((t: any) => t.type === 'ADD' || t.type === 'BUY')
-    const hasSell = payload.trades.some((t: any) => t.type === 'SOLD' || t.type === 'SELL')
-    const color   = hasBuy && hasSell ? '#f59e0b' : hasBuy ? '#10b981' : '#ef4444'
+    const hasBuy  = payload.trades.some((t: any) => isBuyType(t.type))
+    const hasSell = payload.trades.some((t: any) => isSellType(t.type))
+    // 정정만 있는 날은 매도(빨강)가 아니다 — 정정 색으로.
+    const color   = hasBuy && hasSell ? '#f59e0b' : hasBuy ? '#10b981' : hasSell ? '#ef4444'
+                  : tradeTypeColor(payload.trades[0]?.type ?? '')
     return (
       <g key={k}>
         <circle cx={cx} cy={cy} r={6}  fill="#0b1220" stroke={color} strokeWidth={1.5} />
@@ -857,7 +880,7 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
           <div className="flex items-center gap-2">
             <svg width="20" height="5"><line x1="0" y1="2.5" x2="20" y2="2.5" stroke="#00e6ff" strokeWidth="2.5" /></svg>
             <span className="text-sm font-mono font-bold tabular-nums"
-              style={{ color: portPct >= 0 ? '#10b981' : '#ef4444' }}>
+              style={{ color: portPct == null ? '#64748b' : portPct >= 0 ? '#10b981' : '#ef4444' }}>
               {fp(portPct, 2)}
             </span>
           </div>
@@ -927,11 +950,28 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
           서버가 보유 없는 사용자에게 200 + `[]` 를 주므로, 빈 목록은 에러가
           아니라 정상 응답이다. 실패는 실패대로 따로 말한다 — 예전처럼
           "데이터 없음" 한 줄로 덮으면 조회 실패가 빈 화면으로 위장된다. */}
-      {!curveQ.isLoading && !data.length && (
+      {/* 등록한 것이 하나도 없다고 **서버가 말한** 경우(is_empty)는 낮게 그린다 — 300px 빈 그래프
+          자리가 보유 패널을 밀어 '포트폴리오 등록하기' 가 1440×900 에서 화면 밖(y≈891),
+          390×844 에서는 하단 탭 밑(y≈925)에 있었다 (실측). 그릴 것이 없는 자리에 높이를 쓰지 않는다. */}
+      {!curveQ.isLoading && !data.length && !curveQ.isError && benchLabelQ.data?.is_empty === true && (
+        <div className="flex items-center justify-center gap-2 px-4 pb-4 pt-1 text-center text-[11px] text-[#64748b]">
+          <Briefcase className="h-3.5 w-3.5 flex-shrink-0" />
+          <span>포트폴리오를 등록하면 여기에 수익률 그래프가 그려집니다</span>
+        </div>
+      )}
+      {!curveQ.isLoading && !data.length && !(!curveQ.isError && benchLabelQ.data?.is_empty === true) && (
         <div className="flex items-center justify-center" style={{ height: 300 }}>
           {curveQ.isError
             ? <span className="text-[13px] text-[#ef4444] font-mono">자산 곡선을 불러오지 못했습니다</span>
-            : <EmptyHoldings />}
+            // 포트폴리오는 있는데 점이 없으면 '보유 종목 없음' 이 아니다 — 등록 당일처럼 아직
+            // 확정 종가가 없는 것이다. 보유 표 바로 위에서 "보유 종목 없음" 이라고 하면 틀린 말이
+            // 두 개의 안내로 갈린다 (P-17, 등록 직후 실측).
+            : benchLabelQ.data && benchLabelQ.data.is_empty === false
+              ? <div className="flex flex-col items-center gap-1 text-center">
+                  <span className="text-sm text-[#64748b]">아직 곡선을 그릴 종가가 없습니다</span>
+                  <span className="text-[11px] text-[#374151]">첫 거래일 이후 장 마감 종가가 쌓이면 표시됩니다</span>
+                </div>
+              : <EmptyHoldings />}
         </div>
       )}
 
@@ -1057,7 +1097,32 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
 }
 
 // ── Holdings + History Panel ──────────────────────────────────────────────────
-function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawHoldings: Record<string, any>; onTickerClick?: (ticker: string) => void }) {
+// 보유 표 열. key 가 있는 열은 머리글을 눌러 정렬한다 (ISSUES P-17).
+// 평가액은 좁은 화면에서 숨긴다 — 390px 에서 열 열 개는 넘친다.
+const HOLDING_COLS: { label: string; key?: HoldingSortKey; cls?: string }[] = [
+  { label: '티커', key: 'ticker' },
+  { label: '평단가' },
+  { label: '수량' },
+  { label: '현재가' },
+  { label: '평가액', key: 'market_value', cls: 'hidden sm:table-cell' },
+  { label: '__chg__', key: 'chg_pct' },          // 머리글은 dailyChangeHeader 가 정한다
+  { label: '누적수익률', key: 'pnl_pct' },
+  { label: '비중', key: 'weight' },
+  { label: '' },                                  // 매도 · 정정 · 기록에서 지우기 (한 칸)
+]
+
+function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = false, rawError = false, onTickerClick }: {
+  holdQ: any
+  rawHoldings: Record<string, any>
+  /** 원시 보유(현금 포함)를 아직 받는 중. 그동안은 '비었다' 고 판단하지 않는다 — 판단하면
+   *  로그인 직후 "등록된 포트폴리오가 없습니다" 가 잠깐 떴다가 표로 바뀐다. */
+  rawLoading?: boolean
+  /** 원시 보유를 다시 받는 중 (무효화 뒤). */
+  rawFetching?: boolean
+  /** 원시 보유 조회가 실패했고 손에 든 값도 없다 — 현금이 있는지 모른다. */
+  rawError?: boolean
+  onTickerClick?: (ticker: string) => void
+}) {
   const names = useTickerNames()
   // 통화 표기는 시장을 따른다. 한국 화면에 (USD) 라고 적혀 있으면
   // 사용자가 원화를 달러로 잘못 입력한다.
@@ -1086,15 +1151,31 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
   // 현금만 넣어 둔 사용자에게 "등록하기"를 띄우면 기존 입력을 지우라는 뜻이 된다.
   const nonCash = Object.keys(rawHoldings || {}).filter(t => t !== 'CASH')
   const cashQty = Number(rawHoldings?.CASH?.q ?? 0)
-  const isEmptyPortfolio = isAuthed && nonCash.length === 0 && cashQty === 0
+  // 등록 직후처럼 원시 보유를 **다시 받는 중**인데 손에 든 값이 비어 있으면 아직 판단하지 않는다.
+  // 판단하면 거래 내역이 먼저 도착해 "보유 종목과 현금이 없습니다 · 이전 거래 기록 3건" 이
+  // 방금 등록한 사람에게 떴다 (실측). 보유가 있는 상태의 재조회는 표를 그대로 둔다.
+  const rawPending = rawLoading || (rawFetching && nonCash.length === 0 && cashQty === 0)
+  // 조회 실패는 '비었다' 가 아니다 (§2.3) — 실패한 계정에 '포트폴리오 등록하기' 를 띄우지 않는다.
+  const isEmptyPortfolio = isAuthed && !rawPending && !rawError && nonCash.length === 0 && cashQty === 0
+
+  // 거래 내역. 내역 탭에서 쓰고, **보유·현금이 비었을 때도** 묻는다 — 비었는데 옛 거래가
+  // 남아 있으면 '처음 등록' 이 아니라 '새로 등록(옛 기록 삭제)' 이어야 한다 (ISSUES P-6:
+  // 전량 매도 + 전액 출금 뒤 처음 등록 마법사가 떠, 옛 거래 28건 위에 새 등록이 얹혔다).
+  const tradesQ = useQuery({
+    queryKey: ['trades'], queryFn: getTrades,
+    enabled: isAuthed && (view === 'history' || isEmptyPortfolio), staleTime: 30_000,
+  })
+  const leftoverTrades = isEmptyPortfolio ? (tradesQ.data?.length ?? 0) : 0
 
   // 투어 마지막 단계에서 '등록 시작'을 누르면 곧바로 등록 마법사를 연다.
   // 기존 포트폴리오가 없으면(가입 직후가 대부분) 'first' 로 열어 삭제 경고를
   // 건너뛴다 — 지울 것이 없는데 "기존 포트폴리오가 삭제됩니다"를 보여주면 안 된다.
+  // 옛 거래만 남은 경우는 'new' 다 (지울 것이 있다). 거래 조회가 늦어 'first' 로 열려도
+  // 서버가 409 history_exists 로 막고 마법사가 지울지 묻는다.
   const { wantsSetup, clearWantsSetup } = useTour()
   useEffect(() => {
-    if (wantsSetup) { setWizard(isEmptyPortfolio ? 'first' : 'new'); clearWantsSetup() }
-  }, [wantsSetup, clearWantsSetup, isEmptyPortfolio])
+    if (wantsSetup) { setWizard(isEmptyPortfolio && !leftoverTrades ? 'first' : 'new'); clearWantsSetup() }
+  }, [wantsSetup, clearWantsSetup, isEmptyPortfolio, leftoverTrades])
 
   // 알림·확인 팝업. 브라우저 기본 alert/confirm 은 앱과 생김새가 따로 놀고
   // 라이트 모드에서 특히 이질적이라 쓰지 않는다.
@@ -1102,8 +1183,18 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
   // 최초 입금보다 이른 매수를 넣어 최초 입금이 다시 계산됐을 때의 안내 (경고가 아니다)
   const [depositNotice, setDepositNotice] = useState('')
   const [confirmDlg, setConfirmDlg] = useState<
-    { title: string; message?: string; onOk: () => void } | null
+    { title: string; message?: string; confirmText?: string; onOk: () => void } | null
   >(null)
+
+  // ── 보유 표 정렬 (ISSUES P-17) ─────────────────────────────────────────
+  const [sort, setSort] = useState<{ key: HoldingSortKey; dir: SortDir } | null>(null)
+  // 이름은 오름차순, 숫자는 큰 것부터가 첫 클릭. 같은 열을 다시 누르면 뒤집고, 한 번 더 누르면 해제.
+  const clickSort = (key: HoldingSortKey) => setSort(s => {
+    const first: SortDir = key === 'ticker' ? 'asc' : 'desc'
+    if (!s || s.key !== key) return { key, dir: first }
+    if (s.dir === first) return { key, dir: first === 'asc' ? 'desc' : 'asc' }
+    return null
+  })
 
   const afterSetup = () => {
     setWizard(null)
@@ -1161,37 +1252,42 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
   // ── Cash state ─────────────────────────────────────────────────────────
   const cashBalance = fv((rawHoldings?.CASH as any)?.q)
   const hasCash     = 'CASH' in (rawHoldings || {})
+  // 원시 보유를 아직 못 받았으면(첫 로딩·빈 손의 재조회·조회 실패) 현금이 있는지 **모른다.**
+  // 예전에는 그동안 hasCash=false 라 현금이 있는 계정에도 '+ 초기 투자금 설정' 이 떴고, 누르면
+  // 현금 행을 새로 만드는 경로(addHolding)로 갔다 (실측). 모를 때는 금액 '—' 만 보이고 버튼은 숨긴다.
+  const cashKnown   = !rawPending && !rawError
   const [cashOpen,  setCashOpen]  = useState(false)
   const [cashAmt,   setCashAmt]   = useState(0)
-  const [cashDate,  setCashDate]  = useState(new Date().toISOString().slice(0, 10))
+  // 날짜 기본값·최대값은 **그 시장의 현지 오늘** (ISSUES P-12). 예전 UTC 날짜는 한국
+  // 00:02 에 최대값이 어제라 오늘 거래를 넣을 수 없었다. 렌더마다 다시 구한다 —
+  // 화면을 띄워 둔 채 자정을 넘겨도 맞다.
+  const todayStr = marketToday(tradeMarket)
+  const [cashDate,  setCashDate]  = useState(() => marketToday(tradeMarket))
   const [cashType,  setCashType]  = useState<'deposit' | 'withdraw'>('deposit')
   const cashMut = useMutation({
-    mutationFn: () => {
-      if (!hasCash) {
-        return addHolding('CASH', { q: cashAmt, avg: 1, sector: 'Cash', date: cashDate })
-      }
-      // 예전에는 Math.max(0, ...) 로 깎았다. 그러면 출금액이 조용히 줄어들어
-      // 사용자는 요청한 금액이 빠진 줄 알고 장부가 어긋난다.
-      if (cashType === 'withdraw' && cashAmt > cashBalance + 1e-6) {
-        return Promise.reject(new Error(
-          `현금이 부족합니다.\n출금 요청 ${formatPrice(cashAmt)} · 보유 ${formatPrice(cashBalance)}`))
-      }
-      const newQ = cashType === 'deposit' ? cashBalance + cashAmt : cashBalance - cashAmt
-      return updateHolding('CASH', { q: newQ, avg: 1, date: cashDate })
-    },
+    // 사용자가 친 **금액**을 입금/출금 거래 한 건으로 보낸다 (현금 행이 있든 없든 같은 경로).
+    // 예전에는 '화면 잔고 ± 금액' 을 새 잔고로 PUT 했고 서버가 자기 잔고와의 차이를 적었다 —
+    // 화면 잔고는 5분 캐시라 다른 기기에서 매도한 뒤면 낡아, $500 입금이 $3,000 출금으로
+    // 남았다 (2026-11-25 검토). 같은 이유로 '잔고보다 많이 출금' 도 화면 잔고로 막지 않는다 —
+    // 낡은 잔고로는 되는 출금을 막거나 안 되는 출금을 통과시킨다. 서버의 원장 재생이
+    // '그 시점 현금 ≥ 0' 으로 판정하고 "현금이 부족합니다…" 로 거부한다 (onError 가 그대로 보인다).
+    // 예전의 Math.max(0, …) 처럼 출금액을 조용히 깎지도 않는다.
+    mutationFn: () => postCashFlow(cashFlowTrade(cashType, cashAmt, cashDate)),
     onSuccess: () => {
       setCashOpen(false); setCashAmt(0)
       qc.invalidateQueries({ queryKey: ['holdings-raw'] })
       qc.invalidateQueries({ queryKey: ['holdings-detail'] })
       qc.invalidateQueries({ queryKey: ['equity-curve'] })
       qc.invalidateQueries({ queryKey: ['portfolio-metrics'] })
+      // 입출금도 거래 내역의 한 줄이다 — 내역이 옛 목록으로 남지 않게.
+      qc.invalidateQueries({ queryKey: ['trades'] })
     },
-    onError: (e: any) => setCashAlert(e?.response?.data?.detail || e.message),
+    // 서버 검증 문장(400 detail)을 그대로 — 객체 detail 이 "[object Object]" 로 나가지 않게.
+    onError: (e: any) => setCashAlert(errorText(e)),
   })
 
   // ── Trade form state ───────────────────────────────────────────────────
-  const todayStr = useMemo(() => new Date().toISOString().slice(0, 10), [])
-  const [form,        setForm]        = useState({ ticker: '', type: 'BUY', q: 0, price: 0, date: todayStr })
+  const [form,        setForm]        = useState(() => ({ ticker: '', type: 'BUY', q: 0, price: 0, date: marketToday(tradeMarket) }))
   // 입력칸에 **보이는** 글자. form.ticker 는 거래·시세 조회에 보내는 티커다.
   // 둘을 한 값으로 두면 한국 종목을 고른 뒤 칸에 '005930.KS' 가 남는다 —
   // 목록에서 고르면 칸에는 이름을, form.ticker 에는 티커를 넣는다.
@@ -1215,8 +1311,6 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
   const [editTradeId,   setEditTradeId]   = useState<number | null>(null)
   const [editTradeVals, setEditTradeVals] = useState({ date: '', q: 0, price: 0, memo: '' })
 
-  const tradesQ = useQuery({ queryKey: ['trades'], queryFn: getTrades, enabled: view === 'history', staleTime: 30_000 })
-
   const _invalidateAll = () => {
     qc.invalidateQueries({ queryKey: ['holdings-detail'] })
     qc.invalidateQueries({ queryKey: ['holdings-raw'] })
@@ -1226,31 +1320,31 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
     qc.invalidateQueries({ queryKey: ['portfolio-metrics'] })
   }
 
+  // ✎ 보유 수정 = **정정 거래**를 남긴다 (서버가 수량·원가 차이를 ADJUST 로 기록, 현금 영향 없음).
+  // 예전에는 보유 행만 고쳐 거래 내역에 안 남았고, 다음 재생 때 조용히 되돌아갔다 (ISSUES P-2).
+  // 저장 뒤 보유·거래 내역·지표·자산곡선을 전부 다시 받는다 (_invalidateAll).
   const updateMut = useMutation({
     mutationFn: ({ ticker, q, avg, sector }: any) => updateHolding(ticker, { q, avg, sector }),
     onSuccess: _invalidateAll,
-    onError: (e: any) => setCashAlert(`편집 실패: ${e?.response?.data?.detail || e.message}`),
+    onError: (e: any) => setCashAlert(`보유 정정 실패: ${errorText(e)}`),
   })
   const deleteMut = useMutation({
     mutationFn: (ticker: string) => deleteHolding(ticker),
     onSuccess: _invalidateAll,
-    onError: (e: any) => setCashAlert(`삭제 실패: ${e?.response?.data?.detail || e.message}`),
+    onError: (e: any) => setCashAlert(`기록에서 지우지 못했습니다: ${errorText(e)}`),
   })
   const tradeMut = useMutation({
     mutationFn: (f: typeof form) => postTrade({ ticker: f.ticker, type: f.type as any, q: f.q, price: f.price, date: f.date }),
     onSuccess: (data, vars) => {
       _invalidateAll()
-      const adj = data?.initial_deposit_adjusted
-      if (adj) {
-        setDepositNotice(
-          `최초 입금일(${adj.previous_date})보다 이른 매수라 최초 입금을 다시 계산했습니다.
-` +
-          `${adj.previous_date} · ${formatMoney(adj.previous_q)} → ${adj.date} · ${formatMoney(adj.q)}
-` +
-          `현금 잔고는 그대로이고, 그래프와 수익률은 ${adj.date}부터 계산됩니다.`)
-      }
-      setForm(f => ({ ...f, ticker: '', q: 0, price: 0, date: new Date().toISOString().slice(0, 10) }))
+      // 안내는 **서버가 준 것만** 보인다 (ISSUES N3). 예전에는 "최초 입금일(previous_date)보다
+      // 이른 매수라…" 를 화면이 지어 적었는데, previous_date 는 이번 쓰기 직전 입금일이라
+      // 두 번째 이른 매수부터 틀린 날짜였다. 규칙은 lib/portfolioView.ts depositNoticeText.
+      const notice = depositNoticeText(data?.initial_deposit_adjusted, tradeMarket)
+      if (notice) setDepositNotice(notice)
+      setForm(f => ({ ...f, ticker: '', q: 0, price: 0, date: marketToday(tradeMarket) }))
       setTickerText('')
+      setSuggestions([]); setShowSug(false)   // 다음 입력에 옛 후보가 다시 펴지지 않게
       setCurrentPrice(null)
       setTickerError('')
       setShowTradeModal(false)
@@ -1264,7 +1358,7 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
       }
     },
     onError: (e: any) => {
-      const msg = e?.response?.data?.detail || e.message
+      const msg = errorText(e)
       // 잔고 부족은 입력 실수가 아니라 '지금은 불가능한 거래'다 — 눈에 띄게 알린다.
       if (String(msg).includes('현금이 부족')) setCashAlert(msg)
       else setTickerError(`거래 실패: ${msg}`)
@@ -1273,7 +1367,7 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
   const sellMut = useMutation({
     mutationFn: ({ ticker, q, price, date }: any) => postTrade({ ticker, type: 'SELL', q, price, date }),
     onSuccess: () => { setSellTicker(null); _invalidateAll() },
-    onError: (e: any) => setCashAlert(e?.response?.data?.detail || e.message),
+    onError: (e: any) => setCashAlert(errorText(e)),
   })
   const updateTradeMut = useMutation({
     mutationFn: ({ id, ticker, type, vals }: any) => updateTrade(id, {
@@ -1281,22 +1375,31 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
     }),
     // 거래 수정 → holdings도 재계산됨 (백엔드 _recalculate_holding_from_trades)
     onSuccess: () => { setEditTradeId(null); _invalidateAll() },
-    onError: (e: any) => setCashAlert(`거래 수정 실패: ${e?.response?.data?.detail || e.message}`),
+    onError: (e: any) => setCashAlert(`거래 수정 실패: ${errorText(e)}`),
   })
   const deleteTradeMut = useMutation({
     mutationFn: (id: number) => deleteTrade(id),
     // 거래 삭제 → holdings도 재계산됨 (백엔드 _recalculate_holding_from_trades)
     onSuccess: _invalidateAll,
-    onError: (e: any) => setCashAlert(`거래 삭제 실패: ${e?.response?.data?.detail || e.message}`),
+    onError: (e: any) => setCashAlert(`거래 삭제 실패: ${errorText(e)}`),
   })
   // SELL 인라인 폼 열기 — 현재 보유수량은 채우지만, 매도가는 사용자가 직접 입력한다.
   // 현재가는 참고용으로만 별도 표시한다(오늘 시세를 그대로 매도가로 등록해버리는
   // 걸 막기 위해 — 실제 체결가는 오늘 시세와 다를 수 있다).
+  // 보유 수량의 **원값**. 표의 qty 는 서버가 소수 4자리로 반올림한 표시값이라(0.123456 →
+  // 0.1235) 그대로 매도 칸에 채우면 "보유 수량보다 많이 매도할 수 없습니다" 로 막혔다
+  // (ISSUES P-11). 원시 보유(/holdings)의 q 를 쓴다.
+  const heldQty = (h: { ticker: string; qty?: number }): number => {
+    const raw = Number(rawHoldings?.[h.ticker]?.q)
+    return Number.isFinite(raw) && raw > 0 ? raw : fv(h.qty)
+  }
   const openSell = async (h: any) => {
     setSellTicker(h.ticker)
-    setSellVals({ q: h.qty ?? 0, price: 0, date: new Date().toISOString().slice(0, 10) })
-    setSellCurrentPrice(h.current_price ?? null)
-    if (!h.current_price) {
+    setSellVals({ q: heldQty(h), price: 0, date: marketToday(tradeMarket) })
+    // 시세가 없는 행(원가 평가)의 current_price 는 원가다 — 그걸 '현재가' 로 보이지 않는다.
+    const live = hasMarketPrice(h) ? h.current_price : null
+    setSellCurrentPrice(live)
+    if (!live) {
       setSellPriceLoading(true)
       try {
         const r = await getTickerPrice(h.ticker)
@@ -1305,64 +1408,176 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
     }
   }
 
-  // ── Ticker 검색 (전체 미국 상장) ─────────────────────────────────────
-  // 입력 중 300ms debounce 후 API 검색
+  // ── 보유 '기록에서 지우기' (ISSUES P-16) ─────────────────────────────────
+  // 삭제는 '팔았다' 가 아니라 **이 종목의 거래 기록을 지운다** — 평가액이 아니라 순원가가
+  // 현금으로 돌아오고 과거 매도·실현손익도 같이 사라진다. 그래서 확인 전에 서버에 무엇이
+  // 바뀌는지 물어 숫자로 보여 주고, 실제로 판 것이면 매도로 기록하라고 안내한다.
+  const [deletePreviewing, setDeletePreviewing] = useState<string | null>(null)
+  const askDelete = async (h: any) => {
+    if (deletePreviewing) return
+    setDeletePreviewing(h.ticker)
+    let preview: HoldingDeletePreview | null = null
+    let failed = false
+    try {
+      preview = await getHoldingDeletePreview(h.ticker)
+    } catch (e) {
+      // 미리보기를 못 받아도 지우기는 할 수 있게 둔다 — 대신 숫자를 못 구했다고 말한다.
+      console.warn('[delete-preview]', h.ticker, e)
+      failed = true
+    } finally {
+      setDeletePreviewing(null)
+    }
+    // 지우면 남은 거래가 깨지는 경우(그 종목을 판 돈으로 산 다른 매수 등) 서버가 거부한다 —
+    // 확인을 받고 나서 실패시키지 않고, 처음부터 이유를 말한다.
+    if (preview?.blocked_reason) {
+      setCashAlert(`${holdingLabel(h)} 기록을 지울 수 없습니다.\n${preview.blocked_reason}`)
+      return
+    }
+    setConfirmDlg({
+      title: `${holdingLabel(h)} 기록에서 지울까요?`,
+      message: deletePreviewMessage(preview, moneyMarketOf(h.ticker, tradeMarket), failed),
+      confirmText: '기록에서 지우기',
+      onOk: () => deleteMut.mutate(h.ticker),
+    })
+  }
+
+  // ── Ticker 검색 (시장별 상장 목록) ───────────────────────────────────
+  // 입력 중 200ms debounce 후 API 검색
+  //
+  // form.ticker 는 **종목으로 정해진 뒤에만** 채운다 — 비어 있으면 + 가 꺼진다.
+  // 예전에는 친 글자를 그대로 티커로 넣어, 자리표시자 예시대로 '삼성전자' 를 끝까지 치고
+  // 목록을 안 거치면 + 가 켜진 채 서버가 "…종목 코드 6자리를 확인해 주세요" 로 거절했다 (실측).
+  // 정해지는 길: 목록에서 고름 · 검색 결과에 친 글자와 **정확히** 같은 종목이 있음 ·
+  // 칸을 떠나거나 Enter 때 `resolveTickerInput` 이 정확히 품.
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // 검색·해석 요청 번호 — 다시 치면 늦게 온 옛 응답은 버린다 (옛 응답이 새 글자의 종목을 정하지 않게).
+  const tickerSeq = useRef(0)
 
   const handleTickerChange = (val: string) => {
     const upper = val.toUpperCase()
-    // 직접 친 글자는 그대로 티커 후보다 — 미국 티커를 끝까지 치고 목록을 안 거쳐도
-    // 예전처럼 거래가 된다. 목록에서 고르면 selectSuggestion 이 티커로 바꾼다.
     setTickerText(upper)
-    setForm(f => ({ ...f, ticker: upper }))
+    setForm(f => ({ ...f, ticker: '' }))   // 아직 종목으로 정해지지 않았다
     setTickerError('')
     setSugIdx(-1)
     setCurrentPrice(null)   // 티커가 바뀌면 이전 현재가 표시는 더 이상 유효하지 않다
-    if (upper.length === 0) { setSuggestions([]); setShowSug(false); return }
+    const my = ++tickerSeq.current
     if (debounceRef.current) clearTimeout(debounceRef.current)
+    if (upper.trim().length === 0) { setSuggestions([]); setShowSug(false); return }
     debounceRef.current = setTimeout(async () => {
       try {
         const res = await searchTickers(upper)
+        if (my !== tickerSeq.current) return
         setSuggestions(res)
         setShowSug(res.length > 0)
-      } catch { setSuggestions([]); setShowSug(false) }
+        // 친 글자와 정확히 같은 종목(티커·6자리 코드·이름)이면 고르지 않아도 정해진 것이다 —
+        // 미국 티커를 끝까지 치고 바로 + 를 누르던 흐름이 그대로 된다.
+        const exact = uniqueExactMatch(upper, res)
+        if (exact) setForm(f => ({ ...f, ticker: exact.ticker }))
+      } catch {
+        if (my === tickerSeq.current) { setSuggestions([]); setShowSug(false) }
+      }
     }, 200)
   }
 
-  const selectSuggestion = async (s: Suggestion) => {
+  /** `miss` — 친 글자를 서버에 확인하는 경우(티커 모양), 서버도 못 찾으면 보일 후보.
+   *  목록에서 고른 종목·정확히 풀린 종목은 넘기지 않는다. */
+  const selectSuggestion = async (
+    s: Suggestion,
+    miss?: { typed: string; items: Suggestion[]; fromEnter: boolean },
+  ) => {
+    const my = ++tickerSeq.current       // 오는 중인 검색·해석은 버린다
+    if (debounceRef.current) clearTimeout(debounceRef.current)
     const label = selectionLabel(tradeMarket, s.ticker, s.name || names[s.ticker])
     setForm(f => ({ ...f, ticker: s.ticker }))
     setTickerText(label)
     setSuggestions([]); setShowSug(false); setSugIdx(-1); setTickerError('')
-    await fetchCurrentPrice(s.ticker, label)
+    await fetchCurrentPrice(s.ticker, label, my, miss)
+  }
+
+  /** 칸을 떠나거나 목록 없이 Enter — 친 글자를 종목으로 푼다 (상단 검색과 같은 해석).
+   *  정확히 같은 종목이면 고른 것과 같게, 후보만 있으면(`삼성`) 목록에서 고르라고 말한다 —
+   *  첫 줄을 몰래 고르지 않는다. 미국 티커 모양은 검색 목록 밖 심볼일 수 있어 서버가 판정한다. */
+  const resolveTyped = async (fromEnter: boolean) => {
+    const typed = tickerText.trim()
+    if (!typed) return
+    if (debounceRef.current) clearTimeout(debounceRef.current)
+    const my = ++tickerSeq.current
+    const r = await resolveTickerInput(typed, names, suggestions, searchTickers)
+    if (my !== tickerSeq.current || !r) return
+    if (r.kind === 'ticker') {
+      void selectSuggestion({ ticker: r.ticker, name: r.name ?? '' })
+    } else if (serverChecksTyped(typed, tradeMarket)) {
+      // 티커 모양은 검색 목록 밖 심볼(BTC-USD 등)일 수 있어 서버가 판정한다. 회사명 한
+      // 단어(APPLE)도 같은 모양이라, 서버가 못 찾으면 칸을 지우지 않고 이 후보에서 고르게 한다.
+      void selectSuggestion({ ticker: typed.toUpperCase(), name: '' },
+                            { typed, items: r.items, fromEnter })
+    } else {
+      setSuggestions(r.items)
+      // Enter 면 칸에 포커스가 있으니 목록을 바로 편다. 칸을 떠난 뒤면 다시 누를 때 편다(onFocus).
+      setShowSug(fromEnter)
+      setTickerError(`"${typed}" 와(과) 정확히 같은 종목이 없습니다 — 목록에서 골라 주세요`)
+    }
   }
 
   /** 현재가를 조회해 참고용으로만 표시한다 — form.price(직접 입력하는 거래 단가)는
       건드리지 않는다. 자동으로 채우면 사용자가 알아채지 못하고 오늘 시세를
       그대로 평단가로 등록해버릴 수 있다. */
-  const fetchCurrentPrice = async (ticker: string, label: string = ticker) => {
+  // 마지막으로 현재가를 물은 선택 (순번·종목) — 칸을 떠날 때 같은 선택을 다시 묻지 않게.
+  const priceAsked = useRef<PriceAsk | null>(null)
+  /** `seq` 는 **필수**다 — 모든 경로가 그 선택의 순번을 넘긴다 (lib/portfolioInput 의 가드 주석).
+   *  예전에는 칸을 떠날 때 순번 없이 물어, 늦게 온 404 가 'APPLE' 을 지웠다. */
+  const fetchCurrentPrice = async (
+    ticker: string,
+    label: string,
+    seq: number,
+    miss?: { typed: string; items: Suggestion[]; fromEnter: boolean },
+  ) => {
     if (!ticker) return
+    const ask: PriceAsk = { seq, ticker }
+    priceAsked.current = ask
     setPriceLoading(true)
     try {
       const result = await getTickerPrice(ticker)
+      if (!isCurrentPriceAnswer(seq, tickerSeq.current)) return   // 그 사이 다시 쳤다 — 옛 응답
       setCurrentPrice(result.price)
       setTickerError('')
-    } catch {
+    } catch (e) {
+      // 그 사이 다시 친 글자를 옛 실패가 지우지 않게.
+      if (!isCurrentPriceAnswer(seq, tickerSeq.current)) return
       setCurrentPrice(null)
-      setTickerError(`"${label}"은(는) 유효하지 않은 종목입니다. 다시 시도해주세요.`)
-      setForm(f => ({ ...f, ticker: '' }))
-      setTickerText('')
+      const choose = miss ? typedTickerMiss(miss.typed, miss.items) : null
+      if (choose && miss) {
+        // 회사명 한 단어(APPLE) — 칸은 그대로, 검색 후보에서 고르게 한다 (한국 '삼성' 과 같다).
+        setForm(f => ({ ...f, ticker: '' }))
+        setSuggestions(choose.choices)
+        setShowSug(miss.fromEnter)
+        setTickerError(choose.message)
+        return
+      }
+      // 404(없는 종목·같은 이름 여럿)만 종목을 놓는다. 503·네트워크는 '확인 못 함' 이라 종목을
+      // 그대로 둔다 — 등록할 때 서버가 다시 확인한다. 칸의 글자는 지우지 않는다 (priceLookupFailure).
+      const status = (e as { response?: { status?: number } } | null)?.response?.status
+      const fail = priceLookupFailure(label, status, stringDetail(e))
+      if (!fail.keepTicker) setForm(f => ({ ...f, ticker: '' }))
+      setTickerError(fail.message)
     } finally {
-      setPriceLoading(false)
+      // 마지막으로 시작한 조회만 '…' 표시를 끈다 — 옛 응답이 끄면 새 조회가 오는 중인데
+      // 현재가 칸이 '—' 로 보인다. 순번이 아니라 **조회 자체**로 가른다: 다시 치기만 하고
+      // 새로 묻지 않았으면(순번만 올라감) 이 조회가 마지막이라 꺼야 한다 (안 그러면 '…' 가 남는다).
+      if (isLatestPriceAsk(ask, priceAsked.current)) setPriceLoading(false)
     }
   }
 
-  const handleTickerKeyDown = (e: React.KeyboardEvent) => {
-    if (!showSug || suggestions.length === 0) return
+  const handleTickerKeyDown =(e: React.KeyboardEvent) => {
     // 한글 조합 중(isComposing)의 키는 IME 가 조합을 확정하는 입력이다. 여기서
     // 받으면 확정용 Enter 가 선택으로도 처리될 수 있어 넘긴다. (headless 브라우저는
     // IME 를 거치지 않아 이 분기는 실측하지 못했다.)
     if (e.nativeEvent.isComposing) return
+    if (!showSug || suggestions.length === 0) {
+      // 목록 없이 Enter — 친 글자를 푼다 (칸을 떠날 때와 같다).
+      if (e.key === 'Enter' && !form.ticker) { e.preventDefault(); void resolveTyped(true) }
+      return
+    }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault()
       setSugIdx(i => moveHighlight(i, e.key === 'ArrowDown' ? 1 : -1, suggestions.length))
@@ -1377,12 +1592,28 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
   }
 
   const handleTickerBlur = () => {
+    // 떠나는 순간의 순번. 아래는 180ms 뒤에 이 렌더의 값(form.ticker·tickerText)으로 돈다 —
+    // 그 사이 다시 치거나 골랐으면(순번이 바뀌었으면) 그쪽이 맡고 여기서는 아무것도 안 한다.
+    const seqAtBlur = tickerSeq.current
     setTimeout(() => {
       setShowSug(false); setSugIdx(-1)
+      if (tickerSeq.current !== seqAtBlur) return
       const t = form.ticker.trim()
-      // 가격을 이미 입력했어도 참고용 현재가는 갱신한다(평단가엔 영향 없음).
-      if (t && currentPrice == null) fetchCurrentPrice(t)
+      // 정해진 종목 — 참고용 현재가만 받는다 (평단가엔 영향 없음). 고를 때 이미 물었으면
+      // (오는 중이든 끝났든) 다시 묻지 않는다 — Enter 직후 Tab 의 두 번째 404 가 칸을 지웠다.
+      if (t) {
+        if (blurShouldAskPrice(t, seqAtBlur, tickerSeq.current, priceAsked.current)) {
+          void fetchCurrentPrice(t, tickerText.trim() || t, seqAtBlur)
+        }
+      }
+      // 아직 안 정해진 글자 — 종목으로 푼다.
+      else if (tickerText.trim()) void resolveTyped(false)
     }, 180)
+  }
+
+  // 칸을 떠난 뒤 "목록에서 골라 주세요" 를 본 사용자가 칸을 다시 누르면 받아 둔 후보를 다시 편다.
+  const handleTickerFocus = () => {
+    if (!form.ticker && suggestions.length > 0) setShowSug(true)
   }
 
   // QTY 마우스 스크롤
@@ -1393,6 +1624,10 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
 
   // History 최신순
   const trades = (tradesQ.data || []).slice().reverse()
+
+  // 보유 표의 행 — 현금 제외, 머리글을 눌렀으면 그 순서로 (값 없음은 늘 맨 아래).
+  const stockRows: any[] = (holdQ.data || []).filter((h: any) => h.ticker !== 'CASH')
+  const shownRows = sort ? sortHoldings(stockRows, sort.key, sort.dir, holdingLabel) : stockRows
 
   // 매수/매도 입력 필드 — 데스크탑 하단 바와 모바일 팝업이 이 하나를 공유한다.
   // (똑같은 마크업을 두 곳에 따로 두면 나중에 한쪽만 고쳐 어긋나기 쉽다.)
@@ -1412,6 +1647,7 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
             value={tickerText}
             onChange={e => handleTickerChange(e.target.value)}
             onBlur={handleTickerBlur}
+            onFocus={handleTickerFocus}
             onKeyDown={handleTickerKeyDown}
             placeholder={MARKETS[tradeMarket].tickerExample}
             autoComplete="off"
@@ -1462,7 +1698,7 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
         )}
 
         {/* Price — 사용자가 직접 입력하는 매수/매도 단가. 자동으로 채우지 않는다. */}
-        <input {...moneyInputProps(form.price || '', price => setForm(f => ({ ...f, price })), tradeMarket)}
+        <input {...amountInputProps(form.price || '', price => setForm(f => ({ ...f, price })), tradeMarket)}
           placeholder={form.type === 'SELL' ? '매도가' : '매수가'}
           className="w-32 bg-[#0b1220] border border-[#1e2d40] text-sm font-mono text-[#e2e8f0] rounded px-2 py-1.5 placeholder-[#334155] focus:outline-none focus:border-[#10b981]"
         />
@@ -1529,7 +1765,7 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
         tone="danger"
         title={confirmDlg?.title ?? ''}
         message={confirmDlg?.message}
-        confirmText="삭제"
+        confirmText={confirmDlg?.confirmText ?? '삭제'}
         onConfirm={() => { confirmDlg?.onOk(); setConfirmDlg(null) }}
         onCancel={() => setConfirmDlg(null)}
       />
@@ -1564,13 +1800,10 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
         />
       )}
 
-      {/* 조회 실패를 '보유 없음'으로 보여주지 않는다 (그 반대도 마찬가지다).
-          빈 상태는 **데이터**로 판단한다. 예전에는 `isEmptyPortfolioError(holdQ.error)`
-          였는데 /holdings-detail 은 처음부터 200 + `[]` 를 줬다 — 즉 이 분기는
-          한 번도 그려진 적이 없고, 보유가 없는 사용자는 빈 표만 봤다. */}
-      {view === 'holdings' && !holdQ.isError && !holdQ.isLoading && !(holdQ.data || []).length && (
-        <div className="flex-1"><EmptyHoldings /></div>
-      )}
+      {/* 빈 상태 안내는 **한 곳에 하나만** 그린다 (ISSUES P-17). 예전에는 "보유 종목 없음" 과
+          "등록된 포트폴리오가 없습니다" 가 같이 떠 등록 버튼이 화면 밖으로 밀렸다.
+          조회 실패를 '보유 없음'으로 보여주지 않는다 (그 반대도 마찬가지다).
+          빈 상태는 **데이터**로 판단한다 — /holdings-detail 은 보유가 없으면 200 + `[]` 다. */}
       {view === 'holdings' && holdQ.isError && (
         <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-[#ef4444]">
           <span>보유 종목을 불러오지 못했습니다</span>
@@ -1580,59 +1813,120 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
           </button>
         </div>
       )}
+      {view === 'holdings' && !holdQ.isError && (holdQ.isLoading || rawPending) && (
+        <div className="flex-1 flex items-center justify-center text-xs text-[#64748b]">불러오는 중…</div>
+      )}
 
-      {/* 아직 아무것도 등록하지 않은 상태 — 등록으로 유도한다 */}
-      {view === 'holdings' && !holdQ.isError && isEmptyPortfolio && (
+      {/* 아직 아무것도 등록하지 않은 상태 — 등록으로 유도한다.
+          보유·현금은 없는데 **옛 거래 기록이 남아 있으면** 처음 등록이 아니다 (ISSUES P-6) —
+          새로 등록(옛 기록 삭제)을 권하고, 이어서 쓰는 길(거래 내역)도 같이 보인다. */}
+      {view === 'holdings' && !holdQ.isError && !holdQ.isLoading && isEmptyPortfolio && (
         <div className="flex-1 flex flex-col items-center justify-center gap-3 p-6 text-center">
           <Briefcase className="w-9 h-9 text-[#1e2d40]" />
-          <div>
-            <p className="text-sm text-[#cbd5e1]">등록된 포트폴리오가 없습니다</p>
-            <p className="mt-1 text-[11px] text-[#4a5568]">
-              보유 종목과 현금을 등록하면 수익률과 그래프가 계산됩니다
-            </p>
-          </div>
-          <button
-            onClick={() => setWizard('first')}
-            className="mt-1 flex items-center gap-1.5 rounded-lg bg-[#10b981] px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-[#059669]">
-            <Plus className="w-4 h-4" />포트폴리오 등록하기
-          </button>
+          {leftoverTrades > 0 ? (
+            <>
+              <div>
+                <p className="text-sm text-[#cbd5e1]">보유 종목과 현금이 없습니다</p>
+                <p className="mt-1 text-[11px] leading-relaxed text-[#4a5568]">
+                  이전 거래 기록 {leftoverTrades}건이 남아 있습니다. 새로 등록하면 그 기록은 지워집니다.
+                </p>
+              </div>
+              <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  onClick={() => setWizard('new')}
+                  className="flex items-center gap-1.5 rounded-lg bg-[#10b981] px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-[#059669]">
+                  <Plus className="w-4 h-4" />새로 등록
+                </button>
+                <button
+                  onClick={() => setView('history')}
+                  className="rounded-lg border border-[#2d3f56] px-4 py-2.5 text-sm text-[#94a3b8] transition hover:bg-[#0d1526]">
+                  거래 내역 보기
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div>
+                <p className="text-sm text-[#cbd5e1]">등록된 포트폴리오가 없습니다</p>
+                <p className="mt-1 text-[11px] text-[#4a5568]">
+                  보유 종목과 현금을 등록하면 수익률과 그래프가 계산됩니다
+                </p>
+              </div>
+              <button
+                onClick={() => setWizard('first')}
+                className="mt-1 flex items-center gap-1.5 rounded-lg bg-[#10b981] px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-[#059669]">
+                <Plus className="w-4 h-4" />포트폴리오 등록하기
+              </button>
+            </>
+          )}
         </div>
       )}
 
       {/* ── Holdings 뷰 ─────────────────────────────────────────────────── */}
-      {view === 'holdings' && !holdQ.isError && !isEmptyPortfolio && (
+      {view === 'holdings' && !holdQ.isError && !holdQ.isLoading && !rawPending && !isEmptyPortfolio && (
         <>
           <div className="flex-1 overflow-y-auto min-h-0">
+            {/* 현금만 있는 상태 — 안내는 이 한 줄뿐이다 (P-17). 매수는 아래 입력란에서.
+                원시 보유에는 종목이 있는데 상세 표가 아직 옛 값이면 '보유 종목 없음' 이 아니라
+                불러오는 중이다 (등록 직후 실측 — 두 조회가 따로 도착한다). */}
+            {stockRows.length === 0 && nonCash.length > 0 && holdQ.isFetching ? (
+              <div className="flex h-full items-center justify-center text-xs text-[#64748b]">불러오는 중…</div>
+            ) : stockRows.length === 0 ? (
+              <EmptyHoldings />
+            ) : (
             <table className="w-full">
               <thead className="sticky top-0 bg-[#07101c] z-10">
                 <tr className="text-[#94a3b8] border-b border-[#1e2d40]">
-                  {['티커','평단가','수량','현재가', chgHeader,
-                    '누적수익률','비중','',''].map((hd, i) => (
-                    <th key={i} className="text-left py-2.5 px-2.5 font-semibold text-[11px] tracking-wider whitespace-nowrap">{hd}</th>
-                  ))}
+                  {HOLDING_COLS.map((c, i) => {
+                    const label = c.label === '__chg__' ? chgHeader : c.label
+                    const active = !!(sort && c.key && sort.key === c.key)
+                    return (
+                      <th key={i}
+                        aria-sort={active ? (sort!.dir === 'asc' ? 'ascending' : 'descending') : undefined}
+                        className={cn('text-left py-2.5 px-2.5 font-semibold text-[11px] tracking-wider whitespace-nowrap', c.cls)}>
+                        {c.key ? (
+                          <button type="button" onClick={() => clickSort(c.key!)} title="눌러서 정렬"
+                            className={cn('inline-flex items-center gap-0.5 transition-colors hover:text-[#e2e8f0]',
+                              active && 'text-[#e2e8f0]')}>
+                            {label}
+                            <span className="inline-block w-2 text-[9px]">{active ? (sort!.dir === 'asc' ? '▲' : '▼') : ''}</span>
+                          </button>
+                        ) : label}
+                      </th>
+                    )
+                  })}
                 </tr>
               </thead>
               <tbody>
-                {(holdQ.data || []).filter((h: any) => h.ticker !== 'CASH').map((h: any) => (
+                {shownRows.map((h: any) => {
+                  // 통화는 티커가 정한다 (§2.4). 시세가 없으면(원가 평가) 현재가·수익률·일변동은
+                  // '—' 와 '시세 없음' 표지 — $0.00 · −100.00% 로 '전액 손실' 처럼 보이지 않게 (P-7).
+                  const mk = moneyMarketOf(h.ticker, tradeMarket)
+                  const priced = hasMarketPrice(h)
+                  const pnlShown = shownPnlPct(h)
+                  const chgShown = shownChgPct(h)
+                  return (
                   <React.Fragment key={h.ticker}>
                   <tr className="border-b border-[#0f172a] hover:bg-[#0a1525] group transition-colors">
                     {editTicker === h.ticker ? (
                       <>
                         <td className="py-2 px-2.5"><TickerLabel ticker={h.ticker} name={h.name} primaryClass="text-sm font-bold" /></td>
                         <td className="py-2 px-2.5">
-                          <input {...moneyInputProps(editVals.avg, avg => setEditVals(v => ({ ...v, avg })), tradeMarket)}
-                            className="w-16 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1" />
+                          <input {...amountInputProps(editVals.avg, avg => setEditVals(v => ({ ...v, avg })), mk)}
+                            aria-label="평단가"
+                            className="w-20 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1" />
                         </td>
                         <td className="py-2 px-2.5">
-                          <input type="number" value={editVals.q}
+                          <input type="number" step="any" value={editVals.q}
+                            aria-label="수량"
                             onChange={e => setEditVals(v => ({ ...v, q: +e.target.value }))}
-                            className="w-14 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1" />
+                            className="w-16 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1" />
                         </td>
-                        <td colSpan={4} />
+                        <td colSpan={5} />
                         <td className="py-2 px-2.5">
                           <div className="flex gap-1.5">
                             {/* onPointerDown: blur보다 먼저 발화, editValsRef로 최신값 보장 */}
-                            <button type="button"
+                            <button type="button" title="정정 저장"
                               onPointerDown={e => {
                                 e.preventDefault()
                                 const v = editValsRef.current
@@ -1652,7 +1946,7 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
                               className="text-[#10b981] hover:text-[#34d399]">
                               <Check className="w-4 h-4" />
                             </button>
-                            <button type="button"
+                            <button type="button" title="취소"
                               onPointerDown={e => {
                                 e.preventDefault()
                                 setEditTicker(null)
@@ -1672,20 +1966,47 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
                             onClick={() => onTickerClick?.(h.ticker)}
                             className={cn('block', onTickerClick ? 'cursor-pointer hover:text-[#10b981] transition-colors' : '')}
                           >
-                            <span className="font-bold text-[14px] text-[#e2e8f0]">
+                            {/* 한글 이름이 음절 단위로 끊기지 않게 (1400px 에서 "삼성전 / 자"). */}
+                            <span className="font-bold text-[14px] text-[#e2e8f0] whitespace-nowrap break-keep">
                               {holdingLabel(h)}
                             </span>
                           </span>
                         </td>
-                        <td className="py-2 px-2.5 font-mono text-[12px] text-[#cbd5e1]">{formatPrice(h.avg_cost)}</td>
-                        <td className="py-2 px-2.5 font-mono text-[12px] text-[#cbd5e1]">{fv(h.qty)}</td>
-                        <td className="py-2 px-2.5 font-mono text-[12px] text-[#cbd5e1]">{formatPrice(h.current_price)}</td>
-                        <td className="py-2 px-2.5 font-mono text-[13px] font-bold" style={{ color: chgColor(h.chg_pct) }}
-                          title={h.as_of ? `${h.as_of} 기준${h.is_live ? ' (실시간)' : ' 종가'}` : '데이터 부족'}>
-                          {fp(h.chg_pct, 2)}
+                        <td className="py-2 px-2.5 font-mono text-[12px] text-[#cbd5e1]">{formatPrice(h.avg_cost, mk)}</td>
+                        <td className="py-2 px-2.5 font-mono text-[12px] text-[#cbd5e1]">{fmtQty(h.qty)}</td>
+                        <td className="py-2 px-2.5 font-mono text-[12px] text-[#cbd5e1] whitespace-nowrap">
+                          {priced ? formatPrice(h.current_price, mk) : NA}
+                          {!priced && (
+                            <span title="시세를 받지 못했습니다. 총 자산·비중은 원가로 계산합니다."
+                              className="ml-1.5 rounded border border-[#f59e0b]/40 px-1 py-px font-sans text-[9px] font-bold text-[#f59e0b]">
+                              시세 없음
+                            </span>
+                          )}
+                          {priced && h.is_live && (h.session === 'pre' || h.session === 'post') && (
+                            <span title="정규장 밖 체결 가격입니다 (프리·애프터마켓 / 시간외). 확정 종가가 아닙니다."
+                              className="ml-1.5 rounded border border-[#a78bfa]/40 px-1 py-px font-sans text-[9px] text-[#a78bfa]">
+                              시간외
+                            </span>
+                          )}
+                          {priced && h.price_source === 'last_close' && (
+                            <span title={`${h.as_of ? `${h.as_of} ` : ''}마지막 종가 — 최근 시세를 받지 못했습니다`}
+                              className="ml-1.5 rounded border border-[#64748b]/40 px-1 py-px font-sans text-[9px] text-[#94a3b8]">
+                              지난 종가
+                            </span>
+                          )}
                         </td>
-                        <td className="py-2 px-2.5 font-mono text-[13px] font-bold" style={{ color: chgColor(h.pnl_pct) }}>
-                          {fp(h.pnl_pct, 2)}
+                        <td className="hidden sm:table-cell py-2 px-2.5 font-mono text-[12px] text-[#cbd5e1]"
+                          title={h.price_source === 'cost' ? '원가 기준 평가액 (시세 없음)' : undefined}>
+                          {priced || h.price_source === 'cost' ? formatPrice(h.market_value, mk) : NA}
+                        </td>
+                        <td className="py-2 px-2.5 font-mono text-[13px] font-bold" style={{ color: chgColor(chgShown) }}
+                          title={!priced ? '시세가 없어 계산할 수 없습니다'
+                            : h.as_of ? `${h.as_of} 기준${h.is_live ? ' (실시간)' : ' 종가'}` : '데이터 부족'}>
+                          {fp(chgShown, 2)}
+                        </td>
+                        <td className="py-2 px-2.5 font-mono text-[13px] font-bold" style={{ color: chgColor(pnlShown) }}
+                          title={!priced ? '시세가 없어 수익률을 계산할 수 없습니다' : undefined}>
+                          {fp(pnlShown, 2)}
                         </td>
                         {/* 소수점 0자리로 반올림하면 1% 미만 포지션이 전부 "0%"가 되어
                             실제 0과 구분되지 않는다 → 1% 미만은 소수 2자리로 표시 */}
@@ -1694,37 +2015,35 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
                             ? NA
                             : `${fn((h.weight as number) * 100, (h.weight as number) * 100 < 1 ? 2 : 1)}%`}
                         </td>
-                        {/* SELL 버튼 — 데스크탑은 hover 시에만, 모바일은 hover 가 없어 항상 보인다 */}
+                        {/* 매도 · 정정 · 기록에서 지우기 — 데스크탑은 hover 시에만, 모바일은 hover 가 없어
+                            항상 보인다. 한 칸에 둔다 — 평가액 열이 생기면서 두 칸이면 '매/도' 로 꺾이고
+                            휴지통이 패널 밖으로 밀렸다 (1440px 실측). */}
                         <td className="py-2 px-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
-                          <button type="button"
-                            onPointerDown={e => { e.preventDefault(); openSell(h) }}
-                            className="text-[10px] font-bold text-[#f59e0b] border border-[#f59e0b]/40 rounded px-1.5 py-0.5 hover:bg-[#f59e0b]/15 transition-colors">
-                            매도
-                          </button>
-                        </td>
-                        {/* Edit / Delete — 마찬가지로 모바일에서는 항상 보인다 */}
-                        <td className="py-2 px-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
-                          <div className="flex gap-1">
+                          <div className="flex items-center gap-1.5 whitespace-nowrap">
                             <button type="button"
+                              onPointerDown={e => { e.preventDefault(); openSell(h) }}
+                              className="text-[10px] font-bold text-[#f59e0b] border border-[#f59e0b]/40 rounded px-1.5 py-0.5 hover:bg-[#f59e0b]/15 transition-colors whitespace-nowrap">
+                              매도
+                            </button>
+                            <button type="button" title="보유 정정 (정정 거래로 남습니다)" aria-label="보유 정정"
                               onPointerDown={e => {
                                 e.preventDefault()
                                 setEditTicker(h.ticker)
-                                const newVals = { q: h.qty, avg: h.avg_cost, sector: h.sector || 'Other' }
+                                // 원값으로 시작한다 — 표의 수량·평단은 반올림한 표시값이라, 고치지 않은 칸을
+                                // 그대로 저장해도 반올림 차이만큼 정정 거래가 생긴다.
+                                const rawAvg = Number(rawHoldings?.[h.ticker]?.avg)
+                                const newVals = { q: heldQty(h), avg: Number.isFinite(rawAvg) ? rawAvg : h.avg_cost,
+                                                  sector: h.sector || 'Other' }
                                 setEditVals(newVals)
                                 editValsRef.current = newVals
                               }}
                               className="text-[#94a3b8] hover:text-[#10b981] transition-colors">
                               <Edit3 className="w-3.5 h-3.5" />
                             </button>
-                            <button type="button"
-                              onClick={() => {
-                                setConfirmDlg({
-                                  title: `${holdingLabel(h)} 보유를 삭제할까요?`,
-                                  message: '해당 종목의 거래 이력도 함께 삭제되며, 사용된 현금은 되돌아옵니다.',
-                                  onOk: () => deleteMut.mutate(h.ticker),
-                                })
-                              }}
-                              className="text-[#94a3b8] hover:text-[#ef4444] transition-colors">
+                            <button type="button" title="기록에서 지우기" aria-label="기록에서 지우기"
+                              disabled={deletePreviewing === h.ticker}
+                              onClick={() => { void askDelete(h) }}
+                              className="text-[#94a3b8] hover:text-[#ef4444] transition-colors disabled:opacity-40">
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
@@ -1732,6 +2051,16 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
                       </>
                     )}
                   </tr>
+                  {/* ✎ 보유 정정의 뜻 — 거래 내역에 '정정' 으로 남고 현금은 그대로다 (P-2). 예전에는
+                      보유 행만 고쳐 내역에 안 남았고 다음 재생 때 되돌아갔다. 매매는 매매로 적게 한다. */}
+                  {editTicker === h.ticker && (
+                    <tr className="border-b border-[#a78bfa]/20 bg-[#0a0e18]">
+                      <td colSpan={9} className="px-3 py-1.5 text-[11px] leading-relaxed text-[#a78bfa]">
+                        보유 정정 — 바꾼 수량·평단의 차이가 거래 내역에 <span className="font-bold">정정 거래로 남습니다</span>.
+                        현금은 바뀌지 않습니다. 실제로 사고판 것이면 정정하지 말고 아래 입력란이나 '매도'로 기록하세요.
+                      </td>
+                    </tr>
+                  )}
                   {/* 인라인 SELL 폼 — 데스크탑 전용. 모바일은 아래 팝업(모달)으로 대신한다. */}
                   {sellTicker === h.ticker && (
                     <tr className="hidden md:table-row border-b border-[#f59e0b]/20 bg-[#0a0e18]">
@@ -1741,13 +2070,20 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
                           {/* 현재가 — 참고용 표시 전용. 매도가 입력에 자동으로 들어가지 않는다. */}
                           <span className="text-[11px] text-[#64748b] font-mono flex-shrink-0"
                             title="현재 시장가 — 참고용입니다. 자동으로 입력되지 않습니다.">
-                            현재가 {sellPriceLoading ? '…' : formatPrice(sellCurrentPrice)}
+                            현재가 {sellPriceLoading ? '…' : formatPrice(sellCurrentPrice, mk)}
                           </span>
+                          {/* 수량은 **원값**으로 채운다 (P-11). step="any" — 0.001 단위면 0.123456 이 무효 값이 된다. */}
                           <input type="number" value={sellVals.q || ''}
                             onChange={e => setSellVals(v => ({ ...v, q: +e.target.value }))}
-                            placeholder="수량" min={0.001} step={0.001}
-                            className="w-16 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1" />
-                          <input {...moneyInputProps(sellVals.price || '', price => setSellVals(v => ({ ...v, price })), tradeMarket)}
+                            placeholder="수량" min={0} step="any" aria-label="매도 수량"
+                            className="w-24 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1" />
+                          <button type="button"
+                            onClick={() => setSellVals(v => ({ ...v, q: heldQty(h) }))}
+                            title={`보유 수량 전부 (${fmtQty(heldQty(h))})`}
+                            className="text-[10px] font-bold text-[#f59e0b] border border-[#f59e0b]/40 rounded px-1.5 py-1 hover:bg-[#f59e0b]/15 transition-colors">
+                            전량
+                          </button>
+                          <input {...amountInputProps(sellVals.price || '', price => setSellVals(v => ({ ...v, price })), mk)}
                             placeholder="매도가"
                             className="w-28 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1" />
                           <input type="date" value={sellVals.date}
@@ -1770,9 +2106,11 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
                     </tr>
                   )}
                   </React.Fragment>
-                ))}
+                  )
+                })}
               </tbody>
             </table>
+            )}
           </div>
 
 
@@ -1827,14 +2165,20 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
             {/* 현재가 — 참고용 표시 전용. 매도가 입력에 자동으로 들어가지 않는다. */}
             <div className="text-[11px] text-[#64748b] font-mono"
               title="현재 시장가 — 참고용입니다. 자동으로 입력되지 않습니다.">
-              현재가 {sellPriceLoading ? '…' : formatPrice(sellCurrentPrice)}
+              현재가 {sellPriceLoading ? '…' : formatPrice(sellCurrentPrice, moneyMarketOf(sellTicker, tradeMarket))}
             </div>
             <div className="flex items-center gap-2 flex-wrap">
+              {/* 데스크탑 매도 행과 같다 — 수량 원값 · 전량 버튼 (P-11). */}
               <input type="number" value={sellVals.q || ''}
                 onChange={e => setSellVals(v => ({ ...v, q: +e.target.value }))}
-                placeholder="수량" min={0.001} step={0.001}
-                className="w-20 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1.5" />
-              <input {...moneyInputProps(sellVals.price || '', price => setSellVals(v => ({ ...v, price })), tradeMarket)}
+                placeholder="수량" min={0} step="any" aria-label="매도 수량"
+                className="w-24 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1.5" />
+              <button type="button"
+                onClick={() => setSellVals(v => ({ ...v, q: heldQty({ ticker: sellTicker }) }))}
+                className="text-[11px] font-bold text-[#f59e0b] border border-[#f59e0b]/40 rounded px-2 py-1.5 hover:bg-[#f59e0b]/15 transition-colors">
+                전량
+              </button>
+              <input {...amountInputProps(sellVals.price || '', price => setSellVals(v => ({ ...v, price })), moneyMarketOf(sellTicker, tradeMarket))}
                 placeholder="매도가"
                 className="w-28 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1.5" />
               <input type="date" value={sellVals.date}
@@ -1868,13 +2212,15 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
             <span className="text-[11px] text-[#94a3b8] font-bold tracking-wider uppercase">현금 잔고</span>
             <div className="flex items-center gap-2">
               <span className="font-mono text-[13px] text-[#cbd5e1]">
-                {hasCash ? formatPrice(cashBalance) : '—'}
+                {cashKnown && hasCash ? formatPrice(cashBalance) : '—'}
               </span>
-              <button
-                onClick={() => { setCashOpen(true); setCashType('deposit'); setCashAmt(0) }}
-                className="text-[11px] text-[#10b981] hover:text-[#34d399] border border-[#1e3a5f] rounded px-2 py-0.5 transition-colors">
-                {hasCash ? '입금/출금' : '+ 초기 투자금 설정'}
-              </button>
+              {cashKnown && (
+                <button
+                  onClick={() => { setCashOpen(true); setCashType('deposit'); setCashAmt(0) }}
+                  className="text-[11px] text-[#10b981] hover:text-[#34d399] border border-[#1e3a5f] rounded px-2 py-0.5 transition-colors">
+                  {hasCash ? '입금/출금' : '+ 초기 투자금 설정'}
+                </button>
+              )}
             </div>
           </div>
         ) : (
@@ -1888,7 +2234,7 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
               <option value="withdraw">출금</option>
             </select>
             <input
-              {...moneyInputProps(cashAmt || '', setCashAmt, tradeMarket)}
+              {...amountInputProps(cashAmt || '', setCashAmt, tradeMarket)}
               placeholder={`금액 (${curLabel})`}
               className="w-32 bg-[#0b1220] border border-[#1e2d40] text-[12px] font-mono text-[#e2e8f0] rounded px-2 py-1 focus:outline-none focus:border-[#10b981]"
             />
@@ -1896,6 +2242,7 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
               type="date"
               value={cashDate}
               onChange={e => setCashDate(e.target.value)}
+              max={todayStr}
               className="bg-[#0b1220] border border-[#1e2d40] text-[12px] text-[#cbd5e1] rounded px-2 py-1 [color-scheme:dark] focus:outline-none"
             />
             <button
@@ -1916,6 +2263,7 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
           {!tradesQ.isLoading && trades.length === 0 && (
             <div className="flex items-center justify-center h-full text-sm text-[#94a3b8]">거래 기록 없음</div>
           )}
+          {trades.length > 0 && (
           <table className="w-full">
             <thead className="sticky top-0 bg-[#07101c] z-10">
               <tr className="text-[#94a3b8] border-b border-[#1e2d40]">
@@ -1930,14 +2278,16 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
                   {editTradeId === t.id ? (
                     <>
                       <td className="py-1.5 px-2">
-                        <input type="date" value={editTradeVals.date}
+                        {/* 다른 날짜칸과 같이 그 시장의 현지 오늘까지만 (P-12) — 예전에는 max 가 없어
+                            미래 날짜를 고를 수 있었고 서버가 거절했다. */}
+                        <input type="date" value={editTradeVals.date} max={todayStr}
                           onChange={e => setEditTradeVals(v => ({ ...v, date: e.target.value }))}
-                          className="w-28 bg-[#1e2d40] border border-[#334155] text-[12px] text-[#e2e8f0] rounded px-1 py-1" />
+                          className="w-28 bg-[#1e2d40] border border-[#334155] text-[12px] text-[#e2e8f0] rounded px-1 py-1 [color-scheme:dark]" />
                       </td>
                       <td className="py-1.5 px-2"><TickerLabel ticker={t.ticker} name={names[t.ticker]} primaryClass="text-sm font-bold" /></td>
                       <td className="py-1.5 px-2 text-[12px]"
                         style={{ color: tradeTypeColor(t.type) }}>
-                        {t.type}
+                        {tradeTypeLabel(t.type)}
                       </td>
                       {t.ticker === 'CASH' ? (
                         <>
@@ -1946,7 +2296,7 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
                               받으면 사용자는 '수량' 을 고치는 줄 안다. */}
                           <td className="py-1.5 px-2 font-mono text-[12px] text-[#94a3b8]">1</td>
                           <td className="py-1.5 px-2">
-                            <input {...moneyInputProps(editTradeVals.q, q => setEditTradeVals(v => ({ ...v, q })), tradeMarket)}
+                            <input {...amountInputProps(editTradeVals.q, q => setEditTradeVals(v => ({ ...v, q })), tradeMarket)}
                               aria-label="입출금 금액"
                               className="w-24 bg-[#1e2d40] border border-[#334155] text-[12px] text-[#e2e8f0] rounded px-1 py-1" />
                           </td>
@@ -1959,7 +2309,7 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
                               className="w-14 bg-[#1e2d40] border border-[#334155] text-[12px] text-[#e2e8f0] rounded px-1 py-1" />
                           </td>
                           <td className="py-1.5 px-2">
-                            <input {...moneyInputProps(editTradeVals.price, price => setEditTradeVals(v => ({ ...v, price })), tradeMarket)}
+                            <input {...amountInputProps(editTradeVals.price, price => setEditTradeVals(v => ({ ...v, price })), moneyMarketOf(t.ticker, tradeMarket))}
                               className="w-18 bg-[#1e2d40] border border-[#334155] text-[12px] text-[#e2e8f0] rounded px-1 py-1" />
                           </td>
                         </>
@@ -1990,27 +2340,46 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
                     <>
                       <td className="py-2 px-2 font-mono text-[11px] text-[#94a3b8]">{t.date}</td>
                       <td className="py-2 px-2"><TickerLabel ticker={t.ticker} name={names[t.ticker]} primaryClass="text-[13px] font-bold" stacked /></td>
-                      <td className="py-2 px-2 text-[11px] font-bold"
+                      {/* 유형은 한글로 (P-17 — 예전에는 ADD·SOLD·DEPOSIT 원시 코드). */}
+                      <td className="py-2 px-2 text-[11px] font-bold whitespace-nowrap"
                         style={{ color: tradeTypeColor(t.type) }}>
-                        {t.type}
+                        {tradeTypeLabel(t.type)}
                       </td>
-                      {/* 현금 입출금은 수량 1 · 금액=입출금액으로 보여 준다. 저장은 q=금액,
-                          price=1 이라 그대로 그리면 수량 칸에 12000000, 가격 칸에 ₩1 이
-                          찍혔다. **표시만** 바꾼다 — 원장 세 곳이 q 를 금액으로 읽는다
-                          (backend/tests/test_cash_events_agree.py). */}
-                      <td className="py-2 px-2 font-mono text-[12px] text-[#cbd5e1]">{t.ticker === 'CASH' ? 1 : t.q}</td>
-                      <td className="py-2 px-2 font-mono text-[12px] text-[#cbd5e1]">
-                        {t.ticker === 'CASH' ? formatMoney(t.q) : formatPrice(t.price)}
-                      </td>
-                      <td className="py-2 px-2 text-[11px] text-[#94a3b8] max-w-[80px] truncate">{t.memo || ''}</td>
-                      <td className="py-2 px-2 opacity-0 group-hover:opacity-100 transition-opacity">
+                      {t.type === 'ADJUST' ? (
+                        // 정정 거래는 수량·**총원가**의 변화다 (q ±, price ±) — 단가가 아니므로
+                        // '수량 · 가격' 칸에 나눠 그리지 않고 한 줄로 읽히게 한다 (P-2).
+                        <td colSpan={2} className="py-2 px-2 font-mono text-[12px] text-[#cbd5e1] whitespace-nowrap">
+                          {adjustSummary(t, moneyMarketOf(t.ticker, tradeMarket))}
+                        </td>
+                      ) : (
+                        <>
+                          {/* 현금 입출금은 수량 1 · 금액=입출금액으로 보여 준다. 저장은 q=금액,
+                              price=1 이라 그대로 그리면 수량 칸에 12000000, 가격 칸에 ₩1 이
+                              찍혔다. **표시만** 바꾼다 — 원장 세 곳이 q 를 금액으로 읽는다
+                              (backend/tests/test_cash_events_agree.py). */}
+                          <td className="py-2 px-2 font-mono text-[12px] text-[#cbd5e1]">{t.ticker === 'CASH' ? 1 : fmtQty(t.q)}</td>
+                          <td className="py-2 px-2 font-mono text-[12px] text-[#cbd5e1]">
+                            {t.ticker === 'CASH' ? formatMoney(t.q, tradeMarket) : formatPrice(t.price, moneyMarketOf(t.ticker, tradeMarket))}
+                          </td>
+                        </>
+                      )}
+                      <td className="py-2 px-2 text-[11px] text-[#94a3b8] max-w-[80px] truncate" title={t.memo || undefined}>{t.memo || ''}</td>
+                      <td className="py-2 px-2 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
                         <div className="flex gap-1">
-                          <button onClick={() => {
-                            setEditTradeId(t.id)
-                            setEditTradeVals({ date: t.date, q: t.q, price: t.price || 0, memo: t.memo || '' })
-                          }} className="text-[#94a3b8] hover:text-[#10b981]"><Edit3 className="w-3 h-3" /></button>
-                          <button
-                            onClick={() => setConfirmDlg({
+                          {/* 정정 거래는 고치지 않는다 — 변화량(±)을 직접 고치면 무엇이 바뀌는지
+                              읽기 어렵다. 지우고 보유 표의 ✎ 로 다시 정정한다. */}
+                          {t.type !== 'ADJUST' && (
+                            <button title="거래 수정" onClick={() => {
+                              setEditTradeId(t.id)
+                              setEditTradeVals({ date: t.date, q: t.q, price: t.price || 0, memo: t.memo || '' })
+                            }} className="text-[#94a3b8] hover:text-[#10b981]"><Edit3 className="w-3 h-3" /></button>
+                          )}
+                          <button title="거래 삭제"
+                            onClick={() => setConfirmDlg(t.type === 'ADJUST' ? {
+                              title: '이 정정을 지울까요?',
+                              message: '지우면 보유 수량·평단이 정정 전으로 다시 계산됩니다. 현금은 바뀌지 않습니다.',
+                              onOk: () => deleteTradeMut.mutate(t.id),
+                            } : {
                               title: '이 거래를 삭제할까요?',
                               message: '삭제하면 보유 수량과 현금 잔고가 다시 계산됩니다.',
                               onOk: () => deleteTradeMut.mutate(t.id),
@@ -2024,6 +2393,7 @@ function HoldingsPanel({ holdQ, rawHoldings, onTickerClick }: { holdQ: any; rawH
               ))}
             </tbody>
           </table>
+          )}
         </div>
       )}
     </div>
@@ -2069,7 +2439,7 @@ function SectorsPanel({
         <Sector cx={cx} cy={cy} innerRadius={innerRadius} outerRadius={outerRadius + 5}
           startAngle={startAngle} endAngle={endAngle} fill={fill} />
         <text x={cx} y={cy - 12} textAnchor="middle" fill="#94a3b8" fontSize={11} fontFamily="ui-monospace,monospace">
-          {toKoSector(payload.name)}
+          {sectorLabel(payload.name)}
         </text>
         <text x={cx} y={cy + 12} textAnchor="middle" fill={fill} fontSize={20} fontWeight="700" fontFamily="ui-monospace,monospace">
           {`${(percent * 100).toFixed(1)}%`}
@@ -2121,7 +2491,7 @@ function SectorsPanel({
               className="fixed z-50 bg-[#0b1220] border border-[#1e2d40] rounded shadow-lg px-3 py-2 pointer-events-none"
               style={{ left: mousePos.x + 16, top: mousePos.y - 10 }}>
               <div className="text-[10px] text-[#94a3b8] font-bold tracking-wider mb-1.5 uppercase">
-                {toKoSector(hoveredSector!)}
+                {sectorLabel(hoveredSector!)}
               </div>
               {/* 한국은 이름으로 (사전에 없으면 티커). 이름에는 고정폭을 쓰지 않는다. */}
               {tooltipTickers.map(t => (
@@ -2144,7 +2514,7 @@ function SectorsPanel({
                 style={{ backgroundColor: s.fill, opacity: active === i ? 1 : 0.65 }} />
               <span className="text-[12px] truncate flex-1 transition-colors"
                 style={{ color: active === i ? '#cbd5e1' : '#94a3b8' }}>
-                {toKoSector(s.name)}
+                {sectorLabel(s.name)}
               </span>
               <div className="sector-legend-bar w-12 h-2 bg-[#1e2d40] rounded-full overflow-hidden flex-shrink-0">
                 <div className="h-full rounded-full transition-all duration-300"
@@ -2284,6 +2654,8 @@ const BRIEF_TIMEOUT_MS = 600_000
 // ── Daily Brief (right panel) ─────────────────────────────────────────────────
 function DailyBriefPanel() {
   const { isAuthed } = useAuth()
+  // PDF 제목·파일 이름에 시장을 넣는다 — 미·한 브리핑이 같은 이름으로 내려왔다 (ISSUES Q-26).
+  const market = useMarket()
   const [file, setFile]         = useState<string | null>(() => marketSession.get(SK_FILE))
   const [content, setContent]   = useState<string | null>(() => marketSession.get(SK_CONTENT))
   const [logs, setLogs]         = useState<string[]>(() => {
@@ -2309,6 +2681,14 @@ function DailyBriefPanel() {
       return typeof last === 'string' && last.startsWith('오류:') ? last : null
     } catch { return null }
   })
+  // 보유 종목이 없어 서버가 잡을 만들지 않았다는 안내 (200 + is_empty). **실패가 아니다** —
+  // 예전에는 이 응답도 failBrief 로 보내 빨간 '브리핑을 만들지 못했습니다' 아래에 그렸다
+  // (§2.3 빈 값은 실패가 아니다, QA 2026-11-25). failNote 와 따로 두고 중립색으로 그린다.
+  // 시장을 같이 적는다: 이 패널은 시장을 바꿔도 다시 마운트되지 않아, 미국 화면에서 받은
+  // 안내가 한국 화면에 그대로 남는다. 진행 로그(SK_LOGS)에도 넣지 않는다 — 생성 시도의
+  // 기록이 아니라 지금 상태의 안내라, 새로고침 뒤 '오류' 로 복원되면 안 된다.
+  const [emptyNote,   setEmptyNote]   = useState<{ market: string; text: string } | null>(null)
+  const shownEmptyNote = emptyNote && emptyNote.market === market ? emptyNote.text : null
 
   // 과거 브리프는 개인 이력이다. 로그인 전에는 조회하지 않고 목록도 비운다.
   const histQ   = useQuery({
@@ -2333,6 +2713,7 @@ function DailyBriefPanel() {
       setContent(null)
       setLogs([])
       setFailNote(null)
+      setEmptyNote(null)
       setWasPending(false)
       setProgress(0)
       setElapsedMs(0)
@@ -2341,7 +2722,19 @@ function DailyBriefPanel() {
       marketSession.set(SK_START, String(Date.now()))
       marketSession.set(SK_LOGS, JSON.stringify([]))
     },
-    onSuccess: ({ job_id }) => {
+    onSuccess: ({ job_id, is_empty, detail }) => {
+      // 보유 주식이 없으면 서버가 잡을 만들지 않는다 (200 + is_empty). 오류가 아니라 안내다 —
+      // failBrief(빨간 실패)로 보내지 않는다 (QA 2026-11-25).
+      if (is_empty) {
+        showEmptyBrief(detail || '보유 종목이 없어 브리핑할 내용이 없습니다.')
+        return
+      }
+      // 빈 포트폴리오도 아닌데 잡 번호가 없다 — 이건 진짜 이상 응답이다. 기다릴 대상이 없으니
+      // 실패로 접는다 (§2.3: 성공처럼 보이게 두지 않는다).
+      if (!job_id) {
+        failBrief(`오류: ${detail || '브리핑 작업을 시작하지 못했습니다. 다시 시도해 주세요.'}`)
+        return
+      }
       // 결과는 폴링이 받는다 (아래 jobQ). 여기서는 잡 번호만 기억한다.
       marketSession.set(SK_JOB, job_id)
       setJobId(job_id)
@@ -2373,6 +2766,7 @@ function DailyBriefPanel() {
     setContent(report)
     setLogs(newLogs)
     setFailNote(null)
+    setEmptyNote(null)
     setProgress(100)
     if (fileName) { setFile(fileName); marketSession.set(SK_FILE, fileName) }
     marketSession.set(SK_CONTENT, report)
@@ -2389,11 +2783,25 @@ function DailyBriefPanel() {
     setJobId(null)
     setProgress(0)
     setFailNote(line)
+    setEmptyNote(null)
     setLogs(prev => {
       const next = [...prev, line]
       marketSession.set(SK_LOGS, JSON.stringify(next))
       return next
     })
+    marketSession.remove(SK_PENDING)
+    marketSession.remove(SK_START)
+    marketSession.remove(SK_JOB)
+  }
+
+  /** 보유 종목이 없어 만들 것이 없다 — 생성 상태를 풀고 중립 안내만 남긴다 (실패 아님). */
+  function showEmptyBrief(text: string) {
+    setGenerating(false)
+    setWasPending(false)
+    setJobId(null)
+    setProgress(0)
+    setFailNote(null)
+    setEmptyNote({ market, text })
     marketSession.remove(SK_PENDING)
     marketSession.remove(SK_START)
     marketSession.remove(SK_JOB)
@@ -2434,7 +2842,8 @@ function DailyBriefPanel() {
       const html2canvas = (h2cMod as any).default ?? h2cMod
 
       const dateStr  = new Date().toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric' })
-      const titleStr = file ? file.replace(/\.md$/, '') : `전날 브리핑 · ${dateStr}`
+      // 제목은 사람의 말로 — 예전에는 파일명(daily_brief_20261122_2352)이 그대로 찍혔다 (Q-26).
+      const titleStr = ['전날 브리핑', MARKETS[market].label, (file && reportStamp(file)) || dateStr].join(' · ')
 
       const wrap = document.createElement('div')
       wrap.style.cssText = 'position:fixed;top:0;left:0;width:800px;background:#fff;z-index:-9999;pointer-events:none'
@@ -2493,8 +2902,9 @@ function DailyBriefPanel() {
         pdf.addImage(slice.toDataURL('image/jpeg', 0.92), 'JPEG', 0, 0, pageW, rowH / pxPerMm)
         srcY += slicePx; page++
       }
-      const fname = (file || `brief_${new Date().toISOString().slice(0, 10)}`).replace(/\.md$/, '')
-      pdf.save(`${fname}.pdf`)
+      // 파일 이름에 시장을 넣는다 — 미·한 브리핑이 둘 다 daily_brief_20261122_2352.pdf 였다 (Q-26).
+      // 날짜는 브리핑 파일의 시각, 없으면 로컬 날짜 (toISOString 은 UTC 라 한국 오전에 어제가 된다).
+      pdf.save(pdfFileName('daily_brief', market, (file && reportStampRaw(file)) || localDateStamp()))
     } catch (err) {
       console.error('[PDF]', err)
       setPdfError('PDF 생성 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.')
@@ -2510,8 +2920,7 @@ function DailyBriefPanel() {
 
   /** 진행 표시를 접고 '생성 중' 상태를 완전히 푼다. */
   const clearPending = (note?: string) => {
-    // 서버 잡도 멈춘다 — 화면만 접으면 서버는 끝까지 만들어 기록에 저장한다.
-    if (jobId) cancelReportJob(jobId).catch(() => {})
+    const id = jobId
     setGenerating(false)
     setWasPending(false)
     setJobId(null)
@@ -2520,13 +2929,34 @@ function DailyBriefPanel() {
     marketSession.remove(SK_PENDING)
     marketSession.remove(SK_START)
     marketSession.remove(SK_JOB)
-    if (note) {
-      // 시간 초과·사용자 중단도 결과 없이 끝난 이유다 — 같은 자리에 보여 준다.
-      setFailNote(note)
+    // 시간 초과·사용자 중단도 결과 없이 끝난 이유다 — 같은 자리에 보여 준다.
+    const noteFail = (line: string) => {
+      setFailNote(line)
       setLogs(prev => {
-        const next = [...prev, note]
+        const next = [...prev, line]
         marketSession.set(SK_LOGS, JSON.stringify(next))
         return next
+      })
+    }
+    if (note) noteFail(note)
+    // 서버 잡도 멈춘다 — 화면만 접으면 서버는 끝까지 만들어 기록에 저장한다.
+    // 응답은 lib/jobCancel.ts 의 규칙으로 읽는다: 'cancelled'(고친 서버)와 'pending'(옛 서버)은
+    // 멈춘 것, 'done' 은 취소가 닿기 전에 이미 다 만든 것이라 결과를 버리지 않고 받는다.
+    // 요청 자체가 실패하면 멈췄다고 말하지 않는다 — 서버는 계속 만들 수 있다 (§2.3).
+    // 예전에는 `.catch(() => {})` 라 실패가 아무 흔적 없이 '중단됨' 으로 보였다.
+    if (id) {
+      cancelReportJob(id).then(res => {
+        if (cancelOutcome(res) !== 'finished') return
+        getReportJob(id).then(d => {
+          const r = d.result as { report?: string; logs?: string[]; file_path?: string } | undefined
+          if (d.status === 'done' && typeof r?.report === 'string' && r.report) {
+            finishBrief(r.report, r.logs?.length ? r.logs : ['완료'], r.file_path ?? null)
+          }
+        }).catch(e => console.warn('[brief] 끝난 잡의 결과를 받지 못했습니다', e))
+      }).catch(e => {
+        if (cancelErrorOutcome(e) === 'unconfirmed') {
+          noteFail('중단 요청을 확인하지 못했습니다. 브리핑이 끝까지 만들어지면 기록(문서 아이콘)에 남습니다.')
+        }
       })
     }
   }
@@ -2613,10 +3043,13 @@ function DailyBriefPanel() {
                 fileMut.mutate(f.name); setShowHist(false)
                 setWasPending(false); marketSession.remove(SK_PENDING)
               }}
-              className={cn('w-full text-left px-3 py-2 text-[12px] border-b border-[#0f172a] font-mono truncate transition-colors',
+              title={f.name}
+              className={cn('w-full text-left px-3 py-2 text-[12px] border-b border-[#0f172a] truncate transition-colors',
                 file === f.name ? 'text-[#10b981] bg-[#0f172a]' : 'text-[#94a3b8] hover:text-[#cbd5e1] hover:bg-[#0a1020]'
               )}>
-              {f.name}
+              {/* 서버 제목 → 없으면 파일명 해석 ("전날 브리핑 · 2026.11.22 23:52"). 예전에는
+                  daily_brief_….md 원시 파일명이 그대로 보였다 (ISSUES Q-26). 원래 이름은 툴팁에. */}
+              {historyRowTitle({ name: f.name, title: f.title })}
             </button>
           ))}
         </div>
@@ -2658,6 +3091,21 @@ function DailyBriefPanel() {
       <div className="flex-1 overflow-y-auto">
         {!shownContent && !isActivelyGenerating && (
           <div className="flex flex-col items-center justify-center h-full gap-3 p-5 text-center">
+            {isAuthed && shownEmptyNote ? (
+              // 빈 포트폴리오 — 실패 색(빨강)·'만들지 못했습니다' 를 쓰지 않는다 (QA 2026-11-25).
+              // 모양은 같은 화면의 EmptyHoldings 와 맞춘다 (중립 회색 + 무엇을 하면 되는지).
+              <div data-testid="brief-empty" className="flex flex-col items-center gap-2">
+                <Briefcase className="w-12 h-12 text-[#64748b]/40" />
+                <p className="text-sm text-[#94a3b8] leading-relaxed">브리핑할 보유 종목이 없습니다</p>
+                <p className="text-[12px] text-[#64748b] leading-relaxed whitespace-pre-wrap break-words">
+                  {shownEmptyNote}
+                </p>
+                <p className="text-[11px] text-[#64748b] leading-relaxed">
+                  포트폴리오 패널에서 종목을 등록하거나 매수 기록을 넣으면 브리핑을 만들 수 있습니다.
+                </p>
+              </div>
+            ) : (
+            <>
             <FileText className="w-12 h-12 text-[#10b981]/20" />
             {isAuthed && failNote ? (
               <>
@@ -2668,6 +3116,8 @@ function DailyBriefPanel() {
               </>
             ) : (
               <p className="text-sm text-[#94a3b8] leading-relaxed">브리핑 생성 버튼을 눌러<br/>AI 데일리 브리핑을 생성하세요</p>
+            )}
+            </>
             )}
           </div>
         )}
@@ -2793,42 +3243,31 @@ export default function AlphaTerminal() {
     }
   }, [])
   const [tickerModal,  setTickerModal]  = useState<string | null>(null)
-  const [searchQuery,  setSearchQuery]  = useState('')
-  const [searchSugs,   setSearchSugs]   = useState<Suggestion[]>([])
-  const [showTopSugs,  setShowTopSugs]  = useState(false)
-  const [searchIdx,    setSearchIdx]    = useState(-1)
-  const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const searchInputRef = useRef<HTMLInputElement>(null)
-
-  const openTickerModal = (ticker: string) => {
-    setTickerModal(ticker); setSearchQuery(''); setSearchSugs([]); setShowTopSugs(false); setSearchIdx(-1)
-  }
-  /** Enter 와 검색 버튼이 같이 쓴다. 목록이 보이면 목록에서 고른다 —
-   *  예전에는 "삼성" 을 그대로 티커로 열어 모달이 "데이터 없음" 을 띄웠다. */
-  const submitSearch = () => {
-    const listOpen = showTopSugs && searchSugs.length > 0
-    const pick = listOpen ? pickOnEnter(searchQuery, searchSugs, searchIdx) : null
-    if (pick) { openTickerModal(pick.ticker); return }
-    const sym = searchQuery.trim().toUpperCase()
-    if (sym) openTickerModal(sym)
-  }
+  // 상단 종목 검색 — 트레이딩 신호의 입력칸과 같은 훅(lib/useTickerSearch.ts)을 쓴다.
+  // 목록이 보이면 Enter 는 목록에서 고르고(pickOnEnter), 목록이 아직 안 왔으면
+  // `resolveTickerInput` 이 6자리 코드(→ .KS/.KQ)·정확한 이름을 풀고, 후보만 있으면 목록을
+  // 펼쳐 고르게 한다. 예전에는 한국 목록이 오기 전에 Enter 를 치면 친 글자("삼성",
+  // "000660")를 그대로 티커로 열어 모달이 "데이터 없음" 을 띄웠다.
+  const openTickerModal = useCallback((ticker: string) => setTickerModal(ticker), [])
+  const topSearch = useTickerSearch({ onChoose: openTickerModal, clearOnChoose: true })
 
   // 핵심 지표: 60초 주기 (30초는 너무 자주 백엔드 호출)
   // 개인 데이터 쿼리 — 비로그인이면 서버를 부르지 않고(어차피 401) 예시 데이터를
   // 돌려준다. 화면은 정상적으로 그려지고 LockedPreview 가 그 위에 흐림을 씌운다.
-  const metricsQ  = useDemoQuery(['portfolio-metrics'], getPortfolioMetrics, demoMetrics(),        { refetchInterval: 60_000, staleTime: 55_000 })
+  const metricsQ  = usePortfolioQuery(['portfolio-metrics'], getPortfolioMetrics, demoMetrics(),        { refetchInterval: 60_000, staleTime: 55_000 })
   // 에쿼티 커브/섹터: 5분 캐시 (자주 변하지 않음)
-  const curveQ    = useDemoQuery(['equity-curve'],      getEquityCurve,      demoEquityCurve(),  { staleTime: 300_000 })
+  const curveQ    = usePortfolioQuery(['equity-curve'],      getEquityCurve,      demoEquityCurve(),  { staleTime: 300_000 })
   // 보유 종목 상세: 60초 (현재가 업데이트용)
-  const holdQ     = useDemoQuery(['holdings-detail'],   getHoldingsDetail,   demoHoldingsDetail(), { refetchInterval: 60_000, staleTime: 55_000 })
-  const rawHoldQ  = useDemoQuery(['holdings-raw'],      getHoldings,         demoHoldingsRaw(),  { staleTime: 300_000, placeholderData: (prev: any) => prev })
-  const sectorQ   = useDemoQuery(['sector-weights'],    getSectorWeights,    demoSectorWeights(), { staleTime: 300_000 })
+  const holdQ     = usePortfolioQuery(['holdings-detail'],   getHoldingsDetail,   demoHoldingsDetail(), { refetchInterval: 60_000, staleTime: 55_000 })
+  const rawHoldQ  = usePortfolioQuery(['holdings-raw'],      getHoldings,         demoHoldingsRaw(),  { staleTime: 300_000, placeholderData: (prev: any) => prev })
+  const sectorQ   = usePortfolioQuery(['sector-weights'],    getSectorWeights,    demoSectorWeights(), { staleTime: 300_000 })
   const sectorTableQ = useQuery({ queryKey: ['sector-table'],    queryFn: getMarketSectors,   staleTime: 300_000, refetchInterval: 300_000 })
   // 시장 스냅샷: 60초 주기 (마커 바 업데이트)
   const snapQ     = useQuery({ queryKey: ['market-snapshot'],   queryFn: getMarketSnapshot,      refetchInterval: 60_000,  staleTime: 55_000 })
   const macroQ    = useQuery({ queryKey: ['macro-data'],        queryFn: getMacroData,           staleTime: 600_000 })
+  const holdTickers = Object.keys(rawHoldQ.data || {}).filter(t => t !== 'CASH').join(',')
   // analyst-feedback(LLM): AI Feed 탭 활성 시에만 요청 (느린 LLM 호출 — 페이지 로드에서 제외)
-  const feedbackQ = useDemoQuery(
+  const feedbackQ = usePortfolioQuery(
     ['analyst-feedback'],
     () => getAnalystFeedback(m ? {
       vix: m.vix,
@@ -2836,19 +3275,18 @@ export default function AlphaTerminal() {
       today_chg_pct: m.today_change_pct,
     } : undefined),
     demoAnalystFeedback(),
-    { staleTime: 300_000, enabled: rightTab === 1 },
+    { staleTime: 300_000, enabled: rightTab === 1 && !!holdTickers },
   )
 
-  const holdTickers = Object.keys(rawHoldQ.data || {}).filter(t => t !== 'CASH').join(',')
   // 뉴스: News 탭 활성 시에만 요청
-  const newsQ = useDemoQuery(
+  const newsQ = usePortfolioQuery(
     ['market-news', holdTickers],
     () => getMarketNews(holdTickers.split(',').filter(Boolean)),
     demoNews(),
     { enabled: !!holdTickers && rightTab === 2, staleTime: 300_000 },
   )
   // 실적/배당: Earnings 탭 활성 시에만 요청 (병렬화했지만 여전히 yfinance N개 호출)
-  const earningsQ = useDemoQuery(
+  const earningsQ = usePortfolioQuery(
     ['earnings', holdTickers],
     () => getEarnings(holdTickers.split(',').filter(Boolean)),
     demoEarnings(),
@@ -2969,36 +3407,8 @@ export default function AlphaTerminal() {
             꺾였다. sm 이상은 예전 그대로 — inline-flex 에 입력 280px. */}
         <div className="relative flex sm:inline-flex flex-nowrap items-center w-full sm:w-auto">
           <input
-            ref={searchInputRef}
-            value={searchQuery}
-            onChange={e => {
-              setSearchQuery(e.target.value)
-              setShowTopSugs(true)
-              setSearchIdx(-1)
-              if (searchTimer.current) clearTimeout(searchTimer.current)
-              if (!e.target.value.trim()) { setSearchSugs([]); return }
-              searchTimer.current = setTimeout(async () => {
-                try { setSearchSugs(await searchTickers(e.target.value)) } catch { setSearchSugs([]) }
-              }, 250)
-            }}
-            onKeyDown={e => {
-              // 한글 조합 중의 키는 IME 몫이다 — 받으면 확정용 Enter 가 검색으로도 처리될 수 있다.
-              if (e.nativeEvent.isComposing) return
-              const listOpen = showTopSugs && searchSugs.length > 0
-              if (listOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
-                e.preventDefault()
-                setSearchIdx(i => moveHighlight(i, e.key === 'ArrowDown' ? 1 : -1, searchSugs.length))
-              } else if (listOpen && e.key === 'Escape') {
-                setShowTopSugs(false); setSearchIdx(-1)
-              } else if (e.key === 'Enter') {
-                e.preventDefault()
-                submitSearch()
-              }
-            }}
-            onFocus={() => setShowTopSugs(true)}
-            onBlur={() => setTimeout(() => { setShowTopSugs(false); setSearchIdx(-1) }, 150)}
+            {...topSearch.inputProps}
             placeholder="종목 검색 (티커·이름)…"
-            autoComplete="off"
             className="flex-1 sm:flex-none min-w-0 bg-[#0b1220] border border-[#1e2d40] text-[#e2e8f0] rounded-l text-[12px] focus:outline-none focus:border-[#10b981]"
             style={{ padding: '5px 10px', width: 280 }}
           />
@@ -3006,20 +3416,14 @@ export default function AlphaTerminal() {
             // 누르는 순간 입력칸 포커스를 뺏지 않는다 — 뺏으면 blur 가 목록을 닫는
             // 타이머와 클릭이 경쟁해, 같은 입력이 Enter 와 다르게 처리될 수 있다.
             onMouseDown={e => e.preventDefault()}
-            onClick={submitSearch}
-            className="bg-[#10b981] hover:bg-[#059669] border border-[#10b981] rounded-r flex flex-nowrap shrink-0 items-center gap-1.5 whitespace-nowrap transition-colors"
+            onClick={() => { void topSearch.submit() }}
+            disabled={topSearch.resolving}
+            className="bg-[#10b981] hover:bg-[#059669] disabled:opacity-60 border border-[#10b981] rounded-r flex flex-nowrap shrink-0 items-center gap-1.5 whitespace-nowrap transition-colors"
             style={{ padding: '5px 12px' }}>
             <Search size={13} color="#fff" />
-            <span className="text-white text-[11px] font-bold whitespace-nowrap">검색</span>
+            <span className="text-white text-[11px] font-bold whitespace-nowrap">{topSearch.resolving ? '확인 중…' : '검색'}</span>
           </button>
-          <SuggestionList
-            anchorRef={searchInputRef}
-            open={showTopSugs}
-            items={searchSugs}
-            highlighted={searchIdx}
-            onPick={s => openTickerModal(s.ticker)}
-            minWidth={300}
-          />
+          <SuggestionList {...topSearch.listProps} minWidth={300} />
         </div>
       </div>
 
@@ -3043,7 +3447,10 @@ export default function AlphaTerminal() {
           {/* B: Holdings (모바일 2번째) */}
           <div data-tour="holdings" className="m-order-2 border-b border-[#1e2d40] md:h-[460px]">
             <LockedPreview silent>
-              <HoldingsPanel holdQ={holdQ} rawHoldings={rawHoldQ.data || {}} onTickerClick={t => setTickerModal(t)} />
+              <HoldingsPanel holdQ={holdQ} rawHoldings={rawHoldQ.data || {}}
+                             rawLoading={rawHoldQ.isLoading} rawFetching={rawHoldQ.isFetching}
+                             rawError={rawHoldQ.isError && !rawHoldQ.data}
+                             onTickerClick={t => setTickerModal(t)} />
             </LockedPreview>
           </div>
 
@@ -3078,7 +3485,11 @@ export default function AlphaTerminal() {
               ))}
             </div>
             <div className="p-4">
-              {botTab === 0 && !holdTickers && (
+              {/* 보유를 받는 중에는 '보유 종목 없음' 이라고 하지 않는다 (로그인 직후 깜빡임). */}
+              {botTab === 0 && !holdTickers && rawHoldQ.isLoading && (
+                <div className="py-6 text-center text-xs text-[#64748b]">불러오는 중…</div>
+              )}
+              {botTab === 0 && !holdTickers && !rawHoldQ.isLoading && (
                 <div className="py-6"><EmptyHoldings label="보유 종목 없음" /></div>
               )}
               {botTab === 0 && !!holdTickers && earningsQ.data && (
@@ -3263,6 +3674,11 @@ export default function AlphaTerminal() {
                       </p>
                     </div>
                   )}
+                  {/* 보유가 없으면 묻지 않는다 — 서버는 400 "보유 종목 없음" 을 주고, 그게 '불러오지
+                      못했습니다' 로 보였다. 빈 것은 실패가 아니다 (§2.3). */}
+                  {!holdTickers && !rawHoldQ.isLoading && !feedbackQ.isFetching && (
+                    <EmptyHoldings label="보유 종목 없음" />
+                  )}
                   {feedbackQ.data && !feedbackQ.isFetching && (
                     <>
                       <p className="text-sm text-[#cbd5e1] leading-relaxed whitespace-pre-wrap">{feedbackQ.data.feedback}</p>
@@ -3275,6 +3691,11 @@ export default function AlphaTerminal() {
                           {' '}다음 장이 시작되면 새로 생성됩니다.
                         </p>
                       )}
+                      {/* 법정 고지와 AI 생성물 표기 — 전날 브리핑·렌즈·매크로에는 있고 이 카드에만
+                          없었다 (ISSUES L-2. 운영자 결정: 보유 기반 기능은 유지하고 고지를 붙인다).
+                          문구는 Disclaimer.tsx 한 곳의 것을 쓴다. AI 표기는 산출물 맨 끝. */}
+                      <Disclaimer className="mt-4 border-t border-[#1e2d40] pt-3" />
+                      <AiGeneratedNote text={AI_LABEL_FEEDBACK} className="mt-2" />
                     </>
                   )}
                 </div>
@@ -3293,8 +3714,9 @@ export default function AlphaTerminal() {
                     className="block p-3.5 hover:bg-[#0a1525] transition-colors">
                     <div className="flex items-center gap-2 mb-2">
                       <span className={cn('text-[10px] font-bold px-2 py-0.5 rounded',
-                        n.ticker === 'MACRO' ? 'bg-[#9b59b6]/20 text-[#9b59b6]' : 'bg-[#3b82f6]/20 text-[#3b82f6]')}>
-                        {n.ticker === 'MACRO' ? n.ticker : displayTicker(n.ticker, names)}
+                        isMacroNews(n.ticker) ? 'bg-[#9b59b6]/20 text-[#9b59b6]' : 'bg-[#3b82f6]/20 text-[#3b82f6]')}>
+                        {/* 시장 전반 기사: 한국 화면은 '시장상황', 미국은 'MACRO' (lib/newsLabel.ts) */}
+                        {newsTagLabel(n.ticker, market, t => displayTicker(t, names))}
                       </span>
                       <span className="text-[11px] text-[#94a3b8]">
                         {new Date(n.datetime * 1000).toLocaleDateString('ko-KR', { month: 'numeric', day: 'numeric' })}

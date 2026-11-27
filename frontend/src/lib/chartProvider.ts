@@ -31,9 +31,18 @@ export type ChartOverlays = { bb: boolean; ma: Record<MaPeriod, boolean> }
 export const NO_OVERLAYS: ChartOverlays = { bb: false, ma: { 20: false, 50: false, 200: false } }
 
 /** 차트 가격 표기에 쓸 통화(시장). 화면의 시장 설정이 아니라 **티커**로 정한다 —
- *  미국 화면에서 한국 종목을 열어도 원화로 그려야 한다 (CLAUDE.md §1.4). */
+ *  미국 화면에서 한국 종목을 열어도 원화로 그려야 한다 (CLAUDE.md §1.4).
+ *
+ *  지수(`^KS11`)도 시장은 갖지만 값은 통화가 아니다 — 금액으로 찍을지는
+ *  `isIndexTicker` 로 따로 가른다 (lib/priceAxis.ts `priceUnitOf`). */
 export function priceMarketOf(ticker: string): Market {
   return /\.(KS|KQ)$/i.test(ticker) || /^\^KQ11$|^\^KS11$/i.test(ticker) ? 'KR' : 'US'
+}
+
+/** 야후 지수 심볼(`^GSPC` `^KS11` `^TNX`)인가. 지수는 포인트(또는 금리)라
+ *  `₩4,870` · `$4.25` 처럼 통화 기호를 붙이면 틀린 말이 된다 (ISSUES Q-15). */
+export function isIndexTicker(ticker: string | null | undefined): boolean {
+  return !!ticker && ticker.trim().startsWith('^')
 }
 
 /** 야후 티커 → TradingView 심볼. 위젯으로 그릴 수 없으면 null (→ lightweight-charts).

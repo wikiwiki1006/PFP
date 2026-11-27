@@ -1,7 +1,8 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useMemo } from 'react'
 import { useQuery, useMutation } from '@tanstack/react-query'
 import {
   BookOpen, Play, ChevronDown, ChevronRight, Download, History, X, Square, Search, Lock,
+  AlertTriangle,
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import { MARKDOWN_PLUGINS } from '@/lib/markdown'
@@ -13,6 +14,14 @@ import {
   listIndustries, searchTickers,
 } from '@/api'
 import { cn } from '@/lib/utils'
+import { parseSectionList, sectionTitle, headerMetrics, type Section } from '@/lib/reportSections'
+import {
+  historyRowTitle, industryFromReportName, reportStampRaw, sharedCacheNote,
+  pdfFileName, localDateStamp, industryLabel, reportQualityWarnings,
+  type CacheInfo, type IndustryLike,
+} from '@/lib/reportHistory'
+import { cancelOutcome, cancelErrorOutcome, cancelNote, type CancelOutcome } from '@/lib/jobCancel'
+import { macroLinks } from '@/lib/macroScenario'
 import Disclaimer, {
   DISCLAIMER_TEXT, AI_LABEL_REPORT, AiGeneratedNote, stripAppendix,
 } from '@/components/Disclaimer'
@@ -65,7 +74,8 @@ type EquityResult = {
   ticker: string
   company_name: string
   raw: string
-  sections: Record<string, string>
+  /** 서버가 주는 섹션 객체 — 화면은 쓰지 않는다 (orderedSections 가 raw 를 읽는다). */
+  sections?: Record<string, string>
   market_data?: Record<string, unknown>
   report_type?: string
   file_path?: string
@@ -75,6 +85,10 @@ type EquityResult = {
   cached_at?: string
   cache_age_hours?: number
   cache_ttl_hours?: number
+  /** 규칙 검사 뒤에도 남은 경고 (빈 목록 = 없음, null = 검사 전 저장본). 화면 머리에 띄운다. */
+  quality_warnings?: string[] | null
+  /** 검사에 걸려 한 번 고쳐 썼는가 */
+  quality_repaired?: boolean | null
 }
 
 type IndustryResult = {
@@ -82,7 +96,8 @@ type IndustryResult = {
   industry_name_kr: string
   industry_name_en: string
   raw: string
-  sections: Record<string, string>
+  /** 서버가 주는 섹션 객체 — 화면은 쓰지 않는다 (orderedSections 가 raw 를 읽는다). */
+  sections?: Record<string, string>
   market_data?: Record<string, unknown>
   report_type?: string
   file_path?: string
@@ -92,30 +107,26 @@ type IndustryResult = {
   cached_at?: string
   cache_age_hours?: number
   cache_ttl_hours?: number
+  /** 규칙 검사 뒤에도 남은 경고 (빈 목록 = 없음, null = 검사 전 저장본). 화면 머리에 띄운다. */
+  quality_warnings?: string[] | null
+  /** 검사에 걸려 한 번 고쳐 썼는가 */
+  quality_repaired?: boolean | null
 }
 
-// ── 섹션 파서 (히스토리 레포트 클라이언트 파싱용) ──────────────────────────────
-function parseSections(raw: string): Record<string, string> {
-  const sections: Record<string, string> = {}
-  let cur = 'header'
-  const buf: string[] = []
-  for (const line of raw.split('\n')) {
-    if (line.startsWith('## ')) {
-      if (buf.length) sections[cur] = buf.join('\n').trim()
-      cur = line.slice(3).trim().toLowerCase().replace(/\s+/g, '_')
-      buf.length = 0
-    } else {
-      buf.push(line)
-    }
-  }
-  if (buf.length) sections[cur] = buf.join('\n').trim()
-  return sections
+// ── 섹션 파서 ─────────────────────────────────────────────────────────────────
+// 순서·HEADER·제목 조각 규칙은 lib/reportSections.ts (백엔드 section_list 와 같은 규칙).
+// 과거 이력에서 불러온 리포트는 `sections` 객체를 만들지 않는다 — 화면이 읽지 않는데
+// sessionStorage 에 원문과 함께 두 번 저장되고 있었다.
+
+/** 화면·PDF 가 그릴 섹션 — **원문에서 순서대로** 읽는다. 서버의 `sections` 객체는
+ *  JSONB 를 거치며 키 순서가 바뀌어 있다 (ISSUES Q-20). 원문이 없을 때만 객체를 쓴다.
+ *  렌더마다 다시 파싱하지 않도록 호출자는 useMemo 로 감싼다. */
+function orderedSections(r: { raw?: string; sections?: Record<string, string> } | null | undefined): Section[] {
+  if (!r) return []
+  if (r.raw) return parseSectionList(r.raw)
+  return Object.entries(r.sections || {})
 }
 
-// ── 섹션 표시 타이틀 ──────────────────────────────────────────────────────────
-function sectionTitle(key: string): string {
-  return key.replace(/_/g, ' ')
-}
 
 // ── Markdown → HTML (PDF용) ──────────────────────────────────────────────────
 function mdToHtml(raw: string): string {
@@ -181,10 +192,71 @@ function mdToHtml(raw: string): string {
   return `<p>${html}</p>`
 }
 
+// ── 핵심 지표 (화면 카드 · PDF 요약 공용) ─────────────────────────────────────
+type MetricTone = 'pos' | 'neg' | 'hold' | 'price' | 'plain'
+type HeaderMetric = { label: string; value: string; tone: MetricTone }
+
+/** HEADER 본문 → 카드에 올릴 지표 (최대 8개). 종목(투자의견·현재주가·시가총액·Bull/Bear
+ *  목표주가)과 산업(의견·12M수익률·Bull·Bear) 키를 모두 받는다. 긴 문장 항목(슬로건·
+ *  KEY_HIGHLIGHT·벤치마크·커버리지)은 카드에 올리지 않는다. */
+function headerCardMetrics(headerContent: string): HeaderMetric[] {
+  const out: HeaderMetric[] = []
+  // 코드펜스 줄·별표·[A]/[E] 근거 표시·목록 기호·표 모양은 headerMetrics 가 걷어 낸다.
+  for (const [label, value] of headerMetrics(headerContent)) {
+    if (label.startsWith('KEY_HIGHLIGHT') || label === '슬로건' || label === '벤치마크' || label === '커버리지') continue
+    let tone: MetricTone = 'plain'
+    const lbl = label.toLowerCase()
+    if (lbl === '투자의견' || lbl === '의견') {
+      tone = /buy|overweight/i.test(value) ? 'pos' : /sell|underweight/i.test(value) ? 'neg' : 'hold'
+    } else if (lbl.includes('bull')) {
+      tone = 'pos'
+    } else if (lbl.includes('bear')) {
+      tone = 'neg'
+    } else if (lbl.includes('주가') || lbl.includes('목표') || lbl.includes('수익률')) {
+      tone = 'price'
+    }
+    out.push({ label, value, tone })
+  }
+  return out.slice(0, 8)
+}
+
+const TONE_SCREEN: Record<MetricTone, string> = {
+  pos: '#10b981', neg: '#ef4444', hold: '#f59e0b', price: '#60a5fa', plain: '#94a3b8',
+}
+// PDF 는 흰 바탕이다 — 화면색(어두운 바탕용)은 흐려서 안 읽힌다.
+const TONE_PDF: Record<MetricTone, string> = {
+  pos: '#047857', neg: '#b91c1c', hold: '#b45309', price: '#1d4ed8', plain: '#111827',
+}
+
+const escHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+/**
+ * PDF 본문 맨 위의 핵심 지표 요약. 섹션 목록에서 HEADER 를 빼고 그리면서 지표를
+ * 아무 데도 싣지 않아, 내려받은 PDF 에서 투자의견·현재주가·목표주가가 사라졌다
+ * (화면 카드에는 있다). 화면 카드와 같은 지표·같은 순서다.
+ */
+function headerSummaryHtml(sections: Section[], type: 'equity' | 'industry'): string {
+  const header = sections.find(([k]) => k === 'header')?.[1]
+  const ms = header ? headerCardMetrics(header) : []
+  if (!ms.length) return ''
+  const cells = ms.map(m => `
+    <td style="border:1px solid #e5e7eb;padding:8px 10px;vertical-align:top;width:25%">
+      <div style="font-size:10px;color:#6b7280;margin-bottom:2px">${escHtml(m.label)}</div>
+      <div style="font-size:13px;font-weight:700;color:${TONE_PDF[m.tone]}">${escHtml(m.value)}</div>
+    </td>`)
+  const rows: string[] = []
+  for (let i = 0; i < cells.length; i += 4) rows.push(`<tr>${cells.slice(i, i + 4).join('')}</tr>`)
+  return `<div style="margin-bottom:16px;page-break-inside:avoid">
+    <div style="font-size:10px;font-weight:700;color:#6b7280;letter-spacing:.1em;margin-bottom:6px">${type === 'equity' ? '종목 핵심 지표' : '산업 핵심 지표'}</div>
+    <table style="width:100%;border-collapse:collapse;table-layout:fixed;margin:0">${rows.join('')}</table>
+  </div>`
+}
+
 // ── PDF HTML 빌더 ─────────────────────────────────────────────────────────────
-/** `title` 은 표지 제목 — 한국은 종목명만, 미국은 '티커 — 회사명' (호출자가 정한다). */
-function buildEquityPdfHtml(result: EquityResult, dateStr: string, title: string): string {
-  const entries = Object.entries(result.sections || {})
+/** `title` 은 표지 제목 — 한국은 종목명만, 미국은 '티커 — 회사명' (호출자가 정한다).
+ *  `sections` 는 화면이 이미 파싱한 목록 (다시 파싱하지 않는다). */
+function buildEquityPdfHtml(sections: Section[], dateStr: string, title: string): string {
+  const entries = sections.filter(([k]) => k !== 'header')
   const bodyHtml = entries.map(([key, content], i) => `
     <div class="sec-card">
       <div class="sec-hdr"><span class="sec-badge">${i + 1}</span><span>${sectionTitle(key)}</span></div>
@@ -220,15 +292,15 @@ function buildEquityPdfHtml(result: EquityResult, dateStr: string, title: string
   </style></head><body>
   <div class="hdr">
     <div class="brand">LENS CAPITAL RESEARCH</div>
-    <div class="title">${title.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div>
+    <div class="title">${escHtml(title)}</div>
     <div class="sub">종목 리서치 레포트 · ${dateStr}</div>
   </div>
-  <div class="body">${bodyHtml}<div class="footer">${DISCLAIMER_TEXT}<br/><br/>${AI_LABEL_REPORT}</div></div>
+  <div class="body">${headerSummaryHtml(sections, 'equity')}${bodyHtml}<div class="footer">${DISCLAIMER_TEXT}<br/><br/>${AI_LABEL_REPORT}</div></div>
   </body></html>`
 }
 
-function buildIndustryPdfHtml(result: IndustryResult, dateStr: string): string {
-  const entries = Object.entries(result.sections || {})
+function buildIndustryPdfHtml(sections: Section[], dateStr: string, industryName: string): string {
+  const entries = sections.filter(([k]) => k !== 'header')
   const bodyHtml = entries.map(([key, content], i) => `
     <div class="sec-card">
       <div class="sec-hdr"><span class="sec-badge">${i + 1}</span><span>${sectionTitle(key)}</span></div>
@@ -264,17 +336,19 @@ function buildIndustryPdfHtml(result: IndustryResult, dateStr: string): string {
   </style></head><body>
   <div class="hdr">
     <div class="brand">LENS CAPITAL RESEARCH</div>
-    <div class="title">${result.industry_name_kr}</div>
+    <div class="title">${escHtml(industryName)}</div>
     <div class="sub">산업 리서치 레포트 · ${dateStr}</div>
   </div>
-  <div class="body">${bodyHtml}<div class="footer">${DISCLAIMER_TEXT}<br/><br/>${AI_LABEL_REPORT}</div></div>
+  <div class="body">${headerSummaryHtml(sections, 'industry')}${bodyHtml}<div class="footer">${DISCLAIMER_TEXT}<br/><br/>${AI_LABEL_REPORT}</div></div>
   </body></html>`
 }
 
 // 과거 레포트 탭 전용 — 저장된 레포트는 EquityResult/IndustryResult 구조 없이
 // {sections, raw, name} 뿐이라 위 두 빌더를 못 쓴다. 같은 톤으로 제목/부제만 주입.
-function buildGenericPdfHtml(title: string, subtitle: string, sections: Record<string, string>, accent: string): string {
-  const entries = Object.entries(sections).filter(([k]) => k !== 'header')
+function buildGenericPdfHtml(
+  title: string, subtitle: string, sections: Section[], accent: string, type: 'equity' | 'industry',
+): string {
+  const entries = sections.filter(([k]) => k !== 'header')
   const bodyHtml = entries.map(([key, content], i) => `
     <div class="sec-card">
       <div class="sec-hdr"><span class="sec-badge">${i + 1}</span><span>${sectionTitle(key)}</span></div>
@@ -310,25 +384,22 @@ function buildGenericPdfHtml(title: string, subtitle: string, sections: Record<s
   </style></head><body>
   <div class="hdr">
     <div class="brand">LENS CAPITAL RESEARCH</div>
-    <div class="title">${title.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div>
+    <div class="title">${escHtml(title)}</div>
     <div class="sub">${subtitle}</div>
   </div>
-  <div class="body">${bodyHtml}<div class="footer">${DISCLAIMER_TEXT}<br/><br/>${AI_LABEL_REPORT}</div></div>
+  <div class="body">${headerSummaryHtml(sections, type)}${bodyHtml}<div class="footer">${DISCLAIMER_TEXT}<br/><br/>${AI_LABEL_REPORT}</div></div>
   </body></html>`
 }
 
-/** 과거 레포트 파일명에서 표시용 제목을 뽑는다.
-    (예: lens_AAPL_20260901_1030.md → AAPL, lens_industry_반도체_20260901_1030.md → 반도체) */
-function reportDisplayTitle(name: string, isIndustry: boolean): string {
-  const base = name
-    .replace(/^lens_industry_/, '')
-    .replace(/^lens_/, '')
-    .replace(/_\d{8}_\d{4}\.md$/, '')
-  return isIndustry ? base.replace(/_/g, ' ') : base.toUpperCase()
+/** 과거 목록 한 줄. 서버가 종목 리포트면 `ticker`(저장 때 metadata)를 함께 준다.
+ *  `title` 은 서버가 붙이는 사람이 읽는 제목 — 없는 옛 서버·옛 행은 파일명을 풀어 쓴다
+ *  (lib/reportHistory.ts, ISSUES Q-26: 산업 이력이 `lens_industry_Shipbuilding_&_…md` 로 보였다). */
+type HistoryRow = {
+  name: string; type?: string; ticker?: string | null; title?: string | null
+  /** 저장 당시 남은 규칙 검사 경고 (routers/reports.py `/history`) — 없으면 본문의 경고 블록을 읽는다. */
+  quality_warnings?: string[] | null
+  quality_repaired?: boolean | null
 }
-
-/** 과거 목록 한 줄. 서버가 종목 리포트면 `ticker`(저장 때 metadata)를 함께 준다. */
-type HistoryRow = { name: string; type?: string; ticker?: string | null }
 
 /**
  * 과거 종목 리포트의 티커. 서버가 준 값이 먼저다.
@@ -346,18 +417,48 @@ function historyTicker(row: HistoryRow, names: Record<string, string>): string |
 }
 
 /**
- * 과거 목록에 보일 제목. **한국 종목 리포트는 종목명** — 파일명에는 코드
- * (`lens_005930KS_20260917_1234.md`)가 들어 있다. 날짜·시각은 같은 줄에 따로 보인다.
- * 미국·산업은 예전처럼 파일명 그대로.
+ * 과거 목록에 보일 제목. 서버 `title` → 종목 리포트면 티커의 이름(한국은 종목명 —
+ * 파일명에는 코드 `lens_005930KS_…` 가 들어 있다) → 파일명 풀이(산업은 산업 목록의
+ * 한글 이름). 날짜·시각은 같은 줄에 따로 보인다.
  */
-function historyTitle(row: HistoryRow, market: string, names: Record<string, string>): string {
-  if (market !== 'KR') return row.name
+function historyTitle(
+  row: HistoryRow, names: Record<string, string>, industries?: readonly IndustryLike[],
+): string {
   const t = historyTicker(row, names)
-  return t ? displayTicker(t, names) : row.name
+  return historyRowTitle({ ...row, ticker: t }, { names, industries })
 }
 
-/** 내려받는 PDF 파일 이름에 넣어도 되는 글자만 (종목명의 공백·& 등). */
-const pdfSafe = (s: string) => s.replace(/[\\/:*?"<>|&\s]+/g, '_')
+/** 결과 머리에 붙는 공유 캐시 표시 — 다른 사람이 만든 리포트를 다시 받은 경우.
+ *  예전에는 `from_cache`·`cached_at` 을 받고도 그리지 않아, 9초 만에 온 AMD 리포트가
+ *  몇 시간 전 것이라는 사실이 보이지 않았다 (ISSUES Q-26). */
+function SharedCacheBadge({ info }: { info: CacheInfo | null | undefined }) {
+  const note = sharedCacheNote(info)
+  if (!note) return null
+  const t = info?.cached_at ? Date.parse(info.cached_at) : NaN
+  const abs = Number.isFinite(t)
+    ? new Date(t).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+    : null
+  return (
+    <span
+      data-testid="shared-cache-note"
+      title={abs ? `생성 시각 ${abs}` : undefined}
+      className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded border border-[#f59e0b]/30 bg-[#f59e0b]/10 text-[#fbbf24] font-medium whitespace-nowrap"
+    >
+      {note}{abs && <span className="text-[#a3a3a3] font-normal">· {abs}</span>}
+    </span>
+  )
+}
+
+/** 중단 뒤 남기는 한 줄 (lib/jobCancel.ts). 확인 못 한 중단은 노란색 — 계속 돌았을 수 있다. */
+function CancelNoteLine({ outcome }: { outcome: CancelOutcome | null }) {
+  const text = cancelNote(outcome, '리포트 생성')
+  if (!text) return null
+  return (
+    <div data-testid="cancel-note" className={cn('text-[10px]', outcome === 'unconfirmed' ? 'text-[#fbbf24]' : 'text-[#94a3b8]')}>
+      {text}
+    </div>
+  )
+}
 
 // ── 진행 바 컴포넌트 ──────────────────────────────────────────────────────────
 function ProgressBar({ progress, elapsedMs, type }: {
@@ -404,6 +505,45 @@ function SharedReportNotice({ subject }: { subject: '종목' | '산업' | '대�
     <div className="text-[10px] text-[#64748b] leading-relaxed">
       이 리포트는 같은 {subject}·같은 분석 등급을 요청한 모든 이용자에게 동일하게 제공됩니다.
       개인의 보유 종목이나 투자 성향을 반영하지 않습니다.
+    </div>
+  )
+}
+
+/** 자동 검사 경고 — 결과 머리 바로 아래, 섹션이 접혀 있어도 보이는 자리.
+ *
+ *  서버는 규칙 검사(목표주가 HEADER↔결론 불일치·Bear ≥ 현재가 등)에서 고쳐 쓴 뒤에도
+ *  남은 문제를 `quality_warnings` 와 본문 끝 경고 블록으로 보낸다. 화면이 이 값을 읽지
+ *  않아, 경고는 기본으로 접힌 마지막 섹션 끝의 인용문으로만 있었다 — 틀린 수치가 있는
+ *  리포트가 정상처럼 보였다 (§2.3, QA 2026-11-25). 판정은 lib/reportHistory.ts 가 한다.
+ *  경고가 없고 고쳐 쓰기만 했으면 회색 한 줄로 알린다 (경고 아님). */
+function QualityWarningsNotice({ info }: {
+  info: { quality_warnings?: unknown; quality_repaired?: boolean | null; raw?: string | null } | null | undefined
+}) {
+  const warnings = reportQualityWarnings(info)
+  const repaired = !!info?.quality_repaired
+  if (warnings.length === 0) {
+    return repaired ? (
+      <div data-testid="quality-repaired-note" className="text-[10px] text-[#94a3b8] leading-relaxed">
+        자동 검사에서 찾은 문제를 한 차례 고쳐 썼고, 다시 검사해 남은 문제는 없습니다.
+      </div>
+    ) : null
+  }
+  return (
+    <div
+      data-testid="quality-warnings"
+      role="note"
+      className="rounded-lg border border-[#f59e0b]/30 bg-[#f59e0b]/10 px-3 py-2.5 space-y-1.5"
+    >
+      <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#fbbf24]">
+        <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
+        자동 검사 경고 {warnings.length}건{repaired ? ' — 고쳐 쓴 뒤에도 남은 문제' : ''}
+      </div>
+      <div className="text-[10px] text-[#fbbf24] leading-relaxed">
+        아래 수치·서술은 그대로 믿지 말고 본문과 대조해 확인하세요.
+      </div>
+      <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-[#cbd5e1] leading-relaxed">
+        {warnings.map((w, i) => <li key={i} className="break-words">{w}</li>)}
+      </ul>
     </div>
   )
 }
@@ -462,35 +602,7 @@ function ReportHeaderCard({ headerContent, type }: {
   headerContent: string
   type: 'equity' | 'industry'
 }) {
-  type Metric = { label: string; value: string; color: string }
-  const metrics: Metric[] = []
-
-  for (const line of headerContent.split('\n')) {
-    const colonIdx = line.indexOf(':')
-    if (colonIdx < 0) continue
-    const label = line.slice(0, colonIdx).trim()
-    const value = line.slice(colonIdx + 1).trim()
-    if (!label || !value) continue
-    // Filter out verbose keys
-    if (label.startsWith('KEY_HIGHLIGHT') || label === '슬로건' || label === '벤치마크' || label === '커버리지') continue
-
-    let color = '#94a3b8'
-    const lbl = label.toLowerCase()
-    if (lbl === '투자의견' || lbl === '의견') {
-      if (/buy|overweight/i.test(value)) color = '#10b981'
-      else if (/sell|underweight/i.test(value)) color = '#ef4444'
-      else color = '#f59e0b'
-    } else if (lbl.includes('bull') || lbl.includes('bull_목표')) {
-      color = '#10b981'
-    } else if (lbl.includes('bear') || lbl.includes('bear_목표')) {
-      color = '#ef4444'
-    } else if (lbl.includes('주가') || lbl.includes('목표') || lbl.includes('수익률')) {
-      color = '#60a5fa'
-    }
-
-    metrics.push({ label, value, color })
-  }
-
+  const metrics = headerCardMetrics(headerContent)
   if (!metrics.length) return null
 
   return (
@@ -499,10 +611,10 @@ function ReportHeaderCard({ headerContent, type }: {
         {type === 'equity' ? '종목 핵심 지표' : '산업 핵심 지표'}
       </div>
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
-        {metrics.slice(0, 8).map((m, i) => (
+        {metrics.map((m, i) => (
           <div key={i} className="bg-[#0a1628] rounded-lg p-2.5 border border-[#1e2d40]">
             <div className="text-[9px] text-[#64748b] mb-1 font-medium">{m.label}</div>
-            <div className="text-xs font-bold truncate" style={{ color: m.color }}>{m.value}</div>
+            <div className="text-xs font-bold truncate" style={{ color: TONE_SCREEN[m.tone] }}>{m.value}</div>
           </div>
         ))}
       </div>
@@ -582,6 +694,8 @@ function EquityTab() {
   const [pdfBusy,   setPdfBusy]   = useState(false)
   const [showDropdown, setShowDropdown] = useState(false)
   const [showHist,  setShowHist]  = useState(false)
+  // 중단 결과 — 화면이 조용히 처음 상태로 돌아가면 멈췄는지 실패했는지 알 수 없다.
+  const [cancelState, setCancelState] = useState<CancelOutcome | null>(null)
 
   const wantCancelRef   = useRef(false)
   const autoStartedRef  = useRef(false)
@@ -592,6 +706,9 @@ function EquityTab() {
     queryFn:  () => searchTickers(shownTicker),
     enabled:  shownTicker.length >= 2 && showDropdown,
     staleTime: 30_000,
+    // 글자가 바뀌면 키가 바뀐다 — 새 응답이 올 때까지 앞 목록을 그대로 둔다. 안 두면 한글은
+    // 자모마다('삼'→'삼ㅅ'→'삼서'→'삼성') 목록이 사라졌다 나타나, 누르려던 줄이 손 밑에서 없어졌다.
+    placeholderData: (prev: { ticker: string; name: string }[] | undefined) => prev,
   })
   const sugList = tickerSearchQ.data ?? []
   const sugOpen = showDropdown && sugList.length > 0
@@ -615,16 +732,20 @@ function EquityTab() {
     // 목록의 행을 받는다 — 파일명만 넘기면 티커를 파일명에서 추측해야 한다.
     mutationFn: (row: HistoryRow) => getReportFile(row.name),
     onSuccess: (data, row) => {
-      const sections = parseSections(data.content)
       const t = historyTicker(row, names)
       const r: EquityResult = {
         ticker: t ?? data.name.replace(/lens_|_\d{8}_\d{4}\.md/g, '').toUpperCase(),
         // 한국은 종목명 — 예전에는 파일명을 넣어 결과 머리가 'lens_005930KS_…md' 였다.
-        // 미국은 예전 그대로(파일명).
-        company_name: market === 'KR' ? (t ? displayTicker(t, names) : '') : data.name,
+        // 미국도 파일명을 넣어 'AAPL — lens_AAPL_20261122_2357.md' 로 보였다 → 이력 제목
+        // (서버 title, 없으면 티커). 티커와 같으면 머리는 티커만 그린다.
+        company_name: market === 'KR'
+          ? (t ? displayTicker(t, names) : historyTitle(row, names))
+          : (t ?? historyTitle(row, names)),
         raw: data.content,
-        sections,
         report_type: 'equity',
+        // 저장 당시 경고 (이력 행). 없으면 QualityWarningsNotice 가 본문의 경고 블록을 읽는다.
+        quality_warnings: row.quality_warnings ?? null,
+        quality_repaired: row.quality_repaired ?? null,
       }
       marketSession.set(EQ_RESULT, JSON.stringify(r))
       setResult(r)
@@ -639,7 +760,12 @@ function EquityTab() {
     onSuccess: ({ job_id }) => {
       if (wantCancelRef.current) {
         wantCancelRef.current = false
-        cancelReportJob(job_id).catch(() => {})
+        // 시작 응답 전에 누른 중단. 실패를 삼키지 않는다 — 취소가 안 닿으면 생성이
+        // 끝까지 돌아 과거 레포트에 남는데, 화면이 '중단됨' 이라 하면 거짓이다.
+        cancelReportJob(job_id).then(
+          () => setCancelState('cancelled'),
+          err => setCancelState(cancelErrorOutcome(err)),
+        )
         marketSession.remove(EQ_PENDING)
         marketSession.remove(EQ_JOB_ID)
         return
@@ -666,14 +792,26 @@ function EquityTab() {
     retry: false,
   })
 
-  // 취소 뮤테이션
+  // 취소 뮤테이션 — 응답으로 상태를 정한다 (lib/jobCancel.ts).
+  // 'cancelled'(예전 서버는 'pending') → 멈춤. 'done' → 취소가 닿기 전에 끝났으니
+  // 결과를 받으러 한 번 더 조회한다. 요청 실패 → '확인 못 함' (계속 돌았을 수 있다).
+  const clearEqJob = () => {
+    marketSession.remove(EQ_PENDING)
+    marketSession.remove(EQ_JOB_ID)
+    setJobId(null)
+    setProgress(0)
+  }
   const cancelMut = useMutation({
     mutationFn: (id: string) => cancelReportJob(id),
-    onSettled: () => {
-      marketSession.remove(EQ_PENDING)
-      marketSession.remove(EQ_JOB_ID)
-      setJobId(null)
-      setProgress(0)
+    onSuccess: (res) => {
+      const o = cancelOutcome(res)
+      if (o === 'finished') { pollQ.refetch(); return }
+      clearEqJob()
+      setCancelState(o)
+    },
+    onError: (err) => {
+      clearEqJob()
+      setCancelState(cancelErrorOutcome(err))
     },
   })
 
@@ -690,6 +828,7 @@ function EquityTab() {
       setJobId(null)
       histQ.refetch()
     } else if (pollQ.data.status === 'error' || pollQ.data.status === 'cancelled') {
+      if (pollQ.data.status === 'cancelled') setCancelState('cancelled')
       marketSession.remove(EQ_PENDING)
       marketSession.remove(EQ_JOB_ID)
       setProgress(0)
@@ -754,6 +893,7 @@ function EquityTab() {
     marketSession.remove(EQ_RESULT)
     marketSession.remove(EQ_JOB_ID)
     wantCancelRef.current = false
+    setCancelState(null)
     setResult(null)
     setJobId(null)
     setProgress(0)
@@ -771,9 +911,11 @@ function EquityTab() {
       const krName = result.company_name && result.company_name !== result.ticker
         ? result.company_name : displayTicker(result.ticker, names)
       const title = market === 'KR' ? krName : `${result.ticker} — ${result.company_name}`
+      // 파일 이름에 시장을 넣는다 (ISSUES Q-26). 날짜는 로컬 — toISOString 은 UTC 라
+      // 한국 오전 9시 전에는 어제 날짜가 붙었다.
       await downloadPdfFromHtml(
-        buildEquityPdfHtml(result, dateStr, title),
-        `lens_${market === 'KR' ? pdfSafe(krName) : result.ticker}_${new Date().toISOString().slice(0, 10)}.pdf`,
+        buildEquityPdfHtml(sections, dateStr, title),
+        pdfFileName('lens', market, market === 'KR' ? krName : result.ticker, localDateStamp()),
       )
     } catch (e) {
       console.error('PDF 생성 실패:', e)
@@ -782,8 +924,9 @@ function EquityTab() {
     }
   }
 
-  const sections = result?.sections ? Object.entries(result.sections) : []
-  const headerContent = result?.sections?.['header'] || ''
+  // 원문 파싱은 결과가 바뀔 때만 (렌더마다 하지 않는다). PDF 도 이 목록을 쓴다.
+  const sections = useMemo(() => orderedSections(result), [result])
+  const headerContent = sections.find(([k]) => k === 'header')?.[1] || ''
   const equityHistRows = (histQ.data || []).filter(r => String(r.type).includes('equity'))
 
   return (
@@ -825,7 +968,7 @@ function EquityTab() {
                     </span>
                     {/* 한국은 종목명 — 파일명에는 코드가 들어 있다 (historyTitle). */}
                     <div className="text-xs font-medium text-[#e2e8f0] truncate">
-                      {historyTitle(r as HistoryRow, market, names)}
+                      {historyTitle(r as HistoryRow, names)}
                     </div>
                   </div>
                   <div className="text-[10px] text-[#475569]">
@@ -998,6 +1141,7 @@ function EquityTab() {
               ?.response?.data?.detail ?? '생성 실패. 다시 시도해주세요.'}
           </div>
         )}
+        {!isRunning && !result && <CancelNoteLine outcome={cancelState} />}
       </div>
 
       {/* 진행 바 + 금융 팁 */}
@@ -1011,25 +1155,29 @@ function EquityTab() {
       {/* 결과 */}
       {result && (
         <div className="space-y-3">
-          <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3">
-            <span className="text-[10px] text-[#4a5568] font-bold tracking-wider">종목: </span>
-            {/* 한국은 종목명만 — 코드는 붙이지 않는다. 이름이 없으면 사전, 거기도
-                없으면 티커. */}
-            {market === 'KR' ? (
-              <span className="text-sm font-bold text-[#10b981]">
-                {result.company_name && result.company_name !== result.ticker
-                  ? result.company_name
-                  : (names[result.ticker] || result.ticker)}
-              </span>
-            ) : (
-              <>
-                <span className="text-sm font-mono font-bold text-[#10b981]">{result.ticker}</span>
-                {result.company_name && result.company_name !== result.ticker && (
-                  <span className="text-sm text-[#94a3b8] ml-2">— {result.company_name}</span>
-                )}
-              </>
-            )}
+          <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <span className="text-[10px] text-[#4a5568] font-bold tracking-wider">종목: </span>
+              {/* 한국은 종목명만 — 코드는 붙이지 않는다. 이름이 없으면 사전, 거기도
+                  없으면 티커. */}
+              {market === 'KR' ? (
+                <span className="text-sm font-bold text-[#10b981]">
+                  {result.company_name && result.company_name !== result.ticker
+                    ? result.company_name
+                    : (names[result.ticker] || result.ticker)}
+                </span>
+              ) : (
+                <>
+                  <span className="text-sm font-mono font-bold text-[#10b981]">{result.ticker}</span>
+                  {result.company_name && result.company_name !== result.ticker && (
+                    <span className="text-sm text-[#94a3b8] ml-2">— {result.company_name}</span>
+                  )}
+                </>
+              )}
+            </div>
+            <SharedCacheBadge info={result} />
           </div>
+          <QualityWarningsNotice info={result} />
           <SharedReportNotice subject="종목" />
           {headerContent && <ReportHeaderCard headerContent={headerContent} type="equity" />}
           <div className="space-y-1.5">
@@ -1052,6 +1200,7 @@ function EquityTab() {
 
 // ── 산업 리포트 탭 ─────────────────────────────────────────────────────────────
 function IndustryTab() {
+  const market = useMarket()
   const features = useFeatures()
   // 이전에 고른 'deep' 이 sessionStorage 에 남아 있을 수 있다.
   useEffect(() => {
@@ -1070,6 +1219,7 @@ function IndustryTab() {
   const [elapsedMs, setElapsedMs] = useState(0)
   const [pdfBusy,   setPdfBusy]   = useState(false)
   const [showHist,  setShowHist]  = useState(false)
+  const [cancelState, setCancelState] = useState<CancelOutcome | null>(null)
 
   const wantCancelRef  = useRef(false)
   const autoStartedRef = useRef(false)
@@ -1088,16 +1238,20 @@ function IndustryTab() {
     enabled:  showHist && isAuthed,
   })
   const loadHistMut = useMutation({
-    mutationFn: getReportFile,
-    onSuccess: (data) => {
-      const sections = parseSections(data.content)
+    mutationFn: (row: HistoryRow) => getReportFile(row.name),
+    onSuccess: (data, row) => {
+      // 예전에는 세 칸 모두 파일명이라 결과 머리가
+      // 'lens_industry_Shipbuilding_&_…md (lens_industry_Shipbuilding_&_…md)' 였다.
+      // 파일명의 영문 산업명으로 산업 목록에서 찾는다 (ISSUES Q-26).
+      const hit = industryFromReportName(row.name, industriesQ.data)
       const r: IndustryResult = {
-        industry_id:      data.name,
-        industry_name_kr: data.name,
-        industry_name_en: data.name,
+        industry_id:      hit?.id ?? row.name,
+        industry_name_kr: hit?.name_kr ?? historyTitle(row, {}, industriesQ.data),
+        industry_name_en: hit?.name_en ?? '',
         raw:      data.content,
-        sections,
         report_type: 'industry',
+        quality_warnings: row.quality_warnings ?? null,
+        quality_repaired: row.quality_repaired ?? null,
       }
       marketSession.set(IND_RESULT, JSON.stringify(r))
       setResult(r)
@@ -1111,7 +1265,11 @@ function IndustryTab() {
     onSuccess: ({ job_id }) => {
       if (wantCancelRef.current) {
         wantCancelRef.current = false
-        cancelReportJob(job_id).catch(() => {})
+        // 시작 응답 전에 누른 중단 — 실패를 삼키지 않는다 (종목 탭과 같은 규칙).
+        cancelReportJob(job_id).then(
+          () => setCancelState('cancelled'),
+          err => setCancelState(cancelErrorOutcome(err)),
+        )
         marketSession.remove(IND_PENDING)
         marketSession.remove(IND_JOB_ID)
         return
@@ -1138,14 +1296,24 @@ function IndustryTab() {
     retry: false,
   })
 
-  // 취소 뮤테이션
+  // 취소 뮤테이션 — 종목 탭과 같은 규칙 (lib/jobCancel.ts).
+  const clearIndJob = () => {
+    marketSession.remove(IND_PENDING)
+    marketSession.remove(IND_JOB_ID)
+    setJobId(null)
+    setProgress(0)
+  }
   const cancelMut = useMutation({
     mutationFn: (id: string) => cancelReportJob(id),
-    onSettled: () => {
-      marketSession.remove(IND_PENDING)
-      marketSession.remove(IND_JOB_ID)
-      setJobId(null)
-      setProgress(0)
+    onSuccess: (res) => {
+      const o = cancelOutcome(res)
+      if (o === 'finished') { pollQ.refetch(); return }
+      clearIndJob()
+      setCancelState(o)
+    },
+    onError: (err) => {
+      clearIndJob()
+      setCancelState(cancelErrorOutcome(err))
     },
   })
 
@@ -1162,6 +1330,7 @@ function IndustryTab() {
       setJobId(null)
       histQ.refetch()
     } else if (pollQ.data.status === 'error' || pollQ.data.status === 'cancelled') {
+      if (pollQ.data.status === 'cancelled') setCancelState('cancelled')
       marketSession.remove(IND_PENDING)
       marketSession.remove(IND_JOB_ID)
       setProgress(0)
@@ -1224,6 +1393,7 @@ function IndustryTab() {
     marketSession.remove(IND_RESULT)
     marketSession.remove(IND_JOB_ID)
     wantCancelRef.current = false
+    setCancelState(null)
     setResult(null)
     setJobId(null)
     setProgress(0)
@@ -1237,8 +1407,10 @@ function IndustryTab() {
     try {
       const dateStr = new Date().toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric' })
       await downloadPdfFromHtml(
-        buildIndustryPdfHtml(result, dateStr),
-        `lens_industry_${result.industry_id}_${new Date().toISOString().slice(0, 10)}.pdf`,
+        buildIndustryPdfHtml(sections, dateStr, industryLabel(result)),
+        // 파일 이름도 표지와 같은 산업 이름 — 예전에는 내부 id 라
+        // `lens_industry_KR_kr_shipbuilding_….pdf` 로 내려왔다 (QA 2026-11-25).
+        pdfFileName('lens_industry', market, industryLabel(result), localDateStamp()),
       )
     } catch (e) {
       console.error('PDF 생성 실패:', e)
@@ -1247,8 +1419,8 @@ function IndustryTab() {
     }
   }
 
-  const sections      = result?.sections ? Object.entries(result.sections) : []
-  const headerContent = result?.sections?.['header'] || ''
+  const sections      = useMemo(() => orderedSections(result), [result])
+  const headerContent = sections.find(([k]) => k === 'header')?.[1] || ''
   const indHistRows   = (histQ.data || []).filter(r => String(r.type).includes('industry'))
 
   return (
@@ -1277,7 +1449,7 @@ function IndustryTab() {
               {indHistRows.map(r => (
                 <button
                   key={r.name}
-                  onClick={() => loadHistMut.mutate(r.name)}
+                  onClick={() => loadHistMut.mutate(r as HistoryRow)}
                   disabled={loadHistMut.isPending}
                   className="w-full text-left px-4 py-3 hover:bg-[#0f172a] transition-colors"
                 >
@@ -1285,7 +1457,10 @@ function IndustryTab() {
                     <span className={cn('text-[9px] px-1 py-0.5 rounded font-bold', r.model_tier === 'deep' ? 'bg-[#9b59b6]/20 text-[#c084fc]' : 'bg-[#2e75b6]/20 text-[#60a5fa]')}>
                       {r.model_tier === 'deep' ? '심층' : '기본'}
                     </span>
-                    <div className="text-xs font-medium text-[#e2e8f0] truncate">{r.name}</div>
+                    {/* 파일명이 아니라 산업 이름 (ISSUES Q-26). */}
+                    <div className="text-xs font-medium text-[#e2e8f0] truncate">
+                      {historyTitle(r as HistoryRow, {}, industriesQ.data)}
+                    </div>
                   </div>
                   <div className="text-[10px] text-[#475569]">
                     {r.created_at ? new Date(r.created_at).toLocaleString('ko-KR') : ''}
@@ -1417,6 +1592,7 @@ function IndustryTab() {
         )}
         </div>
       </div>
+      {!isRunning && !result && <CancelNoteLine outcome={cancelState} />}
 
       {/* 진행 바 + 금융 팁 */}
       {isRunning && !result && (
@@ -1429,15 +1605,19 @@ function IndustryTab() {
       {/* 결과 */}
       {result && (
         <div className="space-y-3">
-          <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3">
-            <span className="text-[10px] text-[#4a5568] font-bold tracking-wider">산업: </span>
-            <span className="text-sm font-bold text-[#34d399]">
-              {result.industry_name_kr || result.industry_id}
-            </span>
-            {result.industry_name_en && (
-              <span className="text-sm text-[#64748b] ml-2">({result.industry_name_en})</span>
-            )}
+          <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <span className="text-[10px] text-[#4a5568] font-bold tracking-wider">산업: </span>
+              <span className="text-sm font-bold text-[#34d399]">
+                {result.industry_name_kr || result.industry_id}
+              </span>
+              {result.industry_name_en && (
+                <span className="text-sm text-[#64748b] ml-2">({result.industry_name_en})</span>
+              )}
+            </div>
+            <SharedCacheBadge info={result} />
           </div>
+          <QualityWarningsNotice info={result} />
           <SharedReportNotice subject="산업" />
           {headerContent && <ReportHeaderCard headerContent={headerContent} type="industry" />}
           <div className="space-y-1.5">
@@ -1464,7 +1644,7 @@ function HistoryTab() {
   const names = useTickerNames()
   const [filter,  setFilter]  = useState<'all' | 'equity' | 'industry'>('all')
   const [selected, setSelected] = useState<string | null>(null)
-  const [viewResult, setViewResult] = useState<{ sections: Record<string, string>; raw: string; name: string } | null>(null)
+  const [viewResult, setViewResult] = useState<{ raw: string; name: string } | null>(null)
   const [pdfBusy, setPdfBusy] = useState(false)
 
   const { isAuthed } = useAuth()
@@ -1474,15 +1654,18 @@ function HistoryTab() {
     staleTime: 60_000,
     enabled:  isAuthed,
   })
+  // 산업 리포트 이력의 제목(한글 산업명)을 찾는 데 쓴다 — 산업 탭과 같은 조회(같은 캐시).
+  const industriesQ = useQuery({
+    queryKey: ['industries'],
+    queryFn:  listIndustries,
+    staleTime: 3_600_000,
+    enabled:  isAuthed,
+  })
 
   const fileMut = useMutation({
     mutationFn: getReportFile,
     onSuccess: (data) => {
-      setViewResult({
-        sections: parseSections(data.content),
-        raw: data.content,
-        name: data.name,
-      })
+      setViewResult({ raw: data.content, name: data.name })
     },
   })
 
@@ -1493,31 +1676,28 @@ function HistoryTab() {
     return t.includes('equity') || t.includes('industry')
   })
 
-  const viewSections = viewResult?.sections ? Object.entries(viewResult.sections) : []
-  const viewHeader   = viewResult?.sections?.['header'] || ''
-  const viewType     = selected?.includes('industry') ? 'industry' : 'equity'
-  // 선택한 행 — 한국 종목 리포트의 이름을 찾는 데 쓴다 (파일명에는 코드가 들어 있다).
+  const viewSections = useMemo(() => orderedSections(viewResult), [viewResult])
+  const viewHeader   = viewSections.find(([k]) => k === 'header')?.[1] || ''
+  // 선택한 행 — 제목(한국 종목은 종목명, 산업은 한글 산업명)과 종류를 여기서 읽는다.
   const selectedRow  = (histQ.data || []).find(r => r.name === selected) as HistoryRow | undefined
+  const viewType     = (selectedRow?.type ? String(selectedRow.type).includes('industry') : !!selected?.startsWith('lens_industry_'))
+    ? 'industry' : 'equity'
   const selectedTitle = selected
-    ? historyTitle(selectedRow ?? { name: selected }, market, names)
+    ? historyTitle(selectedRow ?? { name: selected }, names, industriesQ.data)
     : ''
 
   // PDF 다운로드 — 저장된 레포트는 EquityResult/IndustryResult 구조가 없어
-  // buildGenericPdfHtml 을 쓴다(제목은 파일명에서 뽑는다 · 한국 종목은 종목명).
+  // buildGenericPdfHtml 을 쓴다. 표지 제목은 목록과 같은 제목 — 예전에는 파일명을 깎은
+  // 조각(`Shipbuilding & Machinery`)이었다. 파일 이름에는 시장을 넣는다 (ISSUES Q-26).
   const downloadPDF = async () => {
     if (!viewResult || !selected) return
     setPdfBusy(true)
     try {
       const isIndustry = viewType === 'industry'
-      const krEquity = market === 'KR' && !isIndustry && selectedTitle !== selected
-      const title    = krEquity ? selectedTitle : reportDisplayTitle(selected, isIndustry)
       const subtitle = `${isIndustry ? '산업 리서치' : '종목 리서치'} 레포트 · 과거 이력`
-      const stamp    = selected.match(/_(\d{8}_\d{4})\.md$/)?.[1]
       await downloadPdfFromHtml(
-        buildGenericPdfHtml(title, subtitle, viewResult.sections, isIndustry ? '#9b59b6' : '#2e75b6'),
-        krEquity
-          ? `lens_${pdfSafe(selectedTitle)}${stamp ? `_${stamp}` : ''}.pdf`
-          : `${selected.replace(/\.md$/, '')}.pdf`,
+        buildGenericPdfHtml(selectedTitle, subtitle, viewSections, isIndustry ? '#9b59b6' : '#2e75b6', viewType),
+        pdfFileName(isIndustry ? 'lens_industry' : 'lens', market, selectedTitle, reportStampRaw(selected)),
       )
     } catch (e) {
       console.error('PDF 생성 실패:', e)
@@ -1603,7 +1783,7 @@ function HistoryTab() {
                 </span>
               </div>
               {/* 한국 종목 리포트는 종목명 (historyTitle) — 파일명에는 코드가 들어 있다. */}
-              <div className="text-xs text-[#94a3b8] truncate">{historyTitle(r as HistoryRow, market, names)}</div>
+              <div className="text-xs text-[#94a3b8] truncate">{historyTitle(r as HistoryRow, names, industriesQ.data)}</div>
             </button>
           )
         })}
@@ -1637,6 +1817,12 @@ function HistoryTab() {
               PDF
             </button>
           </div>
+          {/* 이력 행의 `quality_warnings`(저장 당시 경고)가 먼저, 없으면 본문의 경고 블록 */}
+          <QualityWarningsNotice info={{
+            raw: viewResult.raw,
+            quality_warnings: selectedRow?.quality_warnings,
+            quality_repaired: selectedRow?.quality_repaired,
+          }} />
           <SharedReportNotice subject="대상" />
           {viewHeader && <ReportHeaderCard headerContent={viewHeader} type={viewType} />}
           <div className="space-y-1.5">
@@ -1659,28 +1845,10 @@ function HistoryTab() {
 
 // ── 매크로 링크 탭 ─────────────────────────────────────────────────────────────
 function MacroLinkTab() {
-  const LINKS = [
-    { category: '중앙은행', items: [
-      { label: 'Federal Reserve', desc: 'FOMC, 금리 결정, 경제 전망', href: 'https://www.federalreserve.gov' },
-      { label: 'ECB', desc: '유럽중앙은행 정책 결정', href: 'https://www.ecb.europa.eu' },
-      { label: 'Bank of Japan', desc: 'YCC 정책, 엔화', href: 'https://www.boj.or.jp/en' },
-    ]},
-    { category: '경제 데이터', items: [
-      { label: 'FRED Economic Data', desc: '미국 매크로 경제 데이터베이스', href: 'https://fred.stlouisfed.org' },
-      { label: 'BLS', desc: '미국 노동통계 (CPI, 고용)', href: 'https://www.bls.gov' },
-      { label: 'BEA', desc: '미국 GDP, PCE 데이터', href: 'https://www.bea.gov' },
-    ]},
-    { category: '시장 & 리서치', items: [
-      { label: 'CME FedWatch', desc: 'Fed 금리 확률 시장', href: 'https://www.cmegroup.com/trading/interest-rates/countdown-to-fomc.html' },
-      { label: 'CBOE VIX', desc: '변동성 지수 현황', href: 'https://www.cboe.com/tradable_products/vix' },
-      { label: 'US Treasury Yields', desc: '국채 수익률 커브', href: 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates' },
-    ]},
-    { category: '리서치 & 분석', items: [
-      { label: 'IMF World Economic Outlook', desc: '글로벌 경제 전망', href: 'https://www.imf.org/en/Publications/WEO' },
-      { label: 'BIS', desc: '국제결제은행 연구', href: 'https://www.bis.org' },
-      { label: 'Research Affiliates', desc: '자산배분, 요인투자 연구', href: 'https://www.researchaffiliates.com' },
-    ]},
-  ]
+  // 시장마다 다른 목록이다 (lib/macroScenario.ts). 한국 화면에 Fed·FRED·BLS·FedWatch 가
+  // 그대로 나왔다 (ISSUES Q-26, CLAUDE.md §2.1).
+  const market = useMarket()
+  const LINKS = macroLinks(market)
 
   return (
     <div className="space-y-6">

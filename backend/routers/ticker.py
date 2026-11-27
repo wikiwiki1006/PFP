@@ -17,6 +17,7 @@ from fastapi import Depends, APIRouter, HTTPException, Query
 
 from backend.routers._errors import hidden_http_error
 from backend.services import fmp, price_source
+from backend.services.anon_quota import anon_quote_limit
 from backend.services.auth import optional_user
 from backend.services.markets import market_param
 
@@ -37,13 +38,14 @@ def _safe(v, default=None):
 
 
 def _calc_rsi(closes: pd.Series, period: int = 14) -> Optional[float]:
-    if len(closes) < period + 1:
-        return None
-    delta = closes.diff()
-    gain = delta.where(delta > 0, 0.0).rolling(period).mean()
-    loss = (-delta.where(delta < 0, 0.0)).rolling(period).mean()
-    rs = gain.iloc[-1] / loss.iloc[-1] if loss.iloc[-1] != 0 else float("inf")
-    return round(100 - (100 / (1 + rs)), 1)
+    """RSI(14) — `trading_signals.latest_wilder_rsi` 그대로 (ISSUES Q-11).
+
+    예전에는 여기만 단순 이동평균 RSI 를 따로 계산했고, 같은 창의 공포 패널은 또
+    다른 식이었다. 공포 패널의 RSI 점수(`quant.panic_raw.rsi14`)와 같은 함수·같은
+    종가를 쓰므로 두 숫자는 언제나 같다.
+    """
+    from backend.services.trading_signals import latest_wilder_rsi
+    return latest_wilder_rsi(closes, period)
 
 
 def _calc_bb(closes: pd.Series, period: int = 20, n_std: float = 2.0) -> pd.DataFrame:
@@ -96,12 +98,119 @@ def _fmp_equity_symbol(sym: str) -> Optional[str]:
     return r[1] if r[0] == "fmp" and r[2] else None
 
 
-def _chart_history(sym: str, period: str) -> pd.DataFrame:
-    """차트 기간의 일봉 (Open/High/Low/Close/Volume, 날짜 인덱스). 실패는 예외로 올린다."""
-    if not _via_price_source(sym):
-        return yf.Ticker(sym).history(period=_PERIOD_MAP.get(period, "1y"), auto_adjust=True)
-    start = (pd.Timestamp(date.today()) - _PERIOD_OFFSET.get(period, pd.DateOffset(years=1))).date()
-    return price_source.ohlcv(sym, start)
+def _split_adjusted(raw: "pd.DataFrame | None") -> "tuple[pd.DataFrame, pd.DataFrame, bool]":
+    """yfinance `auto_adjust=False` 프레임 → (계산용 수정주가, 차트 캔들용 미조정, False).
+
+    계산용은 yfinance `auto_adjust=True` 와 같은 식이다: OHLC × (Adj Close / Close),
+    Close = Adj Close, 거래량은 그대로. `Adj Close` 가 없으면(지수 등 — 조정할 배당이
+    없다) 두 프레임이 같다.
+    """
+    if raw is None or raw.empty:
+        return raw, raw, False
+    cols = [c for c in ("Open", "High", "Low", "Close", "Volume") if c in raw.columns]
+    candles = raw[cols]
+    if "Adj Close" not in raw.columns:
+        return candles, candles, False
+    ratio = raw["Adj Close"] / raw["Close"]
+    adj = candles.copy()
+    for c in ("Open", "High", "Low"):
+        if c in adj.columns:
+            adj[c] = raw[c] * ratio
+    adj["Close"] = raw["Adj Close"]
+    return adj, candles, False
+
+
+def _chart_history(sym: str, period: str) -> "tuple[pd.DataFrame, pd.DataFrame, bool]":
+    """차트 기간의 일봉 — (계산용, 차트 캔들용, 캔들이 배당 반영 수정주가인가). 실패는 예외.
+
+    **계산과 캔들의 가격이 다르다** (ISSUES D-2, 운영자 결정 '차트 OHLC 미조정').
+    수익률·변동성·VaR·RSI·퀀트·국면·성과는 배당 반영 수정주가로 잰다 — 배당락일의
+    하락을 손실로 세지 않으려면 그래야 한다. 차트 캔들은 실제 체결가다 — 수정주가로
+    그리면 과거 봉이 호가 단위가 아닌, 체결된 적 없는 값이 된다 (삼성전자 ₩286,041).
+
+      yfinance 경로(한국 등)  `auto_adjust=False` 한 번으로 둘 다 얻는다 (`_split_adjusted`).
+      FMP 지수·환율·암호화폐  원래 미조정이다 (조정할 배당이 없다) — 같은 프레임, False.
+      FMP 미국 주식·ETF       둘 다 수정주가다 — True. 종목 상세는 미국 보통주를 우리
+                             캔들이 아니라 TradingView 위젯으로 그린다(chartProvider.ts).
+                             미조정본을 받으려고 FMP 를 한 번 더 부르면 그 호출은 어느
+                             화면도 그리지 않는다 (D-3: 키 하나의 분당 한도를 나눠 쓴다).
+                             응답의 `ohlc_adjusted` 가 그 사실을 말한다.
+    """
+    from backend.services import shared_cache
+    from backend.services.market_calendar import price_can_move
+
+    def _fetch():
+        if not _via_price_source(sym):
+            from backend.db.market_cache import _yf_sem
+            with _yf_sem:
+                raw = yf.Ticker(sym).history(period=_PERIOD_MAP.get(period, "1y"), auto_adjust=False)
+            h, c, adj = _split_adjusted(raw)
+        else:
+            start = (pd.Timestamp(date.today()) - _PERIOD_OFFSET.get(period, pd.DateOffset(years=1))).date()
+            h = price_source.ohlcv(sym, start)
+            c, adj = h, _fmp_equity_symbol(sym) is not None
+        if h is None or h.empty:
+            return {"empty": True}       # 없는 종목 — 호출자가 404 와 '없는 티커 기억' 을 한다
+        return {"hist": h, "candles": c, "adjusted": bool(adj)}
+
+    def _encode(v):
+        if v.get("empty"):
+            return v
+        return {"hist": shared_cache.encode_frame(v["hist"]),
+                "candles": None if v["candles"] is v["hist"] else shared_cache.encode_frame(v["candles"]),
+                "adjusted": v["adjusted"]}
+
+    def _decode(d):
+        if d.get("empty"):
+            return d
+        h = shared_cache.decode_frame(d["hist"])
+        c = shared_cache.decode_frame(d["candles"]) if d.get("candles") is not None else h
+        return {"hist": h, "candles": c, "adjusted": bool(d.get("adjusted"))}
+
+    # 본문이 비었을 때(첫 조회·본문 만료)만 온다. 같은 종목을 처음 여는 사람이 동시에 여럿이면
+    # 예전에는 그 수만큼 일봉을 받았다 — 키 단위 단일 수집 + DB 공유로 한 번만 받는다.
+    # 오늘 부분 봉이 섞일 수 있어 장중엔 5분, 장외엔 30분만 둔다 (본문은 ticker_analytics 24h).
+    key = f"chart_hist:v1:{shared_cache.ticker_market(sym)}:{sym}:{period}"
+    got = shared_cache.get_or_fetch(
+        key, _fetch, ttl=300 if price_can_move(sym) else 1800, neg_ttl=60,
+        ttl_of=lambda v: 120 if v.get("empty") else (300 if price_can_move(sym) else 1800),
+        encode=_encode, decode=_decode, label=f"종목 상세 일봉 {sym} {period}")
+    if got is None:
+        raise RuntimeError(f"종목 상세 일봉을 받지 못했다 ({sym}, {period})")
+    if got.get("empty"):
+        empty = pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
+        return empty, empty, False
+    return got["hist"], got["candles"], got["adjusted"]
+
+
+def _risk_stats(closes: pd.Series, hist: "pd.DataFrame | None") -> dict:
+    """수정 종가(배당 반영)로 잰 위험 지표 — 변동성(연율 %)·RSI(14)·VaR 95%·수익률 분포·평균 거래량.
+
+    새로 계산한 본문과 최근 봉 덧씌우기(`_overlay_recent_bars`)가 **같은 함수**를 쓴다.
+    덧씌우기가 현재가·등락만 바꾸고 이 값들은 캐시 그대로 두어서, 마지막 봉은 11-24 인데
+    RSI·변동성·VaR 는 11-23 기준인 응답이 나갔다.
+    """
+    returns = closes.pct_change().dropna()
+    vol_ann = round(float(returns.std() * math.sqrt(252) * 100), 1) if len(returns) >= 10 else None
+    # VaR (Historical Simulation, 95%)
+    ret_1y = returns.tail(252)
+    var95: Optional[float] = None
+    return_dist: list[dict] = []
+    if len(ret_1y) >= 30:
+        var95 = round(float(np.percentile(ret_1y.values, 5) * 100), 2)
+        counts, bins = np.histogram(ret_1y.values * 100, bins=40)
+        return_dist = [
+            {"x": round(float(b), 3), "count": int(c)}
+            for b, c in zip(bins[:-1], counts)
+        ]
+    return {"volatility": vol_ann, "rsi14": _calc_rsi(closes),
+            "avg_volume": _avg_volume(hist) if hist is not None else None,
+            "var95": var95, "return_dist": return_dist}
+
+
+# 퀀트 스코어가 info 에서 읽는 키 (`quant_metrics.compute_quant_score`). 본문에 함께 둬서
+# 덧씌우기가 펀더멘털을 다시 받지 않고 같은 점수를 최근 봉으로 다시 잰다.
+_QUANT_INFO_KEYS = ("returnOnEquity", "profitMargins", "pegRatio", "forwardPE")
 
 
 def _avg_volume(hist: pd.DataFrame) -> Optional[int]:
@@ -223,6 +332,7 @@ def _build_quant_block(sym: str, uid: str, closes, hist, info: dict) -> dict:
     except Exception as e:
         logger.warning(f"퀀트 스코어 계산 실패 (ticker={sym}): {e}")
 
+    from backend.services.quant_metrics import PANIC_COMPONENT_LABELS, PANIC_COMPONENT_SCALE
     panic = {"score": None, "status": "계산 불가", "components": {}}
     try:
         vol = hist["Volume"] if "Volume" in getattr(hist, "columns", []) else None
@@ -248,7 +358,17 @@ def _build_quant_block(sym: str, uid: str, closes, hist, info: dict) -> dict:
         "regime_er":    regime_er,
         "panic_score":  panic.get("score"),
         "panic_status": panic.get("status"),
+        # 하위 항목은 **0–100 점수, 높을수록 덜 공포**다 — 원 지표가 아니다 (ISSUES Q-11).
+        # 키는 그대로 두고(화면·캐시 호환) 뜻과 이름표·원 지표를 옆에 싣는다.
+        #   panic_component_scale  {"min":0,"max":100,"higher_means":"less_fear"}
+        #   panic_component_labels {"rsi":"RSI(14) 점수", "drawdown":"낙폭 점수", …}
+        #   panic_raw              {"rsi14": 53.4 (= risk.rsi14), "drawdown_pct": -12.3,
+        #                           "vs_52w_high_pct": -49.0, "volume_ratio": 1.2 | None,
+        #                           "volatility_ratio": 1.05}
         "panic_components": panic.get("components", {}),
+        "panic_component_scale":  PANIC_COMPONENT_SCALE,
+        "panic_component_labels": PANIC_COMPONENT_LABELS,
+        "panic_raw": panic.get("raw") or {},
     }
 
 
@@ -265,35 +385,79 @@ _PERF_TTL = 6 * 3600               # 과거 종가는 거의 안 바뀐다. 최�
 _EDGE_SLACK_DAYS = 7               # 5년 창 가장자리 허용폭 (_performance._perf 주석)
 
 
-def _long_closes(sym: str) -> "pd.Series | None":
-    """약 5년치 종가 (날짜 인덱스, tz 없음). 실패하면 None — 화면은 N/A 로 남는다.
+def _long_history(sym: str) -> "dict | None":
+    """약 5년치 {"closes": 수정 종가 Series, "dividends": 배당 Series | None}. 실패하면 None.
 
     FMP 경로는 price_source.ohlcv (배당 반영 수정주가 — yfinance auto_adjust 와 같은 뜻).
+    yfinance 경로는 같은 응답의 `Dividends` 열(배당락일의 주당 배당, 그 밖의 날 0)을
+    함께 둔다 — 한국 배당수익률(최근 12개월 실지급, ISSUES D-1)을 요청 하나 더 없이 낸다.
+    FMP 경로는 배당 열이 없다(None) — 미국 배당수익률은 FMP 재무가 따로 준다.
     """
-    from backend.services.market_data import _cache_get, _cache_put
+    from backend.services import shared_cache
     from backend.db.market_cache import _yf_sem
 
-    key = f"ticker_long_closes_{sym}"
-    hit = _cache_get(key, _PERF_TTL)
-    if hit is not None:
-        return hit
-    start = date.today() - timedelta(days=_PERF_SPAN_DAYS)
-    try:
-        if _via_price_source(sym):
-            h = price_source.ohlcv(sym, start)
-        else:
-            with _yf_sem:
-                h = yf.Ticker(sym).history(start=start, auto_adjust=True)
-        c = h["Close"].dropna() if h is not None and not h.empty else None
-    except Exception:
-        logger.warning("성과표용 장기 종가 조회 실패 (%s) — 차트 기간 종가로 계산한다", sym, exc_info=True)
+    def _fetch():
+        start = date.today() - timedelta(days=_PERF_SPAN_DAYS)
+        try:
+            if _via_price_source(sym):
+                h = price_source.ohlcv(sym, start)
+            else:
+                with _yf_sem:
+                    h = yf.Ticker(sym).history(start=start, auto_adjust=True)
+            c = h["Close"].dropna() if h is not None and not h.empty else None
+        except Exception:
+            logger.warning("성과표용 장기 종가 조회 실패 (%s) — 차트 기간 종가로 계산한다", sym, exc_info=True)
+            return None
+        if c is None or c.empty:
+            logger.warning("성과표용 장기 종가가 비어 있다 (%s) — 차트 기간 종가로 계산한다", sym)
+            return None
+        divs = h["Dividends"] if "Dividends" in h.columns else None
+        c.index = pd.to_datetime(c.index.strftime("%Y-%m-%d"))
+        return {"closes": c, "dividends": divs}
+
+    def _encode(v):
+        divs = v.get("dividends")
+        # 배당은 0 이 아닌 날만 남긴다 — ttm_dividend_yield 가 0 인 날을 어차피 버린다.
+        # 열이 없었던 것(None = 모름)과 이력에 배당이 없었던 것([])은 구별해 둔다.
+        return {"closes": shared_cache.encode_series(v["closes"]),
+                "dividends": None if divs is None
+                else shared_cache.encode_series(divs[pd.to_numeric(divs, errors="coerce") > 0])}
+
+    def _decode(d):
+        closes = shared_cache.decode_series(d.get("closes"))
+        if closes is None or closes.empty:
+            return None
+        return {"closes": closes, "dividends": shared_cache.decode_series(d.get("dividends"))}
+
+    # 5년치 종가는 하루에 한 번 바뀐다 — 사용자·인스턴스를 넘어 DB 로 나눠 쓴다 (6시간).
+    # 최근 봉은 _overlay_recent_bars 가 따로 덮는다.
+    key = f"ticker_long_hist:v3:{shared_cache.ticker_market(sym)}:{sym}"
+    return shared_cache.get_or_fetch(key, _fetch, ttl=_PERF_TTL, neg_ttl=120,
+                                     encode=_encode, decode=_decode,
+                                     label=f"장기 종가 {sym}")
+
+
+def _long_closes(sym: str) -> "pd.Series | None":
+    """약 5년치 종가 (날짜 인덱스, tz 없음). 실패하면 None — 화면은 N/A 로 남는다."""
+    lh = _long_history(sym)
+    return lh["closes"] if lh is not None else None
+
+
+def _kr_dividend_yield(sym: str, price: float) -> Optional[float]:
+    """한국 종목 배당수익률(%) — 최근 12개월 실지급 ÷ 현재가 (ISSUES D-1).
+
+    야후 `dividendYield` 를 쓰지 않는다: 마지막 배당을 연 횟수만큼 곱해 연환산하므로
+    일회성 특별배당이 마지막이면 그것이 ×4 가 된다 (삼성전자 10.05%, 실제 약 3.2%).
+    배당 이력을 못 받으면 None — 야후 값으로 메우지 않는다. 실적/배당 탭
+    (`market_data.get_earnings_dividends`)과 같은 함수다.
+    """
+    from backend.services.market_calendar import now_kst
+    from backend.services.market_data import ttm_dividend_yield
+    lh = _long_history(sym)
+    if lh is None or lh.get("dividends") is None:
+        logger.warning("한국 배당수익률 계산 불가 (%s) — 배당 이력을 받지 못했다. N/A 로 나간다", sym)
         return None
-    if c is None or c.empty:
-        logger.warning("성과표용 장기 종가가 비어 있다 (%s) — 차트 기간 종가로 계산한다", sym)
-        return None
-    c.index = pd.to_datetime(c.index.strftime("%Y-%m-%d"))
-    _cache_put(key, c)
-    return c
+    return ttm_dividend_yield(lh["dividends"], price, today=now_kst().date())
 
 
 def _performance(period_closes: "pd.Series", long: "pd.Series | None") -> dict:
@@ -399,54 +563,113 @@ def _exchange_today(sym: str) -> str:
     return (now_kst() if uses_kr_session_calendar(sym) else now_et()).strftime("%Y-%m-%d")
 
 
-def _bar_from_meta(sym: str, t: "yf.Ticker", meta: dict) -> "dict | None":
+def _bar_from_meta(sym: str, t: "yf.Ticker", meta: dict,
+                   partial: "dict | None" = None) -> "dict | None":
     """야후 시세 메타데이터로 마지막 세션의 일봉을 만든다. 못 만들면 None.
 
     한국 종목은 일봉의 마지막 날이 비어 있다 — 2026-10-02 01:12 KST 에
     005930.KS 의 10-01 행이 Open/High/Low/Close 전부 NaN 이고 Volume 만 있었다
-    (장 마감 9시간 뒤). 5분봉에는 그날이 있지만 14:55 에서 끝나 종가 단일가
-    (15:20~15:30)가 빠진다 — 마지막 5분봉 275,500 vs 확정 종가 276,000.
-    메타데이터(regularMarket*)는 같은 시각에 276,000 · 고 276,000 · 저 264,500 ·
-    거래량 · 체결시각 15:30:02 를 정확히 줬다. 시가만 없어서 5분봉 첫 봉에서 읽는다.
+    (장 마감 9시간 뒤). 2026-11-25 01:47 KST 에는 11-24 행의 Close 만 NaN 이었다.
+    5분봉에는 그날이 있지만 14:55 에서 끝나 종가 단일가(15:20~15:30)가 빠진다 —
+    마지막 5분봉 275,500 vs 확정 종가 276,000. 메타데이터(regularMarket*)는 같은 시각에
+    확정 종가·고저·거래량·체결시각(15:30:02)을 정확히 줬다.
 
-    시가를 못 구하면 봉을 만들지 않는다. 전일 종가나 현재가로 채우면 그럴듯한
-    가짜 캔들이 그려진다 (CLAUDE.md §1.3(b)).
+    **메타 해석은 `live_quotes.session_close_from_meta` 하나다** — 시세 정산(상단 띠·
+    현재가·보유 평가)이 같은 규칙으로 같은 종가를 읽는다. 한국 확정 세션이면 읽은
+    종가를 시세 정산과 나눠 쓴다 (`remember_official_close` — 요청을 다시 보내지 않게).
+
+    값마다 출처를 차례로 본다 (먼저 찾은 값을 쓴다):
+      시가    같은 날 일봉 행(`partial` — Close 만 빈 행) → 5분봉 첫 봉
+      고저    같은 날 일봉 행 → 메타 → 시세 정산이 이 프로세스에 들고 있는 그 세션의 공식
+              기록(`live_quotes.kr_session_record` — 일봉 행·메타에서 받은 값) → 5분봉 고저
+      거래량  같은 날 일봉 행 → 메타 → 공식 기록 → **모름(None)**
+    (일봉 거래량이 하루 전체다 — 11-24 삼성전자 일봉 18,443,412 · 메타 17,079,045.)
+
+    2026-11-25 02:30 KST 부터 야후는 11-24 행을 일봉에서 **통째로 뺐고** 메타의 고저·거래량을
+    0 으로 줬다. 그때 이 함수가 고저가 없다며 봉을 포기했고, 상세는 11-23 종가를 현재가로,
+    11-23 기준 RSI·변동성을 성공(ok:true)처럼 내보냈다 (ISSUES R-1). 같은 시각 5분봉에는
+    11-24 가 09:00~14:55 로 있었다 — 시가는 이미 거기서 읽고 있었다.
+
+    5분봉 고저는 **근사**다: 14:55 봉에서 끝나 15:00 이후 체결과 종가 단일가가 빠진다. 공식
+    종가로 범위를 넓혀 종가 단일가는 덮지만, 마지막 30분의 신고가·신저가는 놓칠 수 있다.
+    더 나은 출처가 없을 때만 쓴다. 위험 지표(RSI·변동성·VaR)는 종가만 쓰므로 영향이 없다.
+
+    시가를 못 구하면 봉을 만들지 않는다. 전일 종가나 현재가로 채우면 그럴듯한 가짜 캔들이
+    그려진다 (CLAUDE.md §2.3). 거래량을 모르면 0 이 아니라 None 이다 — 0 은 '거래 없음' 으로
+    읽히고 평균 거래량·패닉 점수의 거래량 배율을 끌어내린다 (둘 다 NaN 은 건너뛴다).
     """
-    from zoneinfo import ZoneInfo
+    from backend.services.live_quotes import (
+        kr_session_record, remember_official_close, session_close_from_meta,
+    )
 
-    price, hi, lo = (_safe(meta.get(k)) for k in
-                     ("regularMarketPrice", "regularMarketDayHigh", "regularMarketDayLow"))
-    ts = meta.get("regularMarketTime")
-    if price is None or hi is None or lo is None or not ts:
+    rec = session_close_from_meta(meta)
+    if rec is None:
         logger.warning("시세 메타데이터에 당일 값이 없다 (%s) — 오늘 봉을 붙이지 않는다", sym)
         return None
-    try:
-        tz = ZoneInfo(meta.get("exchangeTimezoneName") or "UTC")
-    except Exception:
-        tz = ZoneInfo("UTC")
-    day = datetime.fromtimestamp(int(ts), tz).strftime("%Y-%m-%d")
+    remember_official_close(sym, rec)
+    day = rec["day"].strftime("%Y-%m-%d")
+    price = rec["close"]
+    p = partial or {}
+    # 시세 정산이 이미 받은 그 세션의 공식 기록 (한국 확정 세션만, 네트워크 없음).
+    known = kr_session_record(sym, rec["day"]) or {}
 
+    def _pos(v) -> "float | None":
+        f = _safe(v)
+        return f if f is not None and f > 0 else None
+
+    def _first(*vs) -> "float | None":
+        return next((v for v in (_pos(x) for x in vs) if v is not None), None)
+
+    hi = _first(p.get("high"), rec["high"], known.get("high"))
+    lo = _first(p.get("low"), rec["low"], known.get("low"))
+    open_ = _pos(p.get("open"))
+
+    if open_ is None or hi is None or lo is None:
+        intra = _intraday_range(sym, t, day)
+        if intra is not None:
+            if open_ is None:
+                open_ = intra["open"]
+            if hi is None or lo is None:
+                logger.info("당일 고저를 5분봉으로 잰다 (%s, %s) — 일봉·메타·공식 기록에 없다", sym, day)
+                hi = hi if hi is not None else intra["high"]
+                lo = lo if lo is not None else intra["low"]
+    if hi is None or lo is None:
+        logger.warning("당일 고저를 구하지 못했다 (%s, %s) — 그 세션 봉을 붙이지 않는다", sym, day)
+        return None
+    if open_ is None:
+        logger.warning("당일 시가를 구하지 못했다 (%s, %s) — 그 세션 봉을 붙이지 않는다", sym, day)
+        return None
+
+    vol = _first(p.get("volume"), rec["volume"], known.get("volume"))
+    return {
+        "date": day, "open": round(open_, 4),
+        # 시가·종가가 고저 밖에 있으면 고저를 넓힌다 (출처가 여럿이라 어긋날 수 있다).
+        "high": round(max(hi, open_, price), 4), "low": round(min(lo, open_, price), 4),
+        "close": round(price, 4), "volume": int(vol) if vol is not None else None,
+    }
+
+
+def _intraday_range(sym: str, t: "yf.Ticker", day: str) -> "dict | None":
+    """그 날 5분봉의 {open: 첫 봉 시가, high: 최고가, low: 최저가}. 없거나 실패하면 None."""
     try:
         from backend.db.market_cache import _yf_sem
         with _yf_sem:
             intra = t.history(period="1d", interval="5m", auto_adjust=True)
-        intra = intra[[ix.strftime("%Y-%m-%d") == day for ix in intra.index]]
-        opens = intra["Open"].dropna()
-        open_ = float(opens.iloc[0]) if not opens.empty else None
     except Exception:
-        logger.warning("당일 시가 조회 실패 (%s)", sym, exc_info=True)
-        open_ = None
-    if open_ is None:
-        logger.warning("당일 시가를 구하지 못했다 (%s, %s) — 오늘 봉을 붙이지 않는다", sym, day)
+        logger.warning("당일 5분봉 조회 실패 (%s, %s)", sym, day, exc_info=True)
         return None
-
-    vol = _safe(meta.get("regularMarketVolume"))
-    return {
-        "date": day, "open": round(open_, 4),
-        # 시가·종가가 메타의 고저 밖에 있으면 고저를 넓힌다 (출처가 둘이라 어긋날 수 있다).
-        "high": round(max(hi, open_, price), 4), "low": round(min(lo, open_, price), 4),
-        "close": round(price, 4), "volume": int(vol) if vol is not None else 0,
-    }
+    if intra is None or intra.empty:
+        return None
+    intra = intra[[ix.strftime("%Y-%m-%d") == day for ix in intra.index]]
+    opens = intra["Open"].dropna() if "Open" in intra.columns else pd.Series(dtype=float)
+    highs = intra["High"].dropna() if "High" in intra.columns else pd.Series(dtype=float)
+    lows = intra["Low"].dropna() if "Low" in intra.columns else pd.Series(dtype=float)
+    if opens.empty or highs.empty or lows.empty:
+        return None
+    o, h, lo = float(opens.iloc[0]), float(highs.max()), float(lows.min())
+    if min(o, h, lo) <= 0:
+        return None
+    return {"open": o, "high": h, "low": lo}
 
 
 def _bars_from_frame(df: "pd.DataFrame | None") -> dict[str, dict]:
@@ -464,13 +687,29 @@ def _bars_from_frame(df: "pd.DataFrame | None") -> dict[str, dict]:
     return bars
 
 
+def _partial_rows(df: "pd.DataFrame | None") -> dict[str, dict]:
+    """Close 만 빈 일봉 행 → {날짜: {open, high, low, volume}} (값이 하나라도 있을 때)."""
+    out: dict[str, dict] = {}
+    for dt, r in (df.iterrows() if df is not None else []):
+        if "Close" not in r.index or pd.notna(r["Close"]):
+            continue
+        row = {k.lower(): (float(r[k]) if k in r.index and pd.notna(r[k]) else None)
+               for k in ("Open", "High", "Low", "Volume")}
+        if any(v is not None for v in row.values()):
+            out[dt.strftime("%Y-%m-%d")] = row
+    return out
+
+
 def _recent_bars_yf(sym: str) -> "dict[str, dict] | None":
-    """yfinance 경로 (한국 종목 등). 실패하면 None."""
+    """yfinance 경로 (한국 종목 등). 실패하면 None.
+
+    미조정(`auto_adjust=False`)으로 받는다 — 덮어쓸 본문의 캔들이 실제 체결가다 (D-2).
+    """
     from backend.db.market_cache import _yf_sem
     try:
         t = yf.Ticker(sym)
         with _yf_sem:
-            df = t.history(period="5d", interval="1d", auto_adjust=True)
+            df = t.history(period="5d", interval="1d", auto_adjust=False)
         meta = dict(t.history_metadata or {})
     except Exception:
         logger.warning("최근 일봉 조회 실패 (%s) — 캐시된 차트를 그대로 준다", sym, exc_info=True)
@@ -478,18 +717,17 @@ def _recent_bars_yf(sym: str) -> "dict[str, dict] | None":
 
     bars = _bars_from_frame(df)
 
-    # 일봉에 마지막 세션이 없을 때만 메타로 만든다 (요청이 하나 더 나가므로).
-    ts = meta.get("regularMarketTime")
-    if ts:
-        from zoneinfo import ZoneInfo
-        try:
-            tz = ZoneInfo(meta.get("exchangeTimezoneName") or "UTC")
-        except Exception:
-            tz = ZoneInfo("UTC")
-        if datetime.fromtimestamp(int(ts), tz).strftime("%Y-%m-%d") not in bars:
-            b = _bar_from_meta(sym, t, meta)
-            if b is not None:
-                bars[b["date"]] = b
+    # 일봉에 마지막 세션이 없을 때만 메타로 만든다. 날짜 판정도 같은 해석(live_quotes)을 쓴다.
+    from backend.services.live_quotes import session_close_from_meta
+    rec = session_close_from_meta(meta)
+    if rec is None:
+        if meta.get("regularMarketTime"):
+            logger.warning("시세 메타데이터에 당일 값이 없다 (%s) — 마지막 세션 봉을 붙이지 않는다", sym)
+    elif rec["day"].strftime("%Y-%m-%d") not in bars:
+        day = rec["day"].strftime("%Y-%m-%d")
+        b = _bar_from_meta(sym, t, meta, partial=_partial_rows(df).get(day))
+        if b is not None:
+            bars[b["date"]] = b
     return bars
 
 
@@ -561,25 +799,30 @@ def _recent_bars(sym: str) -> "list[dict] | None":
 
     빈 목록과 실패를 구별한다 (§1.3) — 실패하면 화면이 '최신 시세를 받지 못함' 을 적는다.
     """
+    from backend.services import shared_cache
     from backend.services.market_calendar import price_can_move
-    from backend.services.market_data import _cache_get, _cache_put
 
-    key = f"ticker_recent_bars_{sym}"
+    # 모든 사용자에게 같은 값이다 — 인스턴스·사용자를 넘어 공용 캐시(DB)로 나눠 쓴다
+    # (services/shared_cache). 예전에는 프로세스 메모리에만 있어 종목 상세를 여는 사람이
+    # 늘면 인스턴스마다 60초에 FMP 두 번(일봉+quote)·야후 한두 번을 다시 불렀다.
+    # 장중 부분 봉이 들어 있지만 ttl(60초) 뒤에 사라지는 사본이다 — market_prices·상세
+    # 본문(24h)에는 여전히 쓰지 않는다 (위 주석).
     ttl = _RECENT_TTL_OPEN if price_can_move(sym) else _RECENT_TTL_CLOSED
-    hit = _cache_get(key, ttl)
-    if hit is not None:
-        return hit
+    key = f"ticker_recent_bars:v1:{shared_cache.ticker_market(sym)}:{sym}"
 
-    bars = _recent_bars_price_source(sym) if _via_price_source(sym) else _recent_bars_yf(sym)
-    if bars is None:
-        return None
-    if not bars:
-        # yfinance 는 실패해도 예외 대신 빈 프레임을 주는 일이 잦다. 캐시하지 않는다.
-        logger.warning("최근 일봉이 비어 있다 (%s) — 캐시된 차트를 그대로 준다", sym)
-        return None
-    out = [bars[d] for d in sorted(bars)]
-    _cache_put(key, out)
-    return out
+    def _fetch():
+        bars = _recent_bars_price_source(sym) if _via_price_source(sym) else _recent_bars_yf(sym)
+        if bars is None:
+            return None
+        if not bars:
+            # yfinance 는 실패해도 예외 대신 빈 프레임을 주는 일이 잦다. 값으로 남기지 않는다.
+            logger.warning("최근 일봉이 비어 있다 (%s) — 캐시된 차트를 그대로 준다", sym)
+            return None
+        return [bars[d] for d in sorted(bars)]
+
+    # 실패는 30초만 기억한다 — 장중 60초 주기보다 짧게, 그래도 같은 순간의 요청 폭주는 막게.
+    return shared_cache.get_or_fetch(key, _fetch, ttl=ttl, neg_ttl=30,
+                                     label=f"최근 일봉 {sym}")
 
 
 def _overlay_recent_bars(body: dict, sym: str) -> dict:
@@ -591,27 +834,44 @@ def _overlay_recent_bars(body: dict, sym: str) -> dict:
     덧씌운 뒤 지표(이평선·BB·스토캐스틱)와 수익률을 **같은 공식으로 다시
     계산한다.** 봉만 바꾸면 오늘 봉 위에 어제 기준 이평선이 그려진다.
 
-    응답의 `bars_refresh` 가 결과를 말한다:
-      ok=False  → 최근 일봉을 받지 못해 캐시 그대로다 (화면이 그 사실을 적는다)
-      live=True → 마지막 봉이 정규장 진행 중인 부분 봉이다
+    응답의 `bars_refresh` 가 결과를 말한다 (`_with_freshness`):
+      ok=False     → 최근 일봉을 받지 못했거나, 받았어도 마지막 확정 세션의 봉이 없다
+      behind=True  → 확정 세션의 봉이 빠졌다 — 마지막 봉(last_date)이 그 시장의 마지막 확정
+                     세션(expected_date)보다 앞서거나, 그 뒤 봉은 있는데 그 세션(또는 마지막 봉
+                     바로 앞 세션)만 비었다 (missing_date)
+      missing_date → 빠진 확정 세션 (없으면 None)
+      live=True    → 마지막 봉이 정규장 진행 중인 부분 봉이다
+      stats_as_of  → 위험 지표(RSI·변동성·VaR)를 며칠 종가까지로 쟀는가
+      quant_as_of  → 퀀트·국면·패닉 점수가 며칠 종가 기준인가
+      perf_as_of   → 성과표(1W~5Y·52주 고저)가 며칠 종가 기준인가
+      price_as_of  → 헤더 현재가·등락률이 며칠 종가인가 (뒤처졌어도 공식 종가를 알면 그날)
     """
     rows = list(body.get("ohlcv") or [])
     recent = _recent_bars(sym)
     last = rows[-1]["date"] if rows else None
     if recent is None or not rows:
-        return {**body, "bars_refresh": {"ok": False, "last_date": last, "live": False}}
+        return _with_freshness(body, sym, {
+            "ok": False, "last_date": last, "live": False,
+            "stats_as_of": last, "quant_as_of": last, "perf_as_of": last})
 
     by_date = {r["date"]: dict(r) for r in rows}
     for b in recent:
         # 캐시 범위보다 앞선 날은 붙이지 않는다 — 기간(1m/3m…)의 앞쪽을 늘리지 않는다.
         if b["date"] < rows[0]["date"]:
             continue
-        by_date[b["date"]] = {**by_date.get(b["date"], {}), **b}
+        old = by_date.get(b["date"], {})
+        # 캔들(close)은 실제 체결가, 계산은 수정 종가(adj_close)다 (D-2). 최근 봉에는
+        # 본문의 그날 조정 비율을 그대로 쓰고, 본문에 없던 날은 1 이다 — 그 뒤로 배당락이
+        # 아직 없으니 수정 종가와 체결가가 같다.
+        f = _adj_factor(old)
+        by_date[b["date"]] = {**old, **b, "adj_close": round(b["close"] * f, 4)}
     merged = [by_date[d] for d in sorted(by_date)]
 
     hist = pd.DataFrame(merged).set_index(pd.to_datetime([m["date"] for m in merged]))
     hist = hist.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close"})
-    closes = hist["Close"].astype(float)
+    closes = hist["Close"].astype(float)          # 캔들 — 이평선·BB·스토캐스틱
+    adj = pd.Series([m.get("adj_close") if m.get("adj_close") is not None else m["close"]
+                     for m in merged], index=hist.index, dtype=float)   # 수익률·성과
     ind = pd.DataFrame({
         "ma20": closes.rolling(20).mean(), "ma50": closes.rolling(50).mean(),
         "ma200": closes.rolling(200).mean(),
@@ -627,24 +887,251 @@ def _overlay_recent_bars(body: dict, sym: str) -> dict:
         out_rows.append({**m, **{k: _fv(row[k]) for k in (
             "ma20", "ma50", "ma200", "bb_upper", "bb_mid", "bb_lower", "stoch_k", "stoch_d")}})
 
-    current = float(closes.iloc[-1])
-    prev = float(closes.iloc[-2]) if len(closes) > 1 else current
+    current = float(closes.iloc[-1])                  # 현재가는 체결가
 
+    body_last = rows[-1]["date"]
     long = _long_closes(sym)
     if long is not None:
-        perf = {**(body.get("performance") or {}), **_performance(closes, long)}
+        perf = {**(body.get("performance") or {}), **_performance(adj, long)}
+        perf_as_of = merged[-1]["date"]
     else:
         # 장기 종가를 못 받았으면 캐시된 성과표를 그대로 둔다. 짧은 기간으로 다시 계산해
         # 덮으면 한 번의 조회 실패가 멀쩡한 1Y·5Y 를 N/A 로, YTD 를 오답으로 바꾼다.
+        # 그 표는 본문의 마지막 봉 기준이다 — 화면이 그 날짜를 적는다 (`perf_as_of`).
         perf = body.get("performance") or {}
+        perf_as_of = body_last
+
+    # 위험 지표·VaR 도 덧씌운 종가로 다시 잰다 — 새로 계산한 본문과 같은 함수 (_risk_stats).
+    vol_frame = pd.DataFrame({"Volume": pd.Series(
+        [m.get("volume") for m in merged], index=hist.index, dtype=float)})
+    stats = _risk_stats(adj, vol_frame)
     risk = {**(body.get("risk") or {}),
+            "volatility": stats["volatility"], "rsi14": stats["rsi14"],
+            "avg_volume": stats["avg_volume"],
             "current_price": round(current, 2),
-            "change_pct": round((current / prev - 1) * 100, 2)}
+            # 바로 앞 **세션** 대비 (`_day_change`) — 바로 앞 행 대비가 아니다. 야후 일봉에 11-24
+            # 가 빠지고 오늘 장중 행만 있으면 바로 앞 행은 11-23 이라, 두 세션 변동(+1.97%)이
+            # 하루 등락(공식 11-24 종가 대비 −4.4%)으로 나갔다 (2026-11-25 검토 correctness:1).
+            "change_pct": _day_change(sym, [(m["date"], float(v)) for m, v in zip(merged[-2:], adj.iloc[-2:])],
+                                      raw_last=current)}
+    var = {**(body.get("var") or {}), "var95": stats["var95"], "return_dist": stats["return_dist"]}
 
     last = out_rows[-1]["date"]
+    # 퀀트·패닉·국면 — 본문에 퀀트 입력(펀더멘털 네 값)이 있으면 같은 함수로 다시 잰다.
+    # 옛 본문(입력이 없음)은 캐시 값을 두고, 그 값이 며칠 기준인지 `quant_as_of` 로 적는다.
+    quant = body.get("quant") or {}
+    quant_as_of = body_last
+    if isinstance(body.get("quant_inputs"), dict):
+        quant = {**quant, **_build_quant_block(sym, None, adj, vol_frame, body["quant_inputs"])}
+        quant_as_of = last
+    info = body.get("info") or {}
+    if sym.endswith((".KS", ".KQ")) and last != body_last:
+        # 한국 배당수익률 = 최근 12개월 실지급 ÷ 현재가(체결가) — 현재가가 바뀌었다 (D-1).
+        info = {**info, "div_yield": _kr_dividend_yield(sym, current)}
+
     live = last == _exchange_today(sym) and _session_open_now(sym)
-    return {**body, "ohlcv": out_rows, "performance": perf, "risk": risk,
-            "bars_refresh": {"ok": True, "last_date": last, "live": live}}
+    out = {**body, "ohlcv": out_rows, "performance": perf, "risk": risk, "var": var,
+           "quant": quant, "info": info}
+    return _with_freshness(out, sym, {
+        "ok": True, "last_date": last, "live": live,
+        # 위험 지표(RSI·변동성·VaR)·퀀트·패닉·성과표가 며칠 종가까지로 잰 값인가
+        "stats_as_of": last, "quant_as_of": quant_as_of, "perf_as_of": perf_as_of})
+
+
+def _with_freshness(out: dict, sym: str, refresh: dict) -> dict:
+    """`bars_refresh` 에 기준일과 뒤처짐을 싣는다. 뒤처졌으면 ok=False, 헤더는 공식 종가로.
+
+    2026-11-25 02:50 KST: 야후 일봉에 11-24 행이 없어 덧씌우기가 그 세션 봉을 못 만들었는데
+    `ok:true, last_date:'2026-11-23'` 로 나갔다. 화면은 ok===false 일 때만 '최신 아님' 을
+    적으므로, 11-23 종가 ₩177,500 −3.06% 와 11-23 기준 RSI 가 현재 값처럼 보였다 — 같은
+    화면의 보유 행·상단 띠는 11-24 공식 종가 ₩189,400 +6.70% 였다 (ISSUES R-1, §2.3).
+    '봉을 받았다' 가 아니라 '마지막 확정 세션까지 왔다' 를 성공으로 친다.
+
+    뒤처졌어도 그 세션의 공식 종가를 이 프로세스가 알면(`live_quotes` — 메타·일봉) 헤더
+    현재가·등락률은 그 값이다 — 상단 띠·보유 행과 같은 숫자. 등락률은 본문의 마지막 봉이
+    바로 앞 세션일 때만 잰다 (그 사이 세션이 더 비면 전일 종가를 모른다 → None). 위험 지표는
+    봉이 있는 날까지로 잰 그대로이고 `stats_as_of` 가 그 날을 말한다.
+
+    '마지막 봉의 날짜가 그 세션 이상' 만으로는 모자란다 — 그 세션이 **봉 안에 실제로 있어야**
+    한다. 야후 5일 일봉이 11-24 를 빼고 오늘(11-25) 장중 행만 주면 마지막 봉은 11-25 라 날짜
+    비교는 통과하는데, 11-24 세션은 없다. 그때 ok:true 로 나가 RSI·변동성·VaR 가 한 세션을
+    건너뛴 채 최신처럼 보였다 (2026-11-25 검토 correctness:1). 그래서 마지막 확정 세션과 마지막
+    봉 바로 앞 세션이 봉에 있는지 본다. 빠졌으면 behind=true·ok=false·missing_date — 봉을 지어내지
+    않는다 (시가를 모른다). 등락률은 `_day_change` 가 이미 바로 앞 세션 기준으로 쟀다.
+    """
+    from backend.services.market_data import data_freshness
+    last = refresh.get("last_date")
+    fr = data_freshness(sym, last)
+    expected, behind = fr["expected_as_of"], fr["behind"]
+    # 캘린더가 막 끝난 세션을 놓쳐도(그 세션 Close 가 NaN 인 동안 다시 만들어지면 빠진다 —
+    # `_behind_price_cutoff` 주석) 이 프로세스가 그 세션의 공식 종가를 알면 그날까지 와야 한다.
+    official_day = _kr_latest_official_day(sym)
+    if official_day is not None and (expected is None or official_day > expected):
+        expected = official_day
+    missing = None
+    if expected is not None and last is not None:
+        behind = last < expected
+        if behind:
+            missing = expected
+        else:
+            dates = {r.get("date") for r in (out.get("ohlcv") or [])}
+            want = {expected}
+            prev = _prev_session(sym, last)
+            if prev is not None and prev <= expected:
+                want.add(prev)
+            gone = sorted(d for d in want if d not in dates)
+            if gone:
+                missing, behind = gone[-1], True
+                logger.warning("종목 상세의 봉에 확정 세션 %s 가 없다 (%s: 마지막 봉 %s) — ok=false",
+                               gone, sym, last)
+    refresh = {**refresh, "behind": behind, "expected_date": expected, "price_as_of": last,
+               "missing_date": missing}
+    if behind:
+        refresh["ok"] = False
+    if behind and last is not None and expected is not None and last < expected:
+        hdr = _official_header(sym, expected, out.get("ohlcv") or [])
+        if hdr is not None:
+            out = {**out, "risk": {**(out.get("risk") or {}),
+                                   "current_price": hdr["price"], "change_pct": hdr["change_pct"]}}
+            refresh["price_as_of"] = expected
+        logger.warning("종목 상세가 마지막 확정 세션보다 뒤처졌다 (%s: 마지막 봉 %s, 세션 %s, 헤더 %s)",
+                       sym, last, expected, "공식 종가" if hdr is not None else "마지막 봉")
+    return {**out, "bars_refresh": refresh}
+
+
+def _prev_session(sym: str, day: str) -> "str | None":
+    """그 날 **바로 앞의 개장일** (YYYY-MM-DD). 확정 세션을 잴 수 없는 티커면 None.
+
+    판정 대상인지는 `market_data.last_session_for` 가 정한다 (확정 세션 판정의 단일 지점) —
+    None 이면 캘린더를 묻지 않는다. 그날 09:00 에 물으면 '직전에 끝난 세션' 이다.
+    """
+    from datetime import time as _time
+    from backend.services import market_data as md
+    from backend.services.market_calendar import (
+        ET, KST, last_completed_kr_session, last_completed_session,
+    )
+    try:
+        if md.last_session_for(sym) is None:
+            return None
+        d = date.fromisoformat(day)
+        cal = md.session_calendar_of(sym)
+        if cal == "KR":
+            return last_completed_kr_session(datetime.combine(d, _time(9, 0), KST)).isoformat()
+        if cal == "US":
+            return last_completed_session(datetime.combine(d, _time(9, 0), ET)).isoformat()
+    except Exception:
+        logger.warning("직전 세션 판정 실패 (%s, %s) — 바로 앞 봉으로 잰다", sym, day, exc_info=True)
+    return None
+
+
+def _official_close(sym: str, day: str) -> Optional[float]:
+    """그 세션의 공식 종가를 이 프로세스가 알면 (한국 — `live_quotes.kr_session_record`). 모르면 None."""
+    from backend.services.market_calendar import uses_kr_session_calendar
+    if not uses_kr_session_calendar(sym):
+        return None
+    from backend.services.live_quotes import kr_session_record
+    try:
+        rec = kr_session_record(sym, date.fromisoformat(day))
+    except Exception:
+        logger.warning("공식 종가 기록 조회 실패 (%s, %s)", sym, day, exc_info=True)
+        return None
+    return rec["close"] if rec else None
+
+
+def _day_change(sym: str, tail: "list[tuple[str, float]]", raw_last: "float | None" = None) -> Optional[float]:
+    """마지막 값의 등락률(%) — **바로 앞 세션**의 종가 대비. 모르면 None.
+
+    tail = 마지막 두 행 [(날짜, 수정 종가)] (오름차순). 바로 앞 행이 바로 앞 세션이면(또는
+    캘린더가 없는 티커면) 그 행 대비다. 그 세션 봉이 빠졌으면 그 세션의 공식 종가(아는 경우,
+    체결가 `raw_last` 대비), 그것도 모르면 None — 두 세션 변동을 하루 등락으로 내보내지 않는다
+    (§2.3, `_official_header` 와 같은 규칙). 행이 하나뿐이면 None (0% 가 아니다 — 0 은 보합이다).
+    """
+    if not tail:
+        return None
+    last_day, last_v = tail[-1]
+    prev = _prev_session(sym, last_day)
+    if len(tail) >= 2 and (prev is None or tail[-2][0] >= prev):
+        p = tail[-2][1]
+        return round((last_v / p - 1) * 100, 2) if p and p > 0 else None
+    if prev is None:
+        return None
+    official = _official_close(sym, prev)
+    if official is not None and raw_last:
+        return round((raw_last / official - 1) * 100, 2)
+    logger.warning("등락률을 잴 수 없다 (%s: 마지막 봉 %s, 바로 앞 세션 %s 의 봉·공식 종가가 없다) — None",
+                   sym, last_day, prev)
+    return None
+
+
+def _kr_latest_official_day(sym: str) -> "str | None":
+    """한국 종목이면 이 프로세스가 아는 가장 최근 확정 세션(공식 종가가 있는 날). 없으면 None."""
+    from backend.services.market_calendar import uses_kr_session_calendar
+    if not uses_kr_session_calendar(sym):
+        return None
+    from backend.services.live_quotes import kr_latest_official_close
+    try:
+        rec = kr_latest_official_close(sym)
+    except Exception:
+        logger.warning("한국 공식 종가 기록 조회 실패 (%s)", sym, exc_info=True)
+        return None
+    return rec[0].isoformat() if rec else None
+
+
+def _official_header(sym: str, day: str, rows: list) -> "dict | None":
+    """그 세션의 공식 종가로 만든 헤더 {price, change_pct}. 공식 종가를 모르면 None."""
+    from backend.services.market_calendar import (
+        KST, last_completed_kr_session, uses_kr_session_calendar,
+    )
+    if not uses_kr_session_calendar(sym):
+        return None
+    from datetime import time as _time
+    from backend.services.live_quotes import kr_session_record
+    try:
+        d = date.fromisoformat(day)
+        rec = kr_session_record(sym, d)
+        if rec is None:
+            return None
+        # 그 세션 바로 앞의 개장일 — 그날 09:00 에 물으면 '직전에 끝난 세션' 이다.
+        prev_day = last_completed_kr_session(datetime.combine(d, _time(9, 0), KST)).isoformat()
+    except Exception:
+        logger.warning("공식 종가 헤더 계산 실패 (%s, %s) — 마지막 봉으로 둔다", sym, day, exc_info=True)
+        return None
+    change = None
+    last = rows[-1] if rows else None
+    if last is not None and last.get("date") == prev_day and (last.get("close") or 0) > 0:
+        change = round((rec["close"] / float(last["close"]) - 1) * 100, 2)
+    return {"price": round(rec["close"], 2), "change_pct": change}
+
+
+def _behind_price_cutoff(sym: str, last_date: str) -> bool:
+    """본문의 마지막 봉이 '값이 있을 수 있는 가장 늦은 날' 보다 앞서는가.
+
+    `last_completed_kr_session` 이 아니라 `kr_price_cutoff` 를 쓴다 — KRX 캘린더는 Close 로
+    개장일을 세서, 막 끝난 세션의 Close 가 NaN 인 동안 다시 만들어지면 그날이 빠진다
+    (2026-11-25 01:47 실측). 그때도 이 판정은 그날을 기다린다. 휴장일 평일이면 한 번
+    더 받을 뿐이다 (최근 봉은 30분 캐시). 캘린더가 없는 종목은 덧씌우지 않는다.
+    """
+    from backend.services.market_calendar import (
+        kr_price_cutoff, us_price_cutoff, uses_kr_session_calendar, uses_us_session_calendar,
+    )
+    try:
+        if uses_kr_session_calendar(sym):
+            return last_date < kr_price_cutoff().isoformat()
+        if uses_us_session_calendar(sym):
+            return last_date < us_price_cutoff().isoformat()
+    except Exception:
+        logger.warning("마지막 봉 뒤처짐 판정 실패 (%s) — 덧씌우지 않는다", sym, exc_info=True)
+    return False
+
+
+def _adj_factor(row: dict) -> float:
+    """본문 한 행의 수정 종가 / 체결 종가. 모르면 1."""
+    a, c = row.get("adj_close"), row.get("close")
+    try:
+        a, c = float(a), float(c)
+    except (TypeError, ValueError):
+        return 1.0
+    return a / c if c > 0 and a > 0 and a == a and c == c else 1.0
 
 # ── 펀더멘털 ──────────────────────────────────────────────────────────────────
 #
@@ -792,17 +1279,61 @@ def _fmp_fundamentals(sym: str, fsym: str) -> "tuple[dict, bool]":
     return info, ok
 
 
+_YF_INFO_TTL = 12 * 3600
+
+
+def _yf_info(sym: str) -> dict:
+    """yfinance `Ticker.info` — 공용 캐시(DB, 12시간)를 거친다. 실패는 예외로 올린다.
+
+    모든 사용자에게 같은 값이라 인스턴스·사용자를 넘어 나눠 쓴다 (services/shared_cache).
+    예전에는 캐시가 없어 상세 본문(ticker_analytics)이 빠질 때마다 — 한국 종목은 네이버
+    PER 이 실패하면 본문이 DB 에 안 남으므로 매번 — 야후를 불렀다. 실패·빈 응답은 값으로
+    남기지 않고 2분만 기억한다 (그동안은 예외 — 호출자가 N/A 로 그리고 로그를 남긴다).
+    """
+    from backend.services import shared_cache
+
+    def _fetch():
+        info = yf.Ticker(sym).info or {}
+        # 야후는 없는 종목·레이트리밋에 {} 나 {'trailingPegRatio': None} 같은 껍데기를 준다 —
+        # 값이 하나도 없으면 '받지 못함' 이다 (12시간 동안 빈 재무로 박히지 않게).
+        if not any(v is not None for v in info.values()):
+            return None
+        return shared_cache.json_safe(info)
+
+    key = f"yf_info:v1:{shared_cache.ticker_market(sym)}:{sym}"
+    info = shared_cache.get_or_fetch(key, _fetch, ttl=_YF_INFO_TTL, neg_ttl=120,
+                                     label=f"yfinance info {sym}")
+    if info is None:
+        raise RuntimeError(f"yfinance info 를 받지 못했다 ({sym})")
+    return dict(info)
+
+
 def _fundamentals(sym: str) -> "tuple[dict, bool]":
     """(yfinance info 모양의 dict, 성공 여부). 실패해도 예외를 올리지 않는다 — 로그를 남긴다."""
     fsym = _fmp_equity_symbol(sym)
     if fsym is not None:
         return _fmp_fundamentals(sym, fsym)
+    from backend.services.kr_valuation import apply_kr_valuation, is_kr
     try:
-        return (yf.Ticker(sym).info or {}), True
+        info, ok = _yf_info(sym), True
     except Exception as e:
         logger.warning("펀더멘털(info) 조회 실패 (%s) — 섹터·시총·P/E·배당이 N/A 로 나간다: %s",
                        sym, e, exc_info=True)
-        return {}, False
+        info, ok = {}, False
+    if not is_kr(sym):
+        return info, ok
+    # 한국 종목: 야후는 trailingPE 를 주지 않고 forwardPE·pegRatio 는 엉터리다 —
+    # PER·추정PER·PBR 을 네이버에서 받는다 (services/kr_valuation 머리말). 네이버가
+    # 실패해 대체 값(시총 ÷ TTM 순이익)으로 나간 본문은 DB 캐시(24h)에 넣지 않는다.
+    info = apply_kr_valuation(sym, info)
+    return info, ok and info.get("valuationSource") == "naver"
+
+
+# 공용 본문의 모양 버전. 본문은 ticker_analytics(DB)에 24시간 남는다 — 모양이 바뀌면
+# 올려서 옛 본문을 읽지 않게 한다. v2: 캔들 미조정 + adj_close · ohlc_adjusted (D-2),
+# 한국 배당수익률 12개월 실지급 (D-1), Wilder RSI·공포 패널 원값 (Q-11).
+# v3: 한국 P/E·Forward P/E 네이버, 야후 pegRatio 버림 (services/kr_valuation).
+_BODY_VERSION = 3
 
 
 @router.get("/{ticker}/detail")
@@ -811,6 +1342,7 @@ def get_ticker_detail(
     period: str = Query("1y", pattern="^(1m|3m|6m|1y|2y|5y)$"),
     _auth: Optional[dict] = Depends(optional_user),
     market: str = Depends(market_param),
+    _quota: Optional[dict] = Depends(anon_quote_limit),      # 비로그인 IP 한도 (D-3)
 ):
     """종목 상세: OHLCV + 이평선/BB/스토케스틱 + 펀더멘털 + 성과 + 리스크 + VaR
 
@@ -832,10 +1364,12 @@ def get_ticker_detail(
     # optimizer 는 사용자 보유 종목에 의존하므로 캐시하지 않고 매번 계산한다.
     from backend.db import ticker_analytics_repo as ta_repo
 
-    mem_key = f"ticker_detail_{sym}_{period}"
+    mem_key = f"ticker_detail:v{_BODY_VERSION}:{sym}_{period}"
     shared = _cache_get(mem_key, 900)
     if shared is None:
         shared = ta_repo.get_cached(sym, period)
+        if shared is not None and shared.get("body_version") != _BODY_VERSION:
+            shared = None          # 옛 모양의 본문 — 다시 계산한다 (위 _BODY_VERSION)
         if shared is not None:
             _cache_put(mem_key, shared)
 
@@ -845,8 +1379,14 @@ def get_ticker_detail(
                         "optimizer": _build_optimizer_block(sym, uid, None, market)}
         return out
 
+    # 방금 '데이터 없음' 을 받은 티커는 공급원을 다시 부르지 않는다 (D-3 — 상장 목록에
+    # 있는 종목은 기억하지 않는다: market_data.remember_missing_ticker).
+    from backend.services.market_data import is_known_missing, remember_missing_ticker
+    if is_known_missing(sym):
+        raise HTTPException(status_code=404, detail=f"{sym} 데이터 없음")
+
     try:
-        hist = _chart_history(sym, period)
+        hist, candles, ohlc_adjusted = _chart_history(sym, period)
     except Exception as e:
         # 종목 상세 모달이 detail 을 그대로 보여 준다. 라이브러리 예외 문구(접속
         # 주소·HTTP 오류 원문)는 로그로만 남긴다.
@@ -854,42 +1394,56 @@ def get_ticker_detail(
                                 message="시세를 받아오지 못했습니다. 잠시 후 다시 시도해 주세요.")
 
     # 장중 부분 데이터(오늘 행) NaN Close 제거 — yfinance는 장중에 Close=NaN 행을 반환할 수 있음
-    hist = hist[hist["Close"].notna()]
+    hist = hist[hist["Close"].notna()] if hist is not None else pd.DataFrame()
+    candles = candles[candles["Close"].notna()] if candles is not None and not candles.empty else hist
 
     if hist.empty or len(hist) < 5:
+        remember_missing_ticker(sym)
         raise HTTPException(status_code=404, detail=f"{sym} 데이터 없음")
 
     # ── 종가 Series ──────────────────────────────────────────────────────────
+    # closes = 배당 반영 수정 종가 → 수익률·변동성·VaR·RSI·퀀트·국면·성과.
+    # c_close = 캔들(체결가) → 이평선·BB·스토캐스틱 (차트 위에 겹쳐 그리므로 캔들과 같은 가격).
     closes = hist["Close"]
     current = float(closes.iloc[-1])
-    prev    = float(closes.iloc[-2]) if len(closes) > 1 else current
+    c_close = candles["Close"].astype(float)
+    # 등락률은 바로 앞 **세션** 대비 (`_day_change`) — 바로 앞 행이 아니다. 그 세션이 빠진
+    # 이력이면(야후 구멍) 두 세션 변동이 하루 등락으로 나갔다 (2026-11-25 검토 correctness:1).
+    day_change = _day_change(
+        sym, [(dt.strftime("%Y-%m-%d"), float(v)) for dt, v in closes.iloc[-2:].items()],
+        raw_last=float(c_close.iloc[-1]) if len(c_close) else None)
 
     # ── 이평선 ──────────────────────────────────────────────────────────────
-    ma20  = closes.rolling(20).mean()
-    ma50  = closes.rolling(50).mean()
-    ma200 = closes.rolling(200).mean()
+    ma20  = c_close.rolling(20).mean()
+    ma50  = c_close.rolling(50).mean()
+    ma200 = c_close.rolling(200).mean()
 
     # ── BB ──────────────────────────────────────────────────────────────────
-    bb = _calc_bb(closes)
+    bb = _calc_bb(c_close)
 
     # ── 스토케스틱 ──────────────────────────────────────────────────────────
-    stoch = _calc_stoch(hist)
+    stoch = _calc_stoch(candles)
 
     # ── OHLCV + 지표 합산 ───────────────────────────────────────────────────
     def _fv(s: pd.Series, i: int) -> Optional[float]:
         v = s.iloc[i]
         return None if (pd.isna(v) or math.isinf(float(v))) else round(float(v), 4)
 
+    adj_by_date = {dt.strftime("%Y-%m-%d"): float(v) for dt, v in closes.items() if pd.notna(v)}
     ohlcv = []
-    for i, (dt, row) in enumerate(hist.iterrows()):
+    for i, (dt, row) in enumerate(candles.iterrows()):
+        d = dt.strftime("%Y-%m-%d")
+        adj_close = adj_by_date.get(d)
         ohlcv.append({
-            "date":     dt.strftime("%Y-%m-%d"),
+            "date":     d,
             "open":     round(float(row["Open"]),   4),
             "high":     round(float(row["High"]),   4),
             "low":      round(float(row["Low"]),    4),
             "close":    round(float(row["Close"]),  4),
+            # 그날의 배당 반영 수정 종가 — 덧씌우기(_overlay_recent_bars)가 성과를 다시 잴 때 쓴다.
+            "adj_close": round(adj_close, 4) if adj_close is not None else None,
             # 거래량이 없는 계열(국채 금리)은 0 — yfinance 도 금리 지수에 0 을 줬다.
-            "volume":   int(row["Volume"]) if pd.notna(row["Volume"]) else 0,
+            "volume":   int(row["Volume"]) if "Volume" in row.index and pd.notna(row["Volume"]) else 0,
             "ma20":     _fv(ma20,  i),
             "ma50":     _fv(ma50,  i),
             "ma200":    _fv(ma200, i),
@@ -938,25 +1492,13 @@ def get_ticker_detail(
     # ── 수익률 — 차트 기간과 따로 장기 종가로 (_performance 주석) ─────────────
     performance = _performance(closes, _long_closes(sym))
 
-    # ── 리스크 지표 ─────────────────────────────────────────────────────────
-    returns = closes.pct_change().dropna()
-    vol_ann = round(float(returns.std() * math.sqrt(252) * 100), 1) if len(returns) >= 10 else None
-    rsi14   = _calc_rsi(closes)
+    # ── 리스크 지표 · VaR — 덧씌우기와 같은 함수 (_risk_stats) ─────────────────
+    stats = _risk_stats(closes, hist)
     # 베타가 없으면 None(화면 N/A)이다. 1.0 은 '시장과 똑같이 움직인다' 는 측정값이라
     # 모르는 것을 그렇게 채우면 근거 있는 결론으로 읽힌다 (§2.3). ETF·신규 상장이 해당.
     beta    = _safe(info.get("beta"))
-
-    # ── VaR (Historical Simulation, 95%) ────────────────────────────────────
-    ret_1y = returns.tail(252)
-    var95: Optional[float] = None
-    return_dist: list[dict] = []
-    if len(ret_1y) >= 30:
-        var95 = round(float(np.percentile(ret_1y.values, 5) * 100), 2)
-        counts, bins = np.histogram(ret_1y.values * 100, bins=40)
-        return_dist = [
-            {"x": round(float(b), 3), "count": int(c)}
-            for b, c in zip(bins[:-1], counts)
-        ]
+    # 퀀트 스코어 입력 — NaN·문자는 '모름'(None) 으로 (DB 의 JSON 에 NaN 을 넣을 수 없다).
+    quant_inputs = {k: _safe(info.get(k)) for k in _QUANT_INFO_KEYS}
 
     # 배당수익률이 없는 것과 0% 인 것은 다르다. yfinance 가 필드를 안 주면
     # '무배당' 이 아니라 '모름' 이다 — 0.0 으로 채우면 배당주를 무배당으로
@@ -971,12 +1513,25 @@ def get_ticker_detail(
     # 주의: 같은 info dict 안에서도 필드마다 단위가 다르다. payoutRatio
     # (0.1204 = 12%)·profitMargins(0.276 = 27.6%)·returnOnEquity 는 여전히
     # 분수다. "yfinance 비율은 전부 퍼센트" 로 일반화하면 안 된다.
-    div_yield = _safe(info.get("dividendYield"), None)
+    #
+    # 한국 종목은 야후 값을 쓰지 않는다 — 최근 12개월 실지급 ÷ 현재가(체결가) (D-1).
+    if sym.endswith((".KS", ".KQ")):
+        div_yield = _kr_dividend_yield(sym, float(c_close.iloc[-1]))
+        if div_yield is None:
+            # 배당 이력을 못 받았을 때만 네이버 배당수익률(퍼센트, 최근 결산 기준)로 채운다.
+            div_yield = _safe(info.get("naverDividendYield"), None)
+    else:
+        div_yield = _safe(info.get("dividendYield"), None)
 
     result = {
         "ticker":  sym,
         "period":  period,
+        "body_version": _BODY_VERSION,
         "ohlcv":   ohlcv,
+        # 캔들(ohlcv 의 open/high/low/close)이 배당 반영 수정주가인가 (D-2).
+        # False = 실제 체결가(분할만 반영). True = 수정주가 — 미국 주식·ETF (화면은 이 종목을
+        # TradingView 위젯으로 그린다). 계산(성과·리스크·VaR·퀀트)은 언제나 수정주가다.
+        "ohlc_adjusted": bool(ohlc_adjusted),
         "info": {
             "name":       info.get("longName") or sym,
             "sector":     info.get("sector")   or "N/A",
@@ -988,18 +1543,19 @@ def get_ticker_detail(
         "performance": performance,
         "risk": {
             "beta":         beta,
-            "volatility":   vol_ann,
-            "avg_volume":   _avg_volume(hist),
-            "rsi14":        rsi14,
+            "volatility":   stats["volatility"],
+            "avg_volume":   stats["avg_volume"],
+            "rsi14":        stats["rsi14"],
             "current_price": round(current, 2),
-            "change_pct":   round((current / prev - 1) * 100, 2),
+            "change_pct":   day_change,
         },
         "var": {
-            "var95":       var95,
-            "return_dist": return_dist,
+            "var95":       stats["var95"],
+            "return_dist": stats["return_dist"],
         },
-        # ── 향후 개발 예정 (placeholder) ──────────────────────────────────
-        "quant": _build_quant_block(sym, uid, closes, hist, info),
+        "quant": _build_quant_block(sym, uid, closes, hist, {**info, **quant_inputs}),
+        # 덧씌우기가 퀀트 점수를 최근 봉으로 다시 잴 때 쓰는 펀더멘털 네 값.
+        "quant_inputs": quant_inputs,
     }
 
     # 공용 본문을 메모리 + DB 양쪽에 저장 (다음 호출자는 즉시 사용)
@@ -1010,11 +1566,20 @@ def get_ticker_detail(
         logger.warning("펀더멘털이 빠진 본문이라 DB 캐시(24h)에 넣지 않는다 (%s, %s)", sym, period)
 
     # 사용자별 optimizer 는 캐시에 넣지 않고 응답에만 덧붙인다.
-    # 방금 받은 시세라 덧씌울 것이 없다 — 마지막 봉의 성격만 적는다.
+    # 방금 받은 시세라도 마지막 세션이 빠졌을 수 있다 — 위에서 Close 가 NaN 인 행을
+    # 지웠다 (한국은 마감 뒤 몇 시간 동안 그날 Close 가 NaN 이다). 그러면 덧씌우기로
+    # 그 봉을 붙이고 지표를 다시 잰다 (`_behind_price_cutoff`).
     last_date = ohlcv[-1]["date"]
-    out = {**result, "bars_refresh": {
-        "ok": True, "last_date": last_date,
-        "live": last_date == _exchange_today(sym) and _session_open_now(sym)}}
+    if _behind_price_cutoff(sym, last_date):
+        out = _overlay_recent_bars(result, sym)
+    else:
+        # 마지막 봉이 '값이 있을 수 있는 가장 늦은 날' 까지 왔다. 그래도 덧씌우기와 같은 판정을
+        # 거친다 — 예전에는 여기서 behind:false 를 박아 넣어, 마지막 봉은 오늘인데 그 앞 확정
+        # 세션이 빠진 이력(야후 구멍)이 ok:true 로 나갔다 (2026-11-25 검토 correctness:1).
+        out = _with_freshness(result, sym, {
+            "ok": True, "last_date": last_date,
+            "live": last_date == _exchange_today(sym) and _session_open_now(sym),
+            "stats_as_of": last_date, "quant_as_of": last_date, "perf_as_of": last_date})
     out["quant"] = {**out.get("quant", {}),
                     "optimizer": _build_optimizer_block(sym, uid, closes, market)}
     return out

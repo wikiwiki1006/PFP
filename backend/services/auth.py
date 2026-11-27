@@ -150,6 +150,10 @@ def _bearer(authorization: Optional[str]) -> Optional[str]:
 # 만료가 없으면 DB 와 어긋난 채 굳어버린다 (is_registered 주석 참고).
 _registered: dict[str, float] = {}
 _REGISTRATION_TTL_SECONDS = 60.0
+# DB 를 확인할 수 없을 때 마지막 확인을 믿어 주는 상한. 무한정 믿으면 탈퇴한 계정이
+# 장애 내내 통과한다 (실패 시 닫는다, §2.3). 짧은 순단만 넘기는 길이다.
+_REGISTRATION_GRACE_SECONDS = 600.0
+_grace_logged: dict[str, float] = {}
 
 
 def forget_registration(uid: str) -> None:
@@ -178,17 +182,28 @@ def is_registered(uid: str) -> bool:
     seen_at = _registered.get(uid)
     if seen_at is not None and now - seen_at < _REGISTRATION_TTL_SECONDS:
         return True
+    from backend.db import DBBusy, DBUnavailable
+    from backend.db.users_repo import user_exists
     try:
-        from backend.db.users_repo import get_user
-        if get_user(uid):
-            _registered[uid] = now
+        exists = user_exists(uid)
+    except Exception as e:
+        # **확인 불가는 미가입이 아니다.** 예전에는 둘을 같은 False 로 돌려줘, DB 가
+        # 잠깐 흔들리는 동안 로그인한 사용자가 403 "가입되지 않은 계정입니다" 를 받고
+        # 화면에서 로그아웃됐다 (ISSUES Q-41). 직전에 확인된 계정만 짧게 믿어 주고,
+        # 그 밖은 503 계열(DBUnavailable)로 올린다 — 인증을 통과시키지는 않는다.
+        if seen_at is not None and now - seen_at < _REGISTRATION_GRACE_SECONDS:
+            if now - _grace_logged.get(uid, 0.0) >= _REGISTRATION_TTL_SECONDS:
+                _grace_logged[uid] = now
+                logger.warning(f"가입 확인 불가 (DB) — 직전 확인을 믿는다 uid={uid}: {e}")
             return True
-        # DB 에 없다 — 캐시에 남아 있던 옛 판단을 지운다.
-        _registered.pop(uid, None)
-    except Exception as e:                     # DB 미연결 — 인증을 통과시키지 않는다
-        logger.warning(f"가입 확인 실패 {uid}: {e}")
-        # DB 를 못 읽었을 뿐이라면 아직 유효한 캐시는 그대로 믿는다.
-        return seen_at is not None
+        if isinstance(e, DBBusy):
+            raise
+        raise DBUnavailable("지금 계정을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.") from e
+    if exists:
+        _registered[uid] = now
+        return True
+    # DB 에 없다 — 캐시에 남아 있던 옛 판단을 지운다.
+    _registered.pop(uid, None)
     return False
 
 
@@ -254,6 +269,8 @@ def current_user(user: dict = Depends(verified_user)) -> dict:
     401 이 아니라 403 을 쓴다 — 토큰 자체는 유효하므로 재로그인해도 소용없고,
     프론트가 "가입이 필요합니다" 안내로 분기할 수 있어야 한다.
     """
+    # DB 를 확인할 수 없으면 is_registered 가 DBUnavailable 을 올리고 main 의
+    # 핸들러가 503 으로 바꾼다 (ISSUES Q-41).
     if not is_registered(user["uid"]):
         raise HTTPException(
             status_code=403,
@@ -274,7 +291,11 @@ def optional_user(
         user = verified_user(authorization)
     except HTTPException:
         return None
-    return user if is_registered(user["uid"]) else None
+    from backend.db import DBBusy
+    try:
+        return user if is_registered(user["uid"]) else None
+    except DBBusy:
+        return None          # 비로그인 허용 경로 — 확인 못 하면 익명으로 처리한다
 
 
 def require_uid(user: dict = Depends(current_user)) -> str:

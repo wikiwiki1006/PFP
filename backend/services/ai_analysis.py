@@ -109,7 +109,13 @@ def build_macro_block(market: str) -> str:
             if not block.strip():
                 logger.warning("한국 거시지표를 하나도 받지 못했다")
                 return _failed("한국은행 지표를 하나도 받지 못했습니다")
-            return block
+            # 이 블록의 값(기준금리·국고채·물가)에는 전일 대비 등락이 없다. 같은
+            # 프롬프트의 시장 지표 블록에는 미국 10년물의 등락이 있어서, 모델이 그 등락을
+            # 국고채에 붙였다 — "국고채 10년물 3.857% (전일 -2.38%)" (Q-23, 2026-11-22 PDF).
+            # 등락이 없다는 사실을 블록 안에 적는다.
+            return (block.rstrip() + "\n  (위 한국 지표는 최신 발표·고시 수준값이며 전일 대비 "
+                    "등락은 제공되지 않습니다 — 등락률을 붙이지 말고, 다른 줄(해외 참고 지표)의 "
+                    "등락을 한국 지표에 옮기지 마세요.)")
 
         from backend.services.market_data import get_fred_macro
         fred = get_fred_macro(ttl=3600)
@@ -199,10 +205,134 @@ def _volatility_row(market: str) -> str:
 
 # 가격 표 안에서 '그 시장 변동성 지수 줄' 이 들어갈 자리. 가격 조회 대상이 아니다.
 _VOL_ROW = "__volatility_index__"
+# 한국 블록에서 해외 참고 지표 앞에 머리줄이 들어갈 자리 (가격 조회 대상 아님).
+_REF_HEAD = "__reference_head__"
+# 값이 금리(%)인 티커 — 등락을 상대 %가 아니라 bp 로 적는다.
+_RATE_TICKERS = {"^TNX", "^IRX"}
+
+# 상단 시세 띠(`/api/market/snapshot`)와 **같은 인자**로 실시간 시세를 읽는다 — 같은
+# market_snapshot 행을 읽으므로 같은 시각에는 같은 값이 나간다 (ISSUES Q-4).
+_LIVE_MAX_AGE_SEC = 60
+_LIVE_INTERVAL = "5m"
+# 이보다 오래된 실시간 값은 '지금 값' 으로 쓰지 않는다. 출처 재조회가 실패하면
+# get_quotes 는 묵은 캐시를 그대로 돌려준다 — 그걸 실시간이라고 적으면 거짓이다.
+# (routers/market 의 스냅샷 신선도 한계와 같은 15분.) 장이 닫혀 값이 움직일 수 없는
+# 티커는 마지막 종가 확정 뒤에 기록된 값이면 나이와 무관하게 현재 값이다.
+_LIVE_ACCEPT_AGE_SEC = 15 * 60
+
+
+def _pos_float(v) -> "float | None":
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and f not in (float("inf"), float("-inf")) and f > 0 else None
+
+
+def _closed_and_current(ticker: str, quote: dict) -> bool:
+    """장이 닫혀 값이 움직일 수 없고, 캐시 값이 마지막 종가 확정 뒤에 기록됐는가."""
+    try:
+        from backend.services.market_calendar import price_can_move
+        from backend.services.live_quotes import _predates_last_close
+        return (not price_can_move(ticker)) and not _predates_last_close(ticker, quote)
+    except Exception:
+        # 판단을 못 하면 실시간으로 인정하지 않는다 — 일봉 종가로 내려가고 그렇게 적힌다.
+        logger.warning("실시간 시세 신선도 판단 실패 (%s) — 일봉 종가로 대체", ticker,
+                       exc_info=True)
+        return False
+
+
+def _live_market_quotes(tickers: list[str]) -> dict[str, dict]:
+    """시나리오 입력용 실시간 시세 — 상단 시세 띠와 같은 출처 (`live_quotes`, 60초 캐시).
+
+    반환 {ticker: {"price", "prev", "pct", "at"(UTC datetime)}}. `pct` 는 띠가 그리는
+    `change_1d_pct` 그대로다 (직전 거래일 종가 대비). 못 받았거나 묵은 티커는 빠진다 —
+    호출자가 일봉 종가로 메우고 **그렇게 적는다**.
+
+    예전 시나리오 입력은 일봉 DB 의 마지막 두 관측치였다. 장중이면 어제 종가이고, 24시간
+    자산은 주말 행을 지운 탓에 기준일까지 어긋나, 같은 시각 상단 띠와 BTC 가 $58,883
+    −4.88% 대 약 $60.7k +1.1%, WTI 가 +0.24% 대 +2.13% 로 달랐다 (ISSUES Q-4).
+    """
+    from datetime import datetime, timedelta, timezone
+    want = list(dict.fromkeys(tickers))
+    if not want:
+        return {}
+    # 띠에 있는 티커는 **띠와 똑같은 목록**으로 묻는다. yfinance 일괄 다운로드는 묶음의
+    # 시간대로 날짜 경계를 정해서, 같은 CL=F 라도 묶음에 한국 지수가 있으면 KST, 없으면
+    # ET 기준 '전일' 이 된다 (2026-11-27 실측: +1.17% 대 +4.57%). 다른 묶음으로 다시 받으면
+    # 다른 기준의 값이 공용 캐시(market_snapshot)에 덮여 띠까지 흔들린다.
+    try:
+        from backend.services.market_data import SNAPSHOT_TICKERS
+        marquee = list(SNAPSHOT_TICKERS)
+    except Exception:
+        logger.warning("상단 띠 티커 목록을 못 읽었다 — 한 묶음으로 묻는다", exc_info=True)
+        marquee = []
+    groups = []
+    if any(t in marquee for t in want):
+        groups.append(marquee)
+    rest = [t for t in want if t not in marquee]
+    if rest:
+        groups.append(rest)
+
+    raw: dict = {}
+    for group in groups:
+        try:
+            from backend.services.live_quotes import get_quotes
+            raw.update(get_quotes(group, max_age=_LIVE_MAX_AGE_SEC,
+                                  backfill=False, interval=_LIVE_INTERVAL) or {})
+        except Exception:
+            logger.warning("시장 지표 실시간 시세 조회 실패 — 일봉 종가로 진행 (%d종목)",
+                           len(group), exc_info=True)
+    raw = {t: raw[t] for t in want if t in raw}
+
+    now = datetime.now(timezone.utc)
+    out: dict[str, dict] = {}
+    stale: list[str] = []
+    for t, q in (raw or {}).items():
+        if not isinstance(q, dict):
+            continue
+        px = _pos_float(q.get("price"))
+        if px is None:
+            continue
+        try:
+            age = float(q.get("age_sec"))
+        except (TypeError, ValueError):
+            stale.append(t)
+            continue
+        if age > _LIVE_ACCEPT_AGE_SEC and not _closed_and_current(t, q):
+            stale.append(t)
+            continue
+        prev = _pos_float(q.get("prev_close"))
+        try:
+            pct = float(q.get("change_1d_pct"))
+            if pct != pct:
+                pct = None
+        except (TypeError, ValueError):
+            pct = None
+        if pct is None and prev:
+            pct = (px / prev - 1) * 100
+        if prev is None and pct is not None and pct > -100:
+            prev = px / (1 + pct / 100)
+        out[t] = {"price": px, "prev": prev, "pct": pct,
+                  "at": now - timedelta(seconds=max(age, 0.0))}
+    if stale:
+        logger.warning("실시간 시세가 묵어 일봉 종가로 대체: %s", stale[:10])
+    return out
+
+
+def _fmt_live_as_of(at, market: str) -> str:
+    """실시간 시세 기준 시각을 그 시장 시간대로. 시간대를 못 구하면 UTC."""
+    from backend.services.market_calendar import ET, KST
+    from backend.services.markets import normalize as _nz
+    tz, label = (KST, "KST") if _nz(market) == "KR" else (ET, "ET")
+    if tz is None:
+        return at.strftime("%Y-%m-%d %H:%M UTC")
+    return at.astimezone(tz).strftime(f"%Y-%m-%d %H:%M {label}")
 
 
 def gather_yfinance_market_data(market: str = "US") -> str:
-    """DB 캐시 우선, 핵심 지수 누락 시 직접 yfinance 다운로드로 시장 지표 수집.
+    """시장 지표 수집. 실시간 시세(상단 시세 띠와 같은 출처) 우선, 못 받은 티커만
+    일봉 종가(DB 캐시 → 핵심 지수 누락 시 직접 다운로드)로 메우고 그렇게 표시한다.
     배경 스레드에서 실행되므로 블로킹 다운로드 가능."""
     try:
         import pandas as pd
@@ -255,9 +385,13 @@ def gather_yfinance_market_data(market: str = "US") -> str:
             # 한국 시장의 변동성은 VKOSPI 다. 한국 지수 바로 뒤에 두고, 참고용
             # VIX 에는 '미국' 을 붙인다. 예전 한국 블록은 변동성 지표가 'VIX'
             # 하나뿐이었는데 에이전트 3 은 "시장 변동성(VIX)" 을 물었다.
+            # 해외 줄 앞에 머리를 단다. 한국 매크로 PDF 가 "국고채 10년물 3.857% (전일
+            # -2.38%)" 라고 썼는데 −2.38% 는 같은 블록의 미국 10년물 등락이었다 — 국고채
+            # (ECOS)에는 등락이 없고 바로 옆 줄에만 있으니 모델이 그걸 붙였다 (Q-23).
             PRICE_TICKERS = (
                 _kr_first
                 + [(_VOL_ROW, "", "", "")]
+                + [(_REF_HEAD, "", "", "")]
                 + [(t, "미국 VIX" if t == "^VIX" else name, fmt, unit)
                    for t, name, fmt, unit in PRICE_TICKERS if t in _kept]
             )
@@ -271,14 +405,24 @@ def gather_yfinance_market_data(market: str = "US") -> str:
             # 한국어 리포트에 그대로 실리면 모델이 뭘로 옮길지 모른다.
             SECTOR_TICKERS = [(etf, f"{_sector_label(label)}({etf})")
                               for label, etf in _spec.sector_etfs]
-        all_price_tickers  = [t for t, *_ in PRICE_TICKERS if t != _VOL_ROW]
+        all_price_tickers  = [t for t, *_ in PRICE_TICKERS if t not in (_VOL_ROW, _REF_HEAD)]
         all_sector_tickers = [t for t, _ in SECTOR_TICKERS]
         all_tickers = all_price_tickers + all_sector_tickers
 
-        lines = [f"[Current market data — market-data DB] as of {_today()}"]
+        lines = [f"[Current market data] as of {_today()}"]
         cur_price:  dict[str, float] = {}
         prev_price: dict[str, float] = {}
         data_source = ""
+        # 일봉 종가로 메운 티커 → 그 종가의 날짜. 실시간과 섞이면 줄마다 적는다.
+        close_day: dict[str, str] = {}
+
+        # 0) 실시간 시세 — 상단 시세 띠와 같은 출처·같은 기준(직전 거래일 종가 대비).
+        #    못 받은 티커만 아래 일봉 종가로 메운다 (Q-4).
+        live = _live_market_quotes(all_tickers)
+        for t, q in live.items():
+            cur_price[t] = q["price"]
+            if q["prev"] is not None:
+                prev_price[t] = q["prev"]
 
         # 1) DB 캐시 시도
         try:
@@ -305,14 +449,15 @@ def gather_yfinance_market_data(market: str = "US") -> str:
                     # 위치로 고르면 24/7 자산 하나가 인덱스를 오늘까지 끌어와
                     # 주식 티커의 '마지막 행' 이 빈 칸이 된다.
                     for t in all_tickers:
-                        if t not in df_cache.columns:
+                        if t in live or t not in df_cache.columns:
                             continue
                         s = df_cache[t].dropna()
                         if len(s) >= 1:
                             cur_price[t] = float(s.iloc[-1])
+                            close_day[t] = str(s.index[-1])[:10]
                         if len(s) >= 2:
                             prev_price[t] = float(s.iloc[-2])
-                    if cur_price:
+                    if close_day:
                         data_source = "DB 캐시"
         except Exception:
             # ①: 아래 ②(yfinance 직접)가 이어받고, 둘 다 실패하면 프롬프트에
@@ -338,14 +483,15 @@ def gather_yfinance_market_data(market: str = "US") -> str:
                         # 위치로 고르면 한 자산이 오늘 행을 만들었을 때 나머지
                         # 티커의 '오늘' 이 빈 칸이라 전일 값과 짝이 어긋난다.
                         for t in all_tickers:
-                            if t not in closes.columns:
+                            if t in live or t not in closes.columns:
                                 continue
                             s = closes[t].dropna()
                             if len(s) >= 1:
                                 cur_price[t] = float(s.iloc[-1])
+                                close_day[t] = str(s.index[-1])[:10]
                             if len(s) >= 2:
                                 prev_price[t] = float(s.iloc[-2])
-                        if cur_price:
+                        if close_day:
                             data_source = "직접 조회"
                         missing_direct = [t for t in all_tickers if t not in closes.columns]
                         if missing_direct:
@@ -362,28 +508,58 @@ def gather_yfinance_market_data(market: str = "US") -> str:
         if not cur_price:
             lines.append("  (market price data unavailable — network error or DB not ready)")
         else:
-            lines.append(f"  (source: {data_source})")
+            # 출처를 적는다. 실시간과 일봉 종가가 섞이면 줄마다 어느 쪽인지 적는다 —
+            # 장중에 한 줄은 지금 값, 옆 줄은 어제 종가인데 표시가 없으면 모델은 둘을
+            # 같은 시각의 값으로 읽는다 (§2.3).
+            live_used = [t for t in all_tickers if t in live]
+            daily_used = [t for t in all_tickers if t in close_day]
+            mixed = bool(live_used) and bool(daily_used)
+            if live_used:
+                oldest = min(live[t]["at"] for t in live_used)
+                src = (f"실시간 시세 — 상단 시세 띠와 같은 출처, {_fmt_live_as_of(oldest, market)} 기준"
+                       " (장중 값은 확정 종가가 아님). 등락은 직전 거래일 종가 대비")
+                if daily_used:
+                    src += (f"; 실시간 시세를 못 받은 {len(daily_used)}종목은 일봉 종가({data_source})"
+                            " — 그 줄에 [일봉 종가 날짜] 표시")
+            else:
+                days = sorted(set(close_day.values()))
+                rng = "" if not days else (days[0] if len(days) == 1 else f"{days[0]}~{days[-1]}")
+                src = (f"일봉 종가 — {data_source}, 종가일 {rng}. 실시간 시세를 받지 못해 장중이면 "
+                       "오늘 움직임이 빠져 있음. 등락은 그 종가의 직전 거래일 대비")
+            lines.append(f"  (source: {src})")
             lines.append("")
             lines.append("  [Indices & assets]")
             for t, name, fmt, unit in PRICE_TICKERS:
                 if t == _VOL_ROW:
                     lines.append(_volatility_row(market))
                     continue
+                if t == _REF_HEAD:
+                    lines.append("  [해외 참고 지표 — 한국 지표가 아님. 아래 등락을 한국 금리·지수에 옮기지 말 것]")
+                    continue
                 c = cur_price.get(t)
                 p = prev_price.get(t)
                 if c is None:
                     continue
+                lq = live.get(t)
+                tag = f" [일봉 종가 {close_day[t]} — 실시간 없음]" if mixed and t in close_day else ""
                 # 전일가가 없으면 등락을 쓰지 않는다. '+0.00% d/d' 는 모델에게
                 # '보합' 이지 '모름' 이 아니다 — 그 지수가 안 움직였다는 근거로
                 # 답을 쓰게 된다 (§1.3a).
                 try:
-                    if p:
+                    if p and t in _RATE_TICKERS:
+                        # 금리는 bp 로 적는다. 금리 수준의 '%' 옆에 상대 등락 '%' 를 붙이면
+                        # (4.92% → −2.38%) 금리가 2.38%p 내린 것처럼 읽힌다 — 실제로는 −12bp.
+                        lines.append(f"  {name}: {c:{fmt}}{unit} (전일 대비 {(c - p) * 100:+.1f}bp){tag}")
+                    elif lq is not None and lq["pct"] is not None:
+                        # 실시간은 띠가 그리는 등락 그대로 (같은 값이 같은 시각에 나가야 한다).
+                        lines.append(f"  {name}: {c:{fmt}}{unit} ({lq['pct']:+.2f}% d/d){tag}")
+                    elif lq is None and p:
                         chg = (c / p - 1) * 100
-                        lines.append(f"  {name}: {c:{fmt}}{unit} ({chg:+.2f}% d/d)")
+                        lines.append(f"  {name}: {c:{fmt}}{unit} ({chg:+.2f}% d/d){tag}")
                     else:
-                        lines.append(f"  {name}: {c:{fmt}}{unit} (d/d 불명 — 전일 종가 없음)")
+                        lines.append(f"  {name}: {c:{fmt}}{unit} (d/d 불명 — 전일 종가 없음){tag}")
                 except Exception:
-                    lines.append(f"  {name}: {c:{fmt}}{unit}")
+                    lines.append(f"  {name}: {c:{fmt}}{unit}{tag}")
 
             lines.append("")
             lines.append("  [Sector ETF 1d change]")
@@ -394,12 +570,20 @@ def gather_yfinance_market_data(market: str = "US") -> str:
             for t, name in SECTOR_TICKERS:
                 c = cur_price.get(t)
                 p = prev_price.get(t)
+                lq = live.get(t)
+                if lq is not None:
+                    if lq["pct"] is None:
+                        missing_sectors.append(name)
+                    else:
+                        lines.append(f"  {name}: {lq['pct']:+.2f}%")
+                    continue
                 if c is None or p is None:
                     missing_sectors.append(name)
                     continue
                 try:
                     chg = (c / p - 1) * 100
-                    lines.append(f"  {name}: {chg:+.2f}%")
+                    tag = f" [일봉 종가 {close_day[t]} — 실시간 없음]" if mixed and t in close_day else ""
+                    lines.append(f"  {name}: {chg:+.2f}%{tag}")
                 except Exception:
                     # p 가 0 이면 여기로 온다 — 0 은 가격이 아니다.
                     logger.warning("섹터 변동률 계산 실패 (%s, cur=%s prev=%s)",
@@ -1224,6 +1408,65 @@ def parse_ticker_impacts(raw_text: str) -> list[dict] | None:
 
 # ── AI Analyst 실시간 피드백 ──────────────────────────────────────────────────
 
+# 보유 종목의 섹터는 영문 GICS 이름으로 저장된다("Technology", "Communication
+# Services" — yfinance·FMP 가 주는 값). 그걸 그대로 프롬프트에 넣으니 한국어 피드백
+# 문장 안에 영문 섹터명이 섞였다 (ISSUES L-2). 시장 정의의 섹터 키로 옮긴 뒤
+# `markets.sector_label` 로 한글화한다 — 섹터 ETF 등락도 같은 키로 찾는다.
+#
+# 영문 표기 접기는 `sector_lookup.normalize_sector`(GICS 표준명)가 하고, 이 표는 그
+# 표준명 → 키만 담는다. TODO(통합): markets.py 의 SECTOR_LABEL_KO 옆으로 옮길 수 있다.
+_GICS_SECTOR_KEY: dict[str, str] = {
+    "Technology":             "TECHNOLOGY",
+    "Financials":             "FINANCIALS",
+    "Communication Services": "COMMUNICATION",
+    "Consumer Discretionary": "CONSUMER_DISC",
+    "Healthcare":             "HEALTHCARE",
+    "Industrials":            "INDUSTRIALS",
+    "Consumer Staples":       "CONSUMER_STAPLES",
+    "Energy":                 "ENERGY",
+    "Utilities":              "UTILITIES",
+    "Materials":              "MATERIALS",
+    "Real Estate":            "REAL_ESTATE",
+}
+
+
+def sector_key(raw: "str | None") -> "str | None":
+    """보유 종목의 섹터 문자열 → 시장 정의의 섹터 키 (`TECHNOLOGY` …). 모르면 None."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    from backend.services.markets import SECTOR_LABEL_KO
+    if s.upper() in SECTOR_LABEL_KO:
+        return s.upper()
+    try:
+        from backend.services.sector_lookup import normalize_sector
+        g = normalize_sector(s)
+    except Exception:
+        logger.warning("섹터 표기 정규화 실패 (%r) — 원문으로 찾는다", s, exc_info=True)
+        g = s
+    if g in _GICS_SECTOR_KEY:
+        return _GICS_SECTOR_KEY[g]
+    # "Tech" 처럼 줄인 표기 — 키의 단어와 한쪽이 다른 쪽을 포함하면 같다고 본다
+    # (예전 라우터의 ETF 대조 규칙을 그대로 옮긴 것).
+    low = s.lower()
+    if len(low) < 4:
+        return None
+    for key in SECTOR_LABEL_KO:
+        words = key.lower().replace("_", " ")
+        if words in low or low in words:
+            return key
+    return None
+
+
+def sector_name_ko(raw: "str | None") -> str:
+    """보유 종목 섹터 → 한국어 이름. 키를 모르면 원문, 비었으면 '섹터 미확인'."""
+    key = sector_key(raw)
+    if key:
+        from backend.services.markets import sector_label
+        return sector_label(key)
+    return (raw or "").strip() or "섹터 미확인"
+
+
 # 변동성 지수 등급 경계 (하한, 등급). **두 시장에 같은 값을 쓴다.**
 #
 # 20·30 은 VIX 의 관행 경계다. VKOSPI 에도 맞는지는 두 지수의 일별 종가 분포를
@@ -1439,18 +1682,40 @@ def generate_daily_brief(
     #
     # `title` 도 받아 준다 — 이 리포에서 뉴스 항목 모양이 이미 한 번 바뀌었다.
     # 다만 조용히 넘기지는 않는다. 제목이 없어 버린 항목은 로그에 남긴다.
-    news_lines, dropped = [], 0
-    for n in news_items[:8]:
+    #
+    # 시각: `datetime` 은 유닉스 초다. 예전에는 그 숫자를 그대로 `(1795397400)` 로 적었다 —
+    # 모델도 사람도 읽을 수 없고 시간대도 없었다. `daily_report` 와 같은 표기(`11/26 15:42 ET`
+    # · `KST`)로 적고, 못 읽으면 '시각 미상' 으로 **표시**한다. 기준 세션이 있으면 그 종목 시장
+    # 마감 + 유예 뒤 기사는 뺀다 — 이 브리프의 총평·주목 종목은 그 세션 등락의 원인을 묻는다.
+    from datetime import date as _date
+    from backend.services.daily_report import (
+        _news_epoch, _news_time_label, _session_close_cutoff,
+    )
+    news_lines, dropped, late = [], 0, 0
+    for n in news_items:
+        if len(news_lines) >= 8:
+            break
         headline = n.get("headline") or n.get("title")
         if not headline:
             dropped += 1
             continue
-        when = n.get("datetime") or ""
-        news_lines.append(f"  - [{n.get('ticker', '?')}] {headline}"
-                          + (f" ({when})" if when else ""))
+        tag = n.get("ticker", "?")
+        ts = _news_epoch(n.get("datetime"))
+        sess = (price_data.get(tag) or {}).get("as_of") or (brief_date if len(sessions) == 1 else None)
+        if ts is not None and sess:
+            try:
+                sess_d = _date.fromisoformat(str(sess)[:10])
+            except ValueError:
+                sess_d = None
+            if sess_d is not None and ts > _session_close_cutoff(tag, sess_d, market)[1]:
+                late += 1
+                continue
+        news_lines.append(f"  - [{tag}] {headline} ({_news_time_label(ts, tag, market)})")
     if dropped:
         logger.warning("뉴스 %d건에 제목이 없어 제외했다 (키 목록이 바뀌었을 수 있다)",
                        dropped)
+    if late:
+        logger.info("브리프 뉴스: 기준 세션 마감 뒤 기사 %d건 제외", late)
     top_news = "\n".join(news_lines)
 
     # `build_macro_block` 은 이제 빈 문자열을 돌려주지 않으므로 이 `or` 는

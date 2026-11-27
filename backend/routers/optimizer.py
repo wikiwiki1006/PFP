@@ -36,7 +36,9 @@ _OPTIMIZE_FAILED = "최적화 중 서버 오류가 났습니다. 잠시 후 다�
 # pypfopt 의 ValueError 도 같이 잡으므로 타입만으로는 사용자 문장인지 알 수 없다.
 _OPTIMIZE_USER_REASONS = (
     re.compile(r"가격 데이터 조회 실패 — 종목 티커를 확인해주세요\."),
-    re.compile(r"충분한 데이터를 가진 종목이 2개 미만입니다"),
+    # `portfolio_optimizer._insufficient_data_sentence` — 종목을 이름으로 적은 문장.
+    # 예전 문장은 `(유효: ['AAPL'])` 로 파이썬 리스트를 내보냈다 (ISSUES Q-25).
+    re.compile(r"최적화하려면 시세가 \d+거래일 이상 있는 종목이 2개 이상 필요합니다\."),
 )
 
 
@@ -179,14 +181,24 @@ def _resolve_tickers(explicit: Optional[list[str]]) -> list[str]:
 
     이제 이 함수는 개인 데이터를 전혀 읽지 않는다. 같은 티커 목록이면 누가
     넣어도 같은 결과가 나온다 — 로그인 여부와도 무관하다.
+
+    **서로 다른 종목 2개 미만은 여기서 400 이다** (ISSUES Q-25). 예전에는 1개도
+    통과해서 잡이 뜨고, 뉴스(Perplexity)까지 받고, 비로그인의 시간당 3회 중 1회를
+    쓴 뒤 6초 후에 서비스가 "2개 미만" 으로 실패했다. 종목 하나로는 비중을 나눌
+    수 없으니 비용이 나가기 전에 닫는다. 같은 티커를 두 번 넣은 것도 1개다 —
+    공분산이 특이행렬이 되고 비중이 두 칸으로 갈린다.
     """
-    cleaned = [t.strip().upper() for t in (explicit or []) if t and t.strip()]
-    if cleaned:
-        return cleaned
-    raise HTTPException(
-        status_code=400,
-        detail="최적화할 종목을 직접 입력해 주세요 (2개 이상).",
-    )
+    cleaned = [t.strip().upper() for t in (explicit or [])
+               if isinstance(t, str) and t.strip()]
+    unique = list(dict.fromkeys(cleaned))     # 입력 순서를 지키며 중복 제거
+    if len(unique) >= 2:
+        return unique
+    if not unique:
+        detail = "최적화할 종목을 직접 입력해 주세요 (서로 다른 종목 2개 이상)."
+    else:
+        detail = ("종목이 1개뿐이라 비중을 나눌 수 없습니다. "
+                  "서로 다른 종목을 2개 이상 입력해 주세요.")
+    raise HTTPException(status_code=400, detail=detail)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
