@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| 운영 | https://personalfinancialplatform.web.app (`pfpstudio.io` 는 2026-11-22 부터 NXDOMAIN — 쓰지 않는다) |
+| 운영 | https://zoopzoop.ai.kr (2026-12-01 연결, 가비아 DNS → Firebase Hosting 커스텀 도메인, www 는 루트로 리다이렉트). Firebase 기본 주소 https://personalfinancialplatform.web.app 도 같은 사이트다. `pfpstudio.io` 는 2026-11-22 부터 NXDOMAIN — 쓰지 않는다 |
 | 백엔드 | FastAPI → Cloud Run `pfp-backend` (asia-southeast1). Firebase Hosting 이 `/api/**` 를 리라이트 |
 | 프론트 | React 18 + TypeScript + Vite → Firebase Hosting |
 | DB | PostgreSQL (Neon). 로컬은 도커 postgres 5433 |
@@ -313,7 +313,7 @@ cd frontend && npm run build && cd .. && npx firebase-tools deploy --only hostin
 - 환경변수는 Secret Manager. `gcloud run deploy --set-env-vars` 는 **기존 값을 전부 날린다** → `--update-secrets`.
 - `.dockerignore` 의 비밀값 패턴은 `**/.env` 여야 한다(`backend/.env` 가 이미지에 들어간 적이 있다. 옛 태그에는 아직 남아 있다).
 - `/api/**` 응답은 `Cache-Control: no-store` 다 (`firebase.json` + `main.py` 미들웨어 둘 다). Hosting 이 기본 10분 캐시를 해서 고친 뒤에도 옛 응답이 나가고 사용자 데이터가 섞일 수 있었다.
-- 배포 뒤 상태 확인은 `https://personalfinancialplatform.web.app/api/health` (`{"status","db","snapshot_fresh"}`). `/health` 는 Hosting 이 Cloud Run 으로 넘기지 않아 밖에서는 404 다.
+- 배포 뒤 상태 확인은 `https://zoopzoop.ai.kr/api/health` (`{"status","db","snapshot_fresh"}`). `/health` 는 Hosting 이 Cloud Run 으로 넘기지 않아 밖에서는 404 다.
 - `deploy.sh` 는 운영 배포가 아니다 — 로컬 백엔드를 cloudflared 터널로 잠깐 공개하는 데모용이다.
 
 ---

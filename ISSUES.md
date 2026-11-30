@@ -67,7 +67,7 @@ ISSUES 남은 버그, 그 수정마다 독립 검증 후속까지 고쳐 `dev` �
 
 ### 운영·기타
 
-- **O-0. 사이트 주소는 `https://personalfinancialplatform.web.app` 이다 (운영자 확인 2026-11-25)** — `pfpstudio.io` 는 2026-11-22 부터 NXDOMAIN 이다. **새 도메인 `zoopzoop.ai.kr` (운영자 구매 2026-11-27)** — Firebase Hosting 커스텀 도메인으로 `zoopzoop.ai.kr` 과 `www.zoopzoop.ai.kr`(→ 루트 리다이렉트)를 등록했다. 필요한 DNS: A `@` 199.36.158.100 · TXT `@` `hosting-site=personalfinancialplatform` · CNAME `www` personalfinancialplatform.web.app. 2026-11-30 기준 도메인 네임서버가 응답하지 않는다(DNS server failure) — 운영자가 업체 DNS 설정·저장을 확인한다. 연결되면: Firebase Auth 승인된 도메인 추가, 네이버·카카오 콜백 URL 추가(운영자), `index.html` 대표 주소·CLAUDE.md·README 를 새 도메인으로. 옛 `pfpstudio.io` 커스텀 도메인 항목은 Firebase 에서 지워도 된다.
+- **O-0. 사이트 주소는 `https://zoopzoop.ai.kr` 이다 (2026-12-01 연결)** — 가비아 DNS(A `@` 199.36.158.100 · TXT `@` `hosting-site=personalfinancialplatform` · CNAME `www` personalfinancialplatform.web.app.) → Firebase Hosting 커스텀 도메인, 인증서 발급 완료. `www.zoopzoop.ai.kr` 은 루트로 리다이렉트. Firebase Auth 승인된 도메인과 카카오·네이버 콜백(`/auth/{kakao,naver}/callback`)은 운영자가 추가했다. `index.html` 대표 주소·CLAUDE.md·README 를 바꿨다. 남은 것: Firebase Hosting 에 남은 옛 `pfpstudio.io`·`www.pfpstudio.io` 커스텀 도메인 항목 정리(운영자 판단), 실제 카카오·네이버 로그인을 새 도메인에서 한 번 확인.
 - **O-2. 비로그인 레이트리밋의 IP 는 호출자가 쓴 값이다** — `X-Forwarded-For` 의 **첫 값**을 IP 로 쓴다. 스크립트가 값을 바꿔 가며 보내면 IP 당 한도는 우회되고, 실제 상한은 전체 한도뿐이다. 비용 상한으로는 충분하지만 "한 사람" 을 막지는 못한다.
   - Cloud Run 은 실제 피어를 **마지막**에 덧붙이므로, 마지막 홉(또는 Firebase Hosting 리라이트 경로면 뒤에서 두 번째)을 쓰면 위조가 안 된다. 경로별 홉 수를 실측한 뒤 바꾼다.
   - 최적화(AI)와 비로그인 시세 한도(D-3, `services/anon_quota.py`)가 같은 함수 `routers/optimizer._client_ip` 를 쓴다 — 고치면 둘 다 바뀐다.
