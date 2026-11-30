@@ -191,6 +191,15 @@ def _resolve_tickers(explicit: Optional[list[str]]) -> list[str]:
     cleaned = [t.strip().upper() for t in (explicit or [])
                if isinstance(t, str) and t.strip()]
     unique = list(dict.fromkeys(cleaned))     # 입력 순서를 지키며 중복 제거
+    # 지수(^KS11 · ^GSPC …)는 살 수 없다 — 비중을 줘도 그대로 따라 할 방법이 없다. 포트폴리오 거래 검증과
+    # 같은 선이다 (routers/portfolio `_resolve_ticker`). 한국 검색이 '코스피' 로 ^KS11 을 찾게 된 뒤
+    # (2026-11-30) 최적화 칸에서 '코스피' 가 지수로 풀려 들어왔다 — 비용(AI·시세)이 나가기 전에 닫는다.
+    indices = [t for t in unique if t.startswith("^")]
+    if indices:
+        raise HTTPException(
+            status_code=400,
+            detail=(f"{', '.join(indices)}: 지수는 최적화 종목으로 넣을 수 없습니다. "
+                    "지수를 따르는 ETF(예: KODEX 200 · SPY)를 입력해 주세요."))
     if len(unique) >= 2:
         return unique
     if not unique:

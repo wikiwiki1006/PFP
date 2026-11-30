@@ -454,10 +454,15 @@ def test_exchanges_without_a_calendar_are_unknown(clock, ticker):
         f"{ticker}: 캘린더 없이 '최신'(False) 이라 했거나 NYSE 세션으로 쟀다"
 
 
-@pytest.mark.parametrize("ticker", ["BTC-USD", "USDKRW=X", "GC=F"])
-def test_24h_assets_have_no_settled_session(clock, ticker):
+@pytest.mark.parametrize("ticker,expected", [
+    # 확정 세션은 없지만 일봉은 날마다 생긴다 — 그 마지막 날(UTC)까지 와야 최신이다 (QA 2026-11-30:
+    # 주말 봉이 빠진 BTC-USD 국면이 금요일에서 끝나고도 '최신'). 11-25 02:50 KST = 11-24 17:50 UTC.
+    ("BTC-USD", "2026-11-23"), ("USDKRW=X", "2026-11-23"),
+    ("GC=F", None),                       # 선물 — 휴장일 캘린더가 없어 잴 수 없다 (예전처럼 False)
+])
+def test_24h_assets_have_no_settled_session(clock, ticker, expected):
     assert md.data_freshness(ticker, "2026-11-01") == {
-        "as_of": "2026-11-01", "expected_as_of": None, "behind": False}
+        "as_of": "2026-11-01", "expected_as_of": expected, "behind": expected is not None}
 
 
 @pytest.mark.parametrize("ticker", ["AAPL", "BRK-B", "BRK.B", "^GSPC", "^VIX", "SPY"])

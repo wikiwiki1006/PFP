@@ -269,6 +269,9 @@ def compute_panic_score(close: pd.Series, volume: Optional[pd.Series] = None) ->
     }
 
 
+NOT_HELD_NOTE = "미보유 종목 — 비중·리스크 기여도는 0, 상관관계는 지금 보유 종목과의 관계입니다"
+
+
 def compute_optimizer_context(
     ticker: str,
     holdings: dict,
@@ -399,5 +402,8 @@ def compute_optimizer_context(
         # 라고만 쓰면 사용자는 기준을 모른다.
         "beta_benchmark":    bench,
         "in_portfolio":      ticker in stock,
-        "note":              None if ticker in stock else "미보유 — 편입 시 기준 목표 비중",
+        # 미보유 종목에 보이는 것: 현재 비중·리스크 기여도 0, 지금 보유 종목과의 상관관계,
+        # 이 종목의 베타. 예전 문구 '편입 시 기준 목표 비중' 은 없앤 목표 비중(HRP)을
+        # 가리켰다 — 화면에 없는 것을 말하고 있었다 (QA 2026-11-30).
+        "note":              None if ticker in stock else NOT_HELD_NOTE,
     }

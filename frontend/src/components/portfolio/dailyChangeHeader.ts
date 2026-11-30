@@ -17,9 +17,39 @@ export interface DailyChangeRow {
   ticker: string
   as_of?: string | null
   is_live?: boolean
+  /** 그 종목 거래소의 **지금** 세션 (pre/open/post/closed) — routers/portfolio `market_session`.
+   *  옛 응답에는 없다(그때는 is_live 만 본다). */
+  session?: string | null
+  /** 실시간가가 **시간외 체결**인가 (live_prices `_is_extended_trade`) */
+  extended_hours?: boolean | null
 }
 
-export function dailyChangeHeader(holdings: readonly DailyChangeRow[] | null | undefined): string {
+const KRX_SETTLE_MIN = 16 * 60   // 16:00 KST — 같은 날 일봉을 공식 종가로 믿는 시각 (CLAUDE.md §2.6)
+
+const isKrTicker = (t: string) => /\.(KS|KQ)$/i.test(t)
+
+/** 지금 한국 시각(분) — 브라우저 시간대와 무관하게 UTC+9. */
+const kstMinutes = (now: Date) => ((now.getUTCHours() + 9) % 24) * 60 + now.getUTCMinutes()
+
+/**
+ * 이 행의 값이 **지금 움직이는 가격**인가.
+ *
+ * `is_live` 는 "실시간 경로에서 받았다" 일 뿐이다. 장 마감 뒤(post)에 받은 실시간가는
+ * 대개 그날 정규장 종가이고(live_prices `_is_extended_trade` docstring), 그걸 'LIVE' 라고
+ * 하면 바로 위 1Day 카드('1Day (11/30)' — 장 마감)와 어긋난다 (QA 2026-11-30, 15:33 KST).
+ * 정규장(open)이거나 실제 시간외 체결(extended_hours)일 때만 움직이는 가격이다.
+ * 세션을 모르는 옛 응답은 예전 규칙(is_live)대로 본다.
+ */
+export function movingNow(r: DailyChangeRow): boolean {
+  if (!r.is_live) return false
+  if (r.extended_hours) return true
+  return r.session == null || r.session === 'open'
+}
+
+export function dailyChangeHeader(
+  holdings: readonly DailyChangeRow[] | null | undefined,
+  now: Date = new Date(),
+): string {
   // `?? []` 가 아니라 이 형태인 이유: 호출부가 react-query 의 `data` 를 그대로
   // 넘기므로 로딩 중에는 undefined 다. 로딩과 "보유 없음" 은 둘 다 기준일을
   // 말할 수 없어 같은 중립 문자열로 간다.
@@ -31,9 +61,17 @@ export function dailyChangeHeader(holdings: readonly DailyChangeRow[] | null | u
   // 마지막 확정 종가이고(is_live=false, chg_pct=null), 현재가 칸은 실시간
   // 행과 똑같이 보인다 — 구별할 근거가 툴팁뿐이라 헤더가 유일하게 눈에
   // 띄는 신호다. 섞여 있으면 섞였다고 말한다.
-  if (rows.every(r => r.is_live)) return '일변동률 · LIVE'
-  if (rows.some(r => r.is_live)) return '일변동률 · 일부 실시간'
+  if (rows.every(movingNow)) return '일변동률 · LIVE'
+  if (rows.some(movingNow)) return '일변동률 · 일부 실시간'
 
   const asOf = rows.find(r => r.as_of)?.as_of
-  return asOf ? `일변동률 (${asOf.slice(5).replace('-', '/')} 종가)` : '일변동률'
+  const md = asOf ? asOf.slice(5).replace('-', '/') : null
+
+  // 한국은 15:30 에 장이 끝나도 16:00 까지는 그날 종가를 공식 종가로 믿지 않는다 (§2.6 —
+  // 동시호가·일봉 확정). 그 30분 동안의 값은 '종가' 라고 단정하지 않는다.
+  const krUnsettled = rows.some(r =>
+    r.is_live && r.session === 'post' && isKrTicker(r.ticker) && kstMinutes(now) < KRX_SETTLE_MIN)
+  if (krUnsettled) return md ? `일변동률 (${md} 장 마감 · 종가 확정 전)` : '일변동률 (장 마감 · 종가 확정 전)'
+
+  return md ? `일변동률 (${md} 종가)` : '일변동률'
 }

@@ -294,6 +294,29 @@ def _no_naver_search_key_by_default(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_kr_etf_listing_fetch_by_default(monkeypatch):
+    """한국 ETF·ETN 목록(`korea_universe.fetch_etf_etn_from_naver`, 네이버)을 받지 않는다.
+
+    한국 검색·종목 확인(`search_listed` · `lookup`)이 상장목록에 없는 코드를 만나면 ETF 목록을 받으러
+    간다 (2026-11-30 — 상장목록에는 ETF 가 없다). 상장목록·이름 사전만 대역으로 바꾼 기존 테스트가
+    그 길로 finance.naver.com 에 나가려 한다 (위 네트워크 가드에 막힌다). 기본은 '받지 못함' 이고,
+    ETF 경로를 재는 테스트는 `korea_universe.etf_listing` 을 대역으로 바꾸거나 원래 함수를 import 시점에
+    잡아 둔다 (test_timing_qa_followups.py).
+
+    korea_universe 의 프로세스 메모리(10분 · `_stale` 은 1시간)도 테스트마다 비운다. 앞 테스트가 진짜
+    `get_common` 을 출처로 남긴 이름 사전이 뒤 테스트의 '사전이 비었다' 를 덮었다 (전체 실행에서만
+    test_sell_name_dictionary_empty 가 503 대신 이름을 풀었다 — 2026-11-30)."""
+    from backend.services import korea_universe as ku
+
+    def _offline():
+        raise RuntimeError("tests: 한국 ETF 목록은 받지 않는다 (conftest)")
+    monkeypatch.setattr(ku, "fetch_etf_etn_from_naver", _offline)
+    from backend.services import shared_cache as sc
+    sc.forget(ku._ETF_KEY)
+    ku.clear_memory_cache()
+
+
+@pytest.fixture(autouse=True)
 def _no_db_auto_reconnect(monkeypatch):
     """DB 자동 재연결은 앱 기동(`main.on_startup`)이 켠다. 기동 경로를 직접
     부르는 테스트가 있어서, 그대로 두면 이후 테스트의 `is_available()` 이

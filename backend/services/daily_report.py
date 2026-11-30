@@ -73,6 +73,72 @@ def _volatility_entry(market: str) -> dict | None:
     }
 
 
+# ── 표현 규칙: 매매 지시가 아니라 '점검해 볼 거리' 로 (운영자 지시 2026-11-30) ─────────
+#
+# 전날 브리핑·AI 피드백은 매매를 직접 지시하거나 권유하는 말투를 쓰지 않는다. 사실·수치·근거는
+# 그대로 두고 **행동을 말하는 방식만** 바꾼다 — "검토해 볼 만합니다" · "살펴볼 여지가 있습니다".
+# (QA 2026-11-30 미국 브리핑: "현금 비중 34.3%를 활용한 AAPL 단기 모멘텀 추가 편입 … 을 검토할
+# 시점이다".) 법정 고지(`disclaimer.py`)는 그대로 붙는다. 규칙 문장은 두 프롬프트가 같이 쓴다 —
+# `ai_analysis._analyst_feedback_prompt` 가 이걸 import 한다.
+REVIEW_TONE_RULE = (
+    "표현 규칙 — 매매를 직접 지시하거나 권유하지 마라. 사실·수치·근거는 그대로 두고, 행동은 "
+    "'점검해 볼 거리' 로만 제시한다.\n"
+    "  나쁜 예: \"AAPL 비중 확대를 권장합니다\" · \"지금 매수하세요\" · \"현금을 편입하라\" · "
+    "\"비중을 늘려라\" · \"포지션 조정을 권장\" · \"추가 매수할 시점이다\"\n"
+    "  좋은 예: \"AAPL 비중을 다시 확인해 보는 것도 방법입니다\" · \"현금 활용 여부를 살펴볼 여지가 "
+    "있습니다\" · \"금리 민감도 관점에서 점검해 볼 수 있습니다\" · \"분할 접근을 검토해 볼 만합니다\"\n"
+    "  네가 하는 제안은 '추천/권장/권고' 라는 말로 쓰지 마라 — 나쁜 예: \"분할 매수를 추천합니다\" "
+    "→ 좋은 예: \"분할 접근을 검토해 볼 만합니다\".\n"
+    "  다른 사람의 말(애널리스트 의견·당국 발표·기사 제목)은 고치지 말고 **누가 한 말인지 밝혀 원문 "
+    "그대로** 옮겨라 — 예: \"골드만삭스는 '매수' 의견을 유지했다(로이터)\" · \"금융위원회는 레버리지 "
+    "ETF 투자 자제를 권고했다\" · 기사 제목은 따옴표 안에 원문 그대로. 그것을 네 권유처럼 바꿔 쓰지 마라.\n"
+)
+
+# 생성물에 남은 직접 권유 표현 — **막지도 고치지도 않고 경고만** 남긴다 (`check_review_tone`).
+# 자동으로 바꾸던 단계는 지웠다 (운영자 결정 2026-11-30): 제3자 발언·인용·기사 제목("애널리스트는
+# 매수 의견을 추천합니다" · "금융위원회는 … 권고한다" · 「…매수 추천합니다」)까지 바꿔 사실을
+# 고쳤고, "비추천합니다" 는 "비검토해 볼 만합니다" 가 됐다. 그 몫은 프롬프트 규칙(위)이 맡는다.
+# 오탐을 줄이려 활용형을 좁혔다 — '권고함에 따라'(서술) · '확인할 시점이다'(매매가 아닌 행동)는 아니다.
+_DIRECT_ADVICE = (
+    re.compile(r"(?<!비)(?:추천|권장|권고)(?:합니다|드립니다|한다(?=[\s.,!)」』\"']|$)|드려요)"),
+    re.compile(r"(?:매수|매도|편입|매집|손절|익절)(?:하세요|하십시오|하라|해라|하시기 바랍니다)"),
+    re.compile(r"(?:사세요|파세요|사라|팔아라)(?=[\s.,!·)]|$)"),
+    re.compile(r"비중을\s*(?:늘려라|줄여라|늘리세요|줄이세요|확대하라|축소하라|확대하세요|축소하세요)"),
+    re.compile(r"(?:매수|매도|편입|진입|매집|손절|익절|차익\s*실현|비중\s*(?:확대|축소)|담을|살|팔)"
+               r"\s*(?:할|해야\s*할)?\s*시점(?:이다|입니다)"),
+    re.compile(r"포지션\s*(?:조정|축소|확대)을?\s*(?:권장|권고|추천)"),
+)
+
+# 뭉뚱그린 출처 — 브리핑이 매체명 대신 적었다 (QA 2026-11-30 한국: '연합뉴스 계열' · '국내 경제지').
+_VAGUE_SOURCES = ("연합뉴스 계열", "국내 경제지", "외신", "업계")
+
+
+def check_review_tone(text: str) -> list[str]:
+    """남아 있는 직접 권유 표현 (중복 없이, 나온 순서). 비면 규칙을 지킨 것이다.
+
+    제3자 발언 안의 표현도 걸릴 수 있다 — 경고만 하므로 그 비용은 로그 한 줄이다."""
+    hits: list[str] = []
+    for pat in _DIRECT_ADVICE:
+        for m in pat.finditer(text or ""):
+            if m.group(0) not in hits:
+                hits.append(m.group(0))
+    return hits
+
+
+def review_tone_pass(text: str, what: str) -> str:
+    """생성 뒤 한 번: 직접 권유 표현이 남았으면 경고로 남긴다. 글은 **그대로** 돌려준다."""
+    left = check_review_tone(text or "")
+    if left:
+        logger.warning("%s: 직접 매매 권유 표현이 남았다 — %s", what, left[:5])
+    return text
+
+
+def _vague_sources(text: str) -> list[str]:
+    """'(출처 / 시각)' 자리에 뭉뚱그린 출처가 들어간 곳."""
+    return [v for v in _VAGUE_SOURCES
+            if re.search(r"\(\s*" + re.escape(v) + r"\s*(?:/|,|\))", text or "")]
+
+
 _KO_WEEKDAYS = "월화수목금토일"
 
 
@@ -182,8 +248,30 @@ def _refetch_behind(raw, symbols: list[str], ref: date, market: str,
     return _trim_to_session(merged, ref)
 
 
+def _session_holdings(holdings: dict, trade_log: list, market: str, ref: date) -> dict:
+    """기준 세션 `ref` **마감 시점의** 보유·현금 — 원장 재생을 그 날짜까지만 (§2.9).
+
+    브리핑은 그 세션을 서술하는데 예전에는 **지금** 보유를 썼다: 11-30 에 산 NVDA 가 11-27
+    브리핑에 들어가고, 11-30 에 판 뒤의 수량(삼성전자 15주)으로 11-27 손익을 쟀다 (QA
+    2026-11-30 — 미국 브리핑 +$43.04/+0.73% · 카드 +0.48%, 한국은 20주 대신 15주).
+    날짜는 재생 일정(`effective_trade_log`)의 것이다 — 나중 입금이 앞선 매수를 치른 조각은
+    그 매수일로 당겨져 있어, 그날까지만 잘라 재생해도 현금이 음수가 되지 않는다.
+    종목 메타(섹터·이름)는 지금 보유에서 옮긴다.
+    """
+    from backend.services.cash_ledger import effective_trade_log, replay_ledger
+    cut = ref.isoformat()
+    rows = [r for r in effective_trade_log(trade_log, market) if str(r.get("date", ""))[:10] <= cut]
+    st = replay_ledger(rows, market)
+    out: dict = {}
+    for t, pos in st.held().items():
+        meta = {k: v for k, v in (holdings.get(t) or {}).items() if k not in ("q", "avg")}
+        out[t] = {**meta, "q": float(pos.qty), "avg": float(pos.avg)}
+    out["CASH"] = {"q": float(st.cash), "avg": 1.0}
+    return out
+
+
 def _fetch_price_data(holdings: dict, market: str = "US",
-                      now: datetime | None = None) -> dict:
+                      now: datetime | None = None, trade_log: list | None = None) -> dict:
     """브리프가 다룰 세션의 보유 종목·벤치마크 등락.
 
     **판정은 전부 이미 있는 것에 묻는다** — 여기서 새 규칙을 만들지 않는다.
@@ -207,28 +295,53 @@ def _fetch_price_data(holdings: dict, market: str = "US",
     ({티커: 사유}) · 한국이면 `__VOL`. 등락을 못 구한 보유 종목은 조용히 빼지 않고
     `__missing` 에 남긴다 — 프롬프트가 '데이터 없음' 으로 적고 합계를 막는다.
 
+    `trade_log` 를 주면 **그 세션 마감의 보유**로 쓴다 (`_session_holdings`) — 세션 뒤에 산
+    종목은 빠지고, 세션 뒤에 판 종목은 그때 수량으로 들어간다. 종목별 1일 손익과 합계는 화면
+    1DAY 카드와 같은 정의(세션 하루의 TWRR, `price_series.portfolio_daily_change` — 그날 체결은
+    체결가로)이고, 합계는 `__pnl`, 그 세션 마감 현금은 `__cash` 에 싣는다. 안 주면 예전처럼
+    받은 보유 그대로다.
+
     `now` 는 시간대가 붙은 시각이다 (없으면 지금). 측정·테스트 이음매.
     """
     from backend.services.market_data import get_close_df
-    from backend.services.price_series import _is_behind_own_market, daily_change
-
-    tickers = [t for t in holdings if t != "CASH"]
-    if not tickers:
-        return {}
+    from backend.services.price_series import (
+        _RECENT_TRADE_DAYS, _is_behind_own_market, daily_change,
+    )
 
     ref = _brief_session(market, now)
+    current = holdings
+    if trade_log is not None:
+        holdings = _session_holdings(current, trade_log, market, ref)
+    tickers = [t for t in holdings if t != "CASH"]
+    sold_in_window: list[str] = []
+    if trade_log is not None:
+        # 세션 중에 다 판 종목 — 세션 마감 보유에는 없지만 그 세션 손익에는 있다.
+        from datetime import timedelta as _td
+        lo, hi = (ref - _td(days=_RECENT_TRADE_DAYS)).isoformat(), ref.isoformat()
+        sold_in_window = sorted({
+            str(tr.get("ticker", "")).upper() for tr in trade_log
+            if str(tr.get("type", "")).upper() in ("ADD", "BUY", "SOLD", "SELL")
+            and lo <= str(tr.get("date", ""))[:10] <= hi
+            and str(tr.get("ticker", "")).upper() not in ("", "CASH")
+        } - set(tickers))
+    if not tickers and not sold_in_window:
+        return {}
     bench = _BENCHMARKS.get(market, _BENCHMARKS["US"])
-    raw = get_close_df(tickers + [sym for _, sym in bench], period="1mo", ttl=60,
+    raw = get_close_df(tickers + sold_in_window + [sym for _, sym in bench], period="1mo", ttl=60,
                        include_market=False, fill=False)
     if raw is None or raw.empty:
-        return {}
+        # 시세를 못 받은 것이다 — '그 세션에 보유가 없다' 와 다르다. 비워 돌려주면 호출자가 둘을
+        # 구별하지 못해 사용자에게 '보유한 종목이 없습니다' 라고 말했다 (검증 2026-11-30, §2.3).
+        logger.warning("브리프(%s): %s 세션 시세 프레임이 비었다 — 시세 출처 실패 (%d종목)",
+                       market, ref, len(tickers) + len(sold_in_window))
+        return {"__fetch_failed": True, "__date": session_label(ref), "__session": ref.isoformat()}
     # 기준 세션 **뒤의** 행은 버린다. 야후는 장중에도 당일 봉의 Close 를 채우므로
     # (§1.5) DB 가 아닌 경로로 온 프레임에는 미확정 봉이 있을 수 있다. 브리프는
     # 확정 종가 기준이다.
     raw = _trim_to_session(raw, ref)
     # DB 가 기준 세션보다 뒤처진 티커는 get_close_df 가 백그라운드로만 갱신한다 — 같은 실행
     # 안에서 기다려 받아 다시 읽는다 (QA 2026-11-25, 미국 브리핑의 '벤치마크 데이터 없음').
-    raw = _refetch_behind(raw, tickers + [sym for _, sym in bench], ref, market, now)
+    raw = _refetch_behind(raw, tickers + sold_in_window + [sym for _, sym in bench], ref, market, now)
 
     def _change(t: str):
         """(DailyChange, None) 또는 (None, 못 구한 사유)."""
@@ -270,6 +383,10 @@ def _fetch_price_data(holdings: dict, market: str = "US",
             "as_of":     dc.as_of.date().isoformat() if dc.as_of is not None else None,
         }
 
+    if trade_log is not None:
+        _session_pnl(result, missing, current, holdings, raw, trade_log, market, now, ref,
+                     sold_in_window)
+
     for meta_key, sym in bench:
         dc, why = _change(sym)
         if dc is None:
@@ -289,9 +406,53 @@ def _fetch_price_data(holdings: dict, market: str = "US",
             result["__VOL"] = vol
 
     result["__missing"] = missing
+    if trade_log is not None:
+        result["__cash"] = float(holdings.get("CASH", {}).get("q", 0) or 0)
     result["__date"] = session_label(ref)
     result["__session"] = ref.isoformat()      # 기계용 — 뉴스 마감 컷 (`_collect_news`)
     return result
+
+
+def _session_pnl(result: dict, missing: dict, current: dict, session_h: dict, raw,
+                 trade_log: list, market: str, now, ref: date, sold_in_window: list) -> None:
+    """종목별 1일 손익·합계를 화면 1DAY 카드와 같은 정의로 바꿔 넣는다 (제자리 수정).
+
+    `price_series.portfolio_daily_change` 에 **지금** 보유와 원장을 주면 세션 뒤 매매를 되돌려
+    그 세션 하루의 손익을 잰다 — 카드가 쓰는 함수 그대로다. 세션 안에서 판 종목은 '세션 중
+    매도' 로 남기고(평가액 0), 손익 합계는 `__pnl` 에 싣는다. 계산이 안 되면 예전 값(세션 마감
+    수량 × 등락)을 그대로 두고 남긴다.
+    """
+    from backend.services.price_series import daily_change, portfolio_daily_change
+    try:
+        pc = portfolio_daily_change(current, raw, None, now, trade_log=trade_log, market=market)
+    except Exception:
+        logger.warning("브리프(%s): 세션 손익 계산 실패 — 세션 마감 수량 × 등락으로 적는다",
+                       market, exc_info=True)
+        return
+    by = pc.by_ticker or {}
+    if pc.as_of is not None and pc.as_of.date() != ref:
+        logger.warning("브리프(%s): 세션 손익의 기준일 %s 가 브리핑 세션 %s 와 다르다 — "
+                       "합계를 싣지 않는다", market, pc.as_of.date(), ref)
+        return
+    for t in sold_in_window:
+        if t in by and t not in result and t not in missing:
+            dc = daily_change(raw, t, now=now)
+            if dc is None:
+                continue
+            result[t] = {"close": dc.price, "prev": dc.prev_close, "chg_pct": round(dc.chg_pct, 2),
+                         "qty": 0.0, "avg_cost": None, "pos_val": 0.0, "day_pnl": 0.0,
+                         "total_pnl": None, "sector": (current.get(t) or {}).get("sector") or None,
+                         "as_of": dc.as_of.date().isoformat(), "sold_in_session": True}
+    for t, row in result.items():
+        if t.startswith("__"):
+            continue
+        got = by.get(t)
+        if got is None:
+            continue
+        row["day_pnl"] = round(got["pnl"], 2)
+        row["traded_in_session"] = abs(got["q_session"] - got["q_prev"]) > 1e-9
+    if pc.chg_val is not None and not missing:
+        result["__pnl"] = {"val": pc.chg_val, "pct": pc.chg_pct}
 
 
 _WIRE_PUBLISHERS = {"globenewswire", "prnewswire", "businesswire", "accessnewswire", "accesswire"}
@@ -725,7 +886,22 @@ def _fetch_naver_stock_news(ticker: str, max_items: int, until: date) -> list[di
     return out
 
 
-def _collect_korean_news(tickers: list[str], names: dict) -> str:
+# 웹 수집 질의의 공통 규칙 — 출처는 매체 이름 그대로, 등락은 거래일을 붙여서. 브리핑 본문은
+# 이 블록에서 매체명·날짜를 옮긴다 (QA 2026-11-30: '연합뉴스 계열' · 기준 세션 뒤 날짜의 나스닥 등락).
+_SOURCE_RULE_EN = ("Rules: name the exact outlet for every item (e.g. Reuters, Bloomberg, Yonhap, "
+                   "Hankyung, Maeil Business) — never a generic label like 'Korean press', "
+                   "'Yonhap affiliates' or 'foreign media'; if the outlet is unknown write "
+                   "'outlet unknown'. Tag every index or stock move with its trading date.")
+
+
+def _session_line(session: date | None) -> str:
+    if session is None:
+        return ""
+    return (f"Reference trading session: {session.isoformat()} — label which items are before or "
+            "after that session's close.\n")
+
+
+def _collect_korean_news(tickers: list[str], names: dict, session: date | None = None) -> str:
     """한국 종목 뉴스를 국내 경제지에서 모은다.
 
     yfinance 의 news 는 한국 종목에서 거의 비어 있고, 있어도 영문 통신사
@@ -737,17 +913,18 @@ def _collect_korean_news(tickers: list[str], names: dict) -> str:
     today = datetime.now().strftime("%Y-%m-%d")
     listed = ", ".join(f"{names.get(t, t)}({t})" for t in tickers[:12])
     prompt = f"""Today: {today}
-Korean stocks in this portfolio: {listed}
+{_session_line(session)}Korean stocks in this portfolio: {listed}
 
 Collect **in English**, concise bullets, last 48 hours:
-[Per-stock news] 1-2 items each for the most-moved names (title, source, date, one line)
+{_SOURCE_RULE_EN}
+[Per-stock news] 1-2 items each for the most-moved names (title, exact outlet, date, one line)
 [KOSPI/KOSDAQ session] foreign & institutional flows, sector rotation
 [Macro] KRW/USD, rates, policy or regulation affecting these names
 {focus_block("KR")}"""
     return _perplexity_search(prompt, market="KR")
 
 
-def _collect_us_news(tickers: list[str]) -> str:
+def _collect_us_news(tickers: list[str], session: date | None = None) -> str:
     """미국 종목 뉴스를 웹에서 모은다 (Perplexity).
 
     예전에는 미국 브리프가 야후 헤드라인에만 기댔고, 웹 수집은 3% 넘게 움직인
@@ -759,10 +936,11 @@ def _collect_us_news(tickers: list[str]) -> str:
     from backend.services.news_sources import focus_block
     today = datetime.now().strftime("%Y-%m-%d")
     prompt = f"""Today: {today}
-US stocks in this portfolio: {", ".join(tickers[:12])}
+{_session_line(session)}US stocks in this portfolio: {", ".join(tickers[:12])}
 
 Collect concise bullets, last 48 hours:
-[Per-stock news] 1-2 items each (title, source, date, one line)
+{_SOURCE_RULE_EN}
+[Per-stock news] 1-2 items each (title, exact outlet, date, one line)
 [US session] index moves, sector rotation relevant to these names
 [Macro] rates, Fed, policy or regulation affecting these names
 {focus_block("US")}"""
@@ -937,7 +1115,17 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
     date_str   = price_data.get("__date", datetime.now().strftime("%Y년 %m월 %d일"))
     total_val  = sum(price_data[t]["pos_val"] for t in stock_keys)
     total_pnl  = sum(price_data[t]["day_pnl"]  for t in stock_keys)
-    cash_val   = holdings.get("CASH", {}).get("q", 0)
+    # 현금은 그 세션 마감의 것 (`_fetch_price_data(trade_log=)` 가 `__cash` 로 싣는다). 없으면
+    # 받은 보유의 현금 — 원장을 모르는 호출자.
+    cash_val   = price_data.get("__cash", holdings.get("CASH", {}).get("q", 0))
+    session_pnl = price_data.get("__pnl")
+
+    def _trade_note(row: dict) -> str:
+        if row.get("sold_in_session"):
+            return "  (세션 중 전량 매도 — 1일 P&L 은 체결가 기준)"
+        if row.get("traded_in_session"):
+            return "  (세션 중 매매 있음 — 1일 P&L 은 체결가 반영)"
+        return ""
 
     snap_lines = [
         f"  {_lbl(t)}: 종가 {_money(price_data[t]['close'])}  전일대비 {price_data[t]['chg_pct']:+.2f}%  "
@@ -945,6 +1133,7 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
         # 섹터가 없으면 없다고 적는다. 값 자리에 'N/A'·'None' 을 넣으면 모델이 그걸
         # 섹터 이름처럼 옮긴다 (B2).
         f"섹터 {price_data[t].get('sector') or '정보 없음'}"
+        + _trade_note(price_data[t])
         for t in stock_keys
     ] + [f"  {_lbl(t)}: 데이터 없음 — {why}" for t, why in missing.items()]
 
@@ -952,6 +1141,14 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
         miss_names = ", ".join(_lbl(t) for t in missing)
         total_lines = (f"전체 주식 평가액: {miss_names} 의 평가액이 없어 합산 불가  현금: {_money(cash_val)}\n"
                        f"전일 총 P&L: {miss_names} 데이터 없음 — 합산 불가")
+    elif session_pnl and session_pnl.get("pct") is not None:
+        # 화면 1DAY 카드와 같은 값 — 그 세션 하루의 TWRR (그날 체결은 체결가로, 입출금 제외).
+        # 비율을 같이 준다: 모델이 '평가액 대비' 같은 다른 분모로 % 를 지어냈다 (QA 2026-11-30:
+        # 미국 +0.73% · 카드 +0.48%, 한국 '주식 평가액 기준 +5.78%').
+        total_lines = (f"전체 주식 평가액: {_money(total_val)}  현금: {_money(cash_val)}\n"
+                       f"전일 총 P&L: {_signed(session_pnl['val'])} ({session_pnl['pct']:+.2f}% — "
+                       "전 세션 마감 총자산 대비 세션 하루 수익률. 이 비율만 인용하고 다른 분모로 "
+                       "새 % 를 만들지 마라)")
     else:
         total_lines = (f"전체 주식 평가액: {_money(total_val)}  현금: {_money(cash_val)}\n"
                        f"전일 총 P&L: {_signed(total_pnl)}")
@@ -960,7 +1157,10 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
         bench_key, bench_name = "KOSPI", "KOSPI"
         macro_parts = [
             ("KOSDAQ",  price_data.get("__KOSDAQ"), ""),
-            ("원/달러", price_data.get("__USDKRW"), ""),
+            # 방향을 말로 붙인다 — 모델이 USD/KRW 하락을 '원화 약세' 로 뒤집어 읽었다 (QA 2026-11-30)
+            ("원/달러" + ("" if not (price_data.get("__USDKRW") or {}).get("chg_pct")
+                         else "(하락 = 원화 강세 · 달러 약세)" if price_data["__USDKRW"]["chg_pct"] < 0
+                         else "(상승 = 원화 약세 · 달러 강세)"), price_data.get("__USDKRW"), ""),
         ]
     else:
         bench_key, bench_name = "SPY", "S&P 500"
@@ -1036,6 +1236,16 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
         "웹 수집 블록에 마감보다 늦게 나온 사건(장 마감 후 공시·다음 날 보도 등)이 "
         "있어도 섹션 2의 원인으로 쓰지 말고 섹션 3에서만 다뤄라.\n"
         f"뉴스 시각은 위 목록의 표기를 시간대({news_zone})까지 그대로 옮기고, 시각을 모르면 날짜만, 날짜도 모르면 적지 마라.\n"
+        # 날짜: 미국 11-27 세션 브리핑이 웹 수집 블록의 '11월 30일 나스닥 +2.31% 반등' 을 옮겼다
+        # (QA 2026-11-30). 수집은 오늘 하므로 그 뒤 날짜의 등락이 섞여 들어온다.
+        f"이 브리핑의 모든 시장 등락(지수·종목의 %·포인트·종가)은 기준 세션 {date_str} 의 것이다. "
+        f"웹 수집 블록에 {date_str} 아닌 날짜의 지수·종목 등락이 있어도 인용하지 말고, 본문에 다른 날짜의 "
+        "시장 등락을 쓰지 마라. 위 자료에 없는 날짜를 만들어 적지 마라.\n"
+        # 출처: 한국 브리핑이 '연합뉴스 계열' · '국내 경제지' 를 출처로 적었다 (QA 2026-11-30).
+        "주요 관련 뉴스의 출처는 위 목록에 적힌 매체명을 그대로 옮긴다. 웹 수집 블록에서 인용하면 그 "
+        "블록에 적힌 매체명만 쓰고, 매체명이 없으면 '웹 수집(매체 미상)' 이라고 적어라. "
+        f"{'·'.join(repr(x) for x in _VAGUE_SOURCES)} 처럼 뭉뚱그린 출처를 지어내지 마라.\n"
+        + REVIEW_TONE_RULE
     )
     # 출력 형식에서 종목을 가리키는 자리. 한국은 종목명 — 코드로 쓴 소제목
     # ("005930.KS (-7.01%)")이 읽히지 않았다 (L-1). 미국 티커는 그대로 읽힌다.
@@ -1105,7 +1315,7 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
 ## 3. 오늘 장 시작 전 매크로 및 섹터 헤드업 (Today's Watch Items)
 * **[매크로 변수]:** [위 '매크로 지표' 가 보유 종목에 미칠 영향 1문장. 거기 없는 지표는 끌어오지 말 것]
 * **[모니터링 리스크]:** [오늘 실적 발표 또는 경제지표가 있는 종목 경고 1문장]
-* **[기회 포착]:** [현재 모멘텀 상 단기 주목할 포인트 1문장]
+* **[검토해 볼 만한 점]:** [현재 모멘텀·수급에서 살펴볼 거리 1문장 — 매매 지시가 아니라 점검할 점으로]
 """
 
 
@@ -1125,6 +1335,7 @@ def generate_daily_report(
     log: Callable[[str], None] | None = None,
     market: str = "US",
     on_progress: Callable[[int, str], None] | None = None,
+    trade_log: list | None = None,
 ) -> tuple[str, dict]:
     """
     포트폴리오 데일리 브리프 생성.
@@ -1132,6 +1343,9 @@ def generate_daily_report(
 
     `on_progress(pct, stage)` — 백그라운드 잡(`routers/reports.py`
     `daily_brief_start`)이 화면에 진행률을 싣는 데 쓴다. 단계 경계에서만 부른다.
+
+    `trade_log` — 사용자의 거래 원장. 주면 그 세션 마감의 보유로 브리핑한다
+    (`_fetch_price_data(trade_log=)`). 안 주면 받은 보유 그대로 (옛 호출자).
     """
     _progress = on_progress or (lambda pct, stage: None)
     anthropic_key = os.getenv("ANTHROPIC_API_KEY", "")
@@ -1143,7 +1357,19 @@ def generate_daily_report(
 
     _progress(5, "가격 데이터 수집 중")
     _log("1/3 가격 데이터 수집 중...")
-    price_data = _fetch_price_data(holdings, market)
+    price_data = _fetch_price_data(holdings, market, trade_log=trade_log)
+    if price_data.get("__fetch_failed"):
+        # 사용자용 문장 — routers/reports `_BRIEF_USER_REASONS` 의 첫 문형에 맞춘다.
+        raise RuntimeError(
+            f"가격 데이터를 가져오지 못했습니다. {price_data.get('__date', '기준 세션')} 시세를 시세 "
+            "출처에서 받지 못했습니다 — 잠시 후 다시 시도해 주세요.")
+    if not price_data and trade_log is not None and any(t != "CASH" for t in holdings):
+        # 지금은 보유가 있는데 그 세션에는 없었다 (세션 뒤에 처음 산 경우). 사용자용 문장 —
+        # routers/reports `_BRIEF_USER_REASONS` 의 둘째 문형에 맞춘다.
+        ref = _brief_session(market, None)
+        raise RuntimeError(
+            f"{session_label(ref)} 기준 보유 종목 등락을 하나도 구하지 못했습니다 — 그 세션에 보유한 "
+            "종목이 없습니다. 그 뒤에 산 종목은 다음 세션 브리핑에 들어갑니다.")
     if not price_data:
         raise RuntimeError("가격 데이터를 가져오지 못했습니다.")
     # 보유 종목 등락을 **하나도** 못 구했으면 브리프를 만들지 않는다. 전 종목이
@@ -1170,7 +1396,7 @@ def generate_daily_report(
     kr_press: str | None = None          # 이름은 kr_ 이지만 두 시장 모두 쓴다
     if market != "KR":
         _stocks = [k for k in price_data if not k.startswith("__")]
-        kr_press = _collect_us_news(_stocks)
+        kr_press = _collect_us_news(_stocks, _iso_date(price_data.get("__session")))
         if not kr_press:
             logger.warning("미국 브리프: 웹 뉴스 수집 결과 없음 — 프롬프트에 없다고 적는다")
     else:
@@ -1182,7 +1408,7 @@ def generate_daily_report(
             # 이름 없이도 코드로 검색은 된다. 다만 국내 기사가 덜 걸리므로 남긴다.
             logger.warning("국내 매체 수집용 종목명 조회 실패 — 코드로 진행", exc_info=True)
             _names = {}
-        kr_press = _collect_korean_news(_stocks, _names)
+        kr_press = _collect_korean_news(_stocks, _names, _iso_date(price_data.get("__session")))
         if not kr_press:
             # 원인(키 미설정·호출 실패)은 perplexity.search 가 남겼다. 여기서는
             # 이 브리프가 국내 매체 없이 나간다는 결과를 남긴다.
@@ -1192,6 +1418,11 @@ def generate_daily_report(
     _log("3/3  AI 브리프 생성 중 (약 30~60초)...")
     report = _generate_with_claude(holdings, price_data, news, anthropic_key, _log, market,
                                    kr_press=kr_press)
+    # 표현 규칙의 사후 점검 — 고정 권유 표현은 바꾸고 남은 것은 경고 (막지 않는다).
+    report = review_tone_pass(report, f"전날 브리핑({market})")
+    vague = _vague_sources(report)
+    if vague:
+        logger.warning("전날 브리핑(%s): 뭉뚱그린 출처가 남았다 — %s", market, vague)
     _progress(100, "완료")
     # 고지는 본문에 직접 붙인다. 화면에만 붙이면 내려받은 브리프에는 빠진다.
     from backend.services.disclaimer import append_disclaimer, AI_LABEL_BRIEF

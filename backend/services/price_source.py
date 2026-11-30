@@ -285,18 +285,55 @@ def refresh_prices(tickers: list[str], period: str = "2y", *, with_volume: bool 
 
     if y:
         from backend.services.market_data import canonical_period
-        per = canonical_period(period)
-        if with_volume:
-            close_df, vol_df = mc._yf_download_ohlcv_batched(y, period=per,
-                                                             inter_batch_sleep=inter_batch_sleep)
-        else:
-            close_df = mc._yf_download_batched(y, period=per, inter_batch_sleep=inter_batch_sleep)
-            vol_df = None
-        if close_df is not None and not close_df.empty:
-            close_df = close_df.dropna(axis=1, how="all")
-            result["fetched"] += close_df.shape[1]
-            result["written"] += mc.save_prices_to_db(close_df, vol_df)
+        for per, group in _yf_periods(y, canonical_period(period)).items():
+            if with_volume:
+                close_df, vol_df = mc._yf_download_ohlcv_batched(group, period=per,
+                                                                 inter_batch_sleep=inter_batch_sleep)
+            else:
+                close_df = mc._yf_download_batched(group, period=per, inter_batch_sleep=inter_batch_sleep)
+                vol_df = None
+            if close_df is not None and not close_df.empty:
+                close_df = close_df.dropna(axis=1, how="all")
+                result["fetched"] += close_df.shape[1]
+                result["written"] += mc.save_prices_to_db(close_df, vol_df)
     return result
+
+
+# yfinance 로 보관 기간 전체를 받을 때의 기간 문자열 (`RETENTION_YEARS`).
+_YF_FULL_PERIOD = f"{RETENTION_YEARS}y"
+
+
+def _yf_periods(tickers: list[str], per: str) -> "dict[str, list[str]]":
+    """yfinance 티커를 받을 기간별로 나눈다 — 보관 범위가 얕은(또는 없는) 티커는 5년 전체.
+
+    yfinance 경로는 증분이 아니라 매번 `per`(최소 2년)를 통째로 받아 upsert 한다. 그래서 한 번도 5년을
+    요청받지 않은 종목은 DB 에 2년 남짓만 남았다 — 한국 종목 국면의 '3Y/5Y' 가 실제로는 2024-10 부터였다
+    (QA 2026-11-30, dev DB 005930.KS 첫 행 2024-09-03 · ^KS11 은 2021-11). FMP 경로가 쓰는 같은 기준
+    (`_needs_full` 의 얕음 — 보관 범위 첫날이 보관 시작보다 `_SHALLOW_SLACK_DAYS` 넘게 늦다)으로 그 종목만
+    5년을 받는다. 요청 수는 같다 (배치당 한 번 — 응답만 길다). 한 번 채우면 upsert 라 그 뒤로는 다시
+    얕아지지 않는다 (상장 5년이 안 된 종목은 계속 5년을 요청한다 — 받는 양은 상장 이후뿐이다).
+
+    보관 범위를 못 읽으면 예전처럼 `per` 하나로 받는다 (깊이는 다음 기회에 — 받기 자체를 막지 않는다).
+    """
+    from backend.db import market_cache as mc
+    if mc.period_to_days(per) >= mc.period_to_days(_YF_FULL_PERIOD):
+        return {per: list(tickers)}
+    bounds = mc.get_price_bounds(list(tickers), recent_days=1)
+    if bounds is None:
+        logger.warning("일봉 보관 범위 조회 실패 — yfinance %d종목을 %s 로 받는다 (5년 채우기는 다음에)",
+                       len(tickers), per)
+        return {per: list(tickers)}
+    limit = retention_cutoff() + timedelta(days=_SHALLOW_SLACK_DAYS)
+    deep = [t for t in tickers
+            if (bounds.get(t) or {}).get("first") is None or bounds[t]["first"] > limit]
+    rest = [t for t in tickers if t not in set(deep)]
+    out: dict[str, list[str]] = {}
+    if deep:
+        logger.info("yfinance 보관 범위가 얕은 %d종목은 %s 를 받는다: %s", len(deep), _YF_FULL_PERIOD, deep[:10])
+        out[_YF_FULL_PERIOD] = deep
+    if rest:
+        out[per] = rest
+    return out
 
 
 def _refresh_via_fmp(tickers: list[str], result: dict) -> None:

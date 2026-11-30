@@ -18,8 +18,10 @@ import {
   browserLocalPersistence,
   browserSessionPersistence,
   setPersistence,
+  onAuthStateChanged,
   type User,
 } from 'firebase/auth'
+import { likelySignedIn, SIGNED_IN_HINT_KEY, type ReadableStore } from './authHint'
 
 const firebaseConfig = {
   apiKey:            import.meta.env.VITE_FIREBASE_API_KEY            || 'AIzaSyCSjie4HV_Z8zEnlowZDW33qTRdpstTIVE',
@@ -123,7 +125,42 @@ export async function discardSignIn(): Promise<void> {
 }
 
 /** 현재 ID 토큰. 만료가 가까우면 SDK 가 알아서 갱신한다. */
+// 첫 로드에서 Firebase 는 저장된 세션을 **비동기로** 되살린다. 그 전에 나간 요청은 `currentUser` 가
+// null 이라 토큰 없이 나갔다 — 로그인한 사용자의 첫 `/api/signals/regime` 이 비로그인 IP 한도를 썼다
+// (QA 2026-11-30). 그래서 **세션이 남아 있을 것 같을 때만**(lib/authHint `likelySignedIn`) 세션 복원
+// (`authStateReady`)을 한 번 기다린다. 비로그인 방문자는 기다리지 않는다 — 모바일·Safari 에서 매 첫
+// 요청이 260ms~4초 늦었다 (2026-11-30 검증). 인증 서버가 응답하지 않아도 요청이 멈추지 않게 상한을 둔다
+// (그때는 예전처럼 토큰 없이 나간다). 한 번 끝나면 그 뒤 요청은 기다리지 않는다.
+const AUTH_READY_TIMEOUT_MS = 3000
+let authReady: Promise<void> | null = null
+
+function browserStores(): ReadableStore[] {
+  const out: ReadableStore[] = []
+  try { out.push(window.localStorage) } catch { /* 저장소 접근 불가 */ }
+  try { out.push(window.sessionStorage) } catch { /* 저장소 접근 불가 */ }
+  return out
+}
+
+// 로그인 상태가 바뀔 때 표식을 남긴다 — 다음 로드의 첫 요청이 기다릴지 정한다 (lib/authHint).
+onAuthStateChanged(auth, (u) => {
+  try {
+    if (u) window.localStorage.setItem(SIGNED_IN_HINT_KEY, '1')
+    else window.localStorage.removeItem(SIGNED_IN_HINT_KEY)
+  } catch { /* 저장소 접근 불가 — Firebase 자신의 저장 키가 남은 신호다 */ }
+})
+
+export function waitForAuthReady(): Promise<void> {
+  if (authReady) return authReady
+  if (auth.currentUser || !likelySignedIn(browserStores())) return Promise.resolve()
+  authReady = Promise.race([
+    auth.authStateReady(),
+    new Promise<void>(resolve => setTimeout(resolve, AUTH_READY_TIMEOUT_MS)),
+  ]).catch(() => {})
+  return authReady
+}
+
 export async function getIdToken(forceRefresh = false): Promise<string | null> {
+  await waitForAuthReady()
   const u = auth.currentUser
   return u ? u.getIdToken(forceRefresh) : null
 }

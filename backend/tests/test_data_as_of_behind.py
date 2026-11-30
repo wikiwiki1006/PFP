@@ -62,8 +62,12 @@ def test_freshness_compares_with_the_tickers_own_last_session(monkeypatch):
     monkeypatch.setattr(mcal, "now_et", lambda: datetime(2026, 11, 25, 10, 0, tzinfo=mcal.ET))
     assert md.data_freshness("AAPL", "2026-11-21") == {
         "as_of": "2026-11-21", "expected_as_of": "2026-11-24", "behind": True}
-    # 확정 종가가 없는 자산은 뒤처짐을 판정하지 않는다
+    # 확정 종가가 없는 24시간 자산은 마지막 일봉 날(UTC)과 잰다 — 11-25 10:00 ET = 15:00 UTC →
+    # 다 끝난 마지막 일봉은 11-24 (QA 2026-11-30: 주말 봉이 빠진 BTC 국면이 '최신' 이었다).
+    # 거래소 휴장일 캘린더가 없는 선물만 예전처럼 판정하지 않는다.
     assert md.data_freshness("BTC-USD", "2026-11-01") == {
+        "as_of": "2026-11-01", "expected_as_of": "2026-11-24", "behind": True}
+    assert md.data_freshness("GC=F", "2026-11-01") == {
         "as_of": "2026-11-01", "expected_as_of": None, "behind": False}
 
 

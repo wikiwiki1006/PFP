@@ -28,9 +28,9 @@ import TradingViewChart from './TradingViewChart'
 import { tradingViewSymbol,
          MA_PERIODS, NO_OVERLAYS, type ChartOverlays, type MaPeriod } from '@/lib/chartProvider'
 import { formatUnitPrice, priceUnitOf } from '@/lib/priceAxis'
-import { toKoSector } from '@/lib/sectors'
+import { toKoSector, toKoIndustry } from '@/lib/sectors'
 import { indexDisplayName } from '@/lib/indexNames'
-import { panicRows, PANIC_SCALE_NOTE, ohlcAdjustedBadge, s52wLabels } from '@/lib/tickerDetailLabels'
+import { panicRows, PANIC_SCALE_NOTE, ohlcAdjustedBadge, s52wLabels, varWarning, betaLabels } from '@/lib/tickerDetailLabels'
 import LightweightDailyChart, { type DailyChartPalette } from './LightweightDailyChart'
 import { detailLag, headerStaleness, lagText } from './timing/asOf'
 
@@ -427,7 +427,8 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
     if (sugTimer.current) clearTimeout(sugTimer.current)
     if (!v.trim()) { setSuggests([]); return }
     sugTimer.current = setTimeout(async () => {
-      try { setSuggests(await searchTickers(v)) } catch { setSuggests([]) }
+      // 종목 상세는 지수도 연다 ('코스피' → ^KS11).
+      try { setSuggests(await searchTickers(v, { indices: true })) } catch { setSuggests([]) }
     }, 250)
   }
 
@@ -451,7 +452,7 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
     if (!typed.trim()) return
     const my = ++resolveSeq.current
     if (sugTimer.current) clearTimeout(sugTimer.current)
-    const r = await resolveTickerInput(typed, names, suggests, searchTickers)
+    const r = await resolveTickerInput(typed, names, suggests, q => searchTickers(q, { indices: true }))
     if (my !== resolveSeq.current || !r) return
     if (r.kind === 'ticker') selectSuggest({ ticker: r.ticker, name: r.name ?? '' })
     else { setSuggests(r.items); setShowSug(true); setSugIdx(-1); searchRef.current?.focus() }
@@ -759,7 +760,8 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                     ['종목명',      market === 'KR' ? krName(data.ticker, data.info.name) : data.info.name],
                     // 섹터는 두 시장 모두 한글 — 페어는 "기술", 여기는 "Technology" 였다 (Q-15).
                     ['섹터',        toKoSector(data.info.sector) || data.info.sector],
-                    ['산업',        data.info.industry],
+                    // 한국 화면은 한글 산업명이 있으면 그것을 (QA 2026-11-30 — 'Consumer Electronics').
+                    ['산업',        market === 'KR' ? (toKoIndustry(data.info.industry) || data.info.industry) : data.info.industry],
                     ['시가총액',    data.info.market_cap],
                     ['P/E',         data.info.pe != null ? fn(data.info.pe, 1) : 'N/A'],
                     ['배당수익률',  data.info.div_yield == null ? 'N/A' : `${fn(data.info.div_yield, 2)}%`],
@@ -827,7 +829,8 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                   <LagNote lag={detailLag(data.bars_refresh, 'stats_as_of')}
                            subject="변동성·RSI·평균 거래량은" color={C.warn} />
                   {[
-                    ['Beta',          fn(data.risk.beta)],
+                    // 이름에 기준을 붙인다 — 아래 '내 포트폴리오 내 위치' 의 베타와 자료가 다르다 (betaLabels).
+                    [betaLabels(null).quoted.label, fn(data.risk.beta)],
                     ['변동성',        data.risk.volatility != null ? `${fn(data.risk.volatility, 1)}%` : 'N/A'],
                     ['평균 거래량',   fvol(data.risk.avg_volume)],
                     ['RSI(14)',       data.risk.rsi14 != null ? fn(data.risk.rsi14, 1) : 'N/A'],
@@ -835,7 +838,8 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                     ['등락률',        null],
                   ].map(([k, v]) => (
                     <div key={k as string} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 3, fontSize: 11 }}>
-                      <span style={{ color: C.muted }}>{k}</span>
+                      <span style={{ color: C.muted, cursor: k === betaLabels(null).quoted.label ? 'help' : undefined }}
+                            title={k === betaLabels(null).quoted.label ? betaLabels(null).quoted.title : undefined}>{k}</span>
                       {k === '등락률' ? (
                         <span style={{ color: perfColor(data.risk.change_pct, C), fontFamily: 'monospace', fontWeight: 600 }}>
                           {fp(data.risk.change_pct)}
@@ -958,8 +962,11 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                         포트 상관관계: <span style={{ color: C.text }}>{o.correlation ?? '—'}</span>
                         {o.correlation_label && ` (${o.correlation_label})`}
                       </div>
-                      <div style={{ fontSize: 10, color: C.muted, marginBottom: 3 }}>
-                        Beta 익스포저: <span style={{ color: C.text }}>{n(o.beta_exposure, 'x')}</span>
+                      {/* 'Beta 익스포저 0.63x' 는 포트폴리오 가중 노출처럼 읽혔다. 이 종목 하나의 1년 일간
+                          베타다 — 위 리스크 지표의 공시 베타와 자료가 달라 값이 다르다 (QA 2026-11-30). */}
+                      <div style={{ fontSize: 10, color: C.muted, marginBottom: 3, cursor: 'help' }}
+                           title={betaLabels(o.beta_benchmark ? indexDisplayName(o.beta_benchmark) : null).own.title}>
+                        {betaLabels(o.beta_benchmark ? indexDisplayName(o.beta_benchmark) : null).own.label}: <span style={{ color: C.text }}>{o.beta_exposure == null ? '—' : o.beta_exposure}</span>
                       </div>
                       {/* note 는 위 네 값이 '—' 인 이유다 — 비로그인 안내 · 보유 없음 · 가격 이력
                           없음(note_level 'info'), 그리고 드물게 진짜 실패('error'). 예전에는 전부
@@ -1026,9 +1033,10 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                   })()})
                 </div>
                 <VarChart dist={data.var.return_dist} var95={data.var.var95} />
-                {data.var.var95 != null && (
+                {/* 화면 시장의 말로 — 한국 화면에 영어 경고가 나왔다 (QA 2026-11-30) */}
+                {varWarning(data.var.var95, market) && (
                   <div style={{ fontSize: 10, color: C.down, marginTop: 4 }}>
-                    Warning: 95% VaR = {data.var.var95.toFixed(2)}% daily
+                    {varWarning(data.var.var95, market)}
                   </div>
                 )}
               </div>

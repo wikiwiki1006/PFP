@@ -201,6 +201,58 @@ export function localDateStamp(d: Date = new Date()): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
 }
 
+/** 시장의 현지 시간대와 표시 이름 — 리포트 '기준일' 과 같은 달력 (backend routers/reports 의 브리핑 제목과 같다). */
+const MARKET_TZ: Readonly<Record<string, { tz: string; label: string }>> = {
+  KR: { tz: 'Asia/Seoul', label: 'KST' },
+  US: { tz: 'America/New_York', label: 'ET' },
+}
+
+/** ISO 시각 → epoch ms. 시간대 표기가 없으면 UTC 로 읽는다 (서버 시각은 UTC 다 —
+ *  `Date.parse` 는 표기 없는 날짜+시각을 브라우저 시간으로 읽어 시차만큼 어긋난다). */
+function parseServerTime(iso: string | null | undefined): number {
+  if (!iso) return NaN
+  const s = String(iso).trim()
+  const hasZone = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(s)
+  return Date.parse(hasZone || !/T\d/.test(s) ? s : `${s}Z`)
+}
+
+function marketParts(iso: string | null | undefined, market: string) {
+  const m = MARKET_TZ[String(market || '').toUpperCase()]
+  const t = parseServerTime(iso)
+  if (!m || !Number.isFinite(t)) return null
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: m.tz, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(new Date(t))
+  const get = (type: string) => parts.find(p => p.type === type)?.value ?? ''
+  const out = { y: get('year'), mo: get('month'), d: get('day'), h: get('hour'), mi: get('minute'), label: m.label }
+  return /^\d{4}$/.test(out.y) && [out.mo, out.d, out.h, out.mi].every(x => /^\d{2}$/.test(x)) ? out : null
+}
+
+/**
+ * 이력 행의 `created_at` → 그 시장 현지 시각 `YYYYMMDD_HHMM`. 과거 리포트 PDF 파일 이름에 쓴다.
+ * 이력 목록의 시각(`marketLocalTime`)과 **같은 시간대**다 — 둘이 어긋나면 어느 파일이 어느 행인지
+ * 알 수 없다.
+ *
+ * 서버 파일명의 `YYYYMMDD_HHMM` 은 서버 시계(Cloud Run = UTC)라, 목록이 `오후 2:37` 인 리포트가
+ * `…_20261130_0537.pdf` 로 내려왔고 한국 오전 9시 전이면 날짜가 전날이었다 (QA 2026-11-30).
+ * 시각을 못 읽거나 모르는 시장이면 null — 호출자가 파일명 시각으로 물러선다.
+ */
+export function marketLocalStamp(iso: string | null | undefined, market: string): string | null {
+  const p = marketParts(iso, market)
+  return p ? `${p.y}${p.mo}${p.d}_${p.h}${p.mi}` : null
+}
+
+/**
+ * 이력 목록에 보일 생성 시각 — 그 시장 현지 시각과 시간대 표시 (`2026.11.30 14:37 KST`,
+ * 미국 `2026.11.30 00:37 ET`). 예전 목록은 브라우저 시간이라 미국 리포트의 PDF 파일 이름(ET)과
+ * 달랐다. 못 읽으면 빈 문자열.
+ */
+export function marketLocalTime(iso: string | null | undefined, market: string): string {
+  const p = marketParts(iso, market)
+  return p ? `${p.y}.${p.mo}.${p.d} ${p.h}:${p.mi} ${p.label}` : ''
+}
+
 /**
  * PDF 파일 이름: `<종류>_<시장>_<조각…>.pdf`. 시장을 꼭 넣는다 — 미·한 브리핑이
  * 같은 이름으로 내려와 덮어쓰거나 `(1)` 이 붙었다 (ISSUES Q-26).

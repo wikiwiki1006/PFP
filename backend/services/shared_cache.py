@@ -203,7 +203,9 @@ def store(key: str, val: Any, *, ttl: float, mem_ttl: Optional[float] = None,
 # 키의 첫 마디들이다 — 새 호출부를 만들면 여기 더한다 (빠뜨려도 틀리지는 않고 행이 남을 뿐이다).
 SHARED_PREFIXES = ["ticker_recent_bars", "ticker_long_hist", "ticker_raw_year", "chart_hist", "yf_info", "earn_div",
                    "news", "fred_macro", "korea_macro", "sector_etf_1mo", "thin_prev_close",
-                   "close_refresh_empty", "lease"]
+                   "close_refresh_empty", "lease",
+                   # market_data.refresh_stale_volume (티커·세션마다 한 행) · korea_universe.etf_listing
+                   "volume_refresh", "kr_etf_listing"]
 # 이 모듈을 거치지 않는 종목·조합별 캐시 — 키 수가 종목 수만큼 늘고, 한 번 보고 다시 안 보는 종목의
 # 행은 만료된 채 남는다 (개발 DB 실측 2026-11-27: 두 달 전 만료된 pairs_precomputed 47행, ohlc_df 99행,
 # sector_info 62행). 넣는 조건: **그 키의 모든 읽기가 만료를 지킨다** — market_cache.get_common /

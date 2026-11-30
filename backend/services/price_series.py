@@ -63,6 +63,9 @@ class PortfolioChange(NamedTuple):
     counted:    int                      # 변동률을 구한 종목 수
     holdings_n: int                      # 구해야 했던 종목 수 (CASH 제외, 수량>0)
     stale:      tuple[str, ...]          # 자기 시장 기준 뒤처진 종목
+    # 종목별 세션 손익 {종목: {"q_session", "q_prev", "pnl", "price", "prev"}} — 브리핑이 카드와
+    # 같은 정의의 종목별 1일 손익을 쓴다 (`daily_report._fetch_price_data`). 값을 낸 종목만.
+    by_ticker:  Optional[dict] = None
 
 
 _logger = logging.getLogger(__name__)
@@ -355,7 +358,7 @@ def _registration_deposit_ids(trade_log: list, market: str) -> frozenset:
     `POST /holdings/{ticker}` 는 "이미 갖고 있다" 를 입금 q×평단 + 매수(같은 날, 같은
     수량·단가)로 남긴다 — **현금 중립**이다 (routers/portfolio.add_holding).
     그 입금은 그 매수만 치렀고 원래 있던 현금은 건드리지 않았다. 일반 입금처럼 세면 '원래
-    현금 먼저' 규칙(`_cash_before_flows` ③)이 이미 있던 현금으로 그 매수를 치른 것으로 읽어,
+    현금 먼저' 규칙(`funded_at_open`)이 이미 있던 현금으로 그 매수를 치른 것으로 읽어,
     오늘 등록하면 현금 $1,600 이 분모에서 사라졌다 (0.81% → 0.98%, 2026-11-25 검증).
 
     짝은 출처 표식으로 찾는다 (2026-11-27): `origin='registration'` 입금 ↔ 같은 날
@@ -364,21 +367,37 @@ def _registration_deposit_ids(trade_log: list, market: str) -> frozenset:
     표식 없는 옛 행은 예전 규칙 그대로다: 메모 '{티커} 보유 등록' + 같은 날 그 종목·같은
     금액의 매수. 어느 쪽이든 짝이 깨졌으면(날짜·금액을 고쳤거나 매수를 지웠으면) 일반 입금이다.
     """
+    return _registration_pairs(trade_log, market)[0]
+
+
+def _registration_pairs(trade_log: list, market: str) -> tuple[frozenset, frozenset]:
+    """(등록 입금 id, 그 짝인 등록 매수 id) — 규칙은 `_registration_deposit_ids` 의 설명 그대로.
+
+    매수 쪽 id 도 돌려주는 이유: 1DAY 는 그날 체결한 매매를 **체결가**로 센다
+    (`portfolio_daily_change`). 보유 등록은 체결이 아니라 '이미 갖고 있다' 는 신고라서 그
+    매수를 체결가(=평단)로 세면 평단과 전일 종가의 차이 전부가 오늘 수익이 된다 (평단 $150 ·
+    전일 $230 이면 하루 +53%). 짝이 맞는 등록 매수는 전 세션부터 보유한 것으로 본다.
+    """
     from backend.db.portfolio_repo import ORIGIN_REGISTRATION
     from backend.services.cash_ledger import cash_tolerance, dec
     tol = cash_tolerance(market)
-    buys: dict = {}          # 표식 없는·사용자 매수: (종목, 날짜) → 금액들
-    reg_buys: dict = {}      # 등록 매수: 날짜 → 금액들
+    buys: dict = {}          # 표식 없는·사용자 매수: (종목, 날짜) → [(금액, id)]
+    reg_buys: dict = {}      # 등록 매수: 날짜 → [(금액, id)]
     for tr in trade_log or []:
         if str(tr.get("type", "")).upper() in ("ADD", "BUY"):
             day = str(tr.get("date", ""))[:10]
             amount = dec(tr.get("q")) * dec(tr.get("price"))
+            try:
+                bid = int(tr.get("id") or 0)
+            except (TypeError, ValueError):
+                bid = 0
             if tr.get("origin") == ORIGIN_REGISTRATION:
-                reg_buys.setdefault(day, []).append(amount)
+                reg_buys.setdefault(day, []).append((amount, bid))
             else:
                 key = (str(tr.get("ticker", "")).upper().strip(), day)
-                buys.setdefault(key, []).append(amount)
+                buys.setdefault(key, []).append((amount, bid))
     ids = set()
+    buy_ids = set()
     for tr in trade_log or []:
         if (str(tr.get("ticker", "")).upper() != "CASH"
                 or str(tr.get("type", "")).upper() != "DEPOSIT"):
@@ -398,100 +417,24 @@ def _registration_deposit_ids(trade_log: list, market: str) -> frozenset:
         if not amounts:
             continue
         want = dec(tr.get("q"))
-        hit = next((i for i, a in enumerate(amounts) if abs(a - want) <= tol), None)
+        hit = next((i for i, (a, _b) in enumerate(amounts) if abs(a - want) <= tol), None)
         if hit is None:
             continue
-        amounts.pop(hit)                   # 매수 하나는 입금 하나와만 짝이다
+        _amt, bid = amounts.pop(hit)       # 매수 하나는 입금 하나와만 짝이다
+        if bid > 0:
+            buy_ids.add(bid)
         try:
             tid = int(tr.get("id") or 0)
         except (TypeError, ValueError):
             continue
         if tid > 0:
             ids.add(tid)
-    return frozenset(ids)
+    return frozenset(ids), frozenset(buy_ids)
 
 
-def _flows_after(schedule: list, since, until, skip_ids=frozenset()) -> tuple[float, float]:
-    """재생 일정에서 `since` **뒤** · `until` **이하** 날짜의 (외부 입금 합, 외부 출금 합).
-
-    · 전 세션 날짜의 사건은 그 날 마감 자산에 이미 들어 있다고 본다 — 원장은 날짜만 있고
-      시각이 없어서, 같은 날을 빼면 전날 입금을 오늘 것으로 센다.
-    · `until`(시장 기준 오늘) 뒤의 사건도 세지 않는다. 옛 검증은 2099-01-01 같은 미래
-      날짜를 받았다(ISSUES P-8). 그 입금은 재생의 최종 현금 = 지금 현금에 이미 들어 있는데
-      매일 '전 세션 뒤에 들어온 돈' 으로 되돌려져, 1DAY 가 날마다 7배쯤 컸다
-      (0.08% → 0.58%, 2026-11-25 검증). 아직 오지 않은 날의 돈은 '전 마감과 지금 사이' 에
-      들어온 돈일 수 없다.
-    · `skip_ids` — 새 돈이 아닌 입출금 (`_reconcile_cash_ids` · `_registration_deposit_ids`).
-      당겨진 조각도 원래 입금의 id 를 단다.
-    날짜·금액을 못 읽는 행은 세지 않고 남긴다 (경고).
-    """
-    from datetime import date as _date
-    dep = wd = 0.0
-    bad = 0
-    for tr in schedule or []:
-        if str(tr.get("ticker", "")).upper() != "CASH":
-            continue
-        typ = str(tr.get("type", "")).upper()
-        if typ not in ("DEPOSIT", "WITHDRAW"):
-            continue
-        try:
-            d = _date.fromisoformat(str(tr.get("date", ""))[:10])
-            q = abs(float(tr.get("q") or 0))
-        except (TypeError, ValueError):
-            bad += 1
-            continue
-        if not (since < d <= until):
-            continue
-        try:
-            if int(tr.get("id") or 0) in skip_ids:
-                continue
-        except (TypeError, ValueError):
-            pass
-        if typ == "DEPOSIT":
-            dep += q
-        else:
-            wd += q
-    if bad:
-        _logger.warning("1DAY 분모: 날짜·금액을 못 읽은 입출금 %d건은 되돌리지 않았다", bad)
-    return dep, wd
-
-
-def _cash_before_flows(cash: float, trade_log: list, since, market: str,
-                       until=None) -> float:
-    """1DAY 분모의 현금 — 지금 현금에서 `since`(전 세션) **뒤**의 외부 입출금을 되돌린 값.
-
-    ① 입출금 날짜는 원장 재생의 일정(`cash_ledger.effective_trade_log`)에서 읽는다.
-    재생은 나중 입금의 일부를 앞선 매수의 부족분으로 **그 매수일에** 당겨 쓴다 (규칙은
-    거기 하나). 원래 거래 내역의 입금일로 세면, 오늘 입금 $10,000 중 11-20 매수에 쓰인
-    $3,450 까지 '오늘 들어온 돈' 으로 되돌려 분모가 $3,490.80 → $40.80 이 됐다 —
-    1DAY +98.73% (맞는 값 +1.11%, ISSUES R-2). 자산곡선 둘이 이미 같은 일정을 쓴다.
-
-    ② 새 돈이 아닌 입출금은 되돌리지 않는다 — '원장 정정' 현금 행, 짝이 맞는 '보유 등록'
-    입금, `until`(시장 기준 오늘) 뒤 날짜의 행 (`_reconcile_cash_ids`,
-    `_registration_deposit_ids`, `_flows_after`).
-
-    ③ 되돌린 현금 = max(지금 현금 − (입금 − 출금), 0). 같은 기간의 매매는 되돌리지 않는다
-    (분자·분모 모두 지금 수량 — 그 매수분은 주식 쪽 분모 '지금 수량 × 전일 종가' 에 이미
-    있다). 그래서 위 값은 '그 매매를 전 세션 마감에 했으면 남았을 현금' 이고, 그것이 음수면
-    그 매매를 원래 현금으로 다 못 치렀다는 뜻이다 — 모자란 만큼은 전 세션 뒤 입금이 치렀고,
-    그 몫은 매수분과 함께 전 마감에 있었던 것으로 본다(0 에서 멈춘다). **원래 현금 먼저,
-    입금은 모자란 만큼만** — 원장 재생이 나중 입금을 앞선 매수의 '부족분만' 당기는 규칙과
-    같다. 안 그러면 새 계좌의 첫날(오늘 입금 + 오늘 매수) 분모가 수량 × (전일 종가 − 매수가)
-    만 남아 1DAY 가 ±100% 근처로 튄다. 지금 현금이 이미 음수인 옛 기록은 그 값까지.
-    입금·출금은 따로 센 뒤 뺀다 — '보유 등록' 은 짝 판정으로 빠지므로 같은 날 출금이 그
-    면제를 지우지 않는다.
-    한때 '입금 먼저'(min(입금, 매수금))로 바꿨다가 되돌렸다 (2026-11-25 재검토): 판 돈으로
-    산 교체 매매 날의 놀고 있는 $5,000 입금이 분모에 남아 0.6292% → 0.5434%, 같은 날 출금이
-    등록 입금 면제를 지워 0.3855% → 0.4877%, 원래 현금으로 충분한 매수 날의 $1,000 입금이
-    1DAY 를 움직였다. 첫 번째 틀린 사례였던 '보유 등록' 은 짝 판정(②)으로 푼다.
-    """
-    from datetime import date as _date
-    from backend.services.cash_ledger import effective_trade_log
-    if until is None:
-        until = _date.max       # 상한을 모르는 호출자 — 예전처럼 전 세션 뒤 전부
-    skip = _reconcile_cash_ids(trade_log) | _registration_deposit_ids(trade_log, market)
-    dep, wd = _flows_after(effective_trade_log(trade_log, market), since, until, skip)
-    return max(cash - (dep - wd), min(cash, 0.0))
+# 예전 1DAY 분모의 '전 세션 뒤 입출금 되돌리기'(`_flows_after`·`_cash_before_flows`)는 원장 재생의
+# 차이(`session_window`)로 바뀌었다 (2026-11-30) — 그 규칙(재생 일정의 날짜 · 원장 정정·보유 등록은
+# 새 돈이 아님 · 오늘 뒤 날짜는 되돌리지 않음 · 원래 현금 먼저)은 거기 그대로 있다.
 
 
 def _market_today(market: str, now: Optional[datetime]):
@@ -529,6 +472,131 @@ def _flows_since(prevs: list, market: str):
     return None
 
 
+_BUY_TYPES = ("ADD", "BUY")
+_SELL_TYPES = ("SOLD", "SELL")
+_QTY_DUST = 1e-6                 # cash_ledger.QTY_DUST 와 같은 값 — 그 안쪽은 0주
+_RECENT_TRADE_DAYS = 14          # 다 판 종목을 1DAY 후보로 다시 볼 기간 (세션 두 개를 넉넉히 덮는다)
+
+
+class SessionWindow(NamedTuple):
+    """세션 창 (P, D] 의 원장 사실 — 카드(`portfolio_daily_change`)와 곡선
+    (`portfolio_calculator.build_return_pct_curve`)이 **같은 분류**를 쓴다.
+
+      during   {종목: [(부호 수량, 체결가)]} — (P, D] 의 **체결** 매수·매도
+      x        그 순매수 금액 Σ s·p (매수 +, 매도 −)
+      deposits (P, D] 의 외부 입금 합 (보유 등록 입금·'원장 정정' 현금 제외)
+      recon    (P, D] 의 '원장 정정' 현금 (부호 포함) — 이미 있던 돈이라 하루 시작에 둔다
+      q_prev   {종목: P 마감 수량}   q_sess {종목: D 마감 수량}
+      cash_prev P 마감 현금 (지금 현금 기준으로 되돌린 값, '원장 정정' 현금은 더해 둔다)
+    """
+    during:    dict
+    x:         float
+    deposits:  float
+    recon:     float
+    q_prev:    dict
+    q_sess:    dict
+    cash_prev: float
+
+
+def record_ids(trade_log: list, market: str) -> tuple[frozenset, frozenset, frozenset]:
+    """(보유 등록 입금 id, 보유 등록 매수 id, '원장 정정' 현금 id) — 체결·입출금이 아닌 **기록**.
+
+    보유 등록(입금 + 같은 금액 매수)은 '이미 갖고 있다' 는 신고이고 원장 정정은 화면 값을
+    장부에 옮겨 적은 것이다. 둘 다 성과도 외부 입출금도 아니다 (운영자 결정 2026-11-30).
+    카드와 곡선이 이 함수 하나로 고른다.
+    """
+    reg_dep, reg_buy = _registration_pairs(trade_log, market)
+    return reg_dep, reg_buy, _reconcile_cash_ids(trade_log)
+
+
+def _row_id(r: dict) -> int:
+    try:
+        return int(r.get("id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def session_window(holdings_q: dict, cash_now: float, trade_log: list, market: str,
+                   since, session, until) -> SessionWindow:
+    """(P=`since`, D=`session`] 창의 원장 사실. 수량·현금은 **지금 보유에서 되돌려** 잰다.
+
+    되돌릴 양은 재생 일정(`cash_ledger.effective_trade_log`)을 날짜까지 잘라 재생한 결과의 차이다
+    — `until`(시장 기준 오늘)까지의 재생 − P(또는 D)까지의 재생. 그래서 매매·ADJUST·UPDATE·보유
+    등록·입출금 어느 종류든 D 마감 **뒤** 날짜의 사건은 전부 다음 세션 몫으로 되돌아간다
+    (예전에는 매수·매도만 되돌려, 장 전에 적은 ✎ 수정·보유 등록이 전날 카드에 새었다).
+    `until` 뒤 날짜(옛 검증이 받은 2099 같은 미래 날짜)는 되돌리지 않는다 — 그 돈은 지금 현금에
+    이미 있고 '전 마감과 지금 사이' 에 들어온 돈이 아니다.
+
+    지금 보유를 기준으로 되돌리는 이유: 원장과 보유가 어긋난 옛 계정(정합화 전)도 화면에 보이는
+    값으로 잰다. 원장에 한 번도 나오지 않은 보유는 그 수량 그대로다.
+    """
+    from backend.services.cash_ledger import effective_trade_log, replay_ledger
+    reg_dep, reg_buy, recon_ids = record_ids(trade_log, market)
+    sched = effective_trade_log(trade_log, market)
+
+    def _upto(day):
+        cut = day.isoformat()
+        return replay_ledger([r for r in sched if str(r.get("date", ""))[:10] <= cut], market)
+
+    st_p, st_d, st_u = _upto(since), _upto(session), _upto(until)
+
+    def _q(st, t) -> float:
+        pos = st.positions.get(t)
+        return float(pos.qty) if pos is not None else 0.0
+
+    tickers = set(holdings_q) | set(st_u.positions) | set(st_p.positions)
+    q_prev, q_sess = {}, {}
+    for t in tickers:
+        if t in ("", "CASH"):
+            continue
+        now_q = float(holdings_q.get(t, 0.0))
+        q_prev[t] = now_q - (_q(st_u, t) - _q(st_p, t))
+        q_sess[t] = now_q - (_q(st_u, t) - _q(st_d, t))
+
+    during: dict[str, list[tuple[float, float]]] = {}
+    x = deposits = recon = 0.0
+    lo, hi = since.isoformat(), session.isoformat()
+    for r in sched:
+        d = str(r.get("date", ""))[:10]
+        if not (lo < d <= hi):
+            continue
+        t = str(r.get("ticker", "")).upper()
+        typ = str(r.get("type", "")).upper()
+        rid = _row_id(r)
+        try:
+            q = abs(float(r.get("q") or 0))
+            p = float(r.get("price") or 0)
+        except (TypeError, ValueError):
+            _logger.warning("1DAY: 수량·가격을 못 읽은 원장 행 (id %s) — 세션 창에서 뺐다", rid)
+            continue
+        if t == "CASH":
+            if rid in reg_dep:
+                continue
+            signed = q if typ == "DEPOSIT" else -q if typ == "WITHDRAW" else 0.0
+            if rid in recon_ids:
+                recon += signed
+            elif typ == "DEPOSIT":
+                deposits += q
+        elif typ in _BUY_TYPES + _SELL_TYPES and rid not in reg_buy and q > 0:
+            s = q if typ in _BUY_TYPES else -q
+            during.setdefault(t, []).append((s, p))
+            x += s * p
+    cash_prev = cash_now - (float(st_u.cash) - float(st_p.cash)) + recon
+    return SessionWindow(during, x, deposits, recon, q_prev, q_sess, cash_prev)
+
+
+def funded_at_open(x: float, cash_open: float, deposits: float) -> float:
+    """하루 시작부터 운용된 것으로 볼 입금 — **원래 현금 먼저, 입금은 모자란 만큼만**.
+
+    그날 순매수(`x`)가 하루 시작 현금(`cash_open`)보다 크면 그 차액은 그날 입금이 치렀다. 그 몫은
+    체결가에 투자된 돈이라 그날 수익률의 분모에 넣는다 — 그래야 수익률이 '체결가부터의 등락' 이
+    된다. 나머지 입금(놀던 돈)은 하루 끝의 흐름이라 분모를 부풀리지 않는다. 카드와 곡선이 같이 쓴다.
+    """
+    if x <= 0 or deposits <= 0:
+        return 0.0
+    return min(max(0.0, x - cash_open), deposits)
+
+
 def portfolio_daily_change(
     holdings: dict,
     raw_df: pd.DataFrame,
@@ -539,34 +607,35 @@ def portfolio_daily_change(
 ) -> PortfolioChange:
     """포트폴리오 전체 일변동 (금액, %, 기준일) + 그 값의 근거.
 
-    각 종목의 실제 변동액을 합산한다 — 화면에 보이는 종목별 행의 합과
-    정의상 일치한다. 현금은 분모(기준 자산)에만 포함되고 변동에는 기여하지 않는다.
-    `chg_val is None` 은 계산 가능한 종목이 하나도 없다는 뜻이다.
+    **정의 (2026-11-30, 운영자 결정): 세션 D 의 1DAY = 자산곡선의 D 걸음** (단일 출처는 곡선,
+    `portfolio_calculator.build_return_pct_curve`). D 는 보유 종목 가격의 기준일(장중이면 오늘,
+    아니면 마지막 확정 세션), P 는 그 전 세션.
 
-    분모는 **전 세션 마감 시점의 자산**이다 — 종목은 전일 종가, 현금은 그 뒤의
-    입출금을 뺀 값. 입출금은 성과가 아니다 (CLAUDE.md §2.9, 기간 수익률은 TWRR).
-    예전에는 지금 현금을 그대로 더해, ₩500,000 출금에 1DAY 가 −1.13% → −1.26% 로,
-    ₩10조 입금에 +0.00% 로 움직였다. `trade_log` 를 주면 전 세션 날짜 **뒤** · 시장 기준
-    오늘 **이하**의 DEPOSIT/WITHDRAW 를 현금에서 되돌린다 — 날짜는 원장 재생이 쓴 일정이다
-    (`_cash_before_flows`). 전 세션은 `market`(포트폴리오 시장) 세션 종목의 전일 종가
-    날짜다 (`_flows_since`). '원장 정정' 현금 행과 짝이 맞는 '보유 등록' 입금은 새 돈이
-    아니라 되돌리지 않는다. 주지
-    않으면 예전처럼 지금 현금이다 (원장을 모르는 호출자). 같은 날의 매매는 되돌리지
-    않는다 — 분자가 지금 수량 기준(화면의 종목별 행 합)이라 분모도 지금 수량으로 맞춘다.
+      분자  Σ 종목 [ P 마감 수량 × (현재가 − 전일 종가) + Σ_D 체결 s × (현재가 − 체결가) ]
+      분모  Σ P 마감 수량 × 전일 종가 + P 마감 현금 + '원장 정정' 현금 + 그날 매수를 치른 입금
 
-    `counted`·`holdings_n`·`stale` 은 **임계값 없이 사실만** 싣는다. "몇 %
-    미만이면 못 믿는가" 는 표시 계층의 결정이고, 여기서 정하면 근거 없는 상수가
-    하나 더 생긴다.
+    · D 안에 체결한 매매는 **체결가로** 센다 (한국 QA: 카드 +5.34% · 곡선 +4.69%, 2026-11-30).
+    · D 마감 **뒤** 날짜의 사건은 종류와 상관없이 다음 세션 몫이다 (`session_window`).
+    · 보유 등록·✎ ADJUST·UPDATE 는 기록이지 성과가 아니다 — 그날 생긴 수량은 그날 손익도 분모도
+      없다 (곡선은 그 값을 그날 가격의 현물 흐름으로 뺀다). 전 세션 마감 이전 날짜의 기록은 P 마감
+      수량에 이미 있다.
+    · 입출금은 성과가 아니다 (§2.9). 그날 매수를 치른 입금만 하루 시작에 두고(`funded_at_open`)
+      나머지는 하루 끝의 흐름이다 — 놀던 입금은 1DAY 를 움직이지 않는다.
+    · '원장 정정' 현금은 이미 있던 돈이라 하루 시작에 둔다 (ISSUES 2026-11-25 A).
+    · 오늘 다 판 종목도 센다 — 보유 목록에 없어도 원장에서 찾는다 (`_RECENT_TRADE_DAYS`).
+    · 새 계정의 첫날(P 마감 자산 0)은 곡선이 0% 기준점이라 걸음이 없다. 카드는 그날 매수를 치른
+      입금을 분모로 '체결가부터의 수익률' 을 낸다 — 곡선에 비교할 걸음이 없는 유일한 경우다.
+
+    `trade_log` 를 안 주면(원장을 모르는 호출자) 예전처럼 지금 보유 × 가격 변화 · 지금 현금이다.
+
+    `counted`·`holdings_n`·`stale` 은 **임계값 없이 사실만** 싣는다. `holdings_n` 은 세션 D 에
+    관여한 종목 수다 (P 마감 보유 · D 마감 보유 · D 체결 중 하나라도 있는 종목).
     """
+    from datetime import date as _date, timedelta as _td
     live = live or {}
-    chg_val = 0.0
-    base    = 0.0
-    as_of: Optional[pd.Timestamp] = None
-    prevs: list[tuple[str, pd.Timestamp]] = []      # (종목, 전일 종가 날짜) — 입출금 기준일용
-    counted = 0
-    holdings_n = 0
-    stale: list[str] = []
 
+    held: dict[str, float] = {}
+    key_of: dict[str, str] = {}          # 대문자 → 호출자가 준 키 (프레임 열 이름)
     for t, info in holdings.items():
         if t == "CASH":
             continue
@@ -576,47 +645,120 @@ def portfolio_daily_change(
             continue
         if qty == 0:
             continue
-        holdings_n += 1
-
-        dc = daily_change(raw_df, t, live.get(t), now)
-        if dc is None:
-            # 변동률을 못 구해도 보유 가치는 분모에 반영해 %가 과장되지 않게 한다
-            p = last_price(raw_df, t, live.get(t), now)
-            if p:
-                base += p * qty
-            continue
-
-        chg_val += dc.chg_val * qty
-        base    += dc.prev_close * qty
-        counted += 1
-        if _is_behind_own_market(t, dc.as_of, now):
-            stale.append(t)
-        if as_of is None or dc.as_of > as_of:
-            as_of = dc.as_of
-        if dc.prev_as_of is not None:
-            prevs.append((t, dc.prev_as_of))
-
-    if counted == 0:
-        return PortfolioChange(None, None, None, 0, holdings_n, tuple(stale))
-
+        up = str(t).upper().strip()
+        held[up] = held.get(up, 0.0) + qty
+        key_of.setdefault(up, t)
     try:
         cash = float(holdings.get("CASH", {}).get("q", 0) or 0)
     except (TypeError, ValueError):
         cash = 0.0
-    since = _flows_since(prevs, market) if trade_log is not None else None
-    if since is not None:
+
+    today_mkt = _market_today(market, now)
+    recent: set[str] = set()
+    if trade_log is not None:
+        lo = today_mkt - _td(days=_RECENT_TRADE_DAYS)
+        for tr in trade_log:
+            up = str(tr.get("ticker", "")).upper().strip()
+            if up in ("", "CASH") or up in held:
+                continue
+            try:
+                if _date.fromisoformat(str(tr.get("date", ""))[:10]) >= lo:
+                    recent.add(up)
+            except ValueError:
+                continue
+
+    def _key(up: str) -> str:
+        return key_of.get(up, up)
+
+    dcs: dict[str, Optional[DailyChange]] = {
+        up: daily_change(raw_df, _key(up), live.get(_key(up)), now)
+        for up in list(held) + sorted(recent)
+    }
+
+    # 세션 D 와 전 세션 P — 포트폴리오 시장 세션 종목에서 (`_flows_since` 의 고르는 순서).
+    # 지금 보유가 먼저, 다 팔아 현금만 남았으면 최근에 판 종목으로.
+    def _dates(attr: str):
+        for pool in ([u for u in held if dcs.get(u)], [u for u in dcs if dcs.get(u)]):
+            pairs = [(_key(u), getattr(dcs[u], attr)) for u in pool]
+            got = _flows_since(pairs, market)
+            if got is not None:
+                return got, pairs
+        return None, []
+
+    since, prev_pairs = _dates("prev_as_of") if trade_log is not None else (None, [])
+    session, _pairs = _dates("as_of") if trade_log is not None else (None, [])
+    win: Optional[SessionWindow] = None
+    if since is not None and session is not None:
         # 상한은 '오늘' — 포트폴리오 시장과 계산한 종목들의 시장 중 가장 늦은 날짜. 원장
         # 날짜는 포트폴리오 시장의 시계로 적히지만(routers/portfolio._market_today), 시장을
         # 넘기지 않는 호출자(기본값 US)가 한국 종목을 넘기면 한국 날짜의 오늘 입금이 '미래'
         # 로 빠진다. 두 시계의 차이는 하루뿐이라 2099 같은 옛 미래 날짜는 그래도 걸러진다.
-        until = max([_market_today(market, now)]
-                    + [_market_now(t, now).date() for t, _d in prevs])
-        cash = _cash_before_flows(cash, trade_log, since, market, until=until)
+        until = max([today_mkt] + [_market_now(t, now).date() for t, _d in prev_pairs])
+        win = session_window(held, cash, trade_log, market, since, max(session, since), until)
+
+    chg_val = 0.0
+    base    = 0.0
+    as_of: Optional[pd.Timestamp] = None
+    counted = 0
+    holdings_n = 0
+    stale: list[str] = []
+    by_ticker: dict[str, dict] = {}
+
+    names = set(held) if win is None else (set(held) | set(win.q_prev) | set(win.during))
+    for up in sorted(names):
+        trades_t = win.during.get(up, []) if win else []
+        q_d = win.q_sess.get(up, held.get(up, 0.0)) if win else held.get(up, 0.0)
+        q_p = win.q_prev.get(up, held.get(up, 0.0)) if win else held.get(up, 0.0)
+        if abs(q_d) <= _QTY_DUST:
+            q_d = 0.0
+        if abs(q_p) <= _QTY_DUST:
+            q_p = 0.0
+        if q_d == 0 and q_p == 0 and not trades_t:
+            continue                                         # D 에 관여하지 않았다 (D 뒤에 생긴 종목)
+        if q_p < 0 or q_d < 0:
+            _logger.warning("1DAY: %s 의 세션 보유가 음수다 (P %.6g · D %.6g) — 원장과 보유가 "
+                            "어긋났다. 그대로 센다", up, q_p, q_d)
+        holdings_n += 1
+        k = _key(up)
+        dc = dcs[up] if up in dcs else daily_change(raw_df, k, live.get(k), now)
+        if dc is None:
+            # 변동률을 못 구해도 보유 가치는 분모에 반영해 %가 과장되지 않게 한다.
+            # 체결가 대비 손익은 현재가만 있으면 잰다.
+            p0 = last_price(raw_df, k, live.get(k), now)
+            if p0:
+                base += p0 * q_p
+                chg_val += sum(s * (p0 - p) for s, p in trades_t)
+            elif trades_t or q_p:
+                _logger.warning("1DAY: %s 의 가격이 없다 — 이 종목의 세션 손익·분모가 빠진다", up)
+            continue
+
+        price, prev = dc.price, dc.prev_close
+        if q_d == 0 and since is not None and dc.as_of.date() <= since:
+            # 다 판 종목은 실시간가를 안 받을 수 있다 — 그러면 마지막 관측이 전 세션 종가다.
+            prev = price
+        # 그날 기록으로 생긴 수량(q_d − q_p − Σs)은 손익도 분모도 없다 — 곡선이 그날 가격으로 뺀다.
+        chg_t = q_p * (price - prev) + sum(s * (price - p) for s, p in trades_t)
+        chg_val += chg_t
+        base    += q_p * prev
+        by_ticker[k] = {"q_session": q_d, "q_prev": q_p, "pnl": round(chg_t, 4),
+                        "price": price, "prev": prev}
+        counted += 1
+        if q_d > 0 and _is_behind_own_market(k, dc.as_of, now):
+            stale.append(k)
+        if as_of is None or dc.as_of > as_of:
+            as_of = dc.as_of
+
+    if counted == 0:
+        return PortfolioChange(None, None, None, 0, holdings_n, tuple(stale))
+
+    if win is not None:
+        cash_open = max(win.cash_prev, min(cash, 0.0))
+        cash = cash_open + funded_at_open(win.x, cash_open, win.deposits)
     base += cash
 
     if base <= 0:
-        return PortfolioChange(None, None, as_of, counted, holdings_n, tuple(stale))
+        return PortfolioChange(None, None, as_of, counted, holdings_n, tuple(stale), by_ticker)
     return PortfolioChange(
         round(chg_val, 2), round(chg_val / base * 100, 4), as_of,
-        counted, holdings_n, tuple(stale),
+        counted, holdings_n, tuple(stale), by_ticker,
     )

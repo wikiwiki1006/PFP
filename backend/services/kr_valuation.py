@@ -29,6 +29,7 @@ services/kr_valuation.py
 from __future__ import annotations
 
 import logging
+import math
 import re
 from typing import Optional
 
@@ -189,20 +190,32 @@ def _derived_trailing_pe(info: dict) -> Optional[float]:
     return round(mcap / ni, 4)
 
 
+def _is_zero(x) -> bool:
+    try:
+        return float(x) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
 def apply_kr_valuation(sym: str, info: Optional[dict]) -> dict:
     """한국 종목이면 info 의 밸류에이션 키를 네이버 값으로 바꾼 **새** 사전을 돌려준다.
 
     - 야후 `pegRatio`·`trailingPegRatio`·`forwardPE`·`forwardEps` 는 언제나 버린다 (위 머리말).
+    - 야후 `dividendYield` 도 언제나 버린다 — 마지막 배당을 연 횟수만큼 곱해 연환산해서
+      특별배당이 마지막이면 ×4 가 된다 (삼성전자 10.05·10.28%, 실지급 기준 약 3.1%, ISSUES D-1).
+      종목 리포트가 이 값을 받아 '10% 넘는 배당수익률' 을 핵심 지표로 썼다 (QA 2026-11-30).
+      대신 네이버 배당수익률(퍼센트)을 `dividendYield`·`naverDividendYield` 에 싣는다.
+      최근 12개월 실지급 계산이 있으면 그쪽이 먼저다 (`reconcile_kr_dividend_yield`).
     - 네이버 성공: trailingPE·forwardPE·priceToBook·trailingEps·bookValue·forwardEps 를 덮는다.
-      배당수익률은 info 에 없을 때만 네이버 값(퍼센트)으로 채우고, 원값은
-      `naverDividendYield` 에도 싣는다 (종목 상세는 D-1 실지급 계산이 우선이다).
     - 네이버 실패: 야후가 준 trailingPE 가 있으면 두고, 없으면 시총 ÷ TTM 순이익.
+      배당수익률은 None (모름) — 야후 값으로 메우지 않는다.
     미국·그 밖 종목은 그대로 돌려준다.
     """
     info = dict(info or {})
     if not is_kr(sym):
         return info
-    for k in ("pegRatio", "trailingPegRatio", "forwardPE", "forwardEps"):
+    yahoo_dy = info.get("dividendYield")
+    for k in ("pegRatio", "trailingPegRatio", "forwardPE", "forwardEps", "dividendYield"):
         info[k] = None
 
     nav = fetch_naver_valuation(sym)
@@ -210,8 +223,14 @@ def apply_kr_valuation(sym: str, info: Optional[dict]) -> dict:
         for field, _positive_only in _FIELDS.values():
             info[field] = nav.get(field)
         info["naverDividendYield"] = nav.get("dividendYieldPct")
-        if info.get("dividendYield") is None and nav.get("dividendYieldPct") is not None:
-            info["dividendYield"] = nav["dividendYieldPct"]
+        info["dividendYield"] = nav.get("dividendYieldPct")
+        # 무배당 종목(삼성바이오로직스·LG에너지솔루션 실측): 네이버 N/A · 야후 0.0. 둘이 '배당
+        # 없음' 에 동의하면 0% 다 — 모름(None)으로 두면 최적화 입력에서 배당주와 구별이 안 된다.
+        # 야후가 버려지는 이유(특별배당 ×4)는 0 에는 해당하지 않는다. ETF 는 네이버가 PER·EPS·BPS 를
+        # 주지 않으므로(전부 None) 여기 들지 않는다.
+        is_stock = any(nav.get(f) is not None for f in ("trailingEps", "bookValue", "trailingPE"))
+        if nav.get("dividendYieldPct") is None and is_stock and _is_zero(yahoo_dy):
+            info["dividendYield"] = 0.0
         info["valuationSource"] = "naver"
         info["valuationAsOf"] = nav.get("asOf")
         return info
@@ -223,3 +242,57 @@ def apply_kr_valuation(sym: str, info: Optional[dict]) -> dict:
         logger.warning("한국 종목 P/E 를 구하지 못했다 (%s) — 네이버 실패 · 야후 순이익 없음/적자. "
                        "N/A 로 나간다", sym)
     return info
+
+
+# ── 배당수익률 (종목 상세와 같은 출처) ─────────────────────────────────────────
+#
+# 종목 상세(routers/ticker `_kr_dividend_yield`)는 최근 12개월 실지급 ÷ 현재가를 먼저 쓰고,
+# 배당 이력을 못 받았을 때만 네이버 배당수익률로 채운다. 종목 리포트도 같은 순서를 따른다 —
+# 같은 날 같은 종목이 리포트 10.28% · 상세 3.14% 로 나갔다 (QA 2026-11-30, 리포트가 야후
+# `dividendYield` 를 썼다).
+#
+# 두 출처는 기준이 조금 다르다 (실지급 12개월 vs 네이버 직전 결산 DPS) — 3.14 vs 3.45 정도는
+# 정상이다. 그러나 둘이 몇 배씩 벌어지면 어느 쪽이 맞는지 여기서 알 수 없다. 그 숫자를
+# 리포트에 실으면 모델이 근거로 삼아 논조를 세우므로, 모름(None)으로 내리고 경고를 남긴다.
+_DY_MAX_RATIO = 2.0        # 큰 쪽 ÷ 작은 쪽
+_DY_MIN_GAP_PP = 1.5       # 그리고 차이가 이 %p 이상
+
+
+def reconcile_kr_dividend_yield(sym: str, ttm_pct: Optional[float],
+                                naver_pct: Optional[float], *,
+                                no_payment_history: bool = False,
+                                naver_ok: bool = False) -> Optional[float]:
+    """한국 종목 배당수익률(%). 실지급 12개월(`ttm_pct`) → 네이버(`naver_pct`) 순.
+
+    - 둘 다 있는데 크게 어긋나면(_DY_MAX_RATIO 배 이상 · _DY_MIN_GAP_PP %p 이상) None + 경고.
+    - 실지급이 0 인데 네이버가 양수면 차이가 작아도 어긋남이다 — 측정된 0 을 싣지 않고
+      네이버 값을 쓴다 (배당락일이 밀린 연 1회 배당주가 0.00% [A] 로 나갔다, QA 2026-11-30).
+    - `no_payment_history`: 배당 이력 조회는 **성공했고** 지급이 한 번도 없다. 네이버도
+      조회에 성공해(`naver_ok`) N/A·0 이면 '무배당' 이 확인된 것이다 → 0.0.
+      이력 조회가 실패했거나(None) 네이버가 실패했으면 모름(None) — §2.3: 실패와 빈 값은 다르다.
+      (야후가 배당주의 이력을 비워 주는 일이 있어, 빈 이력 하나만으로는 0 으로 읽지 않는다.)
+    """
+    def _f(x):
+        try:
+            v = float(x)
+        except (TypeError, ValueError):
+            return None
+        return v if math.isfinite(v) and v >= 0 else None
+
+    ttm, nav = _f(ttm_pct), _f(naver_pct)
+    if ttm is not None and nav is not None:
+        if ttm == 0 and nav > 0:
+            logger.warning("한국 배당수익률: 12개월 실지급 0%% 인데 네이버 %.2f%% (%s) — 배당락일이 "
+                           "밀렸거나 이력이 빠졌다. 네이버 값을 쓴다", nav, sym)
+            return nav
+        hi, lo = max(ttm, nav), min(ttm, nav)
+        if hi - lo >= _DY_MIN_GAP_PP and (lo <= 0 or hi / lo >= _DY_MAX_RATIO):
+            logger.warning("한국 배당수익률 출처가 크게 어긋난다 (%s: 12개월 실지급 %.2f%% · 네이버 "
+                           "%.2f%%) — 어느 쪽도 싣지 않고 N/A 로 둔다", sym, ttm, nav)
+            return None
+        return ttm
+    if ttm is not None:
+        return ttm
+    if no_payment_history and naver_ok and (nav is None or nav == 0):
+        return 0.0
+    return nav

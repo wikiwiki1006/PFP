@@ -309,17 +309,49 @@ def _step1_candidates(
     return [t for t in valid if bool(mask.get(t, False))]
 
 
+# 조기 폐장일(미국 반일장 — 추수감사절 다음 날 등)의 거래량은 하루치가 아니다. 그날 거래량을 20일
+# 평균(전일장)과 비교하면 거의 모든 종목이 '평균 미달' 이라 1차 필터가 거래량 조건 완화로 떨어졌다
+# (QA 2026-11-30 — 11-27 반일장 스캔이 '거래량 조건 완화'). 반일장의 거래량을 얼마로 늘려야 하루치와
+# 같은지는 종목마다 달라 비율을 지어내지 않는다 — 그날은 거래량 조건을 보지 않고, 그렇다고 밝힌다.
+_EARLY_CLOSE_NOTE = "조기 폐장일(반일장) — 거래량 조건 제외"
+
+
 def _step1_with_relaxation(
     side: str, valid: list[str], top_n: int,
     last: pd.Series, sma20: pd.Series, sma50: pd.Series, sma100: pd.Series, sma200: pd.Series,
-    vol_today: pd.Series, vsma20: pd.Series,
+    vol_today: pd.Series, vsma20: pd.Series, skip_volume: bool = False,
 ) -> tuple[list[str], int, str]:
-    """후보가 top_n 이상 모일 때까지, 또는 마지막 단계에 이를 때까지 완화 단계를 순서대로 시도."""
-    for i, level in enumerate(_RELAX_LEVELS):
+    """후보가 top_n 이상 모일 때까지, 또는 마지막 단계에 이를 때까지 완화 단계를 순서대로 시도.
+
+    `skip_volume` — 거래량을 하루치로 비교할 수 없는 날(조기 폐장일). 거래량 조건이 있는 단계를
+    건너뛰고, 단계 이름에 그 이유를 적는다 (단계 번호는 `_RELAX_LEVELS` 의 번호 그대로)."""
+    levels = list(enumerate(_RELAX_LEVELS))
+    if skip_volume:
+        levels = [(i, lv) for i, lv in levels if lv["vol_ratio_min"] <= 0]
+    for k, (i, level) in enumerate(levels):
         cands = _step1_candidates(side, level, valid, last, sma20, sma50, sma100, sma200, vol_today, vsma20)
-        if len(cands) >= top_n or i == len(_RELAX_LEVELS) - 1:
-            return cands, i, level["label"]
+        if len(cands) >= top_n or k == len(levels) - 1:
+            label = level["label"]
+            if skip_volume:
+                label = _EARLY_CLOSE_NOTE if level["vol_ratio_min"] <= 0 and i == levels[0][0]                     else f"{_EARLY_CLOSE_NOTE} · {label}"
+            return cands, i, label
     return [], 0, _RELAX_LEVELS[0]["label"]  # 이론상 도달하지 않음(안전망)
+
+
+def _is_us_early_close_scan(day, tickers: list[str]) -> bool:
+    """스캔 날짜가 미국 조기 폐장일이고 종목 대부분이 미국 세션을 따르는가. 판정 실패는 False (예전 동작)."""
+    if day is None or not tickers:
+        return False
+    try:
+        from backend.services.market_calendar import is_us_early_close, uses_us_session_calendar
+        d = day.date() if hasattr(day, "date") else day
+        if not is_us_early_close(d):
+            return False
+        us = sum(1 for t in tickers if uses_us_session_calendar(str(t)))
+        return us * 2 > len(tickers)
+    except Exception:
+        logger.warning("조기 폐장일 판정 실패 (%s) — 거래량 조건을 그대로 둔다", day, exc_info=True)
+        return False
 
 
 def sma_macd_rsi_scan(
@@ -441,10 +473,13 @@ def sma_macd_rsi_scan(
                     scan_day, len(valid) - len(current),
                     [t for t in valid if t not in set(current)][:10])
 
+    early = _is_us_early_close_scan(scan_day, current)
+    if early:
+        logger.info("스캔 날짜 %s 는 미국 조기 폐장일 — 1차 필터의 거래량 조건을 보지 않는다", scan_day)
     long_cands, long_level, long_note = _step1_with_relaxation(
-        "long", current, top_n, last, sma20, sma50, sma100, sma200, vol_today, vsma20)
+        "long", current, top_n, last, sma20, sma50, sma100, sma200, vol_today, vsma20, skip_volume=early)
     short_cands, short_level, short_note = _step1_with_relaxation(
-        "short", current, top_n, last, sma20, sma50, sma100, sma200, vol_today, vsma20)
+        "short", current, top_n, last, sma20, sma50, sma100, sma200, vol_today, vsma20, skip_volume=early)
 
     # ── Step 2: 스코어링 ────────────────────────────────────────────────────
     def _score(ticker: str, side: str) -> "dict | None":
@@ -465,6 +500,7 @@ def sma_macd_rsi_scan(
         "long_filter_note":   long_note,
         "short_filter_level": short_level,
         "short_filter_note":  short_note,
+        "early_close_session": early,
     }
     if score_all:
         # 위 picks 와 **같은 `close` · `vol`** 을 넘긴다 — 그래서 목록에 오른 종목은

@@ -246,20 +246,38 @@ export interface SectorData {
   change_6m_pct?: number
 }
 
+/** `/api/market/macro` — **시장마다 키가 다르다** (US: FRED, KR: 한국은행 ECOS + FRED).
+ *  화면은 `lib/macroRows.ts` 가 시장별 행으로 바꿔 그린다. 한국 화면이 미국 키를 읽어
+ *  전부 '—' 였다 (QA 2026-11-30). */
 export interface MacroData {
-  /** null = FRED 에서 읽지 못함. 하드코딩 상수로 메우지 않는다 (어느 것이
-   *  없었는지는 `missing` 에 있다). */
-  fed_rate: number | null
-  unemployment: number | null
-  cpi: number | null
-  gdp: number | null
-  y10?: number | null
+  /** null = 읽지 못함. 하드코딩 상수로 메우지 않는다 (미국은 어느 것이
+   *  없었는지가 `missing` 에 있다). */
+  // 미국 (FRED)
+  fed_rate?: number | null
+  cpi?: number | null
+  gdp?: number | null
   y2?: number | null
-  t10y2y: number | null
-  bamlh0a0hym2: number | null
-  /** 읽지 못한 지표의 FRED 시리즈 이름. 비어 있으면 전부 실측이다. */
+  t10y2y?: number | null
+  bamlh0a0hym2?: number | null
+  // 한국 (ECOS · 실업률 FRED · 환율 Yahoo)
+  base_rate?: number | null
+  cpi_yoy?: number | null
+  cpi_index?: number | null
+  y3?: number | null
+  spread_10y3y?: number | null
+  usdkrw?: number | null
+  // 공통
+  unemployment?: number | null
+  y10?: number | null
+  /** 지표별 기준 시점 — '2026-11-27'(일) · '2026-10'(월) · '2026-Q3'(분기). 모르면 null.
+   *  옛 응답(캐시 v1)에는 없다. */
+  as_of?: Record<string, string | null>
+  /** 읽지 못한 지표의 키 (미국만). 비어 있으면 전부 실측이다. */
   missing?: string[]
+  /** 'FRED' · 'fallback'(미국 전부 실패) · 'ECOS+FRED' · 'unavailable'(한국 전부 실패) */
   source?: string
+  /** 이 응답의 시장 (routers/market.py). 화면 시장과 다르면 그리지 않는다. */
+  market?: 'US' | 'KR'
 }
 
 export interface NewsItem {
@@ -272,8 +290,12 @@ export interface NewsItem {
 
 export interface EarningsEvent {
   ticker: string
+  /** 옛 모양 ("Jan 27" — 연도 없음 · 'N/A'). 화면은 `*_iso` 가 있으면 그것을 쓴다. */
   earn_date: string
   div_date: string
+  /** '2027-01-27'. 날짜를 아는 행에만 있다 (lib/eventDate.ts 가 시장 표기로 바꾼다). */
+  earn_date_iso?: string | null
+  div_date_iso?: string | null
   /** null = 배당 정보 없음. 서버가 None 을 준다 (market_data:533,560). */
   div_yield: string | null
 }
@@ -315,6 +337,10 @@ export interface MarketRegime extends DataFreshness {
   window?: number
   /** 추세 판정 임계값 */
   threshold?: number
+  /** 비율·차트가 실제로 시작하는 날 (YYYY-MM-DD). 데이터가 없으면 null. */
+  period_start?: string | null
+  /** 실제 구간이 요청한 기간(years)보다 짧은가 — 예: 5년을 골랐는데 데이터가 2년치. 모르면 null. */
+  period_short?: boolean | null
 }
 
 /** SMA 1차 필터 + MACD/RSI 스코어링 매매신호 스캔 결과 종목. */
@@ -705,7 +731,10 @@ export interface TickerDetailQuant {
     current_weight: number | null
     correlation: number | null
     correlation_label: string | null
+    /** 이 종목의 1년 일간 베타 (기준 지수 대비) — 포트폴리오 가중값이 아니다 (lib/tickerDetailLabels `betaLabels`) */
     beta_exposure: number | null
+    /** 베타의 비교 지수 ('^GSPC' · '^KS11') */
+    beta_benchmark?: string | null
     in_portfolio?: boolean
     note?: string | null
     /** note 의 종류 — 'info' 는 안내(비로그인·보유 없음·이력 없음), 'error' 는

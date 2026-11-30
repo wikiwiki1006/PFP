@@ -25,7 +25,7 @@ import TickerDetailModal from '@/components/TickerDetailModal'
 import { FinancialTips } from '@/components/FinancialTips'
 import LockedPreview, { AuthOverlay } from '@/components/auth/LockedPreview'
 import SetupWizard from '@/components/portfolio/SetupWizard'
-import { dailyChangeHeader } from '@/components/portfolio/dailyChangeHeader'
+import { dailyChangeHeader, movingNow } from '@/components/portfolio/dailyChangeHeader'
 import { useTour } from '@/lib/TourContext'
 import ConfirmDialog from '@/components/auth/ConfirmDialog'
 import { useDemoQuery } from '@/lib/useDemoQuery'
@@ -41,8 +41,11 @@ import {
   demoMetrics, demoHoldingsDetail, demoHoldingsRaw, demoSectorWeights,
   demoEquityCurve, demoAnalystFeedback, demoNews, demoEarnings,
 } from '@/lib/demoData'
-import { formatPrice, formatMoney,
+import { formatPrice, formatMoney, formatIndex,
          MARKETS, marketSymbol, type Market } from '@/lib/market'
+import { macroRows, macroMissingNote, macroSourceLabel, macroMatchesMarket } from '@/lib/macroRows'
+import { formatEventDate } from '@/lib/eventDate'
+import { briefToRestore, createLoadGuard } from '@/lib/briefRestore'
 import { useMarket } from '@/lib/useMarket'
 import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
 import TickerLabel from '@/components/TickerLabel'
@@ -257,7 +260,9 @@ function Marquee({ snapshot, exclude = [] }: { snapshot: any; exclude?: string[]
     if (fmt === 'krw100') return marketSymbol('KR') + (price * 100).toLocaleString('ko-KR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
     if (fmt === 'krw') return formatPrice(price, 'KR')
     if (fmt === 'usd') return formatPrice(price, 'US')
-    return price.toLocaleString('en-US', { maximumFractionDigits: 2 })
+    // 지수는 소수 둘째 자리 **고정** — maximumFractionDigits 만 주면 끝자리 0 이 빠져
+    // '24,129.5' 와 옆 고정 칸의 '24,129.50' 이 섞였다 (QA 2026-11-30).
+    return formatIndex(price)
   }
 
   const renderItems = (suffix = '') =>
@@ -323,7 +328,7 @@ function IndexBar({ snapshot }: { snapshot: any }) {
       <div key={ticker} className="flex flex-col justify-center px-3 border-r border-[#1e2d40] font-mono min-w-0">
         <span className="text-[11px] font-bold text-[#94a3b8] tracking-wider">{label}</span>
         <span className="text-[13px] text-[#e2e8f0] tabular-nums whitespace-nowrap">
-          {price ? price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—'}
+          {price ? formatIndex(price) : '—'}
           <span className="ml-1.5 text-[12px]" style={{ color: col }}>
             {p == null ? '—' : `${p >= 0 ? '+' : ''}${p.toFixed(2)}%`}
           </span>
@@ -348,6 +353,11 @@ function IndexBar({ snapshot }: { snapshot: any }) {
     </div>
   )
 }
+
+// 자동 섹터 분류 — 등록 직후 서버의 백그라운드 조회와 경주한다 (아래 TradeBar 의 효과 주석).
+// 첫 시도는 바로, 그 뒤는 간격을 두고 최대 이 횟수까지.
+const AUTO_SECTOR_TRIES = 3
+const AUTO_SECTOR_RETRY_MS = 4_000
 
 // ── Metric Pill ───────────────────────────────────────────────────────────────
 function Pill({ label, value, color, title }: { label: string; value: string; color?: string; title?: string }) {
@@ -519,7 +529,7 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
     // 의존하는 것이 티커이고, 나중에 사용자가 비교 지수를 직접 고르게 되면
     // 그때도 맞다. 티커가 빠진 채로 시장별 전환만 하면 시장을 바꿔도
     // react-query 가 같은 키를 보고 이전 지수 데이터를 돌려준다 (§1.1).
-    queryKey: ['secondary-index', secondary.ticker, rangeToPeriod[range]],
+    queryKey: ['secondary-index', market, secondary.ticker, rangeToPeriod[range]],
     queryFn:  () => getIndexPrices(secondary.ticker, rangeToPeriod[range]),
     enabled:  bm !== 'benchmark',
     staleTime: 300_000,
@@ -936,6 +946,9 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
           <div className="flex gap-0.5 bg-[#070d18] border border-[#1e2d40] rounded p-0.5">
             {(['1M', '3M', '1Y', 'ALL'] as const).map(r => (
               <button key={r} onClick={() => changeRange(r)}
+                // 차트 기간은 **달력** 기준이다 (아래 cutoff.setMonth). 위 지표 바의 1Month 는
+                // 21거래일이라 값이 다를 수 있다 — 기준을 밝힌다 (QA 2026-11-30).
+                title={r === 'ALL' ? '전체 기간' : `달력 기준 최근 ${r === '1M' ? '1개월' : r === '3M' ? '3개월' : '1년'}`}
                 className={cn('text-[11px] px-2.5 py-1 rounded font-bold transition-colors duration-100',
                   range === r ? 'bg-[#00e6ff]/15 text-[#00e6ff]' : 'text-[#94a3b8] hover:text-[#94a3b8]'
                 )}>
@@ -1172,7 +1185,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
   // 남아 있으면 '처음 등록' 이 아니라 '새로 등록(옛 기록 삭제)' 이어야 한다 (ISSUES P-6:
   // 전량 매도 + 전액 출금 뒤 처음 등록 마법사가 떠, 옛 거래 28건 위에 새 등록이 얹혔다).
   const tradesQ = useQuery({
-    queryKey: ['trades'], queryFn: getTrades,
+    queryKey: ['trades', tradeMarket], queryFn: getTrades,
     enabled: isAuthed && (view === 'history' || isEmptyPortfolio), staleTime: 30_000,
   })
   const leftoverTrades = isEmptyPortfolio ? (tradesQ.data?.length ?? 0) : 0
@@ -1238,26 +1251,67 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
   useEffect(() => { sellValsRef.current = sellVals }, [sellVals])
 
   // ── 자동 섹터 분류: 페이지 최초 로드 시 Other 섹터 종목 자동 분류 ────────
-  const autoSectorRan = useRef(false)
+  //
+  // 등록 직후가 경주다 (QA 2026-11-30 — MSFT 가 새로고침 전까지 도넛에서 '기타'): 등록 응답
+  // 뒤에 서버가 **백그라운드로** 섹터를 채운다(routers/portfolio `_start_sector_lookup`). 보유
+  // 상세를 받은 시점엔 Other 였는데, 이 요청이 도착할 때는 이미 채워져 있어 count=0 이 오고,
+  // 예전에는 count>0 일 때만 다시 받아 화면이 Other 로 남았다. 그래서 **Other 를 본 이상
+  // 결과와 무관하게** 다시 받고, 다시 받은 뒤에도 Other 면 몇 번(AUTO_SECTOR_TRIES) 간격을 두고
+  // 더 묻는다 — 백그라운드 조회가 아직 안 끝났을 수 있다. 횟수를 묶는 것은 섹터가 원래 없는
+  // 종목(일부 ETF)이 영원히 묻지 않게 하려는 것이다.
+  const autoSectorTries = useRef(0)
+  const autoSectorBusy = useRef(false)
+  const autoSectorKey = useRef<string | null>(null)
+  const autoSectorMounted = useRef(true)
+  // 몸통에서 true 로 되돌린다 — 개발 StrictMode 는 마운트→정리→마운트를 한 번 더 돌려, 정리만
+  // 두면 영원히 '언마운트됨' 으로 남아 자동 분류가 한 번도 나가지 않았다 (실측).
   useEffect(() => {
-    if (autoSectorRan.current || holdQ.isLoading) return
+    autoSectorMounted.current = true
+    return () => { autoSectorMounted.current = false }
+  }, [])
+  useEffect(() => {
+    // 비로그인은 예시 데이터라 물을 대상이 없다 (물으면 401 만 쌓인다).
+    if (!isAuthed || autoSectorBusy.current || holdQ.isLoading || holdQ.isFetching) return
     const holdings: any[] = holdQ.data || []
-    const hasOther = holdings.some((h: any) => !h.sector || h.sector === 'Other')
-    if (hasOther) {
-      autoSectorRan.current = true
-      autoDetectSectors().then(res => {
-        if (res.count > 0) {
-          qc.invalidateQueries({ queryKey: ['holdings-detail'] })
-          qc.invalidateQueries({ queryKey: ['sector-weights'] })
-          // holdings-raw 도 무효화 — staleTime 5분 + placeholderData 때문에
-          // 무효화하지 않으면 도넛의 섹터 범례와 종목 인덱스가 5분간 어긋난다
-          qc.invalidateQueries({ queryKey: ['holdings-raw'] })
-        }
-      }).catch(() => {})
-    } else if (holdings.length > 0) {
-      autoSectorRan.current = true  // 이미 모두 분류됨
+    // 종목 구성이 바뀌면(등록·매수) 횟수를 새로 센다 — 새 종목도 같은 경주를 한다.
+    const tickerKey = holdings.map((h: any) => h.ticker).sort().join(',')
+    const composition = autoSectorKey.current !== tickerKey
+    const firstLook = autoSectorKey.current === null
+    if (composition) {
+      autoSectorKey.current = tickerKey
+      autoSectorTries.current = 0
     }
-  }, [holdQ.data, holdQ.isLoading, qc])
+    const hasOther = holdings.some((h: any) => h.ticker !== 'CASH' && (!h.sector || h.sector === 'Other'))
+    if (!hasOther) {
+      // 보유 표에는 섹터가 이미 있는데 도넛(sector-weights)은 그 전에 받은 것일 수 있다 —
+      // 등록 직후 도넛이 먼저 받고(Other), 표는 서버가 섹터를 채운 뒤에 받았다 (실측
+      // 2026-11-30: 표 Technology · 도넛 '기타'). 구성이 바뀐 직후 한 번 도넛을 다시 받는다.
+      // 첫 화면은 둘을 같이 받으므로 건너뛴다 (중복 요청).
+      if (composition && !firstLook && holdings.length > 0) {
+        qc.invalidateQueries({ queryKey: ['sector-weights'] })
+        qc.invalidateQueries({ queryKey: ['holdings-raw'] })
+      }
+      if (holdings.length > 0) autoSectorTries.current = AUTO_SECTOR_TRIES  // 이미 모두 분류됨
+      return
+    }
+    if (autoSectorTries.current >= AUTO_SECTOR_TRIES) return
+    const attempt = autoSectorTries.current++
+    autoSectorBusy.current = true
+    // 정리 함수를 두지 않는다: 60초 재조회로 isFetching 이 바뀔 때마다 대기 중인 시도를
+    // 지우면 busy 가 풀리지 않는다. 언마운트만 따로 본다.
+    setTimeout(() => {
+      if (!autoSectorMounted.current) { autoSectorBusy.current = false; return }
+      autoDetectSectors().catch(() => null).finally(() => {
+        autoSectorBusy.current = false
+        if (!autoSectorMounted.current) return
+        qc.invalidateQueries({ queryKey: ['holdings-detail'] })
+        qc.invalidateQueries({ queryKey: ['sector-weights'] })
+        // holdings-raw 도 무효화 — staleTime 5분 + placeholderData 때문에
+        // 무효화하지 않으면 도넛의 섹터 범례와 종목 인덱스가 5분간 어긋난다
+        qc.invalidateQueries({ queryKey: ['holdings-raw'] })
+      })
+    }, attempt === 0 ? 0 : AUTO_SECTOR_RETRY_MS)
+  }, [isAuthed, holdQ.data, holdQ.isLoading, holdQ.isFetching, qc])
 
   // ── Cash state ─────────────────────────────────────────────────────────
   const cashBalance = fv((rawHoldings?.CASH as any)?.q)
@@ -2010,7 +2064,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                         </td>
                         <td className="py-2 px-2.5 font-mono text-[13px] font-bold" style={{ color: chgColor(chgShown) }}
                           title={!priced ? '시세가 없어 계산할 수 없습니다'
-                            : h.as_of ? `${h.as_of} 기준${h.is_live ? ' (실시간)' : ' 종가'}` : '데이터 부족'}>
+                            : h.as_of ? `${h.as_of} 기준${movingNow(h) ? ' (실시간)' : h.is_live ? ' (장 마감 뒤 시세)' : ' 종가'}` : '데이터 부족'}>
                           {fp(chgShown, 2)}
                           {exDiv && (
                             <span title={exDiv.title}
@@ -2282,8 +2336,9 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           <table className="w-full">
             <thead className="sticky top-0 bg-[#07101c] z-10">
               <tr className="text-[#94a3b8] border-b border-[#1e2d40]">
-                {['날짜', 'Ticker', '유형', '수량', '가격', '메모', ''].map(h => (
-                  <th key={h} className="text-left py-2.5 px-2 font-semibold text-[11px] tracking-wider">{h}</th>
+                {/* 입출금 행은 '가격' 칸에 **금액**을 그린다 — 머리글이 둘 다 말한다. */}
+                {['날짜', 'Ticker', '유형', '수량', '가격·금액', '메모', ''].map(h => (
+                  <th key={h} className="text-left py-2.5 px-2 font-semibold text-[11px] tracking-wider whitespace-nowrap">{h}</th>
                 ))}
               </tr>
             </thead>
@@ -2309,7 +2364,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           {/* 현금은 **금액**을 고친다. 저장 형식(q=금액, price=1)은 그대로다 —
                               현금 원장·자산곡선이 q 를 금액으로 읽는다. 수량 칸에 금액을
                               받으면 사용자는 '수량' 을 고치는 줄 안다. */}
-                          <td className="py-1.5 px-2 font-mono text-[12px] text-[#94a3b8]">1</td>
+                          <td className="py-1.5 px-2 font-mono text-[12px] text-[#94a3b8]">—</td>
                           <td className="py-1.5 px-2">
                             <input {...amountInputProps(editTradeVals.q, q => setEditTradeVals(v => ({ ...v, q })), tradeMarket)}
                               aria-label="입출금 금액"
@@ -2368,11 +2423,12 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                         </td>
                       ) : (
                         <>
-                          {/* 현금 입출금은 수량 1 · 금액=입출금액으로 보여 준다. 저장은 q=금액,
+                          {/* 현금 입출금은 수량 '—' · 금액=입출금액으로 보여 준다. 저장은 q=금액,
                               price=1 이라 그대로 그리면 수량 칸에 12000000, 가격 칸에 ₩1 이
-                              찍혔다. **표시만** 바꾼다 — 원장 세 곳이 q 를 금액으로 읽는다
-                              (backend/tests/test_cash_events_agree.py). */}
-                          <td className="py-2 px-2 font-mono text-[12px] text-[#cbd5e1]">{t.ticker === 'CASH' ? 1 : fmtQty(t.q)}</td>
+                              찍혔다. 한동안 수량 칸에 '1' 을 그렸는데, 입출금에 수량은 없다 —
+                              '1' 은 지어낸 값이다 (QA 2026-11-30). **표시만** 바꾼다 — 원장 세
+                              곳이 q 를 금액으로 읽는다 (backend/tests/test_cash_events_agree.py). */}
+                          <td className="py-2 px-2 font-mono text-[12px] text-[#cbd5e1]">{t.ticker === 'CASH' ? <span className="text-[#64748b]">—</span> : fmtQty(t.q)}</td>
                           <td className="py-2 px-2 font-mono text-[12px] text-[#cbd5e1]">
                             {t.ticker === 'CASH' ? formatMoney(t.q, tradeMarket) : formatPrice(t.price, moneyMarketOf(t.ticker, tradeMarket))}
                           </td>
@@ -2707,23 +2763,43 @@ function DailyBriefPanel() {
 
   // 과거 브리프는 개인 이력이다. 로그인 전에는 조회하지 않고 목록도 비운다.
   const histQ   = useQuery({
-    queryKey: ['daily-brief-history'],
+    queryKey: ['daily-brief-history', market],
     queryFn:  getDailyBriefHistory,
     staleTime: 60_000,
     enabled:  isAuthed,
   })
   // 예시 리포트는 만들지 않는다 — 로그인 전에는 생성 결과가 없다.
   const shownContent = isAuthed ? content : null
-  const fileMut = useMutation({
-    mutationFn: getDailyBriefFile,
-    onSuccess: d => {
-      setContent(d.content)
-      marketSession.set(SK_CONTENT, d.content)
-    },
-  })
+  // 지난 브리핑 불러오기 (자동 복원·기록에서 고르기). 결과는 **가장 나중에 시작한 것만** 쓴다
+  // (lib/briefRestore `createLoadGuard`) — 예전 fileMut.onSuccess 는 무조건 본문을 덮어서, 복원
+  // 응답이 오는 사이 시작한 생성이 실패하면 그 실패 안내를 옛 브리핑이 덮었다 (검증 2026-11-30).
+  const [briefLoad] = useState(createLoadGuard)
+  const [loadingFile, setLoadingFile] = useState(false)
+  function loadBriefFile(name: string, { userPicked }: { userPicked: boolean }) {
+    const token = briefLoad.begin()
+    setLoadingFile(true)
+    getDailyBriefFile(name)
+      .then(d => {
+        if (!briefLoad.isCurrent(token)) return     // 그 사이 생성을 시작했거나 다른 것을 골랐다
+        setFile(name); marketSession.set(SK_FILE, name)
+        setContent(d.content)
+        marketSession.set(SK_CONTENT, d.content)
+      })
+      .catch((e: unknown) => {
+        if (!briefLoad.isCurrent(token)) return
+        // 사용자가 고른 것이 안 열리면 말한다. 자동 복원 실패는 처음 화면(생성 안내)으로 둔다 —
+        // 사용자가 아무것도 요청하지 않았는데 빨간 실패를 띄우지 않는다. 로그는 남긴다.
+        if (userPicked) setFailNote(`오류: 지난 브리핑을 불러오지 못했습니다 — ${errorText(e)}`)
+        else console.warn('지난 브리핑 자동 불러오기 실패', e)
+      })
+      .finally(() => { if (briefLoad.isCurrent(token)) setLoadingFile(false) })
+  }
   const genMut = useMutation({
     mutationFn: startDailyBrief,
     onMutate: () => {
+      // 진행 중인 불러오기 응답은 이제 버린다 — 이 생성의 결과(성공·실패·빈 안내)가 이긴다.
+      briefLoad.invalidate()
+      setLoadingFile(false)
       setGenerating(true)
       setContent(null)
       setLogs([])
@@ -2847,6 +2923,24 @@ function DailyBriefPanel() {
     failBrief(`오류: 생성 상태를 확인하지 못했습니다 — ${errorText(jobQ.error)}. ` +
               '기록에서 확인하거나 다시 생성해 주세요.')
   }, [jobQ.isError]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 본문이 없으면 이 시장의 **최신 브리핑**을 이력에서 불러온다 (lib/briefRestore.ts).
+  // 본문은 탭의 sessionStorage 에만 있어, 새 탭·다시 로그인 뒤에는 이력에 있는 브리핑이
+  // 패널에서 사라진 것처럼 보였다 (QA 2026-11-30).
+  const restoreTried = useRef(false)
+  useEffect(() => {
+    const name = briefToRestore({
+      isAuthed,
+      hasContent: !!content,
+      busy: generating || !!jobId || wasPending || genMut.isPending || loadingFile,
+      hasNotice: !!failNote || !!shownEmptyNote,
+      attempted: restoreTried.current,
+      history: histQ.data,
+    })
+    if (!name) return
+    restoreTried.current = true
+    loadBriefFile(name, { userPicked: false })
+  }, [isAuthed, content, generating, jobId, wasPending, failNote, shownEmptyNote, histQ.data]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const downloadPDF = async () => {
     if (!content) return
@@ -3054,8 +3148,8 @@ function DailyBriefPanel() {
           {(histQ.data || []).map(f => (
             <button key={f.name}
               onClick={() => {
-                setFile(f.name); marketSession.set(SK_FILE, f.name)
-                fileMut.mutate(f.name); setShowHist(false)
+                setFailNote(null)
+                loadBriefFile(f.name, { userPicked: true }); setShowHist(false)
                 setWasPending(false); marketSession.remove(SK_PENDING)
               }}
               title={f.name}
@@ -3106,7 +3200,13 @@ function DailyBriefPanel() {
       <div className="flex-1 overflow-y-auto">
         {!shownContent && !isActivelyGenerating && (
           <div className="flex flex-col items-center justify-center h-full gap-3 p-5 text-center">
-            {isAuthed && shownEmptyNote ? (
+            {isAuthed && loadingFile ? (
+              // 지난 브리핑을 받는 중 — 그동안 '생성 버튼을 눌러…' 를 띄우면 없는 것처럼 보인다.
+              <div data-testid="brief-loading" className="flex flex-col items-center gap-2">
+                <span className="w-5 h-5 border-2 border-[#10b981] border-t-transparent rounded-full animate-spin" />
+                <p className="text-[12px] text-[#94a3b8]">지난 브리핑을 불러오는 중…</p>
+              </div>
+            ) : isAuthed && shownEmptyNote ? (
               // 빈 포트폴리오 — 실패 색(빨강)·'만들지 못했습니다' 를 쓰지 않는다 (QA 2026-11-25).
               // 모양은 같은 화면의 EmptyHoldings 와 맞춘다 (중립 회색 + 무엇을 하면 되는지).
               <div data-testid="brief-empty" className="flex flex-col items-center gap-2">
@@ -3274,12 +3374,18 @@ export default function AlphaTerminal() {
   const curveQ    = usePortfolioQuery(['equity-curve'],      getEquityCurve,      demoEquityCurve(),  { staleTime: 300_000 })
   // 보유 종목 상세: 60초 (현재가 업데이트용)
   const holdQ     = usePortfolioQuery(['holdings-detail'],   getHoldingsDetail,   demoHoldingsDetail(), { refetchInterval: 60_000, staleTime: 55_000 })
-  const rawHoldQ  = usePortfolioQuery(['holdings-raw'],      getHoldings,         demoHoldingsRaw(),  { staleTime: 300_000, placeholderData: (prev: any) => prev })
+  // 직전 값을 잠깐 보여 주는 것은 **같은 시장일 때만** — 키에 시장이 들어가 시장이 바뀌면
+  // 직전 값은 다른 시장의 보유다.
+  const rawHoldQ  = usePortfolioQuery(['holdings-raw'],      getHoldings,         demoHoldingsRaw(),  { staleTime: 300_000,
+    placeholderData: (prev: any, prevQuery: any) => (prevQuery?.queryKey?.includes(market) ? prev : undefined) })
   const sectorQ   = usePortfolioQuery(['sector-weights'],    getSectorWeights,    demoSectorWeights(), { staleTime: 300_000 })
-  const sectorTableQ = useQuery({ queryKey: ['sector-table'],    queryFn: getMarketSectors,   staleTime: 300_000, refetchInterval: 300_000 })
+  // 시장 단위 조회는 키에 시장을 넣는다 (§2.1) — 시장이 메모리에서만 바뀌는 경로(로그인 응답의
+  // 기본 시장)에서 키가 같으면 다른 시장의 응답이 그대로 그려진다 (검증 2026-11-30: 한국 탭에
+  // 미국 10년물이 '국고채 10Y 4.850%' 로). 개인 조회는 usePortfolioQuery(→ useDemoQuery)가 붙인다.
+  const sectorTableQ = useQuery({ queryKey: ['sector-table', market], queryFn: getMarketSectors,   staleTime: 300_000, refetchInterval: 300_000 })
   // 시장 스냅샷: 60초 주기 (마커 바 업데이트)
-  const snapQ     = useQuery({ queryKey: ['market-snapshot'],   queryFn: getMarketSnapshot,      refetchInterval: 60_000,  staleTime: 55_000 })
-  const macroQ    = useQuery({ queryKey: ['macro-data'],        queryFn: getMacroData,           staleTime: 600_000 })
+  const snapQ     = useQuery({ queryKey: ['market-snapshot', market], queryFn: getMarketSnapshot,      refetchInterval: 60_000,  staleTime: 55_000 })
+  const macroQ    = useQuery({ queryKey: ['macro-data', market], queryFn: getMacroData,           staleTime: 600_000 })
   const holdTickers = Object.keys(rawHoldQ.data || {}).filter(t => t !== 'CASH').join(',')
   // analyst-feedback(LLM): AI Feed 탭 활성 시에만 요청 (느린 LLM 호출 — 페이지 로드에서 제외)
   const feedbackQ = usePortfolioQuery(
@@ -3360,8 +3466,12 @@ export default function AlphaTerminal() {
                 label={m.market_open ? '1Day · LIVE' : m.as_of ? `1Day (${m.as_of.slice(5).replace('-', '/')})` : '1Day'}
                 value={fp(m.today_change_pct)}
                 color={chgColor(m.today_change_pct)} />
-              <Pill label="1Week"        value={fp(m.perf_1w)}   color={chgColor(m.perf_1w)} />
-              <Pill label="1Month"       value={fp(m.perf_1m)}   color={chgColor(m.perf_1m)} />
+              {/* 기간은 **거래일 수**다 (portfolio_calculator `_perf(5)`·`_perf(21)`). 차트의 '1M' 은
+                  달력 한 달이라 둘이 다른 값을 낸다 — 기준을 마우스를 올리면 밝힌다 (QA 2026-11-30). */}
+              <Pill label="1Week"        value={fp(m.perf_1w)}   color={chgColor(m.perf_1w)}
+                    title="최근 5거래일 수익률 (시간가중, 입출금 제외)" />
+              <Pill label="1Month"       value={fp(m.perf_1m)}   color={chgColor(m.perf_1m)}
+                    title="최근 21거래일 수익률 (시간가중, 입출금 제외) — 차트의 1M(달력 한 달)과 기준이 다르다" />
               <Pill label="누적 수익"  value={fp(m.total_return_pct)}  color={chgColor(m.total_return_pct)}
                     title="보유 중인 주식의 평가손익. 매도로 확정한 손익은 옆의 '실현 손익' 에 있다." />
               {/* 값은 **금액**이다. 옆 칸들이 전부 포트폴리오 기준 비율인데
@@ -3521,8 +3631,9 @@ export default function AlphaTerminal() {
                     {earningsQ.data.map(e => (
                       <tr key={e.ticker} className="border-b border-[#0f172a] hover:bg-[#0a1020]">
                         <td className="py-2.5 px-3"><TickerLabel ticker={e.ticker} name={names[e.ticker]} primaryClass="text-base font-bold" /></td>
-                        <td className="py-2.5 px-3 text-sm text-[#cbd5e1]">{e.earn_date}</td>
-                        <td className="py-2.5 px-3 text-sm text-[#cbd5e1]">{e.div_date}</td>
+                        {/* 날짜는 ISO 를 시장 표기로 — 'Jan 27' 은 연도가 없고 한국 화면에 영어 월이었다 */}
+                        <td className="py-2.5 px-3 text-sm text-[#cbd5e1] whitespace-nowrap">{formatEventDate(e.earn_date_iso, e.earn_date, market)}</td>
+                        <td className="py-2.5 px-3 text-sm text-[#cbd5e1] whitespace-nowrap">{formatEventDate(e.div_date_iso, e.div_date, market)}</td>
                         {/* null 이면 React 가 아무것도 안 그려 칸이 빈다 —
                             '배당 없음'인지 '조회 실패'인지 구분되지 않는다.
                             그리고 초록은 값이 있을 때만 의미가 있다. */}
@@ -3536,43 +3647,35 @@ export default function AlphaTerminal() {
                 </table>
                 </LockedPreview>
               )}
-              {botTab === 1 && macroQ.data && (
+              {/* 다른 시장의 응답이면(키가 같던 시절의 캐시·시장 전환 직후) 그리지 않고 기다린다. */}
+              {botTab === 1 && macroQ.data && !macroMatchesMarket(macroQ.data, market) && (
+                <div className="py-6 text-center text-xs text-[#64748b]">불러오는 중…</div>
+              )}
+              {botTab === 1 && macroQ.data && macroMatchesMarket(macroQ.data, market) && (
                 <div>
-                {/* '—' 만 뜨면 조회에 실패한 것인지 원래 없는 값인지 구분되지
-                    않는다. 서버가 어느 시리즈를 못 읽었는지 알려주므로 그대로 밝힌다. */}
-                {macroQ.data.missing && macroQ.data.missing.length > 0 && (
-                  <div className="mb-2 text-[11px] text-[#f59e0b]">
-                    일부 지표를 FRED 에서 읽지 못했습니다 ({macroQ.data.missing.join(', ')}).
-                    해당 항목은 '—' 로 표시됩니다.
-                  </div>
-                )}
+                {/* 행·단위·출처는 시장마다 다르다 (lib/macroRows.ts). 한국 탭이 미국 키를
+                    읽어 전부 '—' 였고 '—p' · '— bps' 처럼 단위만 남았다 (QA 2026-11-30).
+                    '—' 만 뜨면 조회 실패인지 원래 없는 값인지 구분되지 않으므로 빠진 지표를 밝힌다. */}
+                {(() => {
+                  const note = macroMissingNote(macroQ.data, market)
+                  return note && <div className="mb-2 text-[11px] text-[#f59e0b]">{note}</div>
+                })()}
                 <div className="grid grid-cols-3 gap-3">
-                  {[
-                    // 템플릿 리터럴에 그대로 보간하면 null 이 "null%" 로 찍힌다.
-                    // 아래 두 항목은 fp/fn 을 거쳐 이미 '—' 를 내는데 위 넷만
-                    // 위장하고 있었다 — 같은 배열 안에서 관례가 갈렸다.
-                    { label: '기준금리',       value: `${fp(macroQ.data.fed_rate, 2, false)}` },
-                    { label: '실업률',         value: `${fp(macroQ.data.unemployment, 2, false)}` },
-                    { label: 'CPI (전년비)',   value: `${fp(macroQ.data.cpi, 2, false)}` },
-                    { label: 'GDP 성장률',     value: `${fp(macroQ.data.gdp, 2, false)}` },
-                    // 색도 값과 같은 판단을 해야 한다. fv 는 null 을 0 으로 만드므로
-                    // 스프레드를 못 읽었을 때 '역전 아님'(초록)을 단정하게 된다.
-                    { label: '10Y-2Y 스프레드', value: `${fp(macroQ.data.t10y2y)}p`,
-                      color: macroQ.data.t10y2y == null ? '#64748b'
-                             : macroQ.data.t10y2y < 0 ? '#ef4444' : '#10b981' },
-                    { label: 'HY 스프레드',    value: `${fn(macroQ.data.bamlh0a0hym2, 0)} bps`,
-                      color: macroQ.data.bamlh0a0hym2 == null ? '#64748b'
-                             : macroQ.data.bamlh0a0hym2 > 500 ? '#ef4444' : '#f59e0b' },
-                  ].map(item => (
-                    <div key={item.label} className="bg-[#060b14] border border-[#1e2d40] rounded p-3">
+                  {macroRows(macroQ.data, market).map(item => (
+                    <div key={item.key} className="bg-[#060b14] border border-[#1e2d40] rounded p-3">
                       <div className="text-[11px] text-[#94a3b8] font-bold tracking-wider uppercase mb-1">{item.label}</div>
                       <div
-                        className={`text-2xl font-mono font-bold${(item as any).color ? '' : ' text-[#e2e8f0]'}`}
-                        style={(item as any).color ? { color: (item as any).color } : undefined}
+                        className={`text-2xl font-mono font-bold${item.color ? '' : ' text-[#e2e8f0]'}`}
+                        style={item.color ? { color: item.color } : undefined}
                       >{item.value}</div>
+                      {/* 지표마다 발표 주기가 달라 같은 칸에 한 달 묵은 CPI 와 어제 금리가 같이 있다 */}
+                      {item.asOf && (
+                        <div className="mt-1 text-[10px] text-[#64748b] font-mono">기준 {item.asOf}</div>
+                      )}
                     </div>
                   ))}
                 </div>
+                <div className="mt-2 text-[10px] text-[#64748b]">출처: {macroSourceLabel(market)}</div>
                 </div>
               )}
             </div>

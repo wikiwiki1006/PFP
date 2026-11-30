@@ -6,7 +6,7 @@
  * 이메일은 로그인 식별자라 여기서 바꾸지 않는다. 바꾸려면 Firebase 인증 정보와
  * 우리 DB 를 함께 옮겨야 하고, 그 사이 한쪽만 성공하면 로그인이 막힌다.
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { X, Loader2, Check, AlertCircle } from 'lucide-react'
 import { useAuth } from '@/lib/AuthContext'
 import { api } from '@/api'
@@ -28,11 +28,18 @@ export default function AccountSettings({ open, onClose }: Props) {
   const [error, setError] = useState('')
   const [saved, setSaved] = useState(false)
 
+  // 열 때 한 번만 프로필로 채운다. 예전에는 `[open, profile]` 마다 다시 채워서, 저장 →
+  // refreshProfile() 이 profile 을 바꾸는 순간 이 효과가 saved 를 false 로 되돌렸다 —
+  // '저장되었습니다.' 가 한 번도 보이지 않았다 (QA 2026-11-30). 프로필이 열린 뒤에 도착하면
+  // (아직 null 이었으면) 그때 한 번 더 채운다.
+  const seeded = useRef(false)
   useEffect(() => {
-    if (!open) return
+    if (!open) { seeded.current = false; return }
+    if (seeded.current) return
     setName(profile?.name || profile?.username || '')
     setDefMarket(((profile as { default_market?: Market } | null)?.default_market) ?? 'US')
     setError(''); setSaved(false)
+    if (profile) seeded.current = true
   }, [open, profile])
 
   useEffect(() => {

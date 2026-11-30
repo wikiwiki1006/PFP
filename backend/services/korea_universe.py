@@ -145,6 +145,7 @@ def _fund_lookup():
     """(구조 신호 집합, 이름 사전) — 네트워크를 타지 않는다 (캐시에 있는 것만)."""
     structural = set(_structural_funds)
     structural.update(_common(_FUND_KEY, remember_empty=True) or [])
+    structural.update(r["ticker"] for r in etf_listing(fetch=False) if r.get("ticker"))
     names = dict(_common(_NAME_KEY) or {})
     return structural, names
 
@@ -606,6 +607,119 @@ def get_scan_universe() -> list[str]:
     return drop_funds(list(u)) if u else []
 
 
+# ── ETF·ETN 목록 (검색·이름·종목 확인용) ──────────────────────────────────────
+#
+# 상장목록(KRX KIND · 네이버 시총 전 페이지)은 **상장법인**만 담는다 — ETF·ETN 이 없다. 그래서
+# 'KODEX 200' · '069500' 이 검색에도 종목 확인(ticker-exists)에도 없었다: 페어는 "KODEX 200 은(는) 현재
+# 선택한 시장의 종목이 아닙니다", 국면은 "069500 데이터 없음" (QA 2026-11-30). 시세는 멀쩡히 있는데.
+#
+# **스캔·페어 유니버스에는 넣지 않는다** (Q-13 — `get_scan_universe` 가 거른다). 여기 목록은 검색·이름·
+# 종목 확인에만 쓰고, 거꾸로 `is_fund` 의 구조 신호로도 쓴다 (유니버스에서 빼는 근거가 하나 더).
+#
+# 출처는 네이버 금융 ETF·ETN 목록 JSON (한 요청씩, 키 불필요 — 2026-11-30 실측 ETF 1,191 · 응답은
+# text/plain EUC-KR 이지만 JSON 이다). ETF·ETN 은 모두 유가증권시장 상장이라 야후 접미사는 .KS 다.
+# 인스턴스·요청이 여럿이어도 shared_cache 로 하루 한 번만 받는다. ETF 목록이 비면 실패다 (빈 목록을
+# 저장하지 않는다 — §2.3). ETN 은 곁들이는 것이라 실패해도 ETF 만으로 저장하되 짧게 둔다.
+_ETF_KEY = "kr_etf_listing:v1"
+_ETF_TTL = 86400
+_ETF_PARTIAL_TTL = 3600
+_ETF_NEG_TTL = 1800
+_NAVER_ETF_URL = "https://finance.naver.com/api/sise/etfItemList.nhn"
+_NAVER_ETN_URL = "https://finance.naver.com/api/sise/etnItemList.nhn"
+
+
+def fetch_etf_etn_from_naver() -> dict:
+    """네이버 ETF·ETN 목록 → {"rows": [{ticker, name, kind}], "etn_ok": bool}. ETF 가 없으면 예외.
+
+    ETF 는 순자산(시총) 내림차순 — 검색이 그 순서로 큰 것부터 보여 준다."""
+    import requests
+
+    headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                             "AppleWebKit/537.36 Chrome/120",
+               "Referer": "https://finance.naver.com/"}
+
+    def _items(url: str, params: dict, field: str) -> list:
+        r = requests.get(url, params=params, headers=headers, timeout=20)
+        r.raise_for_status()
+        return ((r.json() or {}).get("result") or {}).get(field) or []
+
+    rows: list[dict] = []
+    seen: set[str] = set()
+
+    def _add(items: list, kind: str) -> int:
+        n = 0
+        for it in items:
+            code = str(it.get("itemcode") or "").strip().upper()
+            name = str(it.get("itemname") or "").strip()
+            if not re.fullmatch(r"[0-9A-Z]{6}", code) or not name:
+                continue
+            t = f"{code}.KS"
+            if t in seen:
+                continue
+            seen.add(t)
+            rows.append({"ticker": t, "name": name, "kind": kind})
+            n += 1
+        return n
+
+    n_etf = _add(_items(_NAVER_ETF_URL, {"etfType": 0, "targetColumn": "market_sum",
+                                         "sortOrder": "desc"}, "etfItemList"), "etf")
+    if n_etf == 0:
+        raise RuntimeError("네이버 ETF 목록이 비었다 (응답 형태 변경?)")
+    etn_ok = True
+    try:
+        _add(_items(_NAVER_ETN_URL, {}, "etnItemList"), "etn")
+    except Exception as e:
+        etn_ok = False
+        logger.warning("네이버 ETN 목록 실패 — ETF 만으로 둔다 (1시간 뒤 다시): %s", e)
+    return {"rows": rows, "etn_ok": etn_ok}
+
+
+def etf_listing(fetch: bool = True) -> "list[dict]":
+    """한국 ETF·ETN [{ticker, name, kind}]. `fetch=False` 면 받아 둔 것만 (네트워크 없음). 못 받으면 []."""
+    from backend.services import shared_cache as sc
+    if not fetch:
+        # 받아 둔 것만 — 이 모듈의 메모리(10분, 없음도 기억) → DB. `is_fund` 가 종목마다 부른다.
+        try:
+            val = _common(_ETF_KEY, remember_empty=True)
+        except Exception:
+            logger.warning("한국 ETF 목록 캐시 조회 실패", exc_info=True)
+            return []
+        return list(val.get("rows") or []) if isinstance(val, dict) else []
+    val = sc.get_or_fetch(
+        _ETF_KEY, fetch_etf_etn_from_naver, ttl=_ETF_TTL, neg_ttl=_ETF_NEG_TTL,
+        ttl_of=lambda v: _ETF_TTL if (v or {}).get("etn_ok") else _ETF_PARTIAL_TTL,
+        label="한국 ETF·ETN 목록")
+    if not isinstance(val, dict):
+        return []
+    _remember(_ETF_KEY, val)          # fetch=False 쪽 메모리도 같은 값을 보게
+    return list(val.get("rows") or [])
+
+
+_etf_index_memo: "tuple[int, int, dict] | None" = None
+
+
+def _etf_code_index(rows: "list[dict]") -> "dict[str, dict]":
+    """6자리 코드 → ETF·ETN 행. 같은 목록이면 다시 만들지 않는다."""
+    global _etf_index_memo
+    memo = _etf_index_memo
+    key = (len(rows), rows[0].get("ticker") if rows else None, rows[-1].get("ticker") if rows else None)
+    if memo is not None and memo[0] == hash(key):
+        return memo[2]
+    idx = {str(r.get("ticker") or "").upper().split(".")[0]: r for r in rows if r.get("ticker")}
+    _etf_index_memo = (hash(key), len(rows), idx)
+    return idx
+
+
+# 지수 — 검색어 '코스피' 로 ^KS11 을 찾는다 (QA 2026-11-30: 국면 입력칸에 '코스피' 를 치면 결과가 없었다).
+# 보이는 이름은 화면의 지수 이름(frontend lib/indexNames.ts)과 같다. 포트폴리오에 담으려 하면 거래 검증이
+# "지수는 보유 종목으로 등록할 수 없습니다" 로 막는다 (routers/portfolio).
+_INDEX_ENTRIES = (
+    ("^KS11",  "코스피",    ("코스피", "KOSPI", "코스피지수", "KOSPI지수")),
+    ("^KQ11",  "코스닥",    ("코스닥", "KOSDAQ", "코스닥지수", "KOSDAQ지수")),
+    ("^KS200", "코스피200", ("코스피200", "KOSPI200", "코스피 200", "KOSPI 200")),
+)
+
+
 # 검색 별칭 — **사람이 치는 말 → 목록에 적힌 표기** (ISSUES Q-14). 한 곳에 둔다.
 # 앞부분 치환이다: '엘지전자' → 'LG전자', '에스케이하이닉스' → 'SK하이닉스'. 긴 것부터 본다
 # ('케이티앤지' 가 '케이티' 보다 먼저). 작게 유지한다 — 목록에 실제로 있는 표기로만 바꾼다.
@@ -653,7 +767,7 @@ def news_query_name(ticker: str) -> str:
     return _NEWS_QUERY_NAME.get(name, name)
 
 
-def search_listed(query: str, limit: int = 5) -> list[dict]:
+def search_listed(query: str, limit: int = 5, include_index: bool = False) -> list[dict]:
     """한국 상장 종목 검색. 종목명과 종목코드 둘 다로 찾는다.
 
     사용자는 '삼성전자'로도 '005930'으로도 찾는다. 정렬은 사람이 기대하는
@@ -691,13 +805,27 @@ def search_listed(query: str, limit: int = 5) -> list[dict]:
             candidates.setdefault(t, set()).add(row.get("name", "") or "")
     for t, n in display.items():
         candidates.setdefault(t, set()).add(n or "")
+    # ETF·ETN (상장목록에 없다 — 위 `etf_listing`). 순자산 순위는 같은 묶음 안의 정렬에 쓴다.
+    etf_rank: dict[str, int] = {}
+    for i, row in enumerate(etf_listing()):
+        t = row.get("ticker")
+        if t:
+            candidates.setdefault(t, set()).add(row.get("name", "") or "")
+            etf_rank.setdefault(t, i)
+    # 지수 — 이름이 여럿이고 보이는 이름은 하나 (`_INDEX_ENTRIES`).
+    shown_name: dict[str, str] = {}
+    # 지수는 **요청한 자리만** (`include_index` — 국면·종목 상세 검색). 포트폴리오·최적화 칸은 지수를 담을 수
+    # 없다 — 거기서 '코스피' 가 ^KS11 로 풀려 최적화에 들어갔다 (2026-11-30 검증).
+    for t, shown, aliases in (_INDEX_ENTRIES if include_index else ()):
+        candidates.setdefault(t, set()).update(aliases)
+        shown_name[t] = shown
 
     exact, starts, contains = [], [], []
     for t, names in candidates.items():
         code = t.split(".")[0]
         ups = {n.upper() for n in names if n}
         ups |= {n.replace(" ", "") for n in ups}
-        shown = display.get(t) or next((n for n in sorted(names) if n), "")
+        shown = shown_name.get(t) or display.get(t) or next((n for n in sorted(names) if n), "")
         row = {"ticker": t, "name": shown}
         group = None
         for v in variants:
@@ -714,10 +842,13 @@ def search_listed(query: str, limit: int = 5) -> list[dict]:
     # 같은 묶음 안에서는 큰 회사를 먼저 보여준다. 이름 길이로만 정렬하면
     # '삼성'을 쳤을 때 삼성제약이 삼성전자보다 앞에 온다(둘 다 네 글자라
     # 종목코드 순으로 밀린다) — 사용자가 찾던 것은 거의 항상 큰 쪽이다.
+    # 유니버스 밖에서는 상장법인이 ETF·ETN 보다 앞이고, ETF·ETN 끼리는 순자산이 큰 것부터다
+    # ('KODEX' → KODEX 200 이 첫 줄).
     ranks = {t: i for i, t in enumerate(get_scan_universe())}
     big = len(ranks) + 1
     for group in (exact, starts, contains):
-        group.sort(key=lambda r: (ranks.get(r["ticker"], big), len(r["name"]), r["ticker"]))
+        group.sort(key=lambda r: (ranks.get(r["ticker"], big), r["ticker"] in etf_rank,
+                                  etf_rank.get(r["ticker"], 0), len(r["name"]), r["ticker"]))
 
     return (exact + starts + contains)[:limit]
 
@@ -749,6 +880,13 @@ def lookup(ticker: str) -> Optional[dict]:
     # 전 페이지 둘 다 실패) 사전에 있는 종목까지 '없는 종목' 이 되지 않게 — 검색은 사전으로
     # 찾아 주는데 현재가·매수 확인은 404 였다 (2026-11-27 운영). **받아 둔 사전만** 본다 —
     # 없는 코드 하나 확인하려고 네이버로 나가지 않는다 (사전은 검색·이름 표시가 채운다).
+    # ETF·ETN — 상장목록(상장법인)에 없다 (`etf_listing`).
+    try:
+        row = _etf_code_index(etf_listing()).get(code)
+        if row is not None:
+            return {"ticker": row["ticker"], "name": row.get("name") or "", "is_etf": True}
+    except Exception as e:
+        logger.warning(f"korea_universe ETF 조회 실패 ({sym}): {e}")
     if re.fullmatch(r"\d{6}", code):
         try:
             names = _common(_NAME_KEY) or _stale(_NAME_KEY) or {}
@@ -793,12 +931,12 @@ def name_map() -> dict[str, str]:
 
     cached = _common(_NAME_KEY)          # 메모리(10분) → DB (Q-14: 첫 로드 10초)
     if cached:
-        return dict(cached)
+        return _with_etf_names(cached)
     # 방금 이 프로세스가 직접 채운 사전(저장이 실패했어도)이 있으면 그것을 쓴다 —
     # DB 가 비어 있는 동안 요청마다 네이버·KRX 로 다시 나가지 않는다.
     stale = _stale(_NAME_KEY)
     if stale:
-        return dict(stale)
+        return _with_etf_names(stale)
 
     # 캐시가 없으면 직접 채운다. 유니버스가 이미 만들어져 있으면 재생성이
     # 걸리지 않아 이름만 영영 비는데, 시총 페이지 조회는 2초면 끝난다.
@@ -823,4 +961,14 @@ def name_map() -> dict[str, str]:
     else:
         # 둘 다 실패했다. 빈 사전을 캐시에 넣으면 그 상태가 7일 굳는다.
         logger.warning("한국 종목명을 한 곳에서도 받지 못했습니다 — 화면에 코드만 나옵니다")
-    return names
+    return _with_etf_names(names)
+
+
+def _with_etf_names(names: dict) -> "dict[str, str]":
+    """이름 사전 + 받아 둔 ETF·ETN 이름 (사전에 이미 있는 이름이 이긴다). 네트워크를 타지 않는다.
+
+    저장된 사전(`_NAME_KEY`)에는 넣지 않는다 — 수집기가 시총 상위로 다시 합치는 값이다. 화면은
+    069500.KS 를 코드가 아니라 'KODEX 200' 으로 본다."""
+    out = {r["ticker"]: r.get("name") or "" for r in etf_listing(fetch=False) if r.get("ticker")}
+    out.update(names or {})
+    return out

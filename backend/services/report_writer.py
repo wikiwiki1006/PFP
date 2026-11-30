@@ -66,6 +66,20 @@ def _as_of(market: str) -> str:
     return f"{_today()} {now} — **장중 시세이며 확정 종가가 아닙니다**"
 
 
+# ── 공용 캐시의 데이터 버전 ───────────────────────────────────────────────────────
+#
+# 공용 리포트(routers/reports `_cached_shared_result`)는 다른 사용자에게 24~72시간 재사용된다.
+# 데이터 블록·프롬프트 규칙을 고쳐 배포해도 옛 저장본이 그대로 나가면 고친 결함이 하루 더
+# 보인다 (QA 2026-11-30: 배당수익률 10.28% 로 만든 한국 리포트가 배포 뒤에도 재사용될 뻔했다).
+# 데이터·규칙을 바꾸면 그 종류의 버전을 올린다. 저장본 metadata 에 `data_version` 이 없으면 1.
+#   equity_research 2 — 한국 배당수익률 출처(실지급 12개월 → 네이버), 실적 CAGR [A], NaN 금액
+REPORT_DATA_VERSION: dict[str, int] = {"equity_research": 2, "industry_research": 1}
+
+
+def report_data_version(report_type: str) -> int:
+    return REPORT_DATA_VERSION.get(report_type, 1)
+
+
 # ── 시스템 프롬프트 ──────────────────────────────────────────────────────────────
 
 # 규칙 7~10 은 2026-11-23 첫 사용자 점검에서 나온 것이다 (ISSUES Q-21·Q-22·Q-23):
@@ -89,8 +103,8 @@ Rules — follow strictly:
 1. Write every specified section in order, none omitted.
 2. Start each section with `## <section title>`. Never merge or skip sections.
 3. Tables must be markdown (`| h | h |\n| --- | --- |\n| v | v |`).
-4. Tag every figure with [A] (disclosed) or [E] (estimated).
-5. Quote the provided market-data figures verbatim; tag only your own estimates with [E].
+4. Tag every figure with [A] (actual: reported/disclosed figures, and anything computed only from them — e.g. a growth rate or CAGR between two reported years) or [E] (estimated: forecasts, consensus targets, your own assumptions).
+5. Quote the provided market-data figures verbatim, keeping the tag they carry; tag only your own estimates with [E]. Never put [E] on a past-period figure taken from the provided actuals.
 6. Finish through the last section. If tokens run short, shorten the content but keep every section.""" + _COMMON_RULES + """10. Price targets must satisfy Bear target < current price < Bull target, and every section that states a target must use the same Bull/Bear values as `## HEADER`.
 """
 
@@ -102,8 +116,8 @@ Rules — follow strictly:
 1. Write every specified section in order, none omitted.
 2. Start each section with `## <section title>`. Never merge or skip sections.
 3. Tables must be markdown (`| h | h |\n| --- | --- |\n| v | v |`).
-4. Tag every figure with [A] (disclosed) or [E] (estimated).
-5. Quote the provided market-data figures verbatim; tag only your own estimates with [E].
+4. Tag every figure with [A] (actual: reported/disclosed figures, and anything computed only from them — e.g. a growth rate or CAGR between two reported years) or [E] (estimated: forecasts, consensus targets, your own assumptions).
+5. Quote the provided market-data figures verbatim, keeping the tag they carry; tag only your own estimates with [E]. Never put [E] on a past-period figure taken from the provided actuals.
 6. Finish through the last section. If tokens run short, shorten the content but keep every section.""" + _COMMON_RULES + """10. The Bull scenario return must be positive and the Bear scenario return negative, and later sections must use the same values as `## HEADER`.
 """
 
@@ -309,6 +323,10 @@ def _fmt_amount(value, currency: str) -> str:
         v = float(value)
     except (TypeError, ValueError):
         return "—"
+    if not math.isfinite(v):
+        # NaN·inf 는 모름이다. 예전에는 원화 NaN 이 int 변환에서 터져 데이터 블록 전체가
+        # '수집 오류' 가 됐고, 달러 NaN 은 '$NaN' 으로 프롬프트에 실렸다.
+        return "—"
     sign = "-" if v < 0 else ""
     a = abs(v)
 
@@ -393,6 +411,8 @@ def _fmt_price(value, currency: str) -> str:
         v = float(value)
     except (TypeError, ValueError):
         return "—"
+    if not math.isfinite(v):
+        return "—"                       # 모름 (`_fmt_amount` 와 같다)
     # 원화는 호가 단위가 1원이라 소수점이 없다. ₩71,900.00 은 없는 정밀도다.
     if currency == "KRW":
         return f"₩{v:,.0f}"
@@ -508,9 +528,17 @@ TARGET_PRICE_MAX_RATIO = 5.0
 def _in_bounds(field: str, value) -> bool:
     """FUNDAMENTAL_BOUNDS 의 경계 안인가. 표에 없는 필드·None 은 True (판단하지 않는다)."""
     b = FUNDAMENTAL_BOUNDS.get(field)
-    v = _num(value)
-    if b is None or v is None:
+    if b is None or value is None:
         return True
+    v = _num(value)
+    if v is None:
+        # 숫자로 읽히는데 유한하지 않다(NaN·inf) — 경계 안이라고 할 수 없다. 예전에는 _num 이
+        # None 을 줘 '판단하지 않음(True)' 으로 통과했고 'nanx' 가 프롬프트에 실렸다.
+        try:
+            float(value)
+        except (TypeError, ValueError):
+            return True
+        return False
     if b.lo is not None and (v <= b.lo if b.lo_open else v < b.lo):
         return False
     if b.hi is not None and (v >= b.hi if b.hi_open else v > b.hi):
@@ -543,7 +571,8 @@ def _sanitize_fundamentals(raw: dict, annual_data: Optional[dict] = None) -> lis
 
     for field, b in FUNDAMENTAL_BOUNDS.items():
         if field in raw and raw.get(field) is not None and not _in_bounds(field, raw[field]):
-            _drop(field, f"허용 범위({_bound_text(b)}) 밖")
+            _drop(field, "유한한 숫자가 아님 (NaN·inf)" if _num(raw[field]) is None
+                  else f"허용 범위({_bound_text(b)}) 밖")
 
     # Forward P/E — Trailing(없으면 시총 ÷ 최근 연간 순이익)과 비교
     fwd = _num(raw.get("forwardPE"))
@@ -882,6 +911,88 @@ def fmp_fundamentals(ticker: str, *, annual: bool = False, analysts: bool = True
     }
 
 
+def _kr_dividend_yield(ticker: str, t, price, naver_pct,
+                       naver_ok: bool = False) -> "tuple[Optional[float], Optional[str]]":
+    """한국 종목 리포트의 배당수익률(%)과 그 기준 — 종목 상세와 같은 출처·순서.
+
+    최근 12개월 실지급 ÷ 현재가(`market_data.ttm_dividend_yield`, 종목 상세·실적/배당 탭과
+    같은 함수) → 없으면 네이버 배당수익률. 둘이 크게 어긋나면 None
+    (`kr_valuation.reconcile_kr_dividend_yield`). 야후 `info.dividendYield` 는 쓰지 않는다 —
+    특별배당을 ×4 로 연환산해 삼성전자가 10.28% 로 리포트에 실렸다 (QA 2026-11-30).
+
+    배당 이력 조회가 **성공해서 비어 있고** 네이버(`naver_ok`)도 N/A 면 무배당(0%)이다 —
+    HLB·삼성바이오로직스·LG에너지솔루션이 '확인 불가' 로 나갔다. 조회 실패는 여전히 모름이다.
+    """
+    import pandas as pd
+    from backend.services.kr_valuation import reconcile_kr_dividend_yield
+    from backend.services.market_calendar import now_kst
+    from backend.services.market_data import ttm_dividend_yield
+
+    ttm, no_history = None, False
+    divs = None
+    if t is not None:
+        try:
+            divs = t.dividends
+        except Exception as e:
+            logger.warning("한국 배당 이력 조회 실패 (%s) — 네이버 배당수익률로 대신한다: %s", ticker, e)
+    if divs is not None:
+        try:
+            paid = pd.to_numeric(pd.Series(divs), errors="coerce").dropna()
+            no_history = bool((paid <= 0).all())          # 빈 이력 포함 — 조회는 성공했다
+            if not no_history:
+                ttm = ttm_dividend_yield(divs, price, today=now_kst().date())
+        except Exception as e:
+            logger.warning("한국 배당수익률 계산 실패 (%s) — 네이버 배당수익률로 대신한다: %s", ticker, e)
+            no_history = False
+    y = reconcile_kr_dividend_yield(ticker, ttm, naver_pct,
+                                    no_payment_history=no_history, naver_ok=naver_ok)
+    if y is None:
+        return None, None
+    if no_history and y == 0.0:
+        return y, "무배당 — 배당 지급 이력 없음 · 네이버 배당수익률 N/A"
+    return y, ("최근 12개월 실지급 ÷ 현재가" if ttm is not None and y == ttm
+               else "네이버 금융, 직전 결산 배당 기준")
+
+
+def _annual_cagr_lines(annual_data: dict) -> list[str]:
+    """연간 실적 표의 실제 수치로 계산한 연평균 성장률(CAGR) 줄. 표에 있는 실적에서 나온
+    값이므로 [A] 다.
+
+    모델에게 계산을 맡기면 [E] 를 붙이고(MSFT '2024~2026년 순이익 연복합 23.2% [E]'),
+    기간 수도 틀렸다 (삼성 3개년 = 2구간인데 ^(1/3) 으로 76.1%, 실제 74.9%). 양 끝 값이
+    둘 다 양수일 때만 계산한다 — 적자에서 흑자로 바뀐 CAGR 은 정의되지 않는다.
+    """
+    years = sorted(y for y in annual_data if str(y).isdigit())
+    if len(years) < 2:
+        return []
+    first, last = years[0], years[-1]
+    n = int(last) - int(first)
+    if n <= 0:
+        return []
+    labels = (("total_revenue", "매출"), ("operating_income", "영업이익"), ("net_income", "순이익"))
+    parts = []
+    for key, label in labels:
+        a = (annual_data.get(first) or {}).get(key)
+        b = (annual_data.get(last) or {}).get(key)
+        try:
+            a, b = float(a), float(b)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(a) and math.isfinite(b) and a > 0 and b > 0):
+            continue
+        try:
+            cagr = ((b / a) ** (1 / n) - 1) * 100
+        except (OverflowError, ZeroDivisionError):
+            continue
+        if not math.isfinite(cagr):
+            continue
+        parts.append(f"{label} {cagr:+.1f}%")
+    if not parts:
+        return []
+    return [f"  연평균 성장률 (CAGR, {first}→{last}년 {n}년간 · 위 실적에서 계산): "
+            f"{' · '.join(parts)} [A] — 실적에서 나온 값이니 [A] 로 그대로 인용할 것"]
+
+
 def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, dict]:
     """종목 데이터 수집 — 미국(FMP 경로)은 `fmp_fundamentals`, 그 밖은 yfinance.
     Returns (company_name, formatted_text, raw_dict).
@@ -970,6 +1081,14 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
             "currency":                 cur,
             "financialCurrency":        fin_cur,
         }
+        dy_basis = None
+        if ticker.upper().endswith((".KS", ".KQ")):
+            # 종목 상세와 같은 출처 (12개월 실지급 → 네이버). 야후 info.dividendYield 는
+            # apply_kr_valuation 이 이미 버렸다 — 여기서도 읽지 않는다.
+            raw_dict["dividendYield"], dy_basis = _kr_dividend_yield(
+                ticker, t, raw_dict["currentPrice"], info.get("naverDividendYield"),
+                naver_ok=info.get("valuationSource") == "naver")
+            raw_dict["dividendYieldBasis"] = dy_basis
         if src == "FMP":
             raw_dict.update({
                 "forwardEpsFiscalYear": info.get("forwardEpsFiscalYear"),
@@ -986,10 +1105,13 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
                 for col in list(fin.columns)[:3]:
                     year = str(col.year) if hasattr(col, "year") else str(col)[:4]
                     def _safe_get(row_name: str):
+                        # 야후 재무제표의 빈 칸은 NaN 이다. NaN 은 참으로 읽혀 아래 포맷에서
+                        # int 변환이 터지고, 데이터 블록 전체가 '수집 오류' 로 바뀐다 — 모름(None).
                         try:
-                            return float(fin.loc[row_name, col]) if row_name in fin.index else None
+                            v = float(fin.loc[row_name, col]) if row_name in fin.index else None
                         except Exception:
                             return None
+                        return v if v is not None and v == v else None
                     annual_data[year] = {
                         "total_revenue":   _safe_get("Total Revenue"),
                         "gross_profit":    _safe_get("Gross Profit"),
@@ -1070,7 +1192,16 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
             # dict 안에서 필드마다 단위가 다르다** — grossMargins 0.48653,
             # profitMargins 0.27619, revenueGrowth 0.164 는 전부 분수라
             # `*100` 이 맞다. 크기로 추측하지 말고 필드마다 실측해야 한다.
-            lines.append(f"배당수익률: {float(raw_dict['dividendYield']):.2f}%")
+            if dy_basis:
+                # 한국: 종목 상세와 같은 출처. 기준을 적는다 — 실지급 12개월과 네이버(직전
+                # 결산)는 뜻이 조금 다르다.
+                lines.append(f"배당수익률 ({dy_basis}): {float(raw_dict['dividendYield']):.2f}% [A]")
+            else:
+                lines.append(f"배당수익률: {float(raw_dict['dividendYield']):.2f}%")
+        elif ticker.upper().endswith((".KS", ".KQ")):
+            # 줄을 빼기만 하면 모델이 기억이나 야후 기사로 채운다 (§2.3).
+            lines.append("배당수익률: 확인 불가 (출처 없음 또는 출처 간 불일치) — 추정하지 말고 "
+                         "확인 불가로 적을 것")
         if raw_dict["sector"]:
             lines.append(f"섹터: {raw_dict['sector']}")
         if raw_dict["industry"]:
@@ -1109,6 +1240,7 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
                 if data.get("net_income"):
                     parts.append(f"순이익 {_fmt_amount(data['net_income'], fin_cur)}")
                 lines.append(" | ".join(parts))
+            lines += _annual_cagr_lines(annual_data)
 
         lines += _dropped_block(dropped)
 

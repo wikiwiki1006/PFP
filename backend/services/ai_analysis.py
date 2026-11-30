@@ -354,6 +354,29 @@ def _fmt_live_as_of(at, market: str) -> str:
     return at.astimezone(tz).strftime(f"%Y-%m-%d %H:%M {label}")
 
 
+# 환율 줄의 방향 풀이. 'USD/KRW −0.47%' 는 달러당 원이 줄었다 = **원화 강세** 인데, 한 매크로
+# 시나리오 결과가 같은 움직임을 '원화 약세' 와 '소폭 강세' 로 함께 적었다 (QA 2026-11-30).
+# 숫자만 주면 모델이 부호를 통화 쪽으로 뒤집어 읽는다 — 방향을 말로 붙인다. 표시 자리수
+# (소수 둘째)에서 0 이면 붙이지 않는다 (보합).
+_FX_QUOTE_CCY = {"USDKRW=X": ("원/달러", "원화"), "USDJPY=X": ("엔/달러", "엔화")}
+
+
+def _fx_direction_hint(ticker: str, pct) -> list[str]:
+    spec = _FX_QUOTE_CCY.get(str(ticker).upper())
+    if spec is None or pct is None:
+        return []
+    try:
+        r = round(float(pct), 2)
+    except (TypeError, ValueError):
+        return []
+    if r != r or r == 0:
+        return []
+    pair, ccy = spec
+    if r < 0:
+        return [f"    → {pair} 하락 = {ccy} 강세 · 달러 약세 ('{ccy} 약세' 로 쓰지 말 것)"]
+    return [f"    → {pair} 상승 = {ccy} 약세 · 달러 강세 ('{ccy} 강세' 로 쓰지 말 것)"]
+
+
 def gather_yfinance_market_data(market: str = "US") -> str:
     """시장 지표 수집. 실시간 시세(상단 시세 띠와 같은 출처) 우선, 못 받은 티커만
     일봉 종가(DB 캐시 → 핵심 지수 누락 시 직접 다운로드)로 메우고 그렇게 표시한다.
@@ -586,9 +609,11 @@ def gather_yfinance_market_data(market: str = "US") -> str:
                     elif lq is not None and lq["pct"] is not None:
                         # 실시간은 띠가 그리는 등락 그대로 (같은 값이 같은 시각에 나가야 한다).
                         lines.append(f"  {name}: {c:{fmt}}{unit} ({lq['pct']:+.2f}% d/d){tag}")
+                        lines += _fx_direction_hint(t, lq["pct"])
                     elif lq is None and p:
                         chg = (c / p - 1) * 100
                         lines.append(f"  {name}: {c:{fmt}}{unit} ({chg:+.2f}% d/d){tag}")
+                        lines += _fx_direction_hint(t, chg)
                     else:
                         lines.append(f"  {name}: {c:{fmt}}{unit} (d/d 불명 — 전일 종가 없음){tag}")
                 except Exception:
@@ -1530,6 +1555,9 @@ def _analyst_feedback_prompt(
     호출부(`metrics["vix"]` · `LiveMetrics.vix`)와 맞춰 두었다.
     """
     label = _vol_label(market)
+    # 표현 규칙은 전날 브리핑과 같은 문장이다 (운영자 지시 2026-11-30 — 매매 지시가 아니라
+    # '점검해 볼 거리' 로). 사본을 두 벌 두면 한쪽만 고쳐진다.
+    from backend.services.daily_report import REVIEW_TONE_RULE
 
     # 변동성 지수도 베타와 같은 규칙을 받는다. 예전에는 `float` 만 받아서, 호출부가
     # 조회 실패를 18.0(장기 평균)이나 20.0 같은 상수로 메워 넘겨야 했다.
@@ -1566,8 +1594,10 @@ def _analyst_feedback_prompt(
 {chg_line}
 - 보유 섹터 비중 및 오늘 변동: {sector_summary}
 
+{REVIEW_TONE_RULE}마지막 문장은 '점검해 볼 점' 으로 맺어라 (예: "~ 비중을 다시 확인해 보는 것도 방법입니다").
 출력은 텍스트 3~4문장만, 따옴표나 마크다운 없이. 보유 섹터를 중심으로 분석할 것."""
-    return f"""다음 데이터를 바탕으로 투자자에게 1~2문장(80자 이내)의 간결한 매매 방향성 피드백을 한국어로 작성해줘.
+    # 예전 문구는 '매매 방향성 피드백' 이었다 — 그 이름이 매수·매도 지시를 부른다.
+    return f"""다음 데이터를 바탕으로 투자자에게 1~2문장(80자 이내)의 간결한 점검 포인트 피드백을 한국어로 작성해줘.
 조언이 아닌 관찰 기반 코멘트 톤으로, 구체적 수치를 인용해서 작성해.
 
 {vol_line}
@@ -1575,7 +1605,7 @@ def _analyst_feedback_prompt(
 {chg_line}
 - 주도 섹터(1일): {sector_summary}
 
-출력은 텍스트 1~2문장만, 따옴표나 마크다운 없이."""
+{REVIEW_TONE_RULE}출력은 텍스트 1~2문장만, 따옴표나 마크다운 없이."""
 
 
 def get_ai_analyst_feedback(
@@ -1598,10 +1628,19 @@ def get_ai_analyst_feedback(
         return "ANTHROPIC_API_KEY 미설정"
     prompt = _analyst_feedback_prompt(vix, portfolio_beta, today_chg_pct,
                                       sector_summary, is_portfolio_sectors, market)
-    return call_claude(prompt, MODEL_OPTIONS["haiku"], 1200)
+    # 표현 규칙의 사후 점검 — 고정 권유 표현은 바꾸고 남은 것은 경고만 (막지 않는다).
+    from backend.services.daily_report import review_tone_pass
+    return review_tone_pass(call_claude(prompt, MODEL_OPTIONS["haiku"], 1200),
+                            f"AI 피드백({market})")
 
 
 # ── 데일리 브리프 생성 ────────────────────────────────────────────────────────
+
+def _review_tone_rule() -> str:
+    """전날 브리핑과 같은 표현 규칙 (`daily_report.REVIEW_TONE_RULE`, 운영자 지시 2026-11-30)."""
+    from backend.services.daily_report import REVIEW_TONE_RULE
+    return REVIEW_TONE_RULE
+
 
 def generate_daily_brief(
     holdings: dict,
@@ -1804,6 +1843,7 @@ def generate_daily_brief(
 # 주요 뉴스
 {top_news if top_news else '  (없음)'}
 
+{_review_tone_rule()}
 ---
 
 # 출력 형식 (마크다운)

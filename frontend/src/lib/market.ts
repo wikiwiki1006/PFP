@@ -116,6 +116,18 @@ export function formatPrice(value: number | null | undefined, market?: Market): 
   })
 }
 
+/**
+ * 지수·지표 값 (통화 기호 없음) — 소수 자리를 **고정**한다 (기본 2자리).
+ *
+ * 마퀴가 `maximumFractionDigits` 만 줘서 같은 줄에 `24,129.5` 와 `7,297.49` 가 섞였고,
+ * 옆의 고정 지수 칸은 `24,129.50` 이었다 (QA 2026-11-30). 끝자리 0 을 지우면 자리수가
+ * 들쭉날쭉해 값이 한 자리 적은 것처럼 읽힌다. 값이 없으면 '—'.
+ */
+export function formatIndex(value: number | null | undefined, digits = 2): string {
+  if (value == null || !Number.isFinite(value)) return '—'
+  return value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+}
+
 /** 차트 축처럼 자리가 좁은 곳: 기호 + 정수. */
 export function formatAxisPrice(value: number | null | undefined, market?: Market): string {
   if (value == null || !Number.isFinite(value)) return ''

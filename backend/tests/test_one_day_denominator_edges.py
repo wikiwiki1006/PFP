@@ -198,21 +198,32 @@ def _registration(day, prior_deposit=5_000.0):
 
 @pytest.mark.parametrize("prior_deposit, prior_cash", [(5_000.0, 1_600.0), (13_400.0, 10_000.0)])
 def test_e_registering_a_holding_today_keeps_the_cash_already_there(prior_deposit, prior_cash):
-    chg = AAPL_CHG + 10 * (403.0 - 400.0)
+    """2026-11-30 운영자 결정: 보유 등록은 기록이지 성과가 아니다 — 오늘 등록한 수량은 오늘 손익도
+    분모도 없다 (곡선은 그 값을 그날 가격의 현물 흐름으로 뺀다). 그래서 오늘 등록 = 등록 없음.
+    이미 있던 현금은 그대로 분모에 남는다 (이 시험의 원래 요점). 어제 등록했으면 전 세션부터 가진
+    것이라 그 등락이 들어간다."""
     today = _registration("2026-11-24", prior_deposit)
     yesterday = _registration("2026-11-23", prior_deposit)
+    without = today[:2]
     assert _replayed(today)["CASH"]["q"] == pytest.approx(prior_cash)
-    want = chg / (AAPL_PREV + 10 * 400.0 + prior_cash) * 100
+    want = AAPL_CHG / (AAPL_PREV + prior_cash) * 100
     # 예전: 1,600 → 0 으로 깎여 0.9825% · 10,000 → 6,000 으로 깎여 0.5456%
     assert _pct(_replayed(today), today) == pytest.approx(want, abs=1e-3)
-    assert _pct(_replayed(today), today) == pytest.approx(_pct(_replayed(yesterday), yesterday), abs=1e-4)
+    assert _pct(_replayed(today), today) == pytest.approx(_pct(_replayed(without), without), abs=1e-4)
+    assert _pct(_replayed(yesterday), yesterday) == pytest.approx(
+        (AAPL_CHG + 10 * (403.0 - 400.0)) / (AAPL_PREV + 10 * 400.0 + prior_cash) * 100, abs=1e-3)
 
 
 def test_e_the_first_day_rule_still_holds_after_the_floor_change():
-    """새 계정의 오늘 입금 + 오늘 매수 — 입금이 매수를 치렀다. 분모는 그 수량의 전일 종가."""
+    """새 계정의 오늘 입금 + 오늘 매수 — 입금이 매수를 치렀다. 분모는 그 매수 금액.
+
+    2026-11-30 정의 변경: 1DAY 는 세션 하루의 TWRR 이고 그날 체결한 매매는 **체결가로** 센다
+    (`portfolio_daily_change` docstring). 예전 기대값 1.249% 는 오늘 $353 에 산 10주가 어제
+    종가 $349.08 부터 있었던 것처럼 잰 값이다 — 실제 오늘 손익은 10 × (353.44 − 353) = $4.40."""
     log = [_t(1, "2026-11-24", "CASH", "DEPOSIT", 10_000.0),
            _t(2, "2026-11-24", "AAPL", "ADD", 10, 353.0)]
-    assert _pct(_replayed(log), log) == pytest.approx(AAPL_CHG / AAPL_PREV * 100, abs=1e-3)
+    assert _pct(_replayed(log), log) == pytest.approx(10 * (353.44 - 353.0) / (10 * 353.0) * 100,
+                                                      abs=1e-3)
 
 
 # ── F. 일반 입금은 '원래 현금 먼저' — 놀고 있는 입금은 매매가 있는 날에도 1DAY 를 안 움직인다 ──
@@ -233,10 +244,13 @@ def test_f_an_idle_deposit_on_a_self_funded_rotation_day_does_not_move_1day():
     without = _pct(_replayed(_ROT_BASE + _rotation("2026-11-24")), _ROT_BASE + _rotation("2026-11-24"))
     log = _ROT_BASE + _rotation("2026-11-24") + dep
     yday = _ROT_BASE + _rotation("2026-11-23") + dep
-    assert without == pytest.approx(0.6292, abs=1e-4)
+    # 2026-11-30 정의 변경(그날 매매는 체결가로): 오늘 $349 에 판 5주는 어제 종가 $349.08 보다
+    # $0.40 싸게 판 것이라 그만큼 오늘 손실이다 — 63.40 / 10,140.80. 어제 한 교체 매매는 그
+    # 손실이 어제 몫이라 0.6292% 로 남는다 (예전에는 둘이 같다고 봤다).
+    assert without == pytest.approx(63.4 / 10_140.8 * 100, abs=1e-4)
     # 예전(입금 먼저): 0.5434%
     assert _pct(_replayed(log), log) == pytest.approx(without, abs=1e-4)
-    assert _pct(_replayed(yday), yday) == pytest.approx(without, abs=1e-4)
+    assert _pct(_replayed(yday), yday) == pytest.approx(0.6292, abs=1e-4)
 
 
 def test_f_a_same_day_withdrawal_does_not_cancel_the_registration():
@@ -252,10 +266,12 @@ def test_f_a_same_day_withdrawal_does_not_cancel_the_registration():
     today = log0 + reg("2026-11-24") + wd
     yday = log0 + reg("2026-11-23") + wd
     want = _pct(_replayed(no_wd), no_wd)
-    assert want == pytest.approx(0.3855, abs=1e-4)
+    # 2026-11-30 운영자 결정: 오늘 등록한 MSFT 는 기록이라 오늘 손익·분모에 없다 → AAPL 만.
+    assert want == pytest.approx(AAPL_CHG / (AAPL_PREV + 11_600.0) * 100, abs=1e-4)
     # 예전(순입출금 기준): 0.4877%
     assert _pct(_replayed(today), today) == pytest.approx(want, abs=1e-4)
-    assert _pct(_replayed(yday), yday) == pytest.approx(want, abs=1e-4)
+    # 어제 등록했으면 전 세션부터 보유 — MSFT 등락이 들어간다 (출금은 여전히 분모를 안 바꾼다)
+    assert _pct(_replayed(yday), yday) == pytest.approx(0.3855, abs=1e-4)
 
 
 def test_f_an_idle_deposit_on_a_day_existing_cash_paid_for_the_buy():
@@ -271,8 +287,13 @@ def test_f_an_idle_deposit_on_a_day_existing_cash_paid_for_the_buy():
     log = log0 + buy("2026-11-24") + dep
     yday = log0 + buy("2026-11-23") + dep
     want = _pct(_replayed(without), without)
+    # 2026-11-30 정의 변경(그날 매매는 체결가로): 오늘 $353 에 산 MSFT 10주는 어제 종가 $400 이
+    # 아니라 체결가부터 잰다 — (43.60 + 10 × (403 − 353)) / (3,490.80 + 5,000). 어제 날짜로 산
+    # 경우는 그 $470 이 어제 몫이라 오늘 값과 다르다 (예전에는 같다고 봤다).
+    assert want == pytest.approx((AAPL_CHG + 10 * (403.0 - 353.0)) / (AAPL_PREV + 5_000.0) * 100, abs=1e-3)
     assert _pct(_replayed(log), log) == pytest.approx(want, abs=1e-4)
-    assert _pct(_replayed(yday), yday) == pytest.approx(want, abs=1e-4)
+    assert _pct(_replayed(yday), yday) == pytest.approx(
+        (AAPL_CHG + 10 * 3.0) / (AAPL_PREV + 10 * 400.0 + 1_470.0) * 100, abs=1e-3)
 
 
 def test_f_a_registration_on_a_day_with_a_sale_is_still_cash_neutral():
@@ -284,8 +305,10 @@ def test_f_a_registration_on_a_day_with_a_sale_is_still_cash_neutral():
                 _t(3, d, "CASH", "DEPOSIT", 4_000.0, memo="MSFT 보유 등록"),
                 _t(4, d, "MSFT", "ADD", 10, 400.0, memo="보유 등록"),
                 _t(5, "2026-11-24", "AAPL", "SOLD", 5, 349.0)]
+    # 2026-11-30 운영자 결정: 오늘 등록은 기록 — 등록이 없는 것과 같다 (어제 등록과는 다르다).
+    no_reg = [t for t in log("2026-11-24") if t["id"] not in (3, 4)]
     assert _pct(_replayed(log("2026-11-24")), log("2026-11-24")) == pytest.approx(
-        _pct(_replayed(log("2026-11-23")), log("2026-11-23")), abs=1e-4)
+        _pct(_replayed(no_reg), no_reg), abs=1e-4)
 
 
 def test_f_a_broken_registration_pair_is_an_ordinary_deposit():

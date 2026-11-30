@@ -1508,6 +1508,7 @@ def build_return_pct_curve(
     trade_log: list,
     close_df: pd.DataFrame,
     market: str = "US",
+    today=None,                   # 시험용 — 그 시장의 오늘 (`date`). 없으면 지금
 ) -> "tuple[pd.Series, dict[str, list[dict]], float, dict[str, float], pd.Series]":
     """
     시간가중수익률(TWRR) 누적 커브 반환.
@@ -1517,11 +1518,17 @@ def build_return_pct_curve(
     아니다. 예전에는 날짜 보정 없이 음수 현금을 '암묵적 입금' 으로 메워, 사용자가
     입금한 적 없는 돈이 곡선에 생겼다 (총자산 $11,515.66 · 곡선 $13,515.66, ISSUES N1).
 
-    일별 TWRR:  r_t = (V_t - CF_t) / V_{t-1} - 1
-        V_t  : 당일 종가 기준 총자산 (입출금 반영 후)
-        V_{t-1}: 전날 총자산
-        CF_t : 당일 외부 입출금액 (DEPOSIT=양수, WITHDRAW=음수)
+    일별 TWRR:  r_t = (V_t − END_t) / (V_{t−1} + START_t) − 1
+        V_t     : 당일 종가 기준 총자산 (입출금 반영 후)
+        V_{t−1} : 전날 총자산
+        START_t : 하루 **시작**의 흐름 — 그날 매수를 치른 입금(원래 현금 먼저, 모자란 만큼만,
+                  `price_series.funded_at_open`) · '원장 정정' 현금 · 오늘 뒤 날짜의 옛 입출금
+        END_t   : 하루 **끝**의 흐름 — 나머지 외부 입출금 · 기록(보유 등록·✎ ADJUST·UPDATE)의
+                  그날 가격 현물 흐름 · 마지막 행 뒤 사건(다음 세션 몫)의 평가액 변화
     누적:  R_T = ∏(1 + r_t) - 1  (복리 연결)
+
+    **화면 1DAY 카드의 단일 출처다** (운영자 결정 2026-11-30) — `price_series.portfolio_daily_change`
+    는 이 곡선의 마지막 걸음을 원장 사실(`session_window`)로 다시 잰 것이다.
 
     이 방식은 외부 현금흐름이 있는 날에도 수익률 왜곡(스파이크) 없이
     순수 운용 성과만 추적한다.
@@ -1553,7 +1560,16 @@ def build_return_pct_curve(
 
     # ── 거래 종목 집합 구성 ───────────────────────────────────────────────────
     current_tickers = {t for t in holdings if t != "CASH"}
+    late_events: list[dict] = []          # 마지막 가격 행보다 늦은 날짜의 사건
+    # 기록(체결·입출금이 아닌 행) — 보유 등록 짝 · '원장 정정' 현금 (`price_series.record_ids`)
+    reg_dep = reg_buy = recon_ids = frozenset()
+    if today is None:
+        from backend.services import market_calendar as _mc
+        today = (_mc.now_kst() if market == "KR" else _mc.now_et()).date()
+    today_str = today.isoformat()
     if trade_log:
+        from backend.services.price_series import record_ids
+        reg_dep, reg_buy, recon_ids = record_ids(trade_log, market)
         # 재생 일정 — 이미 재생 순서로 정렬돼 있고 티커·유형이 정규화돼 있다.
         from backend.services.cash_ledger import effective_trade_log
         log_df = pd.DataFrame(effective_trade_log(trade_log, market))
@@ -1579,12 +1595,18 @@ def build_return_pct_curve(
         all_events_by_pos: dict[int, list] = {}
         positions = idx.searchsorted(log_df["date"].to_numpy(), side="left")
         for pos, row in zip(positions, log_df.to_dict("records")):
-            # 마지막 가격 행보다 늦은 사건(주말·휴장일에 기록한 거래, 오늘 날짜의 보유
-            # 정정)은 **마지막 행**에 얹는다. 예전에는 버려서, 일요일에 넣은 정정·입금이
-            # 다음 거래일 전까지 곡선에만 없었다 — 총자산(재생 결과)과 곡선 마지막 점이
-            # 그 금액만큼 갈렸다 (API 점검: 4,526.6 vs 4,426.6).
-            pos = min(int(pos), len(idx) - 1)
-            if pos >= 0:
+            # 마지막 가격 행보다 늦은 사건(주말·휴장일에 기록한 거래, 장 시작 전에 적은 오늘
+            # 거래, 오늘 날짜의 보유 정정)은 **마지막 행 뒤에** 따로 얹는다 (`late_events`).
+            # 예전에는 버려서, 일요일에 넣은 정정·입금이 다음 거래일 전까지 곡선에만 없었다 —
+            # 총자산(재생 결과)과 곡선 마지막 점이 그 금액만큼 갈렸다 (API 점검: 4,526.6 vs
+            # 4,426.6). 그다음엔 마지막 행의 사건으로 섞어서, 11-30 장 전에 적은 매매의 체결가
+            # 차이가 11-27 세션 수익률이 됐다 (QA 2026-11-30: 11-27 점 9.38% → 7.98%,
+            # 1WEEK +0.74% → −0.56%). 그 매매는 다음 세션 몫이다 — 아래에서 자산에는 넣되
+            # 그 날의 성과에서는 뺀다.
+            pos = int(pos)
+            if pos >= len(idx):
+                late_events.append(row)
+            elif pos >= 0:
                 all_events_by_pos.setdefault(pos, []).append(row)
     else:
         all_tickers       = sorted(current_tickers & set(prices.columns))
@@ -1601,15 +1623,21 @@ def build_return_pct_curve(
     }
 
     equity_arr    = np.zeros(len(idx), dtype=float)
+    # 화면의 입출금 마커 (점). TWRR 의 흐름과는 따로 센다 — 아래 둘.
     cash_events: dict[str, float] = {}
-    # 보유 정정(ADJUST·옛 UPDATE)이 그날 평가액을 바꾼 만큼. **현물 입출금**으로
-    # 보고 TWRR 의 현금흐름에 더한다 — ✎ 로 27주를 8주로 고치면 평가액이 줄지만
-    # 그건 운용 손실이 아니라 기록 정정이다. 화면의 입출금 마커(`cash_events`)
-    # 와는 따로 둔다 — 사용자가 입금한 적 없는 날에 입금 점이 찍히면 안 된다.
+    # TWRR 의 흐름 — 하루 **끝** 흐름(`end_flows`: 놀던 입출금 · 기록의 현물 흐름)은 그날 자산에서
+    # 빼고, 하루 **시작** 흐름(`start_flows`: 그날 매수를 치른 입금 · '원장 정정' 현금)은 전날 자산에
+    # 더한다. r_t = (V_t − END_t) / (V_{t−1} + START_t) − 1.
+    end_flows: dict[str, float] = {}
+    start_flows: dict[str, float] = {}
+    # 기록(✎ ADJUST·옛 UPDATE·보유 등록)이 그날 평가액을 바꾼 만큼. **그날 가격의 현물 흐름**으로
+    # 하루 끝 흐름에 더한다 — ✎ 로 27주를 8주로 고치면 평가액이 줄지만 그건 운용 손실이 아니라
+    # 기록 정정이고, 평단 $100 으로 등록한 주식은 그날 $151 이어도 하루 +51% 가 아니다.
     adjust_flows: dict[str, float] = {}
     holdings_by_date: dict[str, list[dict]] = {}
     # 원장으로도 메울 수 없던 현금 부족 (날짜, 금액) — 옛 위반 데이터의 신호
     from backend.services.cash_ledger import cash_tolerance
+    from backend.services.price_series import _row_id, funded_at_open
     cash_tol = float(cash_tolerance(market))
     implicit: list[tuple[str, float]] = []
 
@@ -1619,55 +1647,116 @@ def build_return_pct_curve(
     # 날짜 수만큼 포맷 파싱이 반복된다.
     date_strs = idx.strftime("%Y-%m-%d").tolist()
 
+    def _record(ticker: str, date_str: str, row_prices, change) -> None:
+        """기록 하나 — 수량·원가를 바꾸고 그 평가액 차이를 그날의 현물 흐름으로 둔다."""
+        px_t = row_prices[col_of[ticker]]
+        before = _price_or_cost(px_t, running_avg[ticker]) * running_qty[ticker]
+        change()
+        after = _price_or_cost(px_t, running_avg[ticker]) * running_qty[ticker]
+        adjust_flows[date_str] = adjust_flows.get(date_str, 0.0) + (after - before)
+
+    def _apply(row: dict, date_str: str, row_prices) -> "tuple[str, float]":
+        """사건 하나를 순방향 상태에 반영한다. (종류, 금액) — 그날 흐름을 세는 데 쓴다.
+
+        종류: 'dep'·'wd'(외부 입출금) · 'recon'('원장 정정' 현금, 부호 포함) · 'trade'(체결,
+        순매수 금액) · 'record'(기록) · ''(그 밖)."""
+        nonlocal running_cash
+        ticker     = str(row.get("ticker", "")).upper()
+        trade_type = str(row.get("type",   "")).upper()
+        q          = float(row.get("q",     0))
+        pr         = float(row.get("price") or 0)
+        rid        = _row_id(row)
+
+        if ticker == "CASH":
+            if trade_type not in ("DEPOSIT", "WITHDRAW"):
+                return "", 0.0
+            signed = q if trade_type == "DEPOSIT" else -q
+            # 마커는 예전 그대로 — 화면의 입출금 점
+            cash_events[date_str] = cash_events.get(date_str, 0.0) + signed
+            if rid in reg_dep:
+                return "record", 0.0          # 보유 등록 입금: 짝 매수와 함께 현금 중립
+            running_cash += signed
+            if rid in recon_ids:
+                return "recon", signed
+            return ("dep", q) if signed > 0 else ("wd", q)
+        if ticker not in running_qty:
+            return "", 0.0
+        if trade_type in ("ADD", "BUY") and rid in reg_buy:
+            # 보유 등록 — '이미 갖고 있다' 는 기록이다. 평단으로 체결한 매수가 아니다.
+            def _reg():
+                prev_qty = running_qty[ticker]
+                new_qty  = prev_qty + q
+                running_avg[ticker] = ((prev_qty * running_avg[ticker] + q * pr) / new_qty
+                                       if new_qty > 0 else 0.0)
+                running_qty[ticker] = new_qty
+            _record(ticker, date_str, row_prices, _reg)
+            return "record", 0.0
+        if trade_type in ("ADD", "BUY"):
+            prev_qty = running_qty[ticker]
+            prev_avg = running_avg[ticker]
+            new_qty  = prev_qty + q
+            running_avg[ticker] = (prev_qty * prev_avg + q * pr) / new_qty if new_qty > 0 else 0.0
+            running_qty[ticker] = new_qty
+            running_cash -= q * pr
+            return "trade", q * pr
+        if trade_type in ("SOLD", "SELL"):
+            left = running_qty[ticker] - q
+            # 1e-6 안쪽은 전량 매도 (cash_ledger.QTY_DUST, ISSUES P-11)
+            running_qty[ticker] = left if left > 1e-6 else 0.0
+            if running_qty[ticker] == 0:
+                running_avg[ticker] = 0.0
+            running_cash += q * pr
+            return "trade", -q * pr
+        if trade_type in ("UPDATE", "ADJUST"):
+            def _adj():
+                if trade_type == "UPDATE":
+                    running_qty[ticker] = max(0.0, q)
+                    return
+                # 보유 정정: 수량 += q, 원가 합계 += price (cash_ledger 와 같은 규칙)
+                prev_qty = running_qty[ticker]
+                new_qty  = prev_qty + q
+                if new_qty > 1e-6:
+                    running_avg[ticker] = (prev_qty * running_avg[ticker] + pr) / new_qty
+                    running_qty[ticker] = new_qty
+                else:
+                    running_qty[ticker] = 0.0
+                    running_avg[ticker] = 0.0
+            _record(ticker, date_str, row_prices, _adj)
+            return "record", 0.0
+        return "", 0.0
+
+    def _value_now(row_prices) -> float:
+        return running_cash + sum(
+            _price_or_cost(row_prices[j], running_avg.get(t, 0.0)) * running_qty[t]
+            for j, t in enumerate(all_tickers))
+
+    def _cover_shortfall(date_str: str) -> float:
+        nonlocal running_cash
+        if running_cash < -cash_tol:
+            shortfall = -running_cash
+            cash_events[date_str] = cash_events.get(date_str, 0.0) + shortfall
+            implicit.append((date_str, shortfall))
+            running_cash = 0.0
+            return shortfall
+        return 0.0
+
+    last_i = len(idx) - 1
     for i in range(len(idx)):
         row_prices = px_mat[i]
         date_str   = date_strs[i]
+        cash_open  = running_cash
+        dep = wd = x = recon = 0.0
 
         for row in all_events_by_pos.get(i, []):
-            ticker     = str(row.get("ticker", "")).upper()
-            trade_type = str(row.get("type",   "")).upper()
-            q          = float(row.get("q",     0))
-            pr         = float(row.get("price") or 0)
-
-            if ticker == "CASH":
-                if trade_type == "DEPOSIT":
-                    running_cash += q
-                    cash_events[date_str] = cash_events.get(date_str, 0.0) + q
-                elif trade_type == "WITHDRAW":
-                    running_cash -= q
-                    cash_events[date_str] = cash_events.get(date_str, 0.0) - q
-            elif ticker in running_qty:
-                if trade_type in ("ADD", "BUY"):
-                    prev_qty = running_qty[ticker]
-                    prev_avg = running_avg[ticker]
-                    new_qty  = prev_qty + q
-                    running_avg[ticker] = (prev_qty * prev_avg + q * pr) / new_qty if new_qty > 0 else 0.0
-                    running_qty[ticker] = new_qty
-                    running_cash -= q * pr
-                elif trade_type in ("SOLD", "SELL"):
-                    left = running_qty[ticker] - q
-                    # 1e-6 안쪽은 전량 매도 (cash_ledger.QTY_DUST, ISSUES P-11)
-                    running_qty[ticker] = left if left > 1e-6 else 0.0
-                    if running_qty[ticker] == 0:
-                        running_avg[ticker] = 0.0
-                    running_cash += q * pr
-                elif trade_type in ("UPDATE", "ADJUST"):
-                    px_t = row_prices[col_of[ticker]]
-                    before = _price_or_cost(px_t, running_avg[ticker]) * running_qty[ticker]
-                    if trade_type == "UPDATE":
-                        running_qty[ticker] = max(0.0, q)
-                    else:
-                        # 보유 정정: 수량 += q, 원가 합계 += price (cash_ledger 와 같은 규칙)
-                        prev_qty = running_qty[ticker]
-                        new_qty  = prev_qty + q
-                        if new_qty > 1e-6:
-                            running_avg[ticker] = (prev_qty * running_avg[ticker] + pr) / new_qty
-                            running_qty[ticker] = new_qty
-                        else:
-                            running_qty[ticker] = 0.0
-                            running_avg[ticker] = 0.0
-                    after = _price_or_cost(px_t, running_avg[ticker]) * running_qty[ticker]
-                    adjust_flows[date_str] = adjust_flows.get(date_str, 0.0) + (after - before)
+            kind, amt = _apply(row, date_str, row_prices)
+            if kind == "dep":
+                dep += amt
+            elif kind == "wd":
+                wd += amt
+            elif kind == "trade":
+                x += amt
+            elif kind == "recon":
+                recon += amt
 
         # 현금이 음수가 되는 경우. 나중 입금으로 메울 수 있는 부족분은 재생 일정이 이미
         # 그 날로 당겨 왔으므로(`effective_trade_log`), 여기까지 오는 것은 **원장 자체가
@@ -1679,18 +1768,19 @@ def build_return_pct_curve(
         # → 부족분을 '암묵적 외부 자금 유입'으로 기록해 V 와 CF 가 같이 움직이게 한다.
         # 이 곡선은 그만큼 총자산과 갈리므로 조용히 넘기지 않는다 (아래 경고, §2.3).
         # 허용치는 원장과 같다 — 센트 미만 잔차로 0.001 짜리 입금 점을 찍지 않는다.
-        if running_cash < -cash_tol:
-            shortfall = -running_cash
-            cash_events[date_str] = cash_events.get(date_str, 0.0) + shortfall
-            implicit.append((date_str, shortfall))
-            running_cash = 0.0
+        dep += _cover_shortfall(date_str)
+
+        # 그날 매수를 치른 입금은 하루 시작의 흐름이다 — 그 돈은 체결가에 투자됐으니 그날 수익률은
+        # '체결가부터의 등락' 이어야 한다. 예전에는 하루 끝으로 보아, 현금 $3,000 계좌가 $20,000
+        # 입금으로 NVDA 를 산 날 분모가 그 매수 전 자산뿐이라 하루 +1.44% (체결가 기준 +0.62%) 였다.
+        # 놀던 입금은 하루 끝 — 분모를 부풀리지 않는다 (`price_series.funded_at_open`, 카드와 같은 규칙).
+        # '원장 정정' 현금은 이미 있던 돈이라 하루 시작에 둔다.
+        funded = funded_at_open(x, cash_open + recon, dep)
+        end_flows[date_str] = (dep - wd) - funded
+        start_flows[date_str] = funded + recon
 
         # 시세 없는 날은 취득원가로 대체 평가 (0원 평가 시 곡선에 절벽 발생)
-        stock_val = sum(
-            _price_or_cost(row_prices[j], running_avg.get(t, 0.0)) * running_qty[t]
-            for j, t in enumerate(all_tickers)
-        )
-        equity_arr[i] = running_cash + stock_val
+        equity_arr[i] = _value_now(row_prices)
 
         # 시세가 없는 날은 값을 만들지 않는다. 예전에는 가격을 0 으로 채워
         # `(0 / avg - 1) * 100` = **-100%** 를 보고했다 — 유한한 값이라 NaN
@@ -1712,6 +1802,28 @@ def build_return_pct_curve(
             })
         holdings_by_date[date_str] = rows_today
 
+        if i == last_i and late_events:
+            # 마지막 행보다 늦은 사건 — **다음 세션 몫**이다. 자산에는 넣어 마지막 점이 총자산(재생
+            # 결과)과 같게 두고, 그 날의 성과에서는 뺀다: 사건 전후 평가액 차이를 그날의 하루 끝
+            # 흐름에 더한다 (종류와 상관없이 — 매매·입출금·기록 모두). 보유 목록(`holdings_by_date`)은
+            # 그 세션 마감의 것을 둔다 — 11-30 에 산 종목을 11-27 보유로 보이지 않는다. 그 사건은
+            # 다음 세션의 가격 행이 생기면 그 행으로 가고, 체결가 대비 손익이 그 세션의 성과가 된다.
+            # 예외: 시장 기준 **오늘보다 뒤** 날짜의 입출금(옛 검증이 받은 2099 같은 날짜)은 지금
+            # 현금에 이미 있는 돈이라 하루 시작에 둔다 — 카드(`price_series.session_window`)와 같다.
+            for row in late_events:
+                before = _value_now(row_prices)
+                af_before = adjust_flows.get(date_str, 0.0)
+                kind, amt = _apply(row, date_str, row_prices)
+                _cover_shortfall(date_str)
+                moved = _value_now(row_prices) - before
+                future = str(row.get("date", ""))[:10] > today_str
+                if future and kind in ("dep", "wd", "recon"):
+                    start_flows[date_str] = start_flows.get(date_str, 0.0) + moved
+                else:
+                    af_added = adjust_flows.get(date_str, 0.0) - af_before
+                    adjust_flows[date_str] = adjust_flows.get(date_str, 0.0) + (moved - af_added)
+            equity_arr[i] = _value_now(row_prices)
+
     if implicit:
         # 원장이 위반인 상태 — 곡선은 이 금액만큼 총자산보다 크다. 쓰기 검증이 새 위반을
         # 막으므로 보이면 옛 데이터다. 사용자 화면은 막지 않되 흔적을 남긴다.
@@ -1730,7 +1842,7 @@ def build_return_pct_curve(
     first_idx      = meaningful.index[0]
 
     # ── TWRR 누적 수익률 시계열 ───────────────────────────────────────────────
-    # r_t = (V_t - CF_t) / V_{t-1} - 1,  R_T = ∏(1+r_t) - 1
+    # r_t = (V_t − END_t) / (V_{t−1} + START_t) − 1,  R_T = ∏(1+r_t) − 1
     cumulative_factor = 1.0
     prev_e = 0.0
     started = False
@@ -1738,8 +1850,9 @@ def build_return_pct_curve(
 
     for i, (date, e_val) in enumerate(equity.items()):
         e_f      = float(e_val) if not pd.isna(e_val) else 0.0
-        date_str = date.strftime("%Y-%m-%d")
-        cf_f     = cash_events.get(date_str, 0.0) + adjust_flows.get(date_str, 0.0)
+        date_str = date_strs[i]
+        end_f    = end_flows.get(date_str, 0.0) + adjust_flows.get(date_str, 0.0)
+        start_f  = start_flows.get(date_str, 0.0)
 
         if date < first_idx:
             return_pct_arr[i] = 0.0
@@ -1754,9 +1867,9 @@ def build_return_pct_curve(
             started = True
             continue
 
-        if prev_e > 0:
-            # 일별 TWRR 팩터: 입출금을 제거한 순수 가격 변동
-            daily_factor = (e_f - cf_f) / prev_e
+        if prev_e + start_f > 0:
+            # 일별 TWRR 팩터: 입출금·기록을 제거한 순수 가격 변동
+            daily_factor = (e_f - end_f) / (prev_e + start_f)
             cumulative_factor *= daily_factor
             return_pct_arr[i] = (cumulative_factor - 1.0) * 100.0
         else:

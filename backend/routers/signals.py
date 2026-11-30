@@ -42,6 +42,48 @@ from backend.services.trading_signals import (
 router = APIRouter(prefix="/api/signals", tags=["signals"])
 
 
+# ── 입력 해석 ────────────────────────────────────────────────────────────────
+#
+# 화면은 입력을 검색으로 풀어 티커를 보낸다 (lib/suggestions resolveTickerInput). 그래도 풀지 못한
+# 입력이 그대로 올 수 있다 — 옛 화면, 검색 실패, 사전에 없던 한국 ETF('069500' · 'KODEX 200'). 예전에는
+# '069500' 이 "069500 데이터 없음", 'KODEX 200' 이 "…은 현재 선택한 시장의 종목이 아닙니다" 였다
+# (QA 2026-11-30) — 있는 종목인데 없다고, 시장이 맞는데 틀렸다고 했다.
+#   · 한국 화면의 6자리 코드는 상장목록·ETF 목록으로 .KS/.KQ 를 붙인다 (`korea_universe.lookup`)
+#   · 티커 모양이 아닌 입력(공백·한글)은 '찾지 못했다' 고 말한다 — 시장 탓을 하지 않는다
+_TICKER_SHAPE = re.compile(r"\^?[A-Z0-9][A-Z0-9.\-=&]*")
+# 한국 종목코드 6자리 — 숫자로 시작하고 영문이 섞일 수 있다 (2024년부터 새 코드 `0043B0`).
+_KR_CODE = re.compile(r"\d[0-9A-Z]{5}")
+
+
+def _resolve_typed(ticker: str, market: str) -> str:
+    """요청의 티커를 정규화한다. 한국 화면의 6자리 코드는 접미사를 붙인다 (못 찾으면 그대로)."""
+    t = (ticker or "").strip().upper()
+    if market == "KR" and _KR_CODE.fullmatch(t):
+        try:
+            from backend.services.korea_universe import lookup
+            row = lookup(t)
+        except Exception:
+            logger.warning("한국 코드 해석 실패 (%s)", t, exc_info=True)
+            row = None
+        if row and row.get("ticker"):
+            return str(row["ticker"]).upper()
+    return t
+
+
+def _not_found(typed: str) -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail=f"'{typed}' 종목을 찾지 못했습니다. 종목명이나 코드로 검색해 목록에서 골라 주세요.")
+
+
+def _require_ticker_shape(raw: str, ticker: str, market: str) -> None:
+    """티커로 읽을 수 없는 입력이면 '찾지 못했다' 400. 한국 화면의 풀리지 않은 6자리 코드도 같다."""
+    if not _TICKER_SHAPE.fullmatch(ticker):
+        raise _not_found((raw or "").strip())
+    if market == "KR" and _KR_CODE.fullmatch(ticker):
+        raise _not_found(ticker)
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # 엔드포인트
 # ══════════════════════════════════════════════════════════════════════════════
@@ -75,11 +117,14 @@ def market_regime(
     # 시장이 반영됐다고 믿었다 — 무시되는데 무시된다는 신호가 없었다.
     # (화면은 RegimePanel 이 ^KS11 을 명시적으로 넘겨서 영향이 없었다.)
     from backend.services.markets import benchmark_for
-    ticker = (ticker or benchmark_for(market)).upper()
+    raw = ticker
+    ticker = _resolve_typed(ticker or benchmark_for(market), market)
+    _require_ticker_shape(raw or ticker, ticker, market)
 
     from backend.services.market_data import _cache_get, _cache_put, data_freshness
     from backend.services.market_calendar import price_can_move
-    _ck  = f"regime_er_{ticker}_{years}_{window}_{threshold}"
+    # v2 — 응답에 `period_start`·`period_short` 가 붙었다. 24시간 자산은 주말 봉까지 담는다 (fill=False).
+    _ck  = f"regime_er:v2:{ticker}_{years}_{window}_{threshold}"
     # 게이트는 티커별이다 (§2.7). 미국 시간외 여부로 가르면 한국 지수가 한국장
     # 중에 1시간짜리 캐시를 받았다.
     _ttl = 300 if price_can_move(ticker) else 3600
@@ -108,7 +153,12 @@ def market_regime(
     # 들어온다 (NVDA 에 미국 휴장일 10일, 삼성전자에 설·추석 등 15일 — ISSUES Q-2).
     # 국면 라벨·regime_pct·ER 이 그 가짜 날을 센다. 이 종목 하나만 받으면 자기
     # 거래일만 남는다.
-    close_df = get_close_df([ticker], period="5y", ttl=300, include_market=False)
+    #
+    # fill=False — 이 종목의 실제 관측치만. 기본값(fill=True)은 주말 행을 지운다: 암호화폐(BTC-USD)는
+    # 토·일에도 거래하는데 국면·차트가 금요일에서 끝났고, 24시간 자산이라 '최신' 으로 표시됐다
+    # (QA 2026-11-30). 한 종목만 받으므로 ffill 할 빈칸도 없다 — 주식에는 차이가 없다 (주말·휴장일
+    # 행은 save_prices_to_db 가 처음부터 저장하지 않는다).
+    close_df = get_close_df([ticker], period="5y", ttl=300, include_market=False, fill=False)
     if ticker not in close_df.columns:
         remember_missing_ticker(ticker)
         raise HTTPException(status_code=400, detail=f"{ticker} 데이터 없음")
@@ -133,7 +183,8 @@ def market_regime(
         return _stamp({"ticker": ticker, "current_regime": "Unknown",
                        "regime_pct": {}, "n_regimes": 3, "chart_data": [],
                        "method": "efficiency_ratio", "current_er": None,
-                       "window": window, "threshold": threshold, "as_of": data_as_of})
+                       "window": window, "threshold": threshold, "as_of": data_as_of,
+                       "period_start": None, "period_short": None})
 
     rl_series    = pd.Series(rl)
     cutoff       = rl_series.index.max() - pd.Timedelta(days=365 * years)
@@ -157,6 +208,16 @@ def market_regime(
         if date in price_window.index
     ]
 
+    # 실제로 그린 구간의 첫날과, 그 구간이 요청 기간(`years`)보다 짧은가. 화면은 '5년 기간 내 비율'
+    # 이라고 적었는데 한국 종목은 DB 에 2년 남짓만 있어 2024-10-08 부터의 비율이었다 (QA 2026-11-30).
+    # 앞쪽 `window` 거래일은 ER 워밍업이라 보관 5년을 다 채워도 라벨은 그만큼 늦게 시작한다 — 그 만큼
+    # (거래일 → 달력일, 여유 10일)은 '짧다' 로 치지 않는다.
+    period_start = chart_data[0]["date"] if chart_data else None
+    period_short = None
+    if period_start is not None:
+        slack = pd.Timedelta(days=int(window * 7 / 5) + 10)
+        period_short = bool(pd.Timestamp(period_start) > cutoff + slack)
+
     _payload = {
         "ticker":         ticker,
         "current_regime": result.get("current_regime", "Unknown"),
@@ -169,6 +230,8 @@ def market_regime(
         "window":         result.get("window", window),
         "threshold":      result.get("threshold", threshold),
         "as_of":          data_as_of,
+        "period_start":   period_start,
+        "period_short":   period_short,
     }
     # 뒤처진 프레임으로 만든 국면은 짧게만 둔다. get_close_df 는 뒤처진 프레임을 120초만
     # 두는데(그 사이 백그라운드 갱신이 그 세션을 쓴다), 그걸로 만든 이 결과가 장외에는 3600초
@@ -495,6 +558,18 @@ def signal_score(ticker: str = Query(..., description="점수를 조회할 티�
     if sym not in close_df.columns:
         remember_missing_ticker(sym)
         raise HTTPException(status_code=404, detail=f"{sym} 데이터를 찾을 수 없습니다")
+
+    # 거래량만 뒤처졌으면 지금 받는다. 점수의 기준일은 종가·거래량 중 **이른 날**이다 (아래). 수집기는
+    # 유니버스 밖 종목의 거래량을 채우지 않아, 종가는 11-27 인데 거래량이 11-24 에서 멈춘 한국 ETF
+    # (069500.KS 등)의 점수가 11-24 '세션 미반영' 에 묶였다 (QA 2026-11-30). 받으면 이 종목의 거래량
+    # 사본(아래 15분)과 종가 프레임(갱신이 비웠다)을 다시 읽는다.
+    from backend.services.market_data import _cache_forget, refresh_stale_volume
+    vol_key = f"signal_score_volume::{sym}"
+    if refresh_stale_volume([sym]):
+        _cache_forget(vol_key)
+        close_df = get_close_df([sym], period="1y", ttl=300, include_market=False, fill=False)
+        if sym not in close_df.columns:
+            raise HTTPException(status_code=404, detail=f"{sym} 데이터를 찾을 수 없습니다")
 
     def _volume_series():
         vdf = get_volume_from_db([sym], "1y")
@@ -869,7 +944,10 @@ def pairs_auto(
 
     기본 파라미터(threshold=5%, top_n=5)는 사전 계산 캐시를 우선 반환해 응답이 빠름.
     """
-    ticker = ticker.upper()
+    raw = ticker
+    ticker = _resolve_typed(ticker, market)
+    # 티커로 읽을 수 없는 입력('KODEX 200' · 풀리지 않은 '069500')은 '찾지 못했다' — 시장 탓이 아니다.
+    _require_ticker_shape(raw, ticker, market)
 
     # 기준 종목이 이 시장 것인지 먼저 본다. 한국 화면에서 AAPL 을 조회하면
     # 후보는 한국 종목이라 의미 없는 결과가 나온다.
@@ -1057,12 +1135,37 @@ def pairs_auto(
                         learned = True
             if learned:
                 res = _detail()
-        return res
+        return res, [ticker] + candidates
 
     # 메모리 캐시(10분)는 프로세스마다라 배포로 비워진다. DB 에 남는 사전 계산 결과는 위에서
     # ETF 가 섞였는지 보고 건너뛴다 (Q-13). 키의 판(PAIRS_CACHE_VERSION)은 사전 계산과 같다.
-    result = _cached(f"pairs_auto::{market}::{PAIRS_CACHE_VERSION}::{ticker}::{threshold_pct}::{top_n}",
-                     600, _compute)
+    #
+    # 결과는 **그 결과를 만든 종가 프레임**과 같이 산다. 예전에는 10분 고정이라, 뒤처진 프레임
+    # (막 끝난 세션이 아직 DB 에 없음)으로 만든 결과가 백그라운드 갱신이 그 세션을 쓴 뒤에도 10분
+    # 동안 나갔다 — 같은 종목의 기술 차트는 11-27 인데 페어는 11-26 (QA 2026-11-30). 그래서
+    #   · 이 프로세스의 갱신이 그 프레임의 티커를 쓰면 함께 지운다 (`_remember_close_key` — 프레임 캐시와
+    #     같은 무효화 `market_data._note_prices_written`)
+    #   · 계산하는 사이 갱신이 썼으면 넣지 않는다 (세대 번호)
+    #   · 뒤처진 결과는 프레임처럼 짧게만 둔다 (`_BEHIND_FRAME_MAX_AGE` — 다른 기록자가 쓴 경우)
+    from backend.services import market_data as _md
+    pairs_key = f"pairs_auto::{market}::{PAIRS_CACHE_VERSION}::{ticker}::{threshold_pct}::{top_n}"
+    fresh: dict = {}
+
+    def _compute_tracked():
+        gen0 = _md._prices_written_gen
+        res, frame_tickers = _compute()
+        fresh.update(res=res, tickers=frame_tickers, raced=_md._prices_written_gen != gen0)
+        return res
+
+    result = _cached(pairs_key, 600, _compute_tracked)
+    if fresh and fresh["res"] is result:                     # 이번 요청이 방금 계산해 넣었다
+        if fresh["raced"]:
+            logger.info("페어 계산 중에 시세가 갱신됐다 — 결과를 캐시하지 않는다 (%s)", ticker)
+            _md._cache_forget(pairs_key)
+        else:
+            if _stamp(result)["behind"] is True:
+                _md._cache_put(pairs_key, result, max_age=_md._BEHIND_FRAME_MAX_AGE)
+            _md._remember_close_key(pairs_key, fresh["tickers"])
     if not result.get("best"):
         raise HTTPException(status_code=400, detail=f"{ticker}에 대한 유사 종목을 찾을 수 없습니다.")
 

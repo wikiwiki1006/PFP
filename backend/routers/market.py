@@ -132,10 +132,13 @@ def get_sectors(market: str = Depends(market_param)):
 @router.get("/macro")
 def macro_data(market: str = Depends(market_param)):
     """거시경제 지표. 미국은 FRED, 한국은 한국은행 ECOS + FRED 조합."""
+    # 응답에 시장을 싣는다 — 시장마다 키가 달라서, 화면이 다른 시장의 응답을 제 시장의
+    # 라벨로 그리면 미국 10년물이 '국고채 10Y' 가 된다 (검증 2026-11-30). 화면은 이 값이
+    # 지금 시장과 다르면 그리지 않는다 (frontend lib/macroRows.ts `macroMatchesMarket`).
     if market == "KR":
         from backend.services.korea_macro import get_korea_macro
-        return get_korea_macro()
-    return get_fred_macro()
+        return {**get_korea_macro(), "market": "KR"}
+    return {**get_fred_macro(), "market": "US"}
 
 
 

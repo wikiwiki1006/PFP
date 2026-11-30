@@ -83,6 +83,20 @@ def _last(series: list[tuple[str, float]]) -> Optional[float]:
     return series[-1][1] if series else None
 
 
+def _ecos_as_of(series: list[tuple[str, float]]) -> Optional[str]:
+    """ECOS 시점 문자열 → 화면용 기준 시점. 월간 '202610' → '2026-10', 일간
+    '20261127' → '2026-11-27'. 모르는 모양은 None (지어내지 않는다)."""
+    if not series:
+        return None
+    t = str(series[-1][0]).strip()
+    if len(t) == 6 and t.isdigit():
+        return f"{t[:4]}-{t[4:]}"
+    if len(t) == 8 and t.isdigit():
+        return f"{t[:4]}-{t[4:6]}-{t[6:]}"
+    logger.warning("ECOS 시점 형식을 모른다: %r — 기준일 없이 나간다", t)
+    return None
+
+
 def _yoy_percent(series: list[tuple[str, float]]) -> Optional[float]:
     """지수 시계열의 전년 동월 대비 상승률(%). 13개월치가 있어야 계산된다."""
     if len(series) < 13:
@@ -93,27 +107,31 @@ def _yoy_percent(series: list[tuple[str, float]]) -> Optional[float]:
     return round((now / year_ago - 1) * 100, 2)
 
 
-def _fred_unemployment() -> Optional[float]:
-    """한국 실업률. ECOS 대신 FRED 를 쓰는 이유는 모듈 상단 설명 참고."""
+def _fred_unemployment() -> tuple[Optional[float], Optional[str]]:
+    """한국 실업률 (값, 기준 월 'YYYY-MM'). ECOS 대신 FRED 를 쓰는 이유는 모듈 상단 설명 참고."""
     try:
         import pandas_datareader.data as web
         df = web.DataReader("LRHUTTTTKRM156S", "fred",
                             datetime.now() - timedelta(days=400)).dropna()
-        return round(float(df.iloc[-1, 0]), 2) if len(df) else None
+        if not len(df):
+            return None, None
+        return round(float(df.iloc[-1, 0]), 2), df.index[-1].strftime("%Y-%m")
     except Exception as e:
         logger.warning(f"FRED 한국 실업률 조회 실패: {e}")
-        return None
+        return None, None
 
 
-def _usdkrw() -> Optional[float]:
-    """원/달러 환율. 월평균이 아니라 최근 종가라 리포트에 쓰기 적합하다."""
+def _usdkrw() -> tuple[Optional[float], Optional[str]]:
+    """원/달러 환율 (값, 기준일 'YYYY-MM-DD'). 월평균이 아니라 최근 종가라 리포트에 쓰기 적합하다."""
     try:
         import yfinance as yf
         h = yf.Ticker("USDKRW=X").history(period="5d")
-        return round(float(h["Close"].iloc[-1]), 2) if len(h) else None
+        if not len(h):
+            return None, None
+        return round(float(h["Close"].iloc[-1]), 2), h.index[-1].strftime("%Y-%m-%d")
     except Exception as e:
         logger.warning(f"USDKRW 조회 실패: {e}")
-        return None
+        return None, None
 
 
 def get_korea_macro(ttl: int = 3600) -> dict[str, Any]:
@@ -124,33 +142,52 @@ def get_korea_macro(ttl: int = 3600) -> dict[str, Any]:
 
     def _fetch() -> dict[str, Any]:
         cpi_series = _ecos_series(*_CPI)
-        y3  = _last(_ecos_series(*_Y3))
-        y10 = _last(_ecos_series(*_Y10))
+        base_series = _ecos_series(*_BASE_RATE)
+        y3_series, y10_series = _ecos_series(*_Y3), _ecos_series(*_Y10)
+        y3, y10 = _last(y3_series), _last(y10_series)
+        unemployment, unemployment_as_of = _fred_unemployment()
+        usdkrw, usdkrw_as_of = _usdkrw()
 
         out: dict[str, Any] = {
-            "base_rate":    _last(_ecos_series(*_BASE_RATE)),
+            "base_rate":    _last(base_series),
             "cpi_yoy":      _yoy_percent(cpi_series),
             "cpi_index":    _last(cpi_series),
             "y3":           y3,
             "y10":          y10,
             # 장단기 금리차 — 경기 판단에 자주 쓰이므로 미리 계산해 둔다.
             "spread_10y3y": round(y10 - y3, 3) if (y10 is not None and y3 is not None) else None,
-            "unemployment": _fred_unemployment(),
-            "usdkrw":       _usdkrw(),
+            "unemployment": unemployment,
+            "usdkrw":       usdkrw,
         }
         got = sum(1 for v in out.values() if v is not None)
         if not got:
             return None           # 전부 실패 — 값으로 남기지 않는다 (2분만 기억)
+        # 지표마다 언제 값인지 (QA 2026-11-30 — 화면에 기준일이 없었다). 값이 없으면 None.
+        y3_at, y10_at = _ecos_as_of(y3_series), _ecos_as_of(y10_series)
+        as_of = {
+            "base_rate":    _ecos_as_of(base_series),
+            "cpi_yoy":      _ecos_as_of(cpi_series),
+            "cpi_index":    _ecos_as_of(cpi_series),
+            "y3":           y3_at,
+            "y10":          y10_at,
+            # 두 금리 중 이른 날 — 스프레드는 둘이 다 있는 날까지만 말할 수 있다.
+            "spread_10y3y": min(filter(None, [y3_at, y10_at]), default=None),
+            "unemployment": unemployment_as_of,
+            "usdkrw":       usdkrw_as_of,
+        }
+        out["as_of"] = {k: (v if out.get(k) is not None else None) for k, v in as_of.items()}
         out["source"] = "ECOS+FRED"
         return out
 
+    # v2: 응답에 `as_of`(지표별 기준 시점)가 붙었다 — v1 행에는 없다.
     out = shared_cache.get_or_fetch(
-        "korea_macro:v1:KR", _fetch, ttl=ttl, neg_ttl=120,
+        "korea_macro:v2:KR", _fetch, ttl=ttl, neg_ttl=120,
         # 일부 지표가 비었으면 10분만 둔다 — 빈칸이 한 시간 동안 박히지 않게.
         ttl_of=lambda v: ttl if all(v.get(k) is not None for k in _FIELDS) else min(ttl, 600),
         label="한국 거시지표")
     if out is None:
-        return {**{k: None for k in _FIELDS}, "source": "unavailable"}
+        return {**{k: None for k in _FIELDS}, "source": "unavailable",
+                "as_of": {k: None for k in _FIELDS}}
     return dict(out)
 
 

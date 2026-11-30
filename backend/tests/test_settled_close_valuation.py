@@ -237,7 +237,9 @@ def test_flows_on_or_before_the_previous_close_stay_in_the_denominator(monkeypat
     raw, holdings = _one_day()
     log = [{"date": "2026-11-23", "ticker": "CASH", "type": "DEPOSIT", "q": 1_000_000.0},
            {"date": "2026-01-02", "ticker": "CASH", "type": "DEPOSIT", "q": 5_000.0},
-           {"date": "2026-11-24", "ticker": KR, "type": "ADD", "q": 1, "price": 99_000.0}]
+           # 전 세션(11-23) 날짜의 매매 — 그 마감에 이미 들어 있다. (2026-11-30 정의 변경: 세션
+           # 당일(11-24) 매매는 체결가로 1DAY 에 들어가므로 이 시험의 '아무것도 안 바뀐다' 와 맞지 않는다)
+           {"date": "2026-11-23", "ticker": KR, "type": "ADD", "q": 1, "price": 99_000.0}]
     with _at(NIGHT_KST):
         a = ps.portfolio_daily_change(holdings, raw, trade_log=log)
         b = ps.portfolio_daily_change(holdings, raw, trade_log=[])

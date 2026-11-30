@@ -518,6 +518,20 @@ def reconciliation_records(trades: list, holdings: dict, market: str,
 
 # ── 재생 결과 → holdings ───────────────────────────────────────────────────────
 
+# 저장하는 평단의 자릿수. 예전 4자리는 **화면 반올림 앞에서 한 번 더 반올림**한 셈이라
+# 51주@180.12 + 50주@180.13 (정확히 180.124950…) 이 180.1250 으로 저장돼 $180.13 으로
+# 1센트 높게 보였다 (검증 2026-11-30). 컬럼은 NUMERIC 이라(ISSUES P-15) 자릿수를 아낄
+# 이유가 없다. 10자리는 재생(float)의 이진 꼬리(100.12499999999999)만 정리한다 —
+# 사람이 친 값은 그 안에서 그대로 남는다 (180.255 → 180.255).
+AVG_DP = 10
+_AVG_TOL = 0.5 * 10 ** -AVG_DP
+
+
+def stored_avg(pos: "Position") -> float:
+    """holdings.avg_cost 에 쓸 평단 — 원가 합계 / 수량, 소수 AVG_DP 자리."""
+    return round(pos.cost / pos.qty, AVG_DP) if pos.qty > 0 else 0.0
+
+
 def sync_holdings(uid: str, market: str, state: LedgerState, holdings: dict, *,
                   keep_cash_row: bool = False,
                   sectors: "dict[str, str] | None" = None) -> dict:
@@ -543,7 +557,7 @@ def sync_holdings(uid: str, market: str, state: LedgerState, holdings: dict, *,
     for t, pos in state.positions.items():
         q = round(pos.qty, 6)
         if q > 0:
-            want[t] = (q, round(pos.cost / pos.qty, 4) if pos.qty > 0 else 0.0)
+            want[t] = (q, stored_avg(pos))
 
     saved, deleted = [], []
     for t, (q, avg) in sorted(want.items()):
@@ -555,7 +569,7 @@ def sync_holdings(uid: str, market: str, state: LedgerState, holdings: dict, *,
             deleted.append(raw)
             cur = None
         if (cur is None or abs(_num(cur.get("q")) - q) > 5e-7
-                or abs(_num(cur.get("avg")) - avg) > 5e-5
+                or abs(_num(cur.get("avg")) - avg) > _AVG_TOL
                 or (cur.get("sector") or "Other") != sector):
             save_holding(t, q, avg, sector, uid, market=market)
             saved.append(t)
@@ -663,4 +677,4 @@ def _recalculate_holding_from_trades(ticker: str, uid: str,
     if qty <= 0:
         delete_holding(ticker, uid, market=market)
     else:
-        save_holding(ticker, qty, round(pos.cost / pos.qty, 4), sector, uid, market=market)
+        save_holding(ticker, qty, stored_avg(pos), sector, uid, market=market)

@@ -146,8 +146,13 @@ export const getTickerPrice = async (ticker: string): Promise<{
 }> =>
   (await api.get('/api/portfolio/ticker-price', { params: { ticker } })).data
 
-export const searchTickers = async (q: string): Promise<{ ticker: string; name: string }[]> =>
-  (await api.get('/api/portfolio/ticker-search', { params: { q, limit: 5 } })).data
+/** `indices` — 지수(코스피 → ^KS11)도 찾는다. 국면·종목 상세 칸만 켠다 (포트폴리오·최적화 칸은 지수를 못 담는다). */
+export const searchTickers = async (
+  q: string, opts?: { indices?: boolean },
+): Promise<{ ticker: string; name: string }[]> =>
+  (await api.get('/api/portfolio/ticker-search', {
+    params: { q, limit: 5, ...(opts?.indices ? { indices: true } : {}) },
+  })).data
 
 /** 티커가 실제 시장에 존재하는지 확인. 로그인 불필요. */
 export const checkTickerExists = async (ticker: string): Promise<{ ticker: string; exists: boolean; name: string | null }> =>

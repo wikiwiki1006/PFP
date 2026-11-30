@@ -21,12 +21,12 @@ from fastapi import Depends, APIRouter, HTTPException
 from pydantic import BaseModel
 
 from backend.services.job_store import JobCancelled, JobStore
-from backend.db.portfolio_repo import get_holdings
+from backend.db.portfolio_repo import get_holdings, get_trade_log
 from backend.db.reports_repo import (
     save_report, list_reports, get_report_content,
     find_fresh_shared_report, SHARED_TTL_HOURS,
 )
-from backend.services.report_writer import (industries_for, industry_meta,
+from backend.services.report_writer import (industries_for, industry_meta, report_data_version,
                                             write_equity_report, write_industry_report)
 from backend.services.daily_report import generate_daily_report, session_label
 
@@ -72,6 +72,15 @@ def _cached_shared_result(
     if not hit:
         return None
     meta = hit.get("metadata") or {}
+    # 데이터·규칙이 바뀐 뒤의 옛 저장본은 재사용하지 않는다 (report_writer.REPORT_DATA_VERSION).
+    try:
+        saved_ver = int(meta.get("data_version") or 1)
+    except (TypeError, ValueError):
+        saved_ver = 1
+    if saved_ver != report_data_version(report_type):
+        logger.info("공용 리포트 캐시 무시 (%s %s %s) — 데이터 버전 %s ≠ 현재 %s, 새로 만든다",
+                    report_type, subject_key, market, saved_ver, report_data_version(report_type))
+        return None
     # 예전에 저장된 리포트는 metadata 에 sections 가 없다 → 원문에서 파싱해 복원
     sections = meta.get("sections")
     if not sections:
@@ -304,8 +313,11 @@ def daily_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depe
     def _run() -> None:
         logs: list[str] = []
         try:
+            # 원장을 같이 넘긴다 — 브리핑은 그 세션 마감의 보유로 손익을 잰다 (지금 보유로 재면
+            # 세션 뒤에 산 종목·판 뒤 수량이 전날 손익에 들어갔다, QA 2026-11-30).
             report, _price_data = generate_daily_report(holdings, logs.append, market,
-                                                        on_progress=_progress)
+                                                        on_progress=_progress,
+                                                        trade_log=get_trade_log(uid, market=market))
             # 취소한 브리핑은 기록에 남기지 않는다.
             if should_cancel():
                 return
@@ -458,6 +470,7 @@ def equity_research_start(
                 report_type="equity_research",
                 metadata={
                     "ticker": ticker, "company": company_name, "model_tier": model_tier,
+                    "data_version": report_data_version("equity_research"),
                     # 캐시 재사용 시 결과를 그대로 복원하기 위해 파싱된 섹션도 함께 보관
                     "sections": write_result.get("sections", {}),
                     "market_data": write_result.get("market_data"),
@@ -551,6 +564,7 @@ def industry_research_start(
                 report_type="industry_research",
                 metadata={
                     "industry_id": industry_id, "model_tier": model_tier,
+                    "data_version": report_data_version("industry_research"),
                     "sections": write_result.get("sections", {}),
                     "industry_name_kr": write_result.get("industry_name_kr"),
                     "industry_name_en": write_result.get("industry_name_en"),

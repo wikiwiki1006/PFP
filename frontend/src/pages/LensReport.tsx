@@ -16,7 +16,7 @@ import {
 import { cn } from '@/lib/utils'
 import { parseSectionList, sectionTitle, headerMetrics, type Section } from '@/lib/reportSections'
 import {
-  historyRowTitle, industryFromReportName, reportStampRaw, sharedCacheNote,
+  historyRowTitle, industryFromReportName, reportStampRaw, marketLocalStamp, marketLocalTime, sharedCacheNote,
   pdfFileName, localDateStamp, industryLabel, reportQualityWarnings,
   type CacheInfo, type IndustryLike,
 } from '@/lib/reportHistory'
@@ -702,7 +702,7 @@ function EquityTab() {
 
   // 티커 자동완성 — 칸에 보이는 글자로 찾는다.
   const tickerSearchQ = useQuery({
-    queryKey: ['ticker-search', shownTicker],
+    queryKey: ['ticker-search', market, shownTicker],
     queryFn:  () => searchTickers(shownTicker),
     enabled:  shownTicker.length >= 2 && showDropdown,
     staleTime: 30_000,
@@ -723,7 +723,7 @@ function EquityTab() {
 
   // 히스토리
   const histQ = useQuery({
-    queryKey: ['report-history'],
+    queryKey: ['report-history', market],
     queryFn:  getReportHistory,
     staleTime: 60_000,
     enabled:  showHist && isAuthed,
@@ -972,7 +972,7 @@ function EquityTab() {
                     </div>
                   </div>
                   <div className="text-[10px] text-[#475569]">
-                    {r.created_at ? new Date(r.created_at).toLocaleString('ko-KR') : ''}
+                    {marketLocalTime(r.created_at, market)}
                   </div>
                 </button>
               ))}
@@ -1225,14 +1225,14 @@ function IndustryTab() {
   const autoStartedRef = useRef(false)
 
   const industriesQ = useQuery({
-    queryKey: ['industries'],
+    queryKey: ['industries', market],
     queryFn:  listIndustries,
     staleTime: 3_600_000,
   })
 
   // 히스토리
   const histQ = useQuery({
-    queryKey: ['report-history'],
+    queryKey: ['report-history', market],
     queryFn:  getReportHistory,
     staleTime: 60_000,
     enabled:  showHist && isAuthed,
@@ -1463,7 +1463,7 @@ function IndustryTab() {
                     </div>
                   </div>
                   <div className="text-[10px] text-[#475569]">
-                    {r.created_at ? new Date(r.created_at).toLocaleString('ko-KR') : ''}
+                    {marketLocalTime(r.created_at, market)}
                   </div>
                 </button>
               ))}
@@ -1649,14 +1649,14 @@ function HistoryTab() {
 
   const { isAuthed } = useAuth()
   const histQ = useQuery({
-    queryKey: ['report-history'],
+    queryKey: ['report-history', market],
     queryFn:  getReportHistory,
     staleTime: 60_000,
     enabled:  isAuthed,
   })
   // 산업 리포트 이력의 제목(한글 산업명)을 찾는 데 쓴다 — 산업 탭과 같은 조회(같은 캐시).
   const industriesQ = useQuery({
-    queryKey: ['industries'],
+    queryKey: ['industries', market],
     queryFn:  listIndustries,
     staleTime: 3_600_000,
     enabled:  isAuthed,
@@ -1679,7 +1679,9 @@ function HistoryTab() {
   const viewSections = useMemo(() => orderedSections(viewResult), [viewResult])
   const viewHeader   = viewSections.find(([k]) => k === 'header')?.[1] || ''
   // 선택한 행 — 제목(한국 종목은 종목명, 산업은 한글 산업명)과 종류를 여기서 읽는다.
-  const selectedRow  = (histQ.data || []).find(r => r.name === selected) as HistoryRow | undefined
+  const selectedRowRaw = (histQ.data || []).find(r => r.name === selected)
+  const selectedRow  = selectedRowRaw as HistoryRow | undefined
+  const selectedRowCreatedAt = selectedRowRaw?.created_at
   const viewType     = (selectedRow?.type ? String(selectedRow.type).includes('industry') : !!selected?.startsWith('lens_industry_'))
     ? 'industry' : 'equity'
   const selectedTitle = selected
@@ -1697,7 +1699,11 @@ function HistoryTab() {
       const subtitle = `${isIndustry ? '산업 리서치' : '종목 리서치'} 레포트 · 과거 이력`
       await downloadPdfFromHtml(
         buildGenericPdfHtml(selectedTitle, subtitle, viewSections, isIndustry ? '#9b59b6' : '#2e75b6', viewType),
-        pdfFileName(isIndustry ? 'lens_industry' : 'lens', market, selectedTitle, reportStampRaw(selected)),
+        // 시각은 생성 시각(created_at)을 그 시장 현지 시간(KST·ET)으로 — 이력 목록의 시각
+        // (marketLocalTime)과 같은 시간대다. 파일명 속 시각은 서버 시계(UTC)라 created_at 이 없는
+        // 옛 행만 그쪽으로 물러선다.
+        pdfFileName(isIndustry ? 'lens_industry' : 'lens', market, selectedTitle,
+          marketLocalStamp(selectedRowCreatedAt, market) ?? reportStampRaw(selected)),
       )
     } catch (e) {
       console.error('PDF 생성 실패:', e)
@@ -1779,7 +1785,7 @@ function HistoryTab() {
                   {r.model_tier === 'deep' ? '심층' : '기본'}
                 </span>
                 <span className="text-[10px] text-[#475569]">
-                  {r.created_at ? new Date(r.created_at).toLocaleString('ko-KR') : ''}
+                  {marketLocalTime(r.created_at, market)}
                 </span>
               </div>
               {/* 한국 종목 리포트는 종목명 (historyTitle) — 파일명에는 코드가 들어 있다. */}

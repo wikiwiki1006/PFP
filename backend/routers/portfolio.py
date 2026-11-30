@@ -1650,8 +1650,12 @@ _US_TICKERS: list[tuple[str, str]] = [
 
 
 @router.get("/ticker-search")
-def ticker_search(q: str = "", limit: int = 5, market: str = Depends(market_param)):
+def ticker_search(q: str = "", limit: int = 5, market: str = Depends(market_param),
+                  indices: bool = False):
     """상장 티커 검색. 시장에 따라 찾는 목록이 다르다.
+
+    `indices=true` 면 한국 지수(코스피 → ^KS11 · 코스닥 → ^KQ11)도 찾는다 — 국면·종목 상세 칸만 쓴다.
+    기본은 빼 둔다: 포트폴리오·최적화 칸은 지수를 담을 수 없다.
 
     미국은 ticker_universe(NASDAQ+NYSE 전 종목)를, 한국은 KRX 상장목록을 본다.
     한 목록에서 둘 다 찾으면 안 된다 — 한국 화면에서 'LG' 를 쳤을 때 미국
@@ -1661,7 +1665,7 @@ def ticker_search(q: str = "", limit: int = 5, market: str = Depends(market_para
         return []
     if market == "KR":
         from backend.services.korea_universe import search_listed
-        return search_listed(q, limit)
+        return search_listed(q, limit, include_index=indices)
     q = q.upper().strip()
 
     try:
@@ -2018,6 +2022,18 @@ def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(marke
     # 종목별 '마지막 두 실제 관측치'의 합으로 계산한다 →
     # 화면의 종목별 행 합계와 정의상 일치하고, 유령 행에 영향받지 않는다.
     _1d_tickers = [t for t in holdings if t != "CASH"]
+    # 최근에 다 판 종목도 넣는다 — 1DAY 는 세션 하루의 TWRR 이라 오늘 판 종목의 장중 등락과
+    # 체결가 대비 손익이 들어간다 (`price_series.portfolio_daily_change`, 2026-11-30). 보유
+    # 목록에만 기대면 그 종목의 전일 종가가 없어 그만큼 분모·분자가 빠진다.
+    from datetime import timedelta as _td
+    from backend.services.price_series import _RECENT_TRADE_DAYS
+    _recent_from = (_market_today(market) - _td(days=_RECENT_TRADE_DAYS)).isoformat()
+    _1d_tickers += sorted({
+        str(tr.get("ticker", "")).upper() for tr in (trade_log or [])
+        if str(tr.get("type", "")).upper() in ("ADD", "BUY", "SOLD", "SELL")
+        and str(tr.get("date", ""))[:10] >= _recent_from
+        and str(tr.get("ticker", "")).upper() not in ("CASH", "")
+    } - set(_1d_tickers))
     raw_df = (
         get_close_df(_1d_tickers, period="1mo", ttl=1800, include_market=False, fill=False)
         if _1d_tickers else pd.DataFrame()
@@ -2177,6 +2193,10 @@ def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: st
         t = r.get("ticker")
         if t and t != "CASH":
             r["name"] = names.get(t, t)
+            # 평단은 화면이 반올림한다 (`formatPrice` = toLocaleString, 가장 짧은 십진 표현 기준).
+            # 계산기의 `round(avg, 2)` 는 파이썬 float 반올림이라 사용자가 친 180.255 가
+            # 180.25 로 내려갔다 — 화면 규칙(§2.4)이면 $180.26 이다 (QA 2026-11-30).
+            r["avg_cost"] = _avg_cost_for_display(holdings.get(t, {}).get("avg"), r.get("avg_cost"))
             # 그 종목 거래소의 **지금** 세션 (pre/open/post/closed). 티커별이다: 한 포트폴리오에
             # 두 시장이 섞일 수 있고 두 장은 겹치지 않는다 (CLAUDE.md §2.7).
             try:
@@ -2193,6 +2213,28 @@ def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: st
             r["extended_hours"] = False
     _attach_ex_dividend(rows)
     return rows
+
+
+def _avg_cost_for_display(raw, fallback):
+    """평단을 **화면이 반올림하도록** 넘긴다 — 저장된 값 그대로(소수 10자리까지).
+
+    반올림은 화면 한 곳에서만 한다 (`formatPrice` = toLocaleString — 가장 짧은 십진 표현을
+    사사오입, CLAUDE.md §2.4). 계산기의 `round(avg, 2)` 는 파이썬 float 반올림이라 사용자가
+    친 180.255 가 180.25 로 내려갔고(QA 2026-11-30), 여기서 4자리로 끊던 것은 반대로
+    180.12495… 를 180.125 로 올려 $180.13 을 만들었다 (검증 2026-11-30). **중간 반올림이
+    있으면 어느 쪽으로든 1센트가 틀린다.** 10자리는 저장 정밀도(cash_ledger.AVG_DP)와 같고,
+    float 의 이진 꼬리만 정리한다 — `Decimal(repr(x))` 로 읽어 사람이 친 값이 그대로 남는다.
+    값이 없거나 이상하면 계산기가 준 값(`fallback`)을 그대로 둔다.
+    """
+    from decimal import ROUND_HALF_UP, InvalidOperation
+    from backend.services.cash_ledger import AVG_DP
+    try:
+        f = float(raw)
+        if not math.isfinite(f):
+            return fallback
+        return float(Decimal(repr(f)).quantize(Decimal(1).scaleb(-AVG_DP), rounding=ROUND_HALF_UP))
+    except (TypeError, ValueError, InvalidOperation):
+        return fallback
 
 
 def _attach_ex_dividend(rows: list[dict]) -> None:

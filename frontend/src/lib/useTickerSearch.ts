@@ -15,7 +15,7 @@
  * 판정 자체는 lib/suggestions.ts 의 순수 함수다 — 여기는 상태와 요청만 가진다.
  */
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { searchTickers } from '@/api'
+import { checkTickerExists, searchTickers } from '@/api'
 import { useMarket } from './useMarket'
 import { useTickerNames } from './useTickerNames'
 import {
@@ -27,9 +27,11 @@ interface Options {
   onChoose: (ticker: string, label: string) => void
   /** 고른 뒤 칸을 비울지 (기본: 고른 종목의 이름/티커를 남긴다). */
   clearOnChoose?: boolean
+  /** 지수(코스피 → ^KS11)도 찾을지 — 국면 칸만 켠다 (기본: 종목만). */
+  indices?: boolean
 }
 
-export function useTickerSearch({ onChoose, clearOnChoose = false }: Options) {
+export function useTickerSearch({ onChoose, clearOnChoose = false, indices = false }: Options) {
   const market = useMarket()
   const names = useTickerNames()
   const [text, setTextState] = useState('')
@@ -75,7 +77,7 @@ export function useTickerSearch({ onChoose, clearOnChoose = false }: Options) {
     const my = ++seq.current
     if (!v.trim()) { setItems([]); return }
     timer.current = setTimeout(() => {
-      searchTickers(v)
+      searchTickers(v, { indices })
         .then(r => { if (my === seq.current) setItems(r) })
         .catch(() => { if (my === seq.current) setItems([]) })
     }, 250)
@@ -94,7 +96,9 @@ export function useTickerSearch({ onChoose, clearOnChoose = false }: Options) {
     const my = ++resolveSeq.current
     setResolving(true)
     try {
-      const r = await resolveTickerInput(typed, names, items, searchTickers)
+      // 6자리 코드는 검색에 없어도 서버의 종목 확인으로 .KS/.KQ 를 붙인다 (QA 2026-11-30 '069500').
+      const r = await resolveTickerInput(typed, names, items, q => searchTickers(q, { indices }),
+                                         checkTickerExists)
       if (my !== resolveSeq.current || !r) return    // 그사이 다시 쳤다 — 옛 입력은 버린다
       if (r.kind === 'ticker') choose(r.ticker, r.name)
       else { setItems(r.items); setOpen(true); setHighlighted(-1); inputRef.current?.focus() }

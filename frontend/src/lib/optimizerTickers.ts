@@ -86,7 +86,27 @@ function candidatesNote(typed: string, found: Suggestion[]): ChipResult {
  * 검색이 실패하면 이름을 그대로 티커로 보내지 않는다 — '삼성전자' 는 심볼이 아니다.
  * 코드 확인만 실패하면(네트워크) 예전처럼 받되 `unverified` 로 표시한다.
  */
+/** 지수는 살 수 없다 — 최적화 칩으로 받지 않는다 (서버 `routers/optimizer._resolve_tickers` 와 같은 선). */
+export const INDEX_NOT_ALLOWED = '지수는 최적화 종목으로 넣을 수 없습니다. 지수를 따르는 ETF(예: KODEX 200 · SPY)를 입력해 주세요.'
+
 export async function resolveOptimizerInput(
+  raw: string,
+  market: OptimizerMarket,
+  names: Readonly<Record<string, string>>,
+  deps: ResolveDeps,
+): Promise<ChipResult | null> {
+  // 검색이 지수를 돌려줘도('코스피' → ^KS11, 2026-11-30 검증) 칩으로 확정하지 않는다.
+  const r = await resolveOptimizerInputRaw(raw, market, names, deps)
+  if (r?.status === 'ok' && r.ticker.startsWith('^')) return { status: 'error', message: INDEX_NOT_ALLOWED }
+  if (r?.status === 'error' && r.candidates) {
+    const candidates = r.candidates.filter(c => !c.ticker.startsWith('^'))
+    return candidates.length ? { ...r, candidates }
+      : { status: 'error', message: '종목을 찾을 수 없습니다. 종목명이나 코드를 확인해 주세요.' }
+  }
+  return r
+}
+
+async function resolveOptimizerInputRaw(
   raw: string,
   market: OptimizerMarket,
   names: Readonly<Record<string, string>>,

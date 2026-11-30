@@ -82,3 +82,43 @@ export function ohlcAdjustedBadge(adjusted: boolean | null | undefined): { text:
         title: '배당·분할을 반영해 과거 가격을 고친 값입니다. 실제 체결가(호가 단위)와 다를 수 있습니다.' }
     : null
 }
+
+/**
+ * VaR 경고 문구 — 화면 시장의 말로 (QA 2026-11-30: 한국 화면에 'Warning: 95% VaR = …% daily').
+ * 값이 없으면 null (문구를 그리지 않는다 — 0% 로 적지 않는다).
+ */
+export function varWarning(var95: number | null | undefined, market: 'US' | 'KR'): string | null {
+  if (var95 == null || !Number.isFinite(var95)) return null
+  return market === 'KR'
+    ? `주의: 95% VaR = 하루 ${var95.toFixed(2)}%`
+    : `Warning: 95% VaR = ${var95.toFixed(2)}% daily`
+}
+
+/**
+ * 종목 상세의 베타 두 줄 — **같은 종목의 베타를 다른 자료로 잰 두 값**이다.
+ *
+ *   리스크 지표의 베타   데이터 제공처(야후·FMP)가 공시하는 값 (대개 5년 월간 수익률 기준)
+ *   '내 포트폴리오 내 위치' 의 베타   이 서버가 최근 1년 일간 종가로 직접 잰 값
+ *                                      (quant_metrics.compute_optimizer_context, 기준 지수 대비)
+ *
+ * 예전 라벨은 'Beta' 와 'Beta 익스포저' 라, 0.63x 가 포트폴리오 가중 노출처럼 읽혔고 1.09 와
+ * 왜 다른지 설명이 없었다 (QA 2026-11-30). 계산은 그대로 두고 이름과 툴팁으로 기준을 밝힌다.
+ */
+export function betaLabels(benchmark: string | null | undefined): {
+  quoted: { label: string; title: string }
+  own: { label: string; title: string }
+} {
+  const vs = benchmark ? `${benchmark} 대비` : '기준 지수 대비'
+  return {
+    quoted: {
+      label: '베타 (공시)',
+      title: '데이터 제공처(야후·FMP)가 공시하는 베타입니다. 보통 5년 월간 수익률 기준이라 ' +
+             "'내 포트폴리오 내 위치' 의 1년 일간 베타와 다를 수 있습니다.",
+    },
+    own: {
+      label: '베타 (1년 일간)',
+      title: `이 종목의 최근 1년 일간 수익률로 직접 잰 베타입니다 (${vs}). ` +
+             '포트폴리오 전체의 베타나 비중을 곱한 값이 아니라 이 종목 하나의 값입니다.',
+    },
+  }
+}

@@ -481,11 +481,11 @@ export default function MacroScenario() {
   // 중단 결과 (lib/jobCancel.ts) — 조용히 처음 화면으로 돌아가면 멈췄는지 알 수 없다.
   const [cancelState, setCancelState] = useState<CancelOutcome | null>(null)
 
-  const modesQ    = useQuery({ queryKey: ['macro-modes'], queryFn: getMacroModes })
+  const modesQ    = useQuery({ queryKey: ['macro-modes', pageMarket], queryFn: getMacroModes })
   // 보유 종목 조회를 없앴다. 이 화면은 개인 데이터를 읽지 않는다 —
   // 분석 대상은 아래 `tickersRaw` 에 사용자가 직접 적은 것뿐이다.
   const histQ     = useQuery({
-    queryKey: ['macro-report-history'],
+    queryKey: ['macro-report-history', pageMarket],
     queryFn:  getMacroReportHistory,
     staleTime: 60_000,
     enabled:  showHist && isAuthed,

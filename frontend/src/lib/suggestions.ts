@@ -22,10 +22,16 @@ function norm(s: string | null | undefined): string {
   return (s ?? '').normalize('NFC').trim().toUpperCase()
 }
 
-/** 한국 종목코드(`005930.KS`)의 6자리 부분. 한국 코드가 아니면 null. */
+/**
+ * 한국 종목코드 6자리 — 숫자로 시작하고 영문 대문자가 섞일 수 있다. 2024년부터 새 코드는 영숫자다
+ * (`0043B0` 같은 ETF). 숫자만 보면 그 종목은 코드로 쳐도 풀리지 않았다 (2026-11-30 검증).
+ */
+const KR_CODE = /^\d[0-9A-Z]{5}$/i
+
+/** 한국 종목코드(`005930.KS` · `0043B0.KS`)의 6자리 부분 (대문자). 한국 코드가 아니면 null. */
 function krCode(ticker: string): string | null {
-  const m = /^(\d{6})\.K[SQ]$/i.exec(ticker.trim())
-  return m ? m[1] : null
+  const m = /^(\d[0-9A-Z]{5})\.K[SQ]$/i.exec(ticker.trim())
+  return m ? m[1].toUpperCase() : null
 }
 
 /**
@@ -159,8 +165,9 @@ export function resolveLocally(
   if (hit) return hit
   const byName = tickerByExactName(typed, names)
   if (byName) return { ticker: byName, name: names[byName] ?? '' }
-  if (/^\d{6}$/.test(typed)) {
-    for (const t of [`${typed}.KS`, `${typed}.KQ`]) {
+  if (KR_CODE.test(typed)) {
+    const code = typed.toUpperCase()
+    for (const t of [`${code}.KS`, `${code}.KQ`]) {
       if (names[t] != null) return { ticker: t, name: names[t] }
     }
   }
@@ -184,16 +191,20 @@ export type TickerResolution =
  *      — 정확히 같은 항목이 있으면 그것
  *      — 없고 후보가 있으면 `choose`: 호출자는 목록을 펼쳐 고르게 한다.
  *        첫 줄을 몰래 고르지 않는다 (`삼성` → 삼성전자인지 삼성물산인지 사용자 몫)
+ *      — 후보가 없는 6자리 코드는 서버의 종목 확인(`exists` = api `checkTickerExists`)에 묻는다 —
+ *        서버가 .KS/.KQ 를 붙여 준다. 예전에는 `069500` 을 그대로 보내 "069500 데이터 없음" 이었다
+ *        (QA 2026-11-30). 확인이 실패하거나 없다고 하면 아래로 (서버가 '찾지 못했다' 고 말한다)
  *      — 후보도 없으면(지수 `^KS11`, 목록 밖 심볼, 검색 실패) 입력을 대문자 티커로
  *   빈 입력은 null.
  *
- * `search` 를 인자로 받는다 — 이 파일은 api 를 import 하지 않는다 (node 검사).
+ * `search`·`exists` 를 인자로 받는다 — 이 파일은 api 를 import 하지 않는다 (node 검사).
  */
 export async function resolveTickerInput(
   input: string,
   names: Readonly<Record<string, string>>,
   known: readonly Suggestion[],
   search: (q: string) => Promise<Suggestion[]>,
+  exists?: (code: string) => Promise<{ ticker: string; exists: boolean; name?: string | null }>,
 ): Promise<TickerResolution | null> {
   const typed = input.trim()
   if (!typed) return null
@@ -210,6 +221,16 @@ export async function resolveTickerInput(
   if (exact) return { kind: 'ticker', ticker: exact.ticker, name: exact.name }
   // 정확히 같은 이름이 둘 이상이어도 여기로 온다 — 그중 하나를 짐작하지 않고 고르게 한다.
   if (found.length > 0) return { kind: 'choose', items: found }
+  if (exists && KR_CODE.test(typed)) {
+    try {
+      const r = await exists(typed.toUpperCase())
+      if (r?.exists && r.ticker && krCode(r.ticker) === typed.toUpperCase()) {
+        return { kind: 'ticker', ticker: r.ticker, name: r.name || names[r.ticker] || undefined }
+      }
+    } catch {
+      // 확인이 안 되면 입력을 그대로 보낸다 — 서버가 이유(detail)를 말해 준다.
+    }
+  }
   return { kind: 'ticker', ticker: typed.toUpperCase() }
 }
 

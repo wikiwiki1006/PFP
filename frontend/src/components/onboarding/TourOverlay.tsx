@@ -18,7 +18,9 @@ import { useTour } from '@/lib/TourContext'
 interface Box { top: number; left: number; width: number; height: number }
 
 const GAP = 12          // 대상과 말풍선 사이 간격
-const CARD_W = 300      // 말풍선 폭 (좁은 화면에서는 아래에서 줄어든다)
+// 말풍선 폭 (좁은 화면에서는 아래에서 줄어든다). 300 이면 '이전·건너뛰기·다음' 세 버튼(약 266px)이
+// 테두리 안쪽 폭(266px)에 딱 걸려 '다음' 이 다음 줄로 밀렸다 (QA 2026-11-30). 한 줄에 들어가게 넓힌다.
+const CARD_W = 320
 
 export default function TourOverlay() {
   const { active, current, step, total, next, prev, skip } = useTour()
@@ -136,22 +138,25 @@ export default function TourOverlay() {
           </button>
         </div>
 
-        <h3 className="text-sm font-bold text-[#e2e8f0]">{current.title}</h3>
-        <p className="mt-1.5 text-[12px] leading-relaxed text-[#94a3b8]">{current.body}</p>
+        {/* 한국어는 단어(어절) 단위로 줄을 바꾼다 — 기본값은 음절마다 끊을 수 있어 좁은
+            말풍선에서 '이\n전' · '건너뛰\n기' 처럼 쪼개졌다 (QA 2026-11-30, 1440px). */}
+        <h3 className="text-sm font-bold text-[#e2e8f0] break-keep">{current.title}</h3>
+        <p className="mt-1.5 text-[12px] leading-relaxed text-[#94a3b8] break-keep">{current.body}</p>
 
-        <div className="mt-4 flex items-center gap-2">
+        {/* 버튼은 줄바꿈하지 않고 줄지도 않는다. 자리가 모자라면 버튼째 다음 줄로 (flex-wrap). */}
+        <div className="mt-4 flex flex-wrap items-center gap-2">
           {step > 0 && (
             <button onClick={prev}
-                    className="flex items-center gap-1 rounded-lg border border-[#2d3f56] px-3 py-2 text-xs text-[#94a3b8] transition hover:bg-[#111827]">
+                    className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[#2d3f56] px-3 py-2 text-xs text-[#94a3b8] transition hover:bg-[#111827]">
               <ChevronLeft size={14} /> 이전
             </button>
           )}
           <button onClick={skip}
-                  className="rounded-lg px-3 py-2 text-xs text-[#64748b] transition hover:text-[#94a3b8]">
+                  className="shrink-0 whitespace-nowrap rounded-lg px-3 py-2 text-xs text-[#64748b] transition hover:text-[#94a3b8]">
             건너뛰기
           </button>
           <button onClick={next}
-                  className="ml-auto flex items-center gap-1 rounded-lg bg-[#10b981] px-4 py-2 text-xs font-bold text-white transition hover:bg-[#059669]">
+                  className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-[#10b981] px-4 py-2 text-xs font-bold text-white transition hover:bg-[#059669]">
             {isLast ? '등록 시작' : '다음'}
             {!isLast && <ChevronRight size={14} />}
           </button>

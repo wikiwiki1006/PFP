@@ -131,8 +131,10 @@ def test_kr_info_gets_naver_values_and_drops_yahoo_peg_and_forward(naver):
     assert out["priceToBook"] == 1.93 and out["trailingEps"] == 31809.0
     assert out["pegRatio"] is None and out["trailingPegRatio"] is None
     assert out["valuationSource"] == "naver"
-    # 배당수익률은 info 에 값이 있으면 덮지 않는다 (종목 상세는 D-1 실지급이 우선)
-    assert out["dividendYield"] == 10.05 and out["naverDividendYield"] == 3.45
+    # 야후 배당수익률(특별배당 ×4 연환산, 10.05)은 버리고 네이버 값을 싣는다 — 리포트가
+    # 야후 값으로 '10% 넘는 배당수익률' 을 썼다 (QA 2026-11-30). 실지급 12개월이 있으면
+    # 그쪽이 먼저다 (reconcile_kr_dividend_yield, 종목 상세 D-1).
+    assert out["dividendYield"] == 3.45 and out["naverDividendYield"] == 3.45
     assert _YAHOO_SAMSUNG["forwardPE"] == 2.3189611, "입력 사전을 고치지 않는다"
     assert naver["calls"] == ["https://m.stock.naver.com/api/stock/005930/integration"]
 

@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Zap } from 'lucide-react'
 import { getHoldings } from '@/api'
 import { useAuth } from '@/lib/AuthContext'
+import { useMarket } from '@/lib/useMarket'
 import TimingEngineTabs from '@/components/timing/TimingEngine'
 
 export default function TimingEngine() {
@@ -10,8 +11,10 @@ export default function TimingEngine() {
   // 이 화면 자체는 공개 시장 데이터라 로그인 없이 볼 수 있다.
   // 보유 종목은 페어 트레이딩 프리셋에만 쓰이므로, 비로그인이면 조회하지 않는다
   // (요청해봐야 401 이고, 프리셋만 비는 것으로 충분하다).
+  // 키에 시장 (§2.1) — 포트폴리오 화면의 같은 조회(useDemoQuery)와 같은 모양이다.
+  const market = useMarket()
   const holdQ = useQuery({
-    queryKey: ['holdings-raw'],
+    queryKey: ['holdings-raw', market],
     queryFn: getHoldings,
     enabled: isAuthed,
   })

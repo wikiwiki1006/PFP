@@ -7,6 +7,7 @@ import { Search, Star } from 'lucide-react'
 import { getMarketRegime } from '@/api'
 import { COLOR_UP, COLOR_DOWN, COLOR_NEUTRAL, regimeColor, regimeLabel } from './colors'
 import AsOfBadge from './AsOfBadge'
+import { regimeRangeLabel } from './regimeRange'
 import { useTouchDismissTooltip } from '@/lib/useTouchDismissTooltip'
 import { getMarket } from '@/lib/market'
 import { useMarket } from '@/lib/useMarket'
@@ -75,7 +76,8 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
   // 같을 때만 풀고 나머지는 입력을 대문자로 보내 `000660`·`삼성` 이 "데이터를 불러올
   // 수 없습니다" 로 끝났다. 고르면 칸을 비운다 — 제목이 고른 종목을 보여 준다.
   const onChoose = useCallback((t: string) => setTicker(t), [])
-  const search = useTickerSearch({ onChoose, clearOnChoose: true })
+  // 국면은 지수도 본다 ('코스피' → ^KS11). 다른 칸(페어·매매신호·포트폴리오·최적화)은 종목만 찾는다.
+  const search = useTickerSearch({ onChoose, clearOnChoose: true, indices: true })
   const { tooltipActive, onPointerDown, onPointerUp } = useTouchDismissTooltip()
 
   const holdingTickers = Object.keys(holdings).filter(t => t !== 'CASH')
@@ -210,7 +212,16 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
                 '세션 미반영' 을 밝힌다 — 예전에는 아무 표시 없이 전 세션에서 끝났다 (R-5). */}
             <span className="ml-auto flex items-center gap-2">
               <AsOfBadge data={q.data} />
-              <span className="text-[10px] text-[#374151]">{years}년 기간 내 비율</span>
+              {/* 실제 시작일을 적는다 — '5년 기간 내 비율' 이 2년치 데이터였다 (QA 2026-11-30). */}
+              {(() => {
+                const r = regimeRangeLabel(years, q.data.period_start, q.data.period_short, q.data.as_of)
+                return (
+                  <span title={r.title} data-testid="regime-range"
+                    className={`text-[10px] ${r.short ? 'text-[#f59e0b]' : 'text-[#374151]'}`}>
+                    {r.text}
+                  </span>
+                )
+              })()}
             </span>
           </div>
 

@@ -142,6 +142,8 @@ def test_cached_result_exposes_cache_fields_and_rechecks_old_reports(monkeypatch
     monkeypatch.setattr(reports, "find_fresh_shared_report", lambda *a, **k: {
         "filename": "lens_AMD_20261122_2300.md", "content": _RAW,
         "metadata": {"ticker": "AMD", "company": "AMD", "model_tier": "basic",
+                     # 현재 데이터 버전의 저장본 — 옛 버전은 재사용하지 않는다 (report_data_version)
+                     "data_version": reports.report_data_version("equity_research"),
                      "market_data": {"currentPrice": 424.0, "marketCap": 690.5e9, "currency": "USD"}},
         "created_at": "2026-11-22T14:00:00+00:00", "age_hours": 2.0, "author": "x"})
     out = reports._cached_shared_result("equity_research", "AMD", "basic", market="US")

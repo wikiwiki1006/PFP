@@ -11,6 +11,7 @@ import { retryUnlessClientError } from '@/lib/queryRetry'
 import { stringDetail } from '@/components/serverError'
 import TechLwcChart, { type TechOverlays } from './TechLwcChart'
 import AsOfBadge from './AsOfBadge'
+import { useMarket } from '@/lib/useMarket'
 import { addMonths, paddingDates, weekMonday } from './calendarDays'
 
 // ── debounce hook ─────────────────────────────────────────────────────────────
@@ -183,8 +184,10 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
   const [slPrice,     setSlPrice]     = useState(0)
 
   // ── API call ──────────────────────────────────────────────────────────────
+  // 키에 시장 (§2.1) — 요청에는 인터셉터가 지금 시장을 싣는다.
+  const market = useMarket()
   const q = useQuery({
-    queryKey: ['timing-technical-chart', ticker, bbPeriodD, bbStdD, resistD],
+    queryKey: ['timing-technical-chart', market, ticker, bbPeriodD, bbStdD, resistD],
     queryFn:  () => getTechnicalChart(ticker, '3y', bbPeriodD, bbStdD, resistD),
     staleTime: 600_000,
     enabled:  !!ticker,

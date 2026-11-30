@@ -121,8 +121,6 @@ def test_existing_holdings_are_not_rechecked(monkeypatch):
 
 @pytest.mark.parametrize("ticker, subject", [
     ("AAPL", "AAPL은(는)"),        # 라틴 문자 끝 — 읽는 법이 하나가 아니라 두 형태 (korean_text)
-    ("삼성", "삼성은"),             # 받침 있음
-    ("하이브", "하이브는"),          # 받침 없음
 ])
 def test_pairs_other_market_message_has_no_fixed_particle(ticker, subject):
     from backend.routers import signals
@@ -131,3 +129,16 @@ def test_pairs_other_market_message_has_no_fixed_particle(ticker, subject):
     assert e.value.status_code == 400
     assert e.value.detail == f"{subject} 현재 선택한 시장의 종목이 아닙니다."
     assert " 는 " not in e.value.detail
+
+
+# 티커 모양이 아닌 입력(한글 이름이 그대로 온 것)은 시장 탓이 아니라 '찾지 못했다' 다 (QA 2026-11-30 —
+# 'KODEX 200' 이 "…은 현재 선택한 시장의 종목이 아닙니다" 였다). 예전에는 '삼성'·'하이브' 도 위 문장의
+# 조사 검사에 쓰였다 — 그 입력은 이제 이 문장으로 간다.
+@pytest.mark.parametrize("ticker", ["삼성", "하이브", "KODEX 200"])
+def test_pairs_name_input_is_not_found_not_other_market(ticker):
+    from backend.routers import signals
+    with pytest.raises(HTTPException) as e:
+        signals.pairs_auto(ticker=ticker, threshold_pct=5.0, top_n=5, market="KR", _quota=None)
+    assert e.value.status_code == 400
+    assert e.value.detail.startswith(f"'{ticker}' 종목을 찾지 못했습니다")
+    assert "시장의 종목이 아닙니다" not in e.value.detail
