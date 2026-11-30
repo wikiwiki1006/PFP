@@ -55,18 +55,25 @@ export default function TradingViewChart({ symbol, theme, background, grid, over
     if (!host) return
     host.innerHTML = ''
 
+    // 휴대폰은 저작권 줄을 손가락으로 누를 수 있는 높이(40px)로 — 24px 줄 안의 15px 링크는
+    // 거의 눌리지 않았다 (모바일 점검 td-3). 기준 폭은 lib/useIsMobile 과 같다.
+    const narrow = typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches
+    const creditH = narrow ? 40 : 24
+
     const widget = document.createElement('div')
     widget.className = 'tradingview-widget-container__widget'
-    widget.style.height = 'calc(100% - 24px)'
+    widget.style.height = `calc(100% - ${creditH}px)`
     widget.style.width = '100%'
     host.appendChild(widget)
 
     const credit = document.createElement('div')
     credit.className = 'tradingview-widget-copyright'
-    credit.style.cssText = 'height:24px;line-height:24px;font-size:10px;text-align:right;padding-right:8px'
+    credit.style.cssText = narrow
+      ? `height:${creditH}px;font-size:12px;display:flex;justify-content:flex-end`
+      : 'height:24px;line-height:24px;font-size:10px;text-align:right;padding-right:8px'
     credit.innerHTML =
       '<a href="https://www.tradingview.com/" rel="noopener nofollow" target="_blank" ' +
-      'style="color:#64748b;text-decoration:none">Chart by TradingView</a>'
+      `style="color:#64748b;text-decoration:none${narrow ? `;display:flex;align-items:center;height:${creditH}px;padding:0 12px` : ''}">Chart by TradingView</a>`
     host.appendChild(credit)
 
     const script = document.createElement('script')

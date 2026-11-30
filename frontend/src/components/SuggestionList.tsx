@@ -26,6 +26,7 @@ import { createPortal } from 'react-dom'
 import { cn } from '@/lib/utils'
 import { useMarket } from '@/lib/useMarket'
 import { pickOnRelease, type Suggestion } from '@/lib/suggestions'
+import { placeSuggestions, intersectBounds, NARROW_W, type SugPlacement } from './suggestionPlacement'
 
 /** 인라인 색을 쓰는 화면(종목 상세 모달)용. 주면 클래스 대신 이 색으로 그린다. */
 export interface SuggestionPalette {
@@ -49,18 +50,22 @@ interface Props<T extends Suggestion> {
 }
 
 export const SUGGESTION_Z = 10050
-const GAP = 4
-const MAX_H = 264
-/** 아래 공간이 이보다 좁고 위가 더 넓으면 위로 편다. */
-const MIN_BELOW = 150
-const EDGE = 8
 
-interface Placement {
-  left: number
-  width: number
-  top?: number
-  bottom?: number
-  maxHeight: number
+/** 입력칸을 감싼 세로 스크롤 영역 — 좁은 화면에서 목록을 그 안에 가둔다.
+ *  가로 스크롤 줄(overflow-x:auto 면 y 도 auto 로 계산된다)은 높이가 낮아 제외한다. */
+function scrollParentRect(el: HTMLElement): { top: number; bottom: number } | null {
+  let a = el.parentElement
+  while (a && a !== document.body && a !== document.documentElement) {
+    const oy = getComputedStyle(a).overflowY
+    if (oy === 'auto' || oy === 'scroll') {
+      const r = a.getBoundingClientRect()
+      // 120px: 가로 스크롤 줄(40~60px)은 거르고, 키보드에 눌린 마법사 본문(약 160px)은
+      // 잡는다 — 거기서 벗어나면 목록이 하단 '취소/다음' 을 덮었다.
+      if (r.height >= 120) return { top: r.top, bottom: r.bottom }
+    }
+    a = a.parentElement
+  }
+  return null
 }
 
 /**
@@ -97,30 +102,38 @@ export default function SuggestionList<T extends Suggestion>({
   anchorRef, open, items, highlighted, onPick, minWidth = 220, palette,
 }: Props<T>) {
   const market = useMarket()
-  const [place, setPlace] = useState<Placement | null>(null)
+  const [place, setPlace] = useState<SugPlacement | null>(null)
   const [hover, setHover] = useState(-1)
   const listRef = useRef<HTMLDivElement>(null)
   const visible = open && items.length > 0
+
+  // 이번에 열린 뒤 입력칸을 위로 올려 봤는가 — 한 번만 올린다(계속 올리면 화면이 튄다).
+  const scrolledRef = useRef(false)
+  useEffect(() => { if (!visible) scrolledRef.current = false }, [visible])
 
   const measure = useCallback(() => {
     const el = anchorRef.current
     if (!el) { setPlace(null); return }
     const r = el.getBoundingClientRect()
-    const vh = window.innerHeight
     const vw = window.innerWidth
-    // 입력칸이 화면 밖으로 완전히 나갔으면 목록도 숨긴다 — 떠다니는 목록이
-    // 머리글 같은 엉뚱한 자리를 덮는다.
-    if (r.bottom < 0 || r.top > vh || r.width === 0) { setPlace(null); return }
-    const width = Math.min(Math.max(r.width, minWidth), vw - EDGE * 2)
-    const left = Math.max(EDGE, Math.min(r.left, vw - width - EDGE))
-    const below = vh - r.bottom - GAP - EDGE
-    const above = r.top - GAP - EDGE
-    // 기본은 아래로 편다. 위에 두면 방금 친 글자와 겹쳐 보일 것 같지만, 입력칸
-    // 바깥(위)에 붙이므로 글자를 가리지 않는다. 아래가 모자랄 때만 뒤집는다.
-    if (below < Math.min(MAX_H, MIN_BELOW) && above > below) {
-      setPlace({ left, width, bottom: vh - r.top + GAP, maxHeight: Math.min(MAX_H, above) })
-    } else {
-      setPlace({ left, width, top: r.bottom + GAP, maxHeight: Math.max(80, Math.min(MAX_H, below)) })
+    // 보이는 영역은 visualViewport 로 잰다. iOS 는 화상 키보드가 떠도 innerHeight 가
+    // 그대로라, innerHeight 로 재면 목록이 키보드 뒤로 펼쳐진다 (모바일 검수 shell-06).
+    const vv = window.visualViewport
+    const view = vv
+      ? { top: vv.offsetTop, bottom: vv.offsetTop + vv.height, width: vw }
+      : { top: 0, bottom: window.innerHeight, width: vw }
+    const narrow = vw < NARROW_W
+    const bounds = narrow ? intersectBounds(view, scrollParentRect(el)) : view
+    const { place: p, wantScroll } = placeSuggestions(
+      { top: r.top, bottom: r.bottom, left: r.left, width: r.width },
+      bounds, window.innerHeight, minWidth, scrolledRef.current,
+    )
+    setPlace(p)
+    if (wantScroll) {
+      // 아래에 세 줄도 안 들어간다 — 입력칸을 스크롤 영역 위쪽으로 올려 자리를 만든다.
+      // 스크롤 이벤트가 다시 measure 를 부른다.
+      scrolledRef.current = true
+      el.scrollIntoView({ block: 'start', behavior: 'auto' })
     }
   }, [anchorRef, minWidth])
 
@@ -140,9 +153,15 @@ export default function SuggestionList<T extends Suggestion>({
     // 받으려면 capture 로 창에서 받아야 한다.
     window.addEventListener('scroll', onChange, true)
     window.addEventListener('resize', onChange)
+    // 화상 키보드는 visualViewport 만 바꾼다 (iOS). 그 변화도 따라간다.
+    const vv = window.visualViewport
+    vv?.addEventListener('resize', onChange)
+    vv?.addEventListener('scroll', onChange)
     return () => {
       window.removeEventListener('scroll', onChange, true)
       window.removeEventListener('resize', onChange)
+      vv?.removeEventListener('resize', onChange)
+      vv?.removeEventListener('scroll', onChange)
       if (frame) cancelAnimationFrame(frame)
     }
   }, [visible, measure])
@@ -231,8 +250,10 @@ export default function SuggestionList<T extends Suggestion>({
             onClick={() => onRowClick(s)}
             onMouseEnter={() => setHover(idx)}
             onMouseLeave={() => setHover(h => (h === idx ? -1 : h))}
-            className={palette ? undefined : cn(
-              'flex items-center gap-2 w-full text-left px-3 py-2 cursor-pointer transition-colors',
+            // 휴대폰(< md)은 한 줄 최소 40px — 손가락 최소선. 종목 상세 모달(palette)의 줄은
+            // 7px 여백이라 32px 였다 (모바일 최종 점검). 넓은 화면은 예전 높이 그대로다.
+            className={palette ? 'max-md:min-h-[40px]' : cn(
+              'flex items-center gap-2 w-full text-left px-3 py-2.5 sm:py-2 cursor-pointer transition-colors max-md:min-h-[40px]',
               active ? 'bg-[#1e2d40] text-[#e2e8f0]' : 'text-[#cbd5e1] hover:bg-[#0f1e30] hover:text-[#e2e8f0]',
             )}
             style={palette ? {

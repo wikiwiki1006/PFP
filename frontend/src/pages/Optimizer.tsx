@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -14,7 +15,7 @@ import { cn, colorForValue } from '@/lib/utils'
 import { formatPrice, type Market } from '@/lib/market'
 import { useMarket } from '@/lib/useMarket'
 import { marketSession } from '@/lib/marketStorage'
-import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
+import { useTickerNames, displayTicker, tickerName } from '@/lib/useTickerNames'
 import TickerLabel from '@/components/TickerLabel'
 import { priceMarketOf } from '@/lib/chartProvider'
 import {
@@ -23,6 +24,8 @@ import {
 } from '@/lib/optimizerTickers'
 import { priorSummary, posteriorNote, type BLPrior, type PosteriorSource } from '@/lib/optimizerPrior'
 import { RISK_ROWS, riskValue, realizedWindowLabel, type RealizedWindow } from '@/lib/optimizerRisk'
+import { placePopover, fitLabel, frontierLayout, circledIndex } from '@/lib/optimizerLayout'
+import { useIsMobile } from '@/lib/useIsMobile'
 
 // 서버 응답의 사전분포(ISSUES Q-24)·사후수익 출처. 공용 타입(types/index.ts)에는 아직
 // 없어 이 화면에서만 넓힌다. 이 필드 전에 세션에 저장된 결과에는 없을 수 있다.
@@ -130,26 +133,97 @@ const GLOSSARY: Record<string, string> = {
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
 
+// 풀이 상자는 body 에 고정 위치로 띄운다. 예전에는 낱말 안의 absolute 상자라 휴대폰에서
+// 오른쪽이 100px 넘게 잘렸고(main 의 overflow-x-hidden), 표의 가로 스크롤 상자 안에서는
+// 데스크탑에서도 위가 잘려 제목이 안 보였다 (모바일 QA OPT-5). 마우스는 올리면 열리고,
+// 손가락은 눌러서 열고 닫는다 — 닫기 단추·바깥 누르기·Esc·스크롤로도 닫힌다.
+const TIP_WIDTH = 256
 function GlossaryTip({ term }: { term: string }) {
   const [open, setOpen] = useState(false)
+  const [pos, setPos] = useState<{ left: number; top: number; width: number } | null>(null)
+  const anchorRef = useRef<HTMLSpanElement>(null)
+  const popRef = useRef<HTMLDivElement>(null)
+  const lastPointer = useRef<string>('')
+  const isMobile = useIsMobile()
   const def = GLOSSARY[term]
+
+  useLayoutEffect(() => {
+    if (!open) { setPos(null); return }
+    const place = () => {
+      const a = anchorRef.current?.getBoundingClientRect()
+      const p = popRef.current
+      if (!a || !p) return
+      const vw = window.innerWidth
+      // 휴대폰은 양옆 16px 을 남긴 화면 폭 상자, 데스크탑은 예전 폭(w-64).
+      const want = isMobile ? vw - 32 : TIP_WIDTH
+      setPos(placePopover(
+        { left: a.left, top: a.top, bottom: a.bottom },
+        { width: want, height: p.offsetHeight },
+        { width: vw, height: window.innerHeight },
+        { gutter: isMobile ? 16 : 8 },
+      ))
+    }
+    place()
+    const close = () => setOpen(false)
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Node
+      if (anchorRef.current?.contains(t) || popRef.current?.contains(t)) return
+      setOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
+    // 본문(main)이 스크롤 상자라 capture 로 받는다 — 상자가 낱말에서 떨어져 떠 있지 않게.
+    window.addEventListener('scroll', close, true)
+    window.addEventListener('resize', close)
+    document.addEventListener('pointerdown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('resize', close)
+      document.removeEventListener('pointerdown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open, isMobile])
+
   if (!def) return <span>{term}</span>
   return (
-    <span className="relative inline-flex items-center gap-0.5">
+    <span ref={anchorRef} className="relative inline-flex items-center gap-0.5">
       <span
-        className="underline decoration-dotted decoration-[#4a5568] cursor-help"
-        onMouseEnter={() => setOpen(true)}
-        onMouseLeave={() => setOpen(false)}
+        role="button"
+        tabIndex={0}
+        aria-expanded={open}
+        // 휴대폰: 위아래 여백으로 누름 칸을 40px 가까이 늘리고 음수 여백으로 줄 높이는 그대로 둔다.
+        className="underline decoration-dotted decoration-[#4a5568] cursor-help break-keep py-2.5 -my-2.5 md:py-0 md:my-0"
+        onPointerDown={e => { lastPointer.current = e.pointerType }}
+        onPointerEnter={e => { if (e.pointerType === 'mouse') setOpen(true) }}
+        onPointerLeave={e => { if (e.pointerType === 'mouse') setOpen(false) }}
+        // 마우스는 이미 열려 있으니 누르면 그대로 둔다. 손가락·키보드는 여닫는다.
+        onClick={() => setOpen(o => lastPointer.current === 'mouse' ? true : !o)}
+        onKeyDown={e => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); lastPointer.current = ''; setOpen(o => !o) }
+        }}
       >
         {term}
       </span>
       <Info className="w-2.5 h-2.5 text-[#4a5568]" />
-      {open && (
-        <div className="absolute bottom-full left-0 z-50 w-64 bg-[#1e293b] border border-[#334155] rounded-lg px-3 py-2.5 text-[10px] text-[#cbd5e1] shadow-xl leading-relaxed"
-          style={{ minWidth: 220 }}>
-          <strong className="text-[#94a3b8] block mb-1">{term}</strong>
+      {open && createPortal(
+        <div ref={popRef} role="tooltip" data-glossary-tip=""
+          className="fixed z-[1000] bg-[#1e293b] border border-[#334155] rounded-lg px-3 py-2.5 text-[10px] text-[#cbd5e1] shadow-xl leading-relaxed normal-case tracking-normal font-normal text-left break-keep"
+          style={{
+            left: pos?.left ?? 0, top: pos?.top ?? 0,
+            width: pos?.width ?? (isMobile ? 'calc(100vw - 32px)' : TIP_WIDTH),
+            // 자리를 재기 전 한 프레임은 숨긴다 — 0,0 에서 번쩍이지 않게.
+            visibility: pos ? 'visible' : 'hidden',
+          }}>
+          <div className="flex items-center justify-between gap-2 mb-1 flex-nowrap">
+            <strong className="text-[#94a3b8] block">{term}</strong>
+            <button type="button" aria-label="설명 닫기" onClick={() => setOpen(false)}
+              className="md:hidden -my-3 -mr-2 w-10 h-10 shrink-0 inline-flex items-center justify-center text-[#94a3b8] hover:text-[#e2e8f0]">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
           {def}
-        </div>
+        </div>,
+        document.body,
       )}
     </span>
   )
@@ -183,8 +257,21 @@ function WeightsBar({ weights, color }: { weights: { [t: string]: number }; colo
     <ResponsiveContainer width="100%" height={150}>
       <BarChart data={data} margin={{ top: 4, right: 8, left: -16, bottom: 0 }}>
         <CartesianGrid strokeDasharray="3 3" stroke="#1e2d40" vertical={false} />
-        <XAxis dataKey="ticker" tick={{ fill: '#94a3b8', fontSize: 10 }} tickLine={false} axisLine={false}
-               tickFormatter={(t: string) => displayTicker(t, names)} />
+        {/* 축 이름은 전부 그린다(interval 0). 기본값은 겹칠 것 같은 이름을 **조용히 뺐다** —
+            한국 종목 막대 4개에 이름 3개라 어느 막대가 어느 종목인지 알 수 없었다 (OPT-6).
+            대신 칸 폭에 맞춰 말줄임하고, 전체 이름은 title 로 남긴다. */}
+        <XAxis dataKey="ticker" tickLine={false} axisLine={false} interval={0}
+               tick={(p: { x: number; y: number; width?: number; visibleTicksCount?: number; payload: { value: string } }) => {
+                 const full = displayTicker(p.payload.value, names)
+                 const per = p.width && p.visibleTicksCount ? p.width / p.visibleTicksCount : 60
+                 return (
+                   <text x={p.x} y={p.y} dy="0.71em" textAnchor="middle" fill="#94a3b8" fontSize={10}
+                     className="recharts-cartesian-axis-tick-value">
+                     <title>{full}</title>
+                     {fitLabel(full, per - 4, 10)}
+                   </text>
+                 )
+               }} />
         <YAxis tick={{ fill: '#64748b', fontSize: 10 }} tickLine={false} axisLine={false}
           tickFormatter={(v) => `${v}%`} />
         <Tooltip contentStyle={TOOLTIP_STYLE} formatter={(v: number) => [`${v.toFixed(1)}%`, '비중']}
@@ -208,7 +295,11 @@ function OptCard({
   effectiveTarget?: number
 }) {
   const names = useTickerNames()
+  const isMobile = useIsMobile()
   const [expanded, setExpanded] = useState(false)
+  // 휴대폰은 막대 차트 대신 종목별 목록을 펼쳐 둔다 — 이름·막대·% 가 한 줄씩이라
+  // 좁은 폭에서 이름이 빠지지 않는다 (OPT-6).
+  const showList = expanded || isMobile
   const showAdjusted = card.key === 'target_return' && effectiveTarget != null
     && Math.abs(effectiveTarget - targetReturn) > 0.002
 
@@ -243,7 +334,9 @@ function OptCard({
       {mode ? (
         <div className="p-4 space-y-3">
           {/* 핵심 지표 */}
-          <div className="grid grid-cols-3 gap-2">
+          {/* 3칸 고정 — mobile.css 는 380px 이하에서 grid-cols-3 을 1열로 내리는데, 이 짧은
+              숫자 세 개는 90px 칸에 충분히 들어가고 1열이면 카드 높이가 세 배가 된다 (OPT-10). */}
+          <div className="grid grid-cols-[repeat(3,minmax(0,1fr))] gap-2">
             {[
               { label: `기대수익 · ${card.basis}`, value: `${(mode.expected_return * 100).toFixed(1)}%`, color: '#10b981' },
               { label: '변동성',   value: `${(mode.volatility * 100).toFixed(1)}%`,      color: '#ef4444' },
@@ -255,23 +348,27 @@ function OptCard({
                 value: mode.sharpe_ratio != null ? mode.sharpe_ratio.toFixed(2) : '—',
                 color: mode.sharpe_ratio != null ? card.color : '#64748b' },
             ].map(({ label, value, color }) => (
-              <div key={label} className="bg-[#0b0f1a] rounded p-2 text-center">
-                <p className="text-[9px] text-[#64748b] mb-0.5 whitespace-nowrap">{label}</p>
+              <div key={label} className="bg-[#0b0f1a] rounded p-2 text-center flex flex-col justify-between">
+                {/* 줄바꿈 허용(낱말 단위) — nowrap 이면 '기대수익 · BL 사후' 가 칸 밖으로 넘쳤다. */}
+                <p className="text-[9px] text-[#64748b] mb-0.5 break-keep leading-tight">{label}</p>
                 <p className="text-sm font-mono font-bold" style={{ color }}>{value}</p>
               </div>
             ))}
           </div>
-          <WeightsBar weights={mode.weights} color={card.color} />
-          <button onClick={() => setExpanded(e => !e)}
-            className="w-full flex items-center justify-between text-xs text-[#64748b] hover:text-[#94a3b8] transition-colors">
-            <span>종목별 비중 상세</span>
-            <ChevronRight className={cn('w-3 h-3 transition-transform', expanded && 'rotate-90')} />
-          </button>
-          {expanded && (
-            <div className="space-y-1.5">
+          {!isMobile && <WeightsBar weights={mode.weights} color={card.color} />}
+          {!isMobile && (
+            <button onClick={() => setExpanded(e => !e)}
+              className="w-full flex items-center justify-between text-xs text-[#64748b] hover:text-[#94a3b8] transition-colors">
+              <span>종목별 비중 상세</span>
+              <ChevronRight className={cn('w-3 h-3 transition-transform', expanded && 'rotate-90')} />
+            </button>
+          )}
+          {showList && (
+            <div className="space-y-1.5" data-testid="opt-card-weights">
+              {isMobile && <p className="text-xs text-[#64748b]">종목별 비중</p>}
               {Object.entries(mode.weights).sort(([, a], [, b]) => b - a).map(([ticker, w]) => (
-                <div key={ticker} className="flex items-center gap-2">
-                  <span className="text-xs text-[#e2e8f0] w-20 truncate" title={ticker}>{displayTicker(ticker, names)}</span>
+                <div key={ticker} className="flex flex-nowrap items-center gap-2">
+                  <span className="text-xs text-[#e2e8f0] w-28 md:w-20 truncate" title={ticker}>{displayTicker(ticker, names)}</span>
                   <div className="flex-1 h-1.5 bg-[#1e2d40] rounded-full overflow-hidden">
                     <div className="h-full rounded-full" style={{ width: `${(w * 100).toFixed(1)}%`, backgroundColor: card.color }} />
                   </div>
@@ -343,14 +440,58 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
     </tr>
   )
 
+  // 휴대폰: 지표 하나에 블록 하나, 그 안에 네 방식을 2×2 로 (OPT-2). 예전 표는 540px 이라
+  // 293px 상자에서 네 방식 중 둘만 보였고, 나머지가 옆에 숨어 있다는 표시도 없었다.
+  const renderBlock = (m: typeof RISK_ROWS[number]) => (
+    <div key={m.key} className="rounded-lg border border-[#1e2d40] bg-[#0b0f1a] p-3">
+      <div className="flex flex-nowrap items-baseline justify-between gap-2">
+        <span className="text-xs text-[#94a3b8] font-semibold"><GlossaryTip term={m.term} /></span>
+        <span className="text-[10px] text-[#4a5568] text-right break-keep">{m.basis}</span>
+      </div>
+      <div className="grid grid-cols-2 gap-x-3 gap-y-2.5 mt-2">
+        {cols.map(c => {
+          const val = riskValue(c.mode, m.key)
+          const sub = m.group === 'expected' ? c.basis : null
+          const n = val == null ? 0 : m.norm(val)
+          const color = val == null ? '#4a5568' : barColor(m.good, n)
+          return (
+            <div key={c.key} className="min-w-0">
+              <p className="text-[10px] font-semibold break-keep leading-tight" style={{ color: c.color }}>{c.title}</p>
+              <p className="text-sm font-mono font-bold mt-0.5" style={{ color }}>
+                {val == null ? '—' : m.fmt(val)}
+                {sub && <span className="ml-1 text-[10px] font-sans font-normal text-[#4a5568]">{sub}</span>}
+              </p>
+              {val != null && (
+                <div className="w-full h-1 bg-[#1e2d40] rounded-full overflow-hidden mt-1">
+                  <div className="h-full rounded-full" style={{ width: `${n * 100}%`, backgroundColor: color }} />
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+
+  const groupLabel = (label: string) => (
+    <p className="text-[10px] font-semibold text-[#64748b] pt-1">{label}</p>
+  )
+
   return (
-    <div className="overflow-x-auto">
+    <>
+    <div className="md:hidden space-y-2" data-testid="risk-blocks">
+      {groupLabel('실현 (표본 내) — 같은 기간 · 같은 일별 수익')}
+      {realized.map(renderBlock)}
+      {groupLabel('기대 (사전 추정) — 실현 값과 잣대가 다르다')}
+      {expected.map(renderBlock)}
+    </div>
+    <div className="hidden md:block overflow-x-auto">
       <table className="w-full text-xs min-w-[540px]">
         <thead>
           <tr className="border-b border-[#1e2d40]">
             <th className="py-2 px-3 text-left text-[#64748b] w-28">지표</th>
             {cols.map(c => (
-              <th key={c.key} className="py-2 px-3 text-center font-semibold" style={{ color: c.color }}>
+              <th key={c.key} className="py-2 px-3 text-center font-semibold break-keep" style={{ color: c.color }}>
                 {c.title}
               </th>
             ))}
@@ -364,6 +505,7 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
         </tbody>
       </table>
     </div>
+    </>
   )
 }
 
@@ -376,6 +518,21 @@ function FrontierChart({
   modes: AIOptimizationResult['optimizations']
   userTargetReturn: number
 }) {
+  // 휴대폰은 그림 상자의 실제 폭을 재서 CSS 픽셀로 배치한다 (OPT-4). 예전 580×270 고정
+  // viewBox 를 293px 에 줄이면 축 글씨가 실제 5~6px 이었고 전략 이름끼리 겹쳤다.
+  // 데스크탑은 예전 배치(lib/optimizerLayout DESKTOP_FRONTIER) 그대로다.
+  const isMobile = useIsMobile()
+  const boxRef = useRef<HTMLDivElement>(null)
+  const [boxW, setBoxW] = useState(0)
+  useLayoutEffect(() => {
+    const el = boxRef.current
+    if (!el) return
+    setBoxW(el.clientWidth)
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => setBoxW(el.clientWidth))
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [frontier.length])
   if (!frontier.length) return null
 
   const RISK_FREE = 0.04
@@ -389,8 +546,10 @@ function FrontierChart({
   // 정확히 0.0, 300일 중 1틱이면 4.583e-05), 값의 우열이 아니라 **양쪽이
   // 같은 답을 하는 것**이 요점이라 맞춘다.
   const MIN_VOL_FOR_RATIO = 1e-12
-  const W = 580, H = 270
-  const M = { top: 24, right: 110, bottom: 48, left: 52 }
+  const L = frontierLayout(boxW, isMobile)
+  const { W, H, M } = L
+  const FS = L.fontSize
+  const yTitleX = isMobile ? -(M.left - 10) : -36
   const iW = W - M.left - M.right
   const iH = H - M.top - M.bottom
 
@@ -447,9 +606,8 @@ function FrontierChart({
     return '#ef4444'
   }
 
-  const N_TICKS = 5
-  const xTicks = Array.from({ length: N_TICKS }, (_, i) => vMin + (i / (N_TICKS - 1)) * (vMax - vMin))
-  const yTicks = Array.from({ length: N_TICKS }, (_, i) => rMin + (i / (N_TICKS - 1)) * (rMax - rMin))
+  const xTicks = Array.from({ length: L.xTicks }, (_, i) => vMin + (i / (L.xTicks - 1)) * (vMax - vMin))
+  const yTicks = Array.from({ length: L.yTicks }, (_, i) => rMin + (i / (L.yTicks - 1)) * (rMax - rMin))
 
   // Compute label offsets to avoid overlapping strategy labels
   const labeledPts = strategies.map(s => ({ ...s, cx: xS(s.vol), cy: yS(s.ret) }))
@@ -473,6 +631,7 @@ function FrontierChart({
         </div>
       </div>
 
+      <div ref={boxRef}>
       <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ overflow: 'visible', display: 'block' }}>
         <g transform={`translate(${M.left},${M.top})`}>
           {/* Grid */}
@@ -488,19 +647,19 @@ function FrontierChart({
           {/* Axis labels */}
           {xTicks.map((v, i) => (
             <text key={`lx${i}`} x={xS(v)} y={iH + 16} textAnchor="middle"
-              fill="#64748b" fontSize={9.5}>{v.toFixed(1)}%</text>
+              fill="#64748b" fontSize={FS}>{v.toFixed(1)}%</text>
           ))}
-          <text x={iW / 2} y={iH + 34} textAnchor="middle" fill="#64748b" fontSize={9.5}>
+          <text x={iW / 2} y={iH + 34} textAnchor="middle" fill="#64748b" fontSize={FS}>
             연간 변동성 (리스크) →
           </text>
           {yTicks.map((r, i) => (
-            <text key={`ly${i}`} x={-8} y={yS(r) + 3.5} textAnchor="end"
-              fill="#64748b" fontSize={9.5}>{r.toFixed(1)}%</text>
+            <text key={`ly${i}`} x={-8} y={yS(r) + FS * 0.37} textAnchor="end"
+              fill="#64748b" fontSize={FS}>{r.toFixed(1)}%</text>
           ))}
           <text
-            x={-36} y={iH / 2} textAnchor="middle"
-            fill="#64748b" fontSize={9.5}
-            transform={`rotate(-90,${-36},${iH / 2})`}
+            x={yTitleX} y={iH / 2} textAnchor="middle"
+            fill="#64748b" fontSize={FS}
+            transform={`rotate(-90,${yTitleX},${iH / 2})`}
           >기대수익률 ↑</text>
 
           {/* Frontier curve colored by sharpe */}
@@ -517,26 +676,45 @@ function FrontierChart({
           {/* Strategy points */}
           {labeledPts.map(({ vol, ret, sharpe, label, color, cx, cy }) => (
             <g key={label}>
-              <circle cx={cx} cy={cy} r={14} fill={color} fillOpacity={0.12} />
-              <circle cx={cx} cy={cy} r={7}  fill={color} stroke="#0b0f1a" strokeWidth={2} />
-              <text x={cx} y={cy - 14} textAnchor="middle"
-                fill={color} fontSize={10} fontWeight="700">{label}</text>
-              <text x={cx} y={cy - 25} textAnchor="middle"
-                fill="#64748b" fontSize={8.5}>Sharpe {sharpe != null ? sharpe.toFixed(2) : '—'}</text>
+              <circle cx={cx} cy={cy} r={L.dot[0]} fill={color} fillOpacity={0.12} />
+              <circle cx={cx} cy={cy} r={L.dot[1]}  fill={color} stroke="#0b0f1a" strokeWidth={2} />
+              {L.inlineLabels && <>
+                <text x={cx} y={cy - 14} textAnchor="middle"
+                  fill={color} fontSize={10} fontWeight="700">{label}</text>
+                <text x={cx} y={cy - 25} textAnchor="middle"
+                  fill="#64748b" fontSize={8.5}>Sharpe {sharpe != null ? sharpe.toFixed(2) : '—'}</text>
+              </>}
             </g>
           ))}
         </g>
       </svg>
-
-      {/* Strategy legend */}
-      <div className="flex flex-wrap gap-4 mt-1 justify-center">
-        {strategies.map(s => (
-          <div key={s.label} className="flex items-center gap-1.5">
-            <div className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: s.color }} />
-            <span className="text-[10px] text-[#64748b]">{s.label}</span>
-          </div>
-        ))}
       </div>
+
+      {/* Strategy legend — 휴대폰은 그림 안 이름이 서로 겹쳐서 이름·샤프를 여기로 옮긴다. */}
+      {L.inlineLabels ? (
+        <div className="flex flex-wrap gap-4 mt-1 justify-center">
+          {strategies.map(s => (
+            <div key={s.label} className="flex items-center gap-1.5">
+              <div className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: s.color }} />
+              <span className="text-[10px] text-[#64748b]">{s.label}</span>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 mt-2" data-testid="frontier-legend">
+          {strategies.map(s => (
+            <div key={s.label} className="flex flex-nowrap items-start gap-1.5 min-w-0">
+              <span className="w-2.5 h-2.5 rounded-full shrink-0 mt-1" style={{ backgroundColor: s.color }} />
+              <span className="min-w-0 leading-tight">
+                <span className="block text-xs font-semibold break-keep" style={{ color: s.color }}>{s.label}</span>
+                <span className="block text-[10px] text-[#64748b] font-mono">
+                  Sharpe {s.sharpe != null ? s.sharpe.toFixed(2) : '—'}
+                </span>
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   )
 }
@@ -545,6 +723,9 @@ function FrontierChart({
 
 function CorrelationHeatmap({ corr }: { corr: AIOptimizationResult['correlation'] }) {
   const names = useTickerNames()
+  // 휴대폰: 열 머리는 번호(①②…), 행은 번호+이름, 아래에 번호→이름 범례 (OPT-7).
+  // 43px 칸에 한국 이름을 넣으면 'LG에 / 너지 / 솔루 / 션' 처럼 한두 글자씩 쌓였다.
+  const compact = useIsMobile()
   const { tickers, matrix } = corr
   if (!tickers.length) return null
 
@@ -581,8 +762,11 @@ function CorrelationHeatmap({ corr }: { corr: AIOptimizationResult['correlation'
           <thead>
             <tr>
               <th className="w-16" />
-              {tickers.map(t => (
-                <th key={t} className="pb-1 px-1 text-[10px] text-[#64748b] font-semibold">{displayTicker(t, names)}</th>
+              {tickers.map((t, i) => (
+                <th key={t} title={displayTicker(t, names)}
+                  className="pb-1 px-1 text-[10px] text-[#64748b] font-semibold break-keep">
+                  {compact ? circledIndex(i) : displayTicker(t, names)}
+                </th>
               ))}
             </tr>
           </thead>
@@ -592,14 +776,19 @@ function CorrelationHeatmap({ corr }: { corr: AIOptimizationResult['correlation'
                 {/* 열 머리글과 같은 이름을 쓴다 — 행만 코드면 한국 종목은 어느 줄이
                     어느 열인지 맞춰 볼 수 없다. */}
                 <td className="pr-2 py-0.5 text-[11px] font-semibold text-[#94a3b8] text-right whitespace-nowrap">
-                  {displayTicker(tickers[i], names)}
+                  {compact ? (
+                    <span className="inline-flex flex-nowrap items-center justify-end gap-1 max-w-[6.5rem]">
+                      <span className="truncate">{displayTicker(tickers[i], names)}</span>
+                      <span className="text-[#64748b] shrink-0">{circledIndex(i)}</span>
+                    </span>
+                  ) : displayTicker(tickers[i], names)}
                 </td>
                 {row.map((v, j) => {
                   const diag = i === j
                   return (
                     <td key={j} title={diag ? '자기상관 = 1.00' : `상관계수: ${v.toFixed(3)}`}>
                       <div
-                        className="rounded text-[11px] font-mono py-1.5 px-1 min-w-[42px] transition-all"
+                        className="rounded text-[11px] font-mono py-1.5 px-0.5 md:px-1 min-w-[42px] transition-all"
                         style={{
                           backgroundColor: cellBg(v, diag),
                           color: cellFg(v, diag),
@@ -671,7 +860,91 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
           아래 BL 사후수익과 잣대가 다릅니다.
         </p>
       </div>
-      <div className="overflow-x-auto">
+      {/* 휴대폰: 종목마다 카드 하나 (OPT-1). 9칸 표(최소 938px)를 293px 상자에 넣으면 종목·현재가·
+          수익률만 보이고 핵심인 AI 예상수익·BL 사후수익은 옆에 숨었으며, 옆으로 밀면 종목 칸이
+          같이 밀려 어느 줄이 어느 종목인지 알 수 없었다. 값·색·'—' 규칙은 아래 표와 같다. */}
+      <div className="md:hidden space-y-2" data-testid="ai-view-cards">
+        {tickers.map(t => {
+          const view  = ai_views[t]
+          const stats = price_stats[t]
+          const post  = posterior_returns[t]
+          const prior = priorReturns[t]
+          const confPct = view ? Math.round(view.confidence * 100) : 0
+          const isFallback = source[t] === 'fallback'
+          const aiTitle = isFallback ? FALLBACK_NOTE
+            : source[t] === 'reused' ? reusedNote(view?.cached_at) : undefined
+          const kv = (k: string, v: React.ReactNode, title?: string, wide = false) => (
+            <div className={cn('min-w-0', wide && 'col-span-2')} title={title}>
+              <dt className="text-[10px] text-[#64748b] break-keep">{k}</dt>
+              <dd className="mt-0.5">{v}</dd>
+            </div>
+          )
+          return (
+            <div key={t} className="rounded-lg border border-[#1e2d40] bg-[#0b0f1a] p-3">
+              <div className="flex flex-nowrap items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <TickerLabel ticker={t} name={tickerName(t, names)} primaryClass="text-sm font-bold" />
+                  <p className="text-xs font-mono text-[#94a3b8] mt-0.5">
+                    {formatPrice(stats?.current_price, priceMarketOf(t))}
+                  </p>
+                </div>
+                <div className="shrink-0" title={aiTitle}>
+                  {view && !isFallback ? <SentimentBadge s={view.sentiment} /> : <span className="text-xs text-[#64748b]">AI 심리 —</span>}
+                </div>
+              </div>
+              <dl className="grid grid-cols-2 gap-x-3 gap-y-2 mt-2.5 text-xs">
+                {kv('1M / 3M / 1Y', stats ? (
+                  <span className="flex flex-nowrap items-center gap-1 text-[10px]">
+                    <RetCell v={stats.ret_1m} />
+                    <span className="text-[#2d3748]">/</span>
+                    <RetCell v={stats.ret_3m} />
+                    <span className="text-[#2d3748]">/</span>
+                    <RetCell v={stats.ret_1y} />
+                  </span>
+                ) : <span className="text-[#64748b]">—</span>, undefined, true)}
+                {kv('변동성', <span className="font-mono text-[#94a3b8]">
+                  {stats?.annual_vol_1y != null ? `${stats.annual_vol_1y.toFixed(1)}%` : '—'}
+                </span>)}
+                {kv('AI 예상수익', <span className={cn('font-mono font-semibold',
+                  isFallback ? 'text-[#64748b]' : colorForValue(view?.expected_return))}>
+                  {view ? `${view.expected_return >= 0 ? '+' : ''}${(view.expected_return * 100).toFixed(1)}%` : '—'}
+                  {view && isFallback && (
+                    <span className="ml-1.5 px-1 py-0.5 rounded bg-[#1e2d40] text-[10px] font-sans font-medium text-[#94a3b8] whitespace-nowrap">
+                      과거 수익률
+                    </span>
+                  )}
+                </span>, aiTitle)}
+                {kv('신뢰도', view ? (
+                  <span className="flex flex-nowrap items-center gap-1.5">
+                    <span className="w-14 h-1.5 bg-[#1e2d40] rounded-full overflow-hidden">
+                      <span className="block h-full bg-[#10b981] rounded-full" style={{ width: `${confPct}%` }} />
+                    </span>
+                    <span className="font-mono text-[#94a3b8]">{confPct}%</span>
+                  </span>
+                ) : <span className="text-[#64748b]">—</span>, aiTitle)}
+                {kv('균형수익률', <span className="font-mono text-[#94a3b8]">
+                  {typeof prior === 'number' && Number.isFinite(prior)
+                    ? `${prior >= 0 ? '+' : ''}${(prior * 100).toFixed(1)}%` : '—'}
+                </span>, 'BL 의 출발점 — 시가총액 비중으로 역산한 균형수익률')}
+                {kv('BL 사후수익', <span className={cn('font-mono font-semibold',
+                  post == null ? 'text-[#64748b]' : post >= 0 ? 'text-[#8b5cf6]' : 'text-[#ef4444]')}>
+                  {post != null ? `${post >= 0 ? '+' : ''}${(post * 100).toFixed(1)}%` : '—'}
+                </span>)}
+              </dl>
+              {/* 표에서는 마우스를 올려야 보이는 설명(title) — 손가락에는 hover 가 없어 글로 적는다. */}
+              {isFallback && !view?.key_driver && (
+                <p className="text-[10px] text-[#64748b] mt-2 leading-relaxed break-keep">{FALLBACK_NOTE}</p>
+              )}
+              {view?.key_driver && (
+                <p className="text-[10px] text-[#64748b] mt-2 pt-2 border-t border-[#1e2d40] leading-relaxed break-keep">
+                  <span className="text-[#94a3b8] font-medium mr-1">근거</span>{view.key_driver}
+                </p>
+              )}
+            </div>
+          )
+        })}
+      </div>
+      <div className="hidden md:block overflow-x-auto">
         <table className="w-full text-xs">
           <thead>
             <tr className="border-b border-[#1e2d40]">
@@ -696,7 +969,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                 : source[t] === 'reused' ? reusedNote(view?.cached_at) : undefined
               const rows = [
                 <tr key={t} className="border-b border-[#1e2d40]/20 hover:bg-[#1a2540] transition-colors">
-                  <td className="py-2 px-3"><TickerLabel ticker={t} name={names[t]} primaryClass="text-sm font-bold" /></td>
+                  <td className="py-2 px-3"><TickerLabel ticker={t} name={tickerName(t, names)} primaryClass="text-sm font-bold" /></td>
                   <td className="py-2 px-3 font-mono text-[#94a3b8]">
                     {/* 통화는 화면 시장이 아니라 티커로 정한다 (CLAUDE.md §2.4). */}
                     {formatPrice(stats?.current_price, priceMarketOf(t))}
@@ -1024,7 +1297,7 @@ export default function Optimizer() {
 
       {/* Header */}
       <div className="flex items-center gap-3">
-        <Brain className="w-5 h-5 text-[#10b981]" />
+        <Brain className="w-5 h-5 flex-shrink-0 text-[#10b981]" />
         <div>
           <h1 className="text-xl font-bold text-[#e2e8f0]">포트폴리오 최적화</h1>
           <p className="text-xs text-[#64748b] mt-0.5">
@@ -1043,7 +1316,7 @@ export default function Optimizer() {
             <label className="text-xs text-[#64748b] uppercase tracking-wider">종목 입력</label>
             <button onClick={loadFromPortfolio} disabled={loadingPortfolio || isRunning}
               title={isAuthed ? '내 보유 종목을 불러옵니다' : '로그인 후 사용 가능합니다'}
-              className="text-xs text-[#10b981] hover:text-[#34d399] flex items-center gap-1 disabled:opacity-50">
+              className="text-xs text-[#10b981] hover:text-[#34d399] flex flex-nowrap items-center gap-1 disabled:opacity-50 min-h-[40px] -my-2 px-2 -mr-2 md:min-h-0 md:my-0 md:px-0 md:mr-0">
               {loadingPortfolio
                 ? <LoadingSpinner size="sm" />
                 : isAuthed ? <Download className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
@@ -1058,7 +1331,7 @@ export default function Optimizer() {
             {chips.map(c => (
               <span key={c.id} data-chip-status={c.status}
                 title={c.message ?? (c.status === 'checking' ? '종목을 확인하는 중입니다' : undefined)}
-                className={cn('flex items-center gap-1 text-xs px-2 py-0.5 rounded border',
+                className={cn('flex flex-nowrap items-center gap-1 text-xs px-2 py-0.5 rounded border min-h-[36px] md:min-h-0',
                   c.status === 'ok' && !c.unverified && 'bg-[#1e2d40] border-transparent text-[#e2e8f0]',
                   c.status === 'ok' && c.unverified && 'bg-[#1e2d40] border-[#f59e0b]/50 text-[#e2e8f0]',
                   c.status === 'checking' && 'bg-[#1e2d40]/60 border-[#334155] text-[#94a3b8]',
@@ -1067,7 +1340,8 @@ export default function Optimizer() {
                 {chipLabel(c, names)}
                 <button onClick={(e) => { e.stopPropagation(); updateChips(prev => removeChip(prev, c.id)) }}
                   disabled={isRunning} aria-label={`${c.input} 빼기`}
-                  className="text-[#64748b] hover:text-[#ef4444] transition-colors disabled:opacity-40">
+                  // 휴대폰: 40px 누름 칸 (12px 아이콘은 손가락으로 못 맞춘다, OPT-8). 음수 여백으로 칩 크기는 그대로.
+                  className="text-[#64748b] hover:text-[#ef4444] transition-colors disabled:opacity-40 inline-flex items-center justify-center w-10 h-10 -my-2 -mr-2 md:w-auto md:h-auto md:m-0">
                   <X className="w-2.5 h-2.5" />
                 </button>
               </span>
@@ -1080,10 +1354,23 @@ export default function Optimizer() {
               onBlur={() => { if (tickerInput) addTicker(tickerInput) }}
               disabled={isRunning}
               placeholder={chips.length ? '' : TICKER_HINT[market]}
-              className="flex-1 bg-transparent text-xs text-[#e2e8f0] outline-none placeholder-[#374151] min-w-[180px] disabled:opacity-50"
+              // 휴대폰 키보드가 'nvda' 를 'Nvda' 로 바꾸거나 낱말로 고치지 않게 한다 (OPT-11).
+              autoCapitalize={market === 'US' ? 'characters' : 'off'}
+              autoCorrect="off"
+              autoComplete="off"
+              spellCheck={false}
+              enterKeyHint="enter"
+              // 화면 키보드가 올라오면 입력칸이 가려지지 않게 가운데로 끌어온다.
+              onFocus={e => {
+                if (!window.matchMedia('(max-width: 767px)').matches) return
+                const el = e.currentTarget
+                setTimeout(() => el.scrollIntoView({ block: 'center', behavior: 'smooth' }), 300)
+              }}
+              className="flex-1 bg-transparent text-xs text-[#e2e8f0] outline-none placeholder-[#374151] min-w-[180px] disabled:opacity-50 h-9 md:h-auto"
             />
             {tickerInput && (
-              <button onClick={() => addTicker(tickerInput)} className="text-[#10b981] hover:text-[#34d399]">
+              <button onClick={() => addTicker(tickerInput)} aria-label="종목 추가"
+                className="text-[#10b981] hover:text-[#34d399] inline-flex items-center justify-center w-10 h-10 -my-1 md:w-auto md:h-auto md:my-0">
                 <Plus className="w-3.5 h-3.5" />
               </button>
             )}
@@ -1133,7 +1420,7 @@ export default function Optimizer() {
               // 휴대폰: 세로 스와이프는 페이지 스크롤로 넘긴다 — 슬라이더 위에서 스크롤을
               // 시작하면 목표수익률이 몰래 바뀌었다(10%→26%). 터치 높이도 16px 에서 늘린다.
               style={{ touchAction: 'pan-y' }}
-              className="w-full h-8 accent-[#10b981] disabled:opacity-50" />
+              className="w-full h-10 md:h-8 accent-[#10b981] disabled:opacity-50" />
           </div>
 
           {/* Holding period — 이 값이 참조 데이터 기간까지 결정한다 */}
@@ -1148,7 +1435,7 @@ export default function Optimizer() {
               {[{ v: 0.25, l: '3M', d: '2y' }, { v: 0.5, l: '6M', d: '2y' },
                 { v: 1, l: '1Y', d: '3y' }, { v: 2, l: '2Y', d: '5y' }].map(o => (
                 <button key={o.v} onClick={() => setHoldingYears(o.v)} disabled={isRunning}
-                  className={cn('flex-1 py-1.5 text-xs rounded transition-colors disabled:opacity-50',
+                  className={cn('flex-1 py-2.5 md:py-1.5 text-xs rounded transition-colors disabled:opacity-50',
                     holdingYears === o.v
                       ? 'bg-[#10b981] text-white'
                       : 'bg-[#0b0f1a] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0]')}>
@@ -1275,13 +1562,54 @@ export default function Optimizer() {
             <h3 className="text-xs font-semibold text-[#64748b] uppercase tracking-wider mb-4">
               최적화 방식별 비중 비교
             </h3>
-            <div className="overflow-x-auto">
+            {/* 휴대폰: 종목마다 카드 하나, 그 안에 네 방식을 2×2 로 (OPT-3). 5칸 표를 293px 에
+                넣으면 방식 이름이 한두 글자씩 세로로 쌓이고 마지막 칸이 잘렸다. */}
+            <div className="md:hidden space-y-2" data-testid="weights-cards">
+              {result.tickers.map(t => (
+                <div key={t} className="rounded-lg border border-[#1e2d40] bg-[#0b0f1a] p-3">
+                  <TickerLabel ticker={t} name={tickerName(t, names)} primaryClass="text-sm font-bold" />
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 mt-2">
+                    {OPT_CARDS.map(c => {
+                      const w = result.optimizations[c.key]?.weights[t]
+                      return (
+                        <div key={c.key} className="min-w-0">
+                          <p className="flex flex-nowrap items-center gap-1 min-w-0">
+                            <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: c.color }} />
+                            <span className="text-[10px] text-[#94a3b8] break-keep leading-tight">{c.title}</span>
+                          </p>
+                          <p className={cn('text-sm font-mono font-semibold mt-0.5', w != null ? 'text-[#e2e8f0]' : 'text-[#64748b]')}>
+                            {w != null ? `${(w * 100).toFixed(1)}%` : '—'}
+                          </p>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              ))}
+              <div className="rounded-lg border border-[#1e2d40] bg-[#0b0f1a] p-3">
+                <p className="text-xs text-[#64748b] mb-2">기대수익 / <GlossaryTip term="변동성" /></p>
+                <div className="space-y-1.5">
+                  {OPT_CARDS.map(c => {
+                    const m = result.optimizations[c.key]
+                    return (
+                      <div key={c.key} className="flex flex-nowrap items-center justify-between gap-2">
+                        <span className="text-xs break-keep" style={{ color: c.color }}>{c.title}</span>
+                        <span className="text-xs font-mono whitespace-nowrap" style={{ color: c.color }}>
+                          {m ? `${(m.expected_return * 100).toFixed(1)}% / ${(m.volatility * 100).toFixed(1)}%` : '—'}
+                        </span>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            </div>
+            <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="border-b border-[#1e2d40]">
                     <th className="py-2 px-3 text-left text-[#64748b]">종목</th>
                     {OPT_CARDS.map(c => (
-                      <th key={c.key} className="py-2 px-3 text-center font-medium" style={{ color: c.color }}>
+                      <th key={c.key} className="py-2 px-3 text-center font-medium break-keep" style={{ color: c.color }}>
                         {c.title}
                       </th>
                     ))}
@@ -1290,7 +1618,7 @@ export default function Optimizer() {
                 <tbody>
                   {result.tickers.map(t => (
                     <tr key={t} className="border-b border-[#1e2d40]/30 hover:bg-[#1a2540]">
-                      <td className="py-2 px-3"><TickerLabel ticker={t} name={names[t]} primaryClass="text-sm font-bold" /></td>
+                      <td className="py-2 px-3"><TickerLabel ticker={t} name={tickerName(t, names)} primaryClass="text-sm font-bold" /></td>
                       {OPT_CARDS.map(c => {
                         const w = result.optimizations[c.key]?.weights[t]
                         return (

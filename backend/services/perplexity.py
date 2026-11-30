@@ -123,6 +123,7 @@ def search(
     timeout: int = 30,
     scope_by_market: bool = True,
     normalize_krw: bool = True,
+    sources: Optional[list] = None,
 ) -> str:
     """Perplexity 검색 결과 텍스트. 실패하면 `""` 이고, 이유는 로그에 남는다.
 
@@ -134,6 +135,9 @@ def search(
     `scope_by_market` 은 검색 출처를 그 시장 쪽으로 좁힌다(한국이면 국내
     경제지). 프롬프트로 관점만 바꾸고 출처가 미국 매체뿐이면 한국 이야기가
     나오지 않는다. 끌 이유가 있는 호출부만 끈다.
+
+    `sources` 에 빈 목록을 주면 응답이 준 출처를 채운다 — `response_sources` 참고. 본문의
+    `[1]` 같은 인용 번호가 그 목록의 `n` 이다. 주소는 **응답에 있던 것만** 담는다.
     """
     who = f"[{label}] " if label else ""
     data = _post(prompt, market=market, max_tokens=max_tokens, who=who, model=model,
@@ -154,4 +158,31 @@ def search(
     if normalize_krw:
         from backend.services.report_writer import normalize_krw_amounts
         text = normalize_krw_amounts(text)
+    if sources is not None:
+        sources.extend(response_sources(data, who=who))
     return text
+
+
+def response_sources(data: dict, *, who: str = "") -> list[dict]:
+    """응답의 출처 목록 [{n, url, title, date}] — `n` 은 본문 인용 번호([1] = 1).
+
+    Perplexity 는 `citations`(주소 목록, 본문 [n] 의 순서)와 `search_results`(제목·주소·날짜)를
+    준다. 번호는 `citations` 순서를 따르고 제목·날짜는 같은 주소의 `search_results` 에서 붙인다.
+    `citations` 가 없으면 `search_results` 순서로 번호를 매긴다. 형식이 이상하면 빈 목록 + 경고.
+    """
+    try:
+        results = [r for r in (data.get("search_results") or []) if isinstance(r, dict)]
+        by_url = {str(r.get("url") or ""): r for r in results}
+        cites = [c for c in (data.get("citations") or []) if isinstance(c, str)]
+        order = cites if cites else [str(r.get("url") or "") for r in results]
+        out = []
+        for i, url in enumerate(order, 1):
+            if not url:
+                continue
+            r = by_url.get(url) or {}
+            out.append({"n": i, "url": url, "title": str(r.get("title") or ""),
+                        "date": str(r.get("date") or "")})
+        return out
+    except Exception:
+        logger.warning("%sPerplexity 출처 목록을 읽지 못했다 — 출처 없이 진행", who, exc_info=True)
+        return []

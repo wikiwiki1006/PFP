@@ -48,6 +48,19 @@ type Props = {
   tp: number | null                     // 켜져 있고 > 0 일 때만 값
   sl: number | null
   colors: { bg: string; text: string; grid: string; border: string; up: string; down: string }
+  /** 좁은 화면(휴대폰). 커서 범례를 차트 위에 겹치지 않고 차트 **위 칸**에 12px 로 쓴다 —
+      겹쳐 두면 360~412px 에서 세 줄로 접혀 가격 칸 위쪽(저항선·최고 캔들)을 덮었다 (모바일 검수 timing-06). */
+  compact?: boolean
+  /** 처음(그리고 '맞춤' 때) 화면에 보일 마지막 봉 개수. 없으면 전체를 맞춘다(fitContent).
+      휴대폰은 3년치를 다 넘기고 기간 칩만큼만 보여 준다 — 손가락으로 밀면 그 앞 이력이 나온다. */
+  initialBars?: number | null
+  /** 값이 바뀌면 확대·이동을 처음 상태로 되돌린다 ('맞춤' 단추). */
+  resetSignal?: number
+  /** 부모 높이를 꽉 채운다 (전체 화면). 이때 `height` 는 쓰지 않는다. */
+  fill?: boolean
+  /** compact 범례를 한 줄로 (가로로 눕힌 휴대폰 — 서랍과 전체 화면). 넘치는 값은 범례 줄을 옆으로 밀어 본다 —
+      네 줄(68px)이면 키 360px 화면에서 캔들 칸이 그만큼 줄었다. */
+  legendOneLine?: boolean
 }
 
 const MA_KEYS = ['ma5', 'ma30', 'ma60', 'ma120'] as const
@@ -78,6 +91,7 @@ const pts = (rows: TechnicalChartPoint[], key: keyof TechnicalChartPoint, gaps =
 
 export default function TechLwcChart({
   data, unit, height, rightOffset, overlays, maColors, maLabels, crosses, tp, sl, colors: K,
+  compact = false, initialBars = null, resetSignal = 0, fill = false, legendOneLine = false,
 }: Props) {
   const hostRef   = useRef<HTMLDivElement>(null)
   const legendRef = useRef<HTMLDivElement>(null)
@@ -88,6 +102,10 @@ export default function TechLwcChart({
   const priceLinesRef = useRef<IPriceLine[]>([])
   const overlaysRef = useRef(overlays)
   const repaint = useRef<(() => void) | null>(null)
+  const clearCross = useRef<(() => void) | null>(null)
+  const oneLineRef = useRef(legendOneLine)
+  // 보이는 구간을 기간 칩대로 다시 맞춘다 — 아래 effect 가 최신 initialBars·rightOffset 으로 채운다.
+  const applyRange = useRef<(() => void) | null>(null)
   // 차트를 새로 만들 때마다 오른다. 테마 전환처럼 데이터는 그대로인데 차트만 다시 만들어질
   // 때, 지표 표시·크로스 마커 effect 가 이 값으로 다시 돈다 — 안 그러면 끈 이평선이 다시
   // 보이고 크로스가 사라졌다.
@@ -107,7 +125,7 @@ export default function TechLwcChart({
     }
     const chart = createChart(host, {
       autoSize: true,
-      layout: { background: { type: ColorType.Solid, color: K.bg }, textColor: K.text, fontSize: 10 },
+      layout: { background: { type: ColorType.Solid, color: K.bg }, textColor: K.text, fontSize: compact ? 12 : 10 },
       localization: { locale: 'ko-KR' },
       grid: { vertLines: { visible: false }, horzLines: { color: K.grid } },
       rightPriceScale: { borderColor: K.border },
@@ -155,6 +173,42 @@ export default function TechLwcChart({
       const f = (v: number | null) => formatUnitPrice(v, unit)
       const c = r.price >= (r.open ?? r.price) ? K.up : K.down
       const o = overlaysRef.current
+      if (compact && oneLineRef.current) {
+        // 한 줄: 날짜·종가·시고저·BB·저항·MA·Z 를 이어 쓴다. 줄바꿈 없이 범례 칸 안에서 옆으로 민다.
+        const parts = [
+          `<span style="color:${K.text}">${r.date}</span>`,
+          `<span style="color:${c};font-weight:700">종 ${f(r.price)}</span>`,
+          `<span style="color:${c}">시 ${f(r.open)} 고 ${f(r.high)} 저 ${f(r.low)}</span>`,
+        ]
+        if (o.bands) parts.push(`<span style="color:#3b82f6">BB ${r.upper != null ? f(r.upper) : '—'} / ${r.lower != null ? f(r.lower) : '—'}</span>`)
+        if (o.resist) parts.push(`<span style="color:#ef4444">저항 ${r.resistance != null ? f(r.resistance) : '—'}</span>`)
+        for (const k of MA_KEYS) if (o.mas[k]) parts.push(`<span style="color:${maColors[k]}">MA${maLabels[k].replace('일', '')} ${r[k] != null ? f(r[k] as number) : '—'}</span>`)
+        if (r.zscore != null) parts.push(`<span style="color:${K.text}">Z ${r.zscore.toFixed(2)}</span>`)
+        el.innerHTML = `<div style="white-space:nowrap">${parts.join(' &nbsp;')}</div>`
+        return
+      }
+      if (compact) {
+        // 줄 수는 켜 둔 지표로만 정한다(값이 없으면 '—') — 커서를 움직이는 동안 범례 높이가
+        // 바뀌면 그 아래 차트가 손가락 밑에서 위아래로 밀린다. 줄마다 접지 않고 말줄임.
+        const line = (html: string) =>
+          `<div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${html}</div>`
+        const lines = [
+          line(`<span style="color:${K.text}">${r.date}</span> &nbsp;<span style="color:${c};font-weight:700">종 ${f(r.price)}</span>`
+            + (r.zscore != null ? ` &nbsp;<span style="color:${K.text}">Z ${r.zscore.toFixed(2)}</span>` : '')),
+          line(`<span style="color:${c}">시 ${f(r.open)} &nbsp;고 ${f(r.high)} &nbsp;저 ${f(r.low)}</span>`),
+        ]
+        const band: string[] = []
+        if (o.bands) band.push(`<span style="color:#3b82f6">BB ${r.upper != null ? f(r.upper) : '—'} / ${r.lower != null ? f(r.lower) : '—'}</span>`)
+        if (o.resist) band.push(`<span style="color:#ef4444">저항 ${r.resistance != null ? f(r.resistance) : '—'}</span>`)
+        if (band.length) lines.push(line(band.join(' &nbsp;')))
+        const mas = MA_KEYS.filter(k => o.mas[k]).map(k =>
+          `<span style="color:${maColors[k]}">MA${maLabels[k].replace('일', '')} ${r[k] != null ? f(r[k] as number) : '—'}</span>`)
+        // 이평선은 한 줄에 둘씩 — 넷을 한 줄에 두면 360px 에서 7자리 원화(₩1,852,750)가
+        // 말줄임에 잘려 MA120 값을 읽을 수 없었다 (모바일 검수 timing-new-02).
+        for (let i = 0; i < mas.length; i += 2) lines.push(line(mas.slice(i, i + 2).join(' &nbsp;')))
+        el.innerHTML = lines.join('')
+        return
+      }
       const parts = [
         `<span style="color:${K.text}">${r.date}</span>`,
         `<span style="color:${c}">시 ${f(r.open)} 고 ${f(r.high)} 저 ${f(r.low)} 종 ${f(r.price)}</span>`,
@@ -176,15 +230,56 @@ export default function TechLwcChart({
     repaint.current = () => paint(last)
     paint(last)
     chart.subscribeCrosshairMove(onMove)
+    // 휴대폰: 한 번 톡 치면 그 봉에 십자선을 세우고 위 읽기 칸에 그 날 값을 쓴다.
+    // 라이브러리 기본은 길게 눌러야 십자선이 나와(짧은 탭은 이동으로 읽힌다) 값을 읽는 법을 알 수 없었다.
+    // 값은 손가락 밑 툴팁이 아니라 차트 위 고정 칸(legendRef)에 나온다.
+    const onTap = (p: MouseEventParams<Time>) => {
+      if (!compact || p.time == null) return
+      const i = byDate.get(String(p.time))
+      if (i == null) return
+      last = i
+      chart.setCrosshairPosition(data[i].price, p.time, candle)
+      paint(i)
+    }
+    chart.subscribeClick(onTap)
+    clearCross.current = () => { chart.clearCrosshairPosition(); last = data.length - 1; paint(last) }
+
+    // 휴대폰: 폭이 바뀌면(회전·전체 화면 서랍 폭) 기간 칩의 구간을 다시 맞춘다. 라이브러리는 크기가
+    // 바뀌어도 봉 간격을 유지해서, 세로→가로로 돌리면 '6개월' 칩이 켜진 채 약 12개월이 보였다
+    // (모바일 검증 trading-signals r2). 키만 바뀌는 것(주소창 접힘)은 보이는 기간과 상관없어 건너뛴다.
+    // 데스크탑은 예전처럼 창 크기를 바꿔도 확대 상태를 그대로 둔다.
+    // 차트의 timeScale 크기 변화(subscribeSizeChange)는 쓰지 않는다 — 손가락으로 밀어 가격축 글자 폭이
+    // 바뀌어도 불려 사용자가 옮긴 구간을 되돌린다. 차트를 담은 칸의 폭만 본다. 회전은 resize 가 여러 번
+    // 오고 차트도 자기 크기를 따로 맞추므로, 잠잠해진 뒤(120ms) 한 번 맞춘다.
+    let hostW = host.clientWidth
+    let fitTimer: number | undefined
+    const ro = compact && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => {
+      const w = host.clientWidth
+      if (w <= 0 || Math.abs(w - hostW) < 1) return
+      hostW = w
+      window.clearTimeout(fitTimer)
+      fitTimer = window.setTimeout(() => applyRange.current?.(), 120)
+    }) : null
+    ro?.observe(host)
 
     return () => {
+      ro?.disconnect()
+      window.clearTimeout(fitTimer)
+      chart.unsubscribeClick(onTap)
+      clearCross.current = null
       chart.unsubscribeCrosshairMove(onMove)
       chart.remove()
       chartRef.current = null; candleRef.current = null; markerRef.current = null
       lineRef.current = {}; priceLinesRef.current = []; repaint.current = null
     }
     // overlays·crosses·tp/sl 은 아래 effect 들이 다룬다 — 차트를 새로 만들면 확대가 풀린다.
-  }, [data, unit, rightOffset, K, maColors, maLabels])
+  }, [data, unit, rightOffset, K, maColors, maLabels, compact])
+
+  // ── 범례 한 줄/여러 줄 ─────────────────────────────────────────────────
+  useEffect(() => {
+    oneLineRef.current = legendOneLine
+    repaint.current?.()
+  }, [legendOneLine, gen])
 
   // ── 지표 켜고 끄기 ──────────────────────────────────────────────────────
   useEffect(() => {
@@ -195,11 +290,33 @@ export default function TechLwcChart({
     L.mid?.applyOptions({ visible: overlays.mid })
     L.resistance?.applyOptions({ visible: overlays.resist })
     for (const k of MA_KEYS) L[k]?.applyOptions({ visible: overlays.mas[k] })
+    // 아래 여백은 처음 보이는 구간으로 잰다 (휴대폰은 3년치 중 기간 칩만큼만 보인다).
+    const seen = initialBars && initialBars > 0 && initialBars < data.length ? data.slice(-initialBars) : data
     candleRef.current?.priceScale().applyOptions({
-      scaleMargins: { top: TOP_MARGIN, bottom: bottomMargin(data, overlays) },
+      scaleMargins: { top: TOP_MARGIN, bottom: bottomMargin(seen, overlays) },
     })
     repaint.current?.()
-  }, [overlays, data, gen])
+  }, [overlays, data, gen, initialBars])
+
+  // ── 보이는 구간: 기간 칩 · '맞춤' ─────────────────────────────────────
+  // 차트를 새로 만들지 않고 보이는 범위만 바꾼다. '맞춤' 은 손가락으로 당긴 가격축도 자동으로 돌린다.
+  // 같은 맞추기를 폭이 바뀔 때도 쓴다 (위 ResizeObserver).
+  useEffect(() => {
+    const fit = () => {
+      const chart = chartRef.current
+      if (!chart || !data.length) return
+      const n = data.length
+      if (initialBars && initialBars > 0 && initialBars < n) {
+        chart.timeScale().setVisibleLogicalRange({ from: n - initialBars - 0.5, to: n - 1 + rightOffset + 0.5 })
+      } else {
+        chart.timeScale().fitContent()
+      }
+      chart.priceScale('right').applyOptions({ autoScale: true })
+    }
+    applyRange.current = fit
+    fit()
+    clearCross.current?.()
+  }, [initialBars, resetSignal, gen, data, rightOffset])
 
   // ── 골든·데드크로스 표시 ────────────────────────────────────────────────
   useEffect(() => {
@@ -221,6 +338,23 @@ export default function TechLwcChart({
     if (sl != null) priceLinesRef.current.push(s.createPriceLine({
       price: sl, color: K.down, lineWidth: 2, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'SL' }))
   }, [tp, sl, data, K, gen])
+
+  if (compact) {
+    return (
+      <div style={fill ? { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 } : undefined}>
+        <div ref={legendRef} aria-live="off" style={{
+          fontSize: 12, lineHeight: '17px', fontVariantNumeric: 'tabular-nums', padding: '0 4px 4px', flexShrink: 0,
+          ...(legendOneLine ? { overflowX: 'auto', overflowY: 'hidden', scrollbarWidth: 'none' as const } : null),
+        }} />
+        <div style={fill ? { position: 'relative', width: '100%', flex: '1 1 0', minHeight: 0 } : { position: 'relative', width: '100%', height }}>
+          {/* 손가락 동작을 브라우저와 나눈다: 세로 끌기만 브라우저(서랍 스크롤), 가로 끌기·두 손가락은 차트.
+              지정하지 않으면(auto) 두 손가락 벌리기가 차트가 아니라 **페이지 전체**를 확대했고(실측 5배),
+              가로 끌기도 브라우저와 경합해 가끔 차트가 안 밀렸다. 전체 화면은 스크롤할 것이 없어 none. */}
+          <div ref={hostRef} style={{ position: 'absolute', inset: 0, touchAction: fill ? 'none' : 'pan-y' }} />
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div style={{ position: 'relative', width: '100%', height }}>

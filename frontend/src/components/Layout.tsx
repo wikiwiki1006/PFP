@@ -1,4 +1,4 @@
-import { Link, NavLink, Outlet } from 'react-router-dom'
+import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
 import { Monitor, Globe, TrendingUp, Zap, BookOpen } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import UserMenu from './auth/UserMenu'
@@ -7,6 +7,7 @@ import ThemeToggle from './ThemeToggle'
 import MarketSwitch from './MarketSwitch'
 import logo from '@/assets/image_logo.png'
 import { useAuth } from '@/lib/AuthContext'
+import RouteErrorBoundary from './RouteErrorBoundary'
 
 // short 는 모바일 하단 탭에서 쓴다. 긴 이름은 탭 다섯 개가 나란히 놓이면
 // 줄바꿈되거나 잘려서 오히려 못 읽게 된다.
@@ -20,10 +21,14 @@ const navItems = [
 
 export default function Layout() {
   const { user, serverUnreachable } = useAuth()
+  const { pathname } = useLocation()
   return (
     // 모바일 브라우저는 주소창이 접히고 펴지면서 100vh 가 실제 보이는 높이와
     // 어긋난다. dvh 는 그 변화를 따라가므로 하단 탭이 화면 밖으로 밀리지 않는다.
-    <div className="flex h-[100dvh] bg-[#0b0f1a] overflow-hidden">
+    // viewport-fit=cover(index.html) 라 가로 모드에서는 노치 쪽 좌우가 화면 끝까지 온다.
+    // 바깥 틀이 safe-area 만큼 띄워 상단 바·본문·하단 탭이 노치 밑에 깔리지 않게 한다.
+    // 데스크탑·세로 모드는 이 값이 0 이라 아무것도 바뀌지 않는다.
+    <div className="flex h-[100dvh] bg-[#0b0f1a] overflow-hidden pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
       {/* 사이드바 — 태블릿 이상에서만. 모바일에서는 아래 탭 바가 대신한다. */}
       <aside className="hidden md:flex w-14 lg:w-52 flex-shrink-0 bg-[#060b14] border-r border-[#1e2d40] flex-col">
         <div className="h-12 flex items-center px-3 border-b border-[#1e2d40]">
@@ -76,30 +81,33 @@ export default function Layout() {
       {/* 본문 */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
         {/* 상단 바는 좌·중·우 세 자리로 고정한다.
-            로고를 절대 위치로 가운데 두는 이유: 양옆 폭이 로그인 여부와 시장 이름
-            길이에 따라 변하는데, 흐름 배치로는 그때마다 로고가 좌우로 밀린다. */}
-        <header className="relative h-12 flex-shrink-0 flex items-center gap-2 px-3 sm:gap-3 sm:px-4 border-b border-[#1e2d40] bg-[#060b14]">
-          <div className="flex-shrink-0">
+            휴대폰은 3열 그리드다: 양옆 칸은 `minmax(max-content, 1fr)` 이라 자리가 남으면
+            같은 폭(로고가 정가운데)이고, 한쪽이 넓으면 그쪽이 내용만큼 커지고 로고가
+            비켜선다. 예전에는 로고를 절대 위치로 가운데 두어, 비로그인(테마·로그인·회원가입)
+            일 때 테마 버튼이 로고 **밑에** 깔려 누르면 포트폴리오로 이동했다 (모바일 검수
+            shell-03). 넓은 화면(md+)은 예전처럼 flex 한 줄이다. */}
+        {/* 위쪽 safe-area(홈 화면에 추가해 전체 화면으로 열었을 때의 상태 표시줄)만큼 키우고 그만큼 띄운다.
+            일반 브라우저와 데스크탑은 0 이라 예전 h-12 그대로다. */}
+        {/* 380px 미만은 여백·간격을 줄인다. 비로그인 줄(시장·로고·테마·로그인·회원가입)이 360 에서
+            2px, 320 에서 34px 넘쳐 '회원가입' 이 잘렸다 (모바일 최종 점검). 340 미만은 로고까지 뺀다 —
+            포트폴리오로 가는 길은 하단 탭에도 있다. 오른쪽 묶음은 col-start-3 으로 자리를 고정해
+            로고가 빠져도 가운데 칸으로 밀려오지 않는다. */}
+        <header className="relative h-[calc(3rem+env(safe-area-inset-top))] pt-[env(safe-area-inset-top)] flex-shrink-0 grid grid-cols-[minmax(max-content,1fr)_auto_minmax(max-content,1fr)] items-center gap-1.5 px-3 max-[379px]:gap-1 max-[379px]:px-2 sm:gap-3 sm:px-4 md:flex border-b border-[#1e2d40] bg-[#060b14]">
+          <div className="flex-shrink-0 justify-self-start">
             <MarketSwitch />
           </div>
 
           {/* 모바일에는 사이드바가 없으므로 로고를 상단 바 가운데 둔다.
-              로고를 위, 이름을 그 아래 작게 쌓는다 — 가로로 늘어놓으면 좌우
-              버튼과 폭을 다투다가 좁은 기기에서 이름이 잘린다.
-
-              바깥 상자는 pointer-events-none 을 유지한다. 이 상자는 헤더 전체에
-              걸쳐 가운데 정렬돼 있어, 여기서 탭을 받으면 뒤에 있는 시장 전환·
-              메뉴 버튼이 눌리지 않는다. 링크에만 pointer-events-auto 를 줘서
-              **로고와 글자 위에서만** 탭이 잡히게 한다. */}
-          <div className="pointer-events-none absolute left-1/2 top-1/2 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center leading-none md:hidden">
-            <Link to="/terminal" aria-label="포트폴리오로 이동"
-                  className="pointer-events-auto flex flex-col items-center active:opacity-70">
-              <img src={logo} alt="ZOOPZOOP" className="h-[22px] w-[22px] flex-shrink-0 object-contain" />
-              <span className="mt-[2px] text-[8px] font-bold tracking-[0.15em] text-[#94a3b8]">ZOOPZOOP</span>
+              로고 그림만 둔다 — 그 아래 'ZOOPZOOP' 8px 글씨는 읽히지 않았다 (shell-10).
+              이름은 aria-label · alt 로 남긴다. 누르는 자리는 40px. */}
+          <div className="justify-self-center md:hidden max-[339px]:hidden">
+            <Link to="/terminal" aria-label="ZOOPZOOP 포트폴리오로 이동"
+                  className="flex h-[40px] w-[40px] items-center justify-center rounded-lg active:opacity-70">
+              <img src={logo} alt="ZOOPZOOP" className="h-[28px] w-[28px] flex-shrink-0 object-contain" />
             </Link>
           </div>
 
-          <div className="ml-auto flex flex-shrink-0 items-center gap-1.5 sm:gap-3">
+          <div className="col-start-3 ml-auto flex flex-shrink-0 items-center gap-1.5 justify-self-end max-[379px]:gap-1 sm:gap-3">
             <ThemeToggle />
             <UserMenu />
           </div>
@@ -114,8 +122,15 @@ export default function Layout() {
           </div>
         )}
 
-        <main className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden pb-[env(safe-area-inset-bottom)] md:pb-0">
-          <Outlet />
+        {/* 아래쪽 safe-area 는 휴대폰에서는 하단 탭 바가 띄운다(본문은 그 위에서 끝난다 — 여기서도
+            띄우면 두 겹이 된다). 탭 바가 없는 넓은 화면(가로로 돌린 휴대폰은 md 이상)에서는 본문이
+            화면 아래 끝에 닿으므로 본문이 띄운다. */}
+        <main className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden md:pb-[env(safe-area-inset-bottom)]">
+          {/* 화면 하나가 렌더 중에 죽어도 상단 바·하단 탭·고지는 남는다. 경계가 없으면
+              앱 전체가 빈 화면이 되어 탭도 시장도 못 바꿨다 (shell-12). 주소가 바뀌면 새로 시작한다. */}
+          <RouteErrorBoundary key={pathname}>
+            <Outlet />
+          </RouteErrorBoundary>
 
           {/* 면책 고지 — 라우팅되는 다섯 화면 전부가 이 레이아웃 안에 있으므로
               여기 한 번만 두면 모든 화면에 나온다. 화면마다 따로 적으면 하나가

@@ -61,16 +61,17 @@ export default function UserMenu() {
       <>
         {/* 좁은 화면에서는 아이콘을 감추고 글자만 남긴다.
             아이콘까지 넣으면 두 버튼이 상단 바 폭을 넘겨 글자가 세로로 쪼개진다. */}
-        <div className="flex items-center gap-1.5 sm:gap-2">
+        {/* 380px 미만은 간격·좌우 여백을 줄인다 — 상단 바가 넘쳐 '회원가입' 이 잘렸다 (Layout.tsx 참고). */}
+        <div className="flex items-center gap-1.5 max-[379px]:gap-1 sm:gap-2">
           <button
             onClick={() => openAuth('login')}
-            className="inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 text-[12px] font-medium text-[#94a3b8] transition hover:bg-[#0d1526] hover:text-[#e2e8f0] sm:px-3 sm:text-sm"
+            className="inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 max-[379px]:px-1.5 text-[12px] font-medium text-[#94a3b8] transition hover:bg-[#0d1526] hover:text-[#e2e8f0] sm:px-3 sm:text-sm"
           >
             <LogIn size={15} className="hidden sm:block" /> 로그인
           </button>
           <button
             onClick={() => openAuth('signup')}
-            className="inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#10b981] px-2 py-1.5 text-[12px] font-semibold text-white transition hover:bg-[#059669] sm:px-3 sm:text-sm"
+            className="inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#10b981] px-2 py-1.5 max-[379px]:px-1.5 text-[12px] font-semibold text-white transition hover:bg-[#059669] sm:px-3 sm:text-sm"
           >
             <UserPlus size={15} className="hidden sm:block" /> 회원가입
           </button>

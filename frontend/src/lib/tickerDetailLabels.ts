@@ -122,3 +122,33 @@ export function betaLabels(benchmark: string | null | undefined): {
     },
   }
 }
+
+/**
+ * 종목 상세 창의 글자 크기(px) — 휴대폰과 넓은 화면을 한곳에서 정한다.
+ *
+ * 이 창은 인라인 style 이라 CSS 미디어 쿼리가 닿지 않는다. 휴대폰에서 본문이 9–11px 이라
+ * 읽히지 않았다(모바일 점검 td-2). 휴대폰은 **본문 12px 이상**, 넓은 화면은 예전 값 그대로다.
+ *
+ *   row      키/값 줄 (종목 정보·성과·리스크·내 포트폴리오 내 위치)
+ *   heading  칸 제목
+ *   note     기준일·국면·경고 같은 보조 문장
+ *   fine     팩터 이름·패닉 구성 칩·고지 — 넓은 화면에서 가장 작던 글자
+ *   varTick  VaR 히스토그램 축 눈금 (본문이 아니라 축이라 12px 아래를 허용한다)
+ */
+export interface DetailTypeScale { row: number; heading: number; note: number; fine: number; varTick: number }
+
+export function detailTypeScale(mobile: boolean): DetailTypeScale {
+  return mobile
+    ? { row: 13, heading: 13, note: 12, fine: 12, varTick: 11 }
+    : { row: 11, heading: 10, note: 10, fine: 9, varTick: 8 }
+}
+
+/**
+ * 휴대폰 차트 높이 — 창을 열었을 때 차트 아래로 종목 정보가 조금 보이게 화면 높이의 55% 로
+ * 잡되, 너무 작은 화면에서도 캔들이 읽히게 아래 한계를, 큰 휴대폰에서 차트가 화면을 다
+ * 덮지 않게 위 한계를 둔다 (td-1: 460px 고정이라 정보 칸이 첫 화면에 하나도 안 보였다).
+ * TradingView 위젯은 자체 도구 막대·기간 막대·저작권 줄을 차트 안에 가지므로 조금 더 준다.
+ */
+export function mobileChartHeight(widget: boolean): string {
+  return widget ? 'clamp(340px, 55dvh, 460px)' : 'clamp(320px, 55dvh, 440px)'
+}

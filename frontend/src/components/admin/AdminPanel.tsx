@@ -6,7 +6,7 @@
  * 여기서 끄는 것은 **일반 사용자**에게만 적용된다. 관리자 본인은 계속 쓸 수 있다 —
  * 스위치를 내린 뒤 상태를 확인할 방법이 없으면 곤란하기 때문이다.
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { X, Loader2, ShieldCheck, AlertCircle } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { api } from '@/api'
@@ -45,10 +45,13 @@ export default function AdminPanel({ open, onClose }: Props) {
   const [settings, setSettings] = useState<Settings | null>(null)
   const [busy, setBusy]   = useState<string | null>(null)
   const [error, setError] = useState('')
+  // 저장 실패는 누른 스위치 바로 아래에 보여 준다. 패널 맨 아래에 두면 휴대폰(360)에서
+  // 스크롤 영역 밖(y=761)이라 누른 사람이 실패를 못 봤다 (모바일 최종 점검). null 이면 불러오기 실패 — 맨 위.
+  const [errorKey, setErrorKey] = useState<keyof Settings | null>(null)
 
   useEffect(() => {
     if (!open) return
-    setError('')
+    setError(''); setErrorKey(null)
     api.get('/api/admin/settings')
       .then(r => setSettings(r.data))
       .catch(() => setError('설정을 불러오지 못했습니다.'))
@@ -66,14 +69,15 @@ export default function AdminPanel({ open, onClose }: Props) {
   const toggle = async (key: keyof Settings) => {
     if (!settings) return
     const next = !settings[key]
-    setBusy(key); setError('')
+    setBusy(key); setError(''); setErrorKey(null)
     try {
       const r = await api.patch('/api/admin/settings', { [key]: next })
       setSettings(r.data)
       // 다른 화면의 잠금 상태도 곧바로 맞춘다.
       qc.invalidateQueries({ queryKey: ['features'] })
     } catch {
-      setError('설정을 저장하지 못했습니다.')
+      setError('설정을 저장하지 못했습니다. 다시 눌러 주세요.')
+      setErrorKey(key)
     } finally {
       setBusy(null)
     }
@@ -84,7 +88,10 @@ export default function AdminPanel({ open, onClose }: Props) {
       className="pointer-events-auto fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
       onClick={onClose} role="dialog" aria-modal="true" aria-label="관리자 설정"
     >
-      <div className="w-full max-w-md rounded-2xl border border-[#1e2d40] bg-[#060b14] shadow-2xl"
+      {/* 한국어는 어절 단위로 줄을 바꾼다 (break-keep 은 상속 — 패널에 한 번). 기본값은 360px 에서
+          '하루 1회 제|한' '소비합니|다' 처럼 어절 가운데서 끊었다 (모바일 최종 점검).
+          한 어절이 칸보다 길 때만 anywhere 가 끊어 넘치지 않게 한다. */}
+      <div className="modal-panel w-full max-w-md rounded-2xl border border-[#1e2d40] bg-[#060b14] shadow-2xl break-keep [overflow-wrap:anywhere]"
            onClick={e => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-[#1e2d40] px-6 py-4">
           <h2 className="flex items-center gap-2 text-lg font-semibold text-[#e2e8f0]">
@@ -103,6 +110,8 @@ export default function AdminPanel({ open, onClose }: Props) {
             관리자 계정은 영향을 받지 않습니다.
           </p>
 
+          {error && errorKey == null && <ErrorNote text={error} />}
+
           {!settings && !error && (
             <div className="flex items-center gap-2 py-6 text-sm text-[#4a5568]">
               <Loader2 size={15} className="animate-spin" /> 불러오는 중…
@@ -120,15 +129,24 @@ export default function AdminPanel({ open, onClose }: Props) {
                   onClick={() => toggle(key)}
                   disabled={busy !== null}
                   role="switch" aria-checked={settings[key]} aria-label={label}
-                  className={cn(
-                    'relative h-6 w-11 shrink-0 rounded-full transition-colors disabled:opacity-50',
-                    settings[key] ? 'bg-[#10b981]' : 'bg-[#2d3f56]'
-                  )}
+                  // 누르는 자리(버튼)와 보이는 스위치(안쪽 span)를 나눈다. 휴대폰은 버튼만
+                  // 높이 40px 로 키워 손가락 최소선을 맞추고, 스위치 모양(h-6 w-11)은 그대로다
+                  // (예전엔 버튼이 곧 스위치라 53×29 였다 — 모바일 후속 점검).
+                  className="relative flex h-6 w-11 shrink-0 items-center justify-center rounded-full disabled:opacity-50 max-md:h-[40px] max-md:rounded-md"
                 >
                   <span className={cn(
-                    'absolute top-0.5 h-5 w-5 rounded-full bg-white transition-transform',
-                    settings[key] ? 'translate-x-[22px]' : 'translate-x-0.5'
-                  )} />
+                    'relative block h-6 w-11 rounded-full transition-colors',
+                    settings[key] ? 'bg-[#10b981]' : 'bg-[#2d3f56]'
+                  )}>
+                    {/* 손잡이는 트랙 왼쪽 끝 기준으로 놓는다(left-0). 기준을 정하지 않으면 정적 위치를
+                        따라가 꺼짐 손잡이도 오른쪽에 붙고 켜짐 손잡이는 트랙 밖으로 삐져나왔다.
+                        이동 거리는 rem 이다 — 루트 글씨가 19.2px 라 트랙(2.75rem)도 rem 으로 커지는데
+                        22px 로 고정하면 끝에 닿지 않았다. 2.75 − 1.25(손잡이) − 0.125(여백) = 1.375rem. */}
+                    <span className={cn(
+                      'absolute left-0 top-0.5 h-5 w-5 rounded-full bg-white transition-transform',
+                      settings[key] ? 'translate-x-[1.375rem]' : 'translate-x-0.5'
+                    )} />
+                  </span>
                 </button>
               </div>
               {/* 이 항목만 '켜짐 = 제한'이라 색 의미가 반대다 */}
@@ -137,15 +155,9 @@ export default function AdminPanel({ open, onClose }: Props) {
                                    ? 'text-emerald-400' : 'text-amber-400')}>
                 {settings[key] ? (onLabel ?? '사용 가능') : (offLabel ?? '차단됨')}
               </div>
+              {error && errorKey === key && <ErrorNote text={error} className="mt-2" />}
             </div>
           ))}
-
-          {error && (
-            <div className="flex items-start gap-2 rounded-lg border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-300">
-              <AlertCircle size={14} className="mt-0.5 shrink-0" />
-              <span>{error}</span>
-            </div>
-          )}
 
           <button onClick={onClose}
                   className="w-full rounded-lg border border-[#2d3f56] px-4 py-2.5 text-sm font-medium text-[#94a3b8] transition hover:bg-[#0d1526]">
@@ -153,6 +165,19 @@ export default function AdminPanel({ open, onClose }: Props) {
           </button>
         </div>
       </div>
+    </div>
+  )
+}
+
+function ErrorNote({ text, className }: { text: string; className?: string }) {
+  // 누른 스위치가 패널 아래쪽이면 바로 밑의 안내가 스크롤 영역 밖일 수 있다 — 보이게 당긴다.
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => { ref.current?.scrollIntoView({ block: 'nearest' }) }, [text])
+  return (
+    <div ref={ref} role="alert"
+         className={cn('flex items-start gap-2 rounded-lg border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-300', className)}>
+      <AlertCircle size={14} className="mt-0.5 shrink-0" />
+      <span className="break-keep">{text}</span>
     </div>
   )
 }

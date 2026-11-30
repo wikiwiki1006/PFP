@@ -12,9 +12,13 @@
  *
  * 이름이 없을 때는(수집 실패 등) 티커를 보여 준다 — 자리를 비워 두면 줄이
  * 무너지고, 무엇보다 무슨 종목인지 전혀 알 수 없게 된다.
+ *
+ * `name` 을 주지 않았거나 비었으면 이름 사전(`useTickerNames` → `tickerName`)에서 찾는다 —
+ * 부르는 자리마다 사전을 넘기다 빠뜨리면 그 자리만 코드가 보인다.
  */
 import { cn } from '@/lib/utils'
 import { useMarket } from '@/lib/useMarket'
+import { useTickerNames, tickerName } from '@/lib/useTickerNames'
 
 interface TickerLabelProps {
   ticker: string
@@ -36,7 +40,8 @@ export default function TickerLabel({
   stacked = false,
 }: TickerLabelProps) {
   const market = useMarket()
-  const trimmed = name?.trim() ?? ''
+  const names = useTickerNames()
+  const trimmed = (name?.trim() || tickerName(ticker, names)) ?? ''
   const hasName = !!trimmed && trimmed !== ticker
   const isKR = market === 'KR'
 

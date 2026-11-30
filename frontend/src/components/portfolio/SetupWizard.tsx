@@ -17,7 +17,8 @@
  *  · 같은 종목 두 줄 — 서버가 뒤 줄로 덮어써 보유가 틀어졌다 (ISSUES P-3)
  *  · 단가·수량을 빠뜨린 행 — 예전에는 조용히 등록에서 빠졌다 (§2.3)
  */
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { X, Plus, Trash2, Loader2, AlertTriangle, ArrowRight, Check, Merge } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { marketSymbol, MARKETS, getMarket, setMarket, type Market } from '@/lib/market'
@@ -30,7 +31,7 @@ import { stringDetail } from '@/components/serverError'
 import {
   pickOnEnter, moveHighlight, selectionLabel, resolveLocally, resolveTickerInput, type Suggestion,
 } from '@/lib/suggestions'
-import { useTickerNames } from '@/lib/useTickerNames'
+import { useTickerNames, tickerName } from '@/lib/useTickerNames'
 import {
   marketToday, amountInputProps, moneyTotal, isBlankRow,
   setupBlockers, duplicateTickers, mergeDuplicateRows, serverChecksTyped, priceLookupOutcome,
@@ -82,6 +83,19 @@ const MARKET_STEP = -1
 /** 금액 표기 — 입력란 라벨에 통화를 명시해 원화로 오해하지 않게 한다. */
 const money = (n: number, market?: Market) => formatPrice(n, market)
 
+/** 행 카드가 2×2(종목 칸이 카드 폭 전체)로 놓이는 폭인가 — Tailwind sm 미만. */
+const ROW_CARD_MQ = '(max-width: 639px)'
+function useRowCardLayout(): boolean {
+  const [m, setM] = useState(() => typeof window !== 'undefined' && window.matchMedia(ROW_CARD_MQ).matches)
+  useEffect(() => {
+    const mq = window.matchMedia(ROW_CARD_MQ)
+    const on = () => setM(mq.matches)
+    mq.addEventListener('change', on)
+    return () => mq.removeEventListener('change', on)
+  }, [])
+  return m
+}
+
 export default function SetupWizard({ open, replace = false, onClose, onDone }: Props) {
   // 통화 표기는 시장을 따른다. 한국 화면에 (USD) 라고 적혀 있으면
   // 사용자가 원화를 달러로 잘못 입력한다.
@@ -105,6 +119,10 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
   const submittingRef = useRef(false)
   // 제안 목록을 붙일 입력칸 — 행마다 칸이 있어서, 지금 포커스된 칸을 기억한다.
   const activeInputRef = useRef<HTMLInputElement | null>(null)
+  // 휴대폰 카드 배치에서는 종목 칸이 이미 카드 폭 전체라 목록도 그 폭에 맞춘다.
+  // 최소 288px 을 주면 360px 화면에서 칸(256px)보다 넓어져 카드 밖으로 삐져나와
+  // 마법사 가장자리에 닿았다 (모바일 후속 점검). 넓은 화면은 칸이 좁아 288px 을 유지한다.
+  const rowCards = useRowCardLayout()
   // 종목 검색 요청 번호 — 마지막 요청의 응답만 목록에 쓴다.
   const searchSeq = useRef(0)
   // 이름 사전(한국) — 친 이름을 서버에 묻기 전에 손에서 푼다 (resolveTickerInput).
@@ -208,7 +226,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
     // 손에 있는 것(받아 둔 목록 · 이름 사전)으로 풀리면 바로 — 기다릴 것이 없다.
     const local = resolveLocally(typed, names, known)
     if (local) {
-      void fillPrice(i, local.ticker, selectionLabel(market, local.ticker, local.name || names[local.ticker]))
+      void fillPrice(i, local.ticker, selectionLabel(market, local.ticker, local.name || tickerName(local.ticker, names)))
       return
     }
     // 서버 검색이 필요하다. 응답을 기다리는 동안 다시 치거나(onTickerInput) 목록에서 고르거나
@@ -297,7 +315,9 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
     }
   }
 
-  return (
+  // body 로 띄운다. <main> 안에 그려지면 휴대폰용 전역 규칙(main .flex 줄바꿈·main .p-5 등)이
+  // 마법사에 새어 들어와 하단 '취소 / 다음' 줄이 두 줄로 갈라졌다 (모바일 검수 shell-07).
+  return createPortal(
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
          role="dialog" aria-modal="true" aria-label="포트폴리오 등록">
       <ConfirmDialog
@@ -314,14 +334,19 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
         onConfirm={() => { setReplaceAsk(null); void submit(true) }}
         onCancel={() => setReplaceAsk(null)}
       />
-      <div className="flex max-h-[88vh] w-full max-w-3xl flex-col rounded-2xl border border-[#1e2d40] bg-[#060b14] shadow-2xl">
+      {/* 휴대폰은 보이는 높이(dvh) 기준 — 화상 키보드가 올라오면 함께 줄어든다.
+          한국어는 어절 단위로 줄을 바꾼다 (break-keep 은 상속 — 패널에 한 번). 기본값(word-break: normal)은
+          360px 에서 '넘어가도 됩니|다' '거래 이|력' 처럼 어절 가운데서 끊었다 (모바일 최종 점검).
+          한 어절이 칸보다 길 때만 anywhere 가 끊어 넘치지 않게 한다. */}
+      <div className="flex max-h-[calc(100dvh-2rem)] w-full max-w-3xl flex-col rounded-2xl border border-[#1e2d40] bg-[#060b14] shadow-2xl md:max-h-[88vh] break-keep [overflow-wrap:anywhere]">
         {/* 헤더 */}
-        <div className="flex flex-shrink-0 items-center justify-between border-b border-[#1e2d40] px-6 py-4">
+        <div className="flex flex-shrink-0 items-center justify-between border-b border-[#1e2d40] px-6 py-4 [@media(max-height:480px)]:py-2">
           <div>
             <h2 className="text-lg font-semibold text-[#e2e8f0]">
               {replace ? '포트폴리오 새로 등록' : '포트폴리오 등록'}
             </h2>
-            <p className="mt-0.5 text-xs text-[#4a5568]">
+            {/* 단계 표시줄이 바로 아래 있으면(1·2단계) 휴대폰에서는 같은 말을 두 번 하지 않는다 */}
+            <p className={cn('mt-0.5 text-xs text-[#4a5568]', step > 0 && 'hidden sm:block [@media(max-height:480px)]:block')}>
               {step === MARKET_STEP ? '시장 선택'
                 : step === 0 ? '기존 정보 삭제 확인'
                 : step === 1 ? '1단계 · 보유 종목'
@@ -337,7 +362,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
         {/* 진행 표시 — 몇 단계 중 어디인지 보이지 않으면 사용자는 끝이 안 보인다고 느낀다.
             0단계(삭제 확인)는 등록 절차가 아니라 경고라 세지 않는다. */}
         {step > 0 && (
-          <div className="flex flex-shrink-0 items-center gap-2 border-b border-[#1e2d40] px-6 py-3">
+          <div className="flex flex-shrink-0 items-center gap-2 border-b border-[#1e2d40] px-6 py-3 [@media(max-height:480px)]:hidden">
             {([[1, '보유 종목'], [2, '현금 잔고']] as const).map(([n, label]) => {
               const done = step > n
               const now  = step === n
@@ -491,19 +516,26 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
                       />
                     </div>
 
-                    <input
-                      type="date" value={r.date} max={today}
-                      onChange={e => setRow(i, { date: e.target.value })}
-                      className="rounded-lg border border-[#1e2d40] bg-[#0d1526] px-2 py-2 text-sm text-[#e2e8f0] outline-none focus:border-[#10b981]"
-                    />
+                    {/* 매수일 + 삭제. 휴대폰은 한 줄(두 칸 폭)에 놓고 매수일이 남는 폭을 다 쓴다 —
+                        삭제를 매수일과 반반으로 나누면 360 에서 날짜 칸이 123px 이라 달력 아이콘이
+                        마지막 글자를 덮었다('2026-11-3(', 모바일 최종 점검). 삭제는 40×40 아이콘이다.
+                        한 줄을 다 쓰는 삭제 버튼은 매수일 옆이 비어 빠진 칸처럼 보였다 (shell-11).
+                        넓은 화면은 sm:contents 로 이 묶음이 없는 것처럼 되어 예전 5칸 그대로다. */}
+                    <div className="col-span-2 flex items-center gap-2 sm:contents">
+                      <input
+                        type="date" value={r.date} max={today}
+                        onChange={e => setRow(i, { date: e.target.value })}
+                        aria-label="매수일"
+                        className="rounded-lg border border-[#1e2d40] bg-[#0d1526] px-2 py-2 text-sm max-sm:min-w-0 max-sm:flex-1 text-[#e2e8f0] outline-none focus:border-[#10b981]"
+                      />
 
-                    <button
-                      onClick={() => { setRows(rs => (rs.length > 1 ? rs.filter((_, k) => k !== i) : [emptyRow(market)])); setMergeNote('') }}
-                      aria-label="행 삭제"
-                      className="col-span-2 sm:col-span-1 flex items-center justify-center gap-1 rounded-lg border border-[#1e2d40] py-1.5 text-[11px] text-[#4a5568] transition hover:bg-[#0d1526] hover:text-[#ef4444] sm:border-0 sm:py-0 sm:text-0">
-                      <Trash2 size={14} />
-                      <span className="sm:hidden">이 종목 삭제</span>
-                    </button>
+                      <button
+                        onClick={() => { setRows(rs => (rs.length > 1 ? rs.filter((_, k) => k !== i) : [emptyRow(market)])); setMergeNote('') }}
+                        aria-label="행 삭제" title="이 종목 삭제"
+                        className="flex h-[40px] w-[40px] shrink-0 items-center justify-center gap-1 rounded-lg border border-[#1e2d40] text-[11px] text-[#4a5568] transition hover:bg-[#0d1526] hover:text-[#ef4444] sm:h-auto sm:w-auto sm:border-0 sm:py-0 sm:text-0">
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
                   </div>
 
                   {r.error && <p className="mt-1 pl-1 text-[11px] text-[#ef4444]">{r.error}</p>}
@@ -532,7 +564,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
                     items={sug.i === i ? sug.list : NO_SUGGESTIONS}
                     highlighted={sugIdx}
                     onPick={s => pickSuggestion(i, s)}
-                    minWidth={288}
+                    minWidth={rowCards ? 0 : 288}
                   />
                 </div>
               ))}
@@ -618,12 +650,21 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
           )}
         </div>
 
-        {/* 하단 버튼 */}
+        {/* 하단 버튼.
+            휴대폰: 못 넘어가는 이유를 한 줄 전체로 먼저 보이고(잘라내지 않는다), 그 아래
+            [취소 | 다음] 을 한 줄에 둔다. 넓은 화면은 예전처럼 좌우 끝 (모바일 검수 shell-07). */}
         {step > 0 && (
-          <div className="flex flex-shrink-0 items-center justify-between border-t border-[#1e2d40] px-6 py-4">
+          <div className="flex-shrink-0 border-t border-[#1e2d40] px-6 py-4 [@media(max-height:480px)]:py-2">
+            {step === 1 && !canNext && (
+              <p className="mb-2 break-keep text-[11px] leading-relaxed text-[#f59e0b] sm:hidden">
+                {blockers[0] ?? `${dups[0]?.label}: 같은 종목이 여러 줄에 있습니다`}
+                {blockers.length + dups.length > 1 ? ` 외 ${blockers.length + dups.length - 1}건` : ''}
+              </p>
+            )}
+            <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-2 sm:flex sm:justify-between">
             <button
               onClick={() => (step === 1 ? onClose() : setStep(1))}
-              className="rounded-lg border border-[#2d3f56] px-4 py-2 text-sm font-medium text-[#94a3b8] transition hover:bg-[#0d1526]">
+              className="h-11 whitespace-nowrap rounded-lg border border-[#2d3f56] px-5 text-sm font-medium text-[#94a3b8] transition hover:bg-[#0d1526] sm:h-auto sm:px-4 sm:py-2">
               {step === 1 ? '취소' : '이전'}
             </button>
 
@@ -631,7 +672,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
               <div className="flex min-w-0 items-center gap-3">
                 {/* 왜 못 넘어가는지 버튼 옆에 말한다 — 비활성 버튼만 있으면 이유를 모른다. */}
                 {!canNext && (
-                  <span className="min-w-0 truncate text-[11px] text-[#f59e0b]"
+                  <span className="hidden min-w-0 truncate text-[11px] text-[#f59e0b] sm:inline"
                         title={[...blockers, ...dups.map(d => `${d.label}: 같은 종목이 여러 줄`)].join('\n')}>
                     {blockers[0] ?? `${dups[0]?.label}: 같은 종목이 여러 줄에 있습니다`}
                     {blockers.length + dups.length > 1 ? ` 외 ${blockers.length + dups.length - 1}건` : ''}
@@ -640,7 +681,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
                 <button
                   onClick={() => { setError(''); setStep(2) }}
                   disabled={!canNext}
-                  className="flex flex-shrink-0 items-center gap-1.5 rounded-lg bg-[#10b981] px-5 py-2 text-sm font-semibold text-white transition hover:bg-[#059669] disabled:opacity-50">
+                  className="flex h-11 w-full flex-shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-[#10b981] px-5 text-sm font-semibold text-white transition hover:bg-[#059669] disabled:opacity-50 sm:h-auto sm:w-auto sm:py-2">
                   다음 <ArrowRight size={15} />
                 </button>
               </div>
@@ -648,14 +689,16 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
               <button
                 onClick={() => { void submit() }}
                 disabled={busy || (filled.length === 0 && cashNum <= 0)}
-                className="flex items-center gap-1.5 rounded-lg bg-[#10b981] px-5 py-2 text-sm font-semibold text-white transition hover:bg-[#059669] disabled:opacity-50">
+                className="flex h-11 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-[#10b981] px-5 text-sm font-semibold text-white transition hover:bg-[#059669] disabled:opacity-50 sm:h-auto sm:w-auto sm:py-2">
                 {busy ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />}
                 포트폴리오 등록 완료
               </button>
             )}
+            </div>
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }

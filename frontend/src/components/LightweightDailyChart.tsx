@@ -55,6 +55,9 @@ type Props = {
    *  문자열로 받는다 — 객체면 부모가 렌더할 때마다 새 값이라 차트가 매번 다시 만들어진다. */
   badgeText?: string | null
   badgeTitle?: string
+  /** 범례 자리. 'overlay'(기본) 는 차트 왼쪽 위에 겹쳐 그린다. 'strip' 은 차트 **위의 띠**로
+   *  뺀다 — 휴대폰 폭에서 겹친 범례가 두세 줄로 접혀 캔들과 고점을 덮었다 (모바일 점검 td-9). */
+  legendMode?: 'overlay' | 'strip'
 }
 
 // 가격 패널 위 여백(높이 비율). 아래 여백은 0 밑의 눈금이 생기지 않는 만큼만 준다.
@@ -70,7 +73,8 @@ const line = (rows: OHLCVPoint[], key: keyof OHLCVPoint) =>
     return typeof v === 'number' && Number.isFinite(v) ? [{ time: r.date as Time, value: v }] : []
   })
 
-export default function LightweightDailyChart({ ohlcv, unit, palette: P, overlays, liveDate, stale, missingDate, badgeText, badgeTitle = '' }: Props) {
+export default function LightweightDailyChart({ ohlcv, unit, palette: P, overlays, liveDate, stale, missingDate, badgeText, badgeTitle = '', legendMode = 'overlay' }: Props) {
+  const strip = legendMode === 'strip'
   const hostRef   = useRef<HTMLDivElement>(null)
   const legendRef = useRef<HTMLDivElement>(null)
   const chartRef  = useRef<IChartApi | null>(null)
@@ -214,28 +218,52 @@ export default function LightweightDailyChart({ ohlcv, unit, palette: P, overlay
       const f = (v: number) => formatUnitPrice(v, unit)
       const ma = (label: string, v: number | null, color: string) =>
         v == null ? '' : `<span style="color:${color};margin-right:10px">${label} ${f(v)}</span>`
+      const kv = (k: string, v: number) => ` <span style="color:${P.muted}${strip ? ';margin-right:3px' : ''}">${k}</span><span style="color:${c}">${f(v)}</span>`
+      const head =
+        `<span style="color:${P.muted}">${r.date}</span>` +
+        (r.date === liveDate ? ` <span style="color:${P.ma20}">장중</span>` : '')
+      const change = chg == null ? '' : ` <span style="color:${c}">(${chg > 0 ? '+' : ''}${chg.toFixed(2)}%)</span>`
+      const badge = badgeText ? ` <span title="${esc(badgeTitle)}" style="margin-left:6px;padding:0 4px;border:1px solid ${P.border};border-radius:3px;color:${P.muted};font-size:${strip ? 11 : 10}px;pointer-events:auto;cursor:help">${esc(badgeText)}</span>` : ''
+      // 띠 모드는 마지막 봉에만 붙이던 '받지 못함' 문장을 늘 보여 준다 — 손가락으로 차트를
+      // 훑을 때마다 문장이 나타났다 사라지면 띠 높이가 바뀌어 차트가 위아래로 흔들린다.
+      // 문장은 데이터 전체(마지막 봉)에 관한 것이라 마지막 봉 날짜로 적는다.
+      const lastDate = ohlcv[ohlcv.length - 1].date
+      const staleDate = strip ? lastDate : r.date
+      const staleMsg = stale && (strip || i === ohlcv.length - 1)
+        ? `<div style="color:${P.ma20}">${missingDate && missingDate > staleDate
+            ? `${esc(missingDate)} 세션 일봉을 아직 받지 못해 ${staleDate} 까지 표시합니다`
+            : missingDate
+              ? `${esc(missingDate)} 세션 일봉을 받지 못해 그 날 봉이 비어 있습니다`
+              : `최신 시세를 받지 못해 ${staleDate} 까지 표시합니다`}</div>` : ''
+      const maLine = (() => {
+        const on = overlaysRef.current.ma
+        const parts = (on[20] ? ma('MA20', r.ma20, P.ma20) : '') + (on[50] ? ma('MA50', r.ma50, P.ma50) : '')
+                    + (on[200] ? ma('MA200', r.ma200, P.ma200) : '')
+        return parts ? `<div>${parts}</div>` : ''
+      })()
+      if (strip) {
+        // 띠: 1줄 날짜·종가·등락, 2줄 시가·고가·저가, 3줄 이평선. 줄 수가 고정이고 각 줄은
+        // 한 줄로 고정(넘치면 말줄임)이라 커서를 옮겨도, MA 를 켜고 꺼도 띠 높이가 그대로다.
+        // 예전에는 이평선 줄이 값이 있을 때만 생겨 초반 봉(MA 값 없음)으로 손가락을 끌면
+        // 띠가 17px 줄며 차트가 손가락 밑에서 튀었다 (모바일 검증 td-9b).
+        const one = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis'
+        const on = overlaysRef.current.ma
+        const cells = ([[20, r.ma20, P.ma20], [50, r.ma50, P.ma50], [200, r.ma200, P.ma200]] as const)
+          .filter(([p]) => on[p])
+        // 값이 없는 칸은 '—' (0 이 아니다 — §2.3). 칸마다 폭을 나눠 세 개를 켜도 한 줄이다.
+        const maStrip = cells.length
+          ? `<div style="display:flex;gap:8px;min-width:0">${cells.map(([p, v, color]) =>
+              `<span style="flex:1 1 0;min-width:0;${one};color:${color}">MA${p} ${v == null ? '—' : f(v)}</span>`).join('')}</div>`
+          : `<div style="${one};color:${P.muted}">이동평균선 꺼짐</div>`
+        el.innerHTML =
+          `<div style="${one}">${head}${kv('종', r.close)}${change}${badge}</div>` +
+          `<div style="${one}">${kv('시', r.open).slice(1)}${kv('고', r.high)}${kv('저', r.low)}</div>` +
+          maStrip + staleMsg
+        return
+      }
       el.innerHTML =
-        `<div><span style="color:${P.muted}">${r.date}</span>` +
-        (r.date === liveDate ? ` <span style="color:${P.ma20}">장중</span>` : '') +
-        ` <span style="color:${P.muted}">시</span><span style="color:${c}">${f(r.open)}</span>` +
-        ` <span style="color:${P.muted}">고</span><span style="color:${c}">${f(r.high)}</span>` +
-        ` <span style="color:${P.muted}">저</span><span style="color:${c}">${f(r.low)}</span>` +
-        ` <span style="color:${P.muted}">종</span><span style="color:${c}">${f(r.close)}</span>` +
-        (chg == null ? '' : ` <span style="color:${c}">(${chg > 0 ? '+' : ''}${chg.toFixed(2)}%)</span>`) +
-        (badgeText ? ` <span title="${esc(badgeTitle)}" style="margin-left:6px;padding:0 4px;border:1px solid ${P.border};border-radius:3px;color:${P.muted};font-size:10px;pointer-events:auto;cursor:help">${esc(badgeText)}</span>` : '') +
-        `</div>` +
-        (stale && i === ohlcv.length - 1
-          ? `<div style="color:${P.ma20}">${missingDate && missingDate > r.date
-              ? `${esc(missingDate)} 세션 일봉을 아직 받지 못해 ${r.date} 까지 표시합니다`
-              : missingDate
-                ? `${esc(missingDate)} 세션 일봉을 받지 못해 그 날 봉이 비어 있습니다`
-                : `최신 시세를 받지 못해 ${r.date} 까지 표시합니다`}</div>` : '') +
-        (() => {
-          const on = overlaysRef.current.ma
-          const parts = (on[20] ? ma('MA20', r.ma20, P.ma20) : '') + (on[50] ? ma('MA50', r.ma50, P.ma50) : '')
-                      + (on[200] ? ma('MA200', r.ma200, P.ma200) : '')
-          return parts ? `<div>${parts}</div>` : ''
-        })()
+        `<div>${head}${kv('시', r.open)}${kv('고', r.high)}${kv('저', r.low)}${kv('종', r.close)}${change}${badge}</div>` +
+        staleMsg + maLine
     }
     let lastIdx = ohlcv.length - 1
     const onMove = (p: MouseEventParams<Time>) => {
@@ -257,7 +285,7 @@ export default function LightweightDailyChart({ ohlcv, unit, palette: P, overlay
       maRef.current = []; bbRef.current = []; repaintRef.current = null; fitBottomRef.current = null
     }
     // overlays 는 일부러 뺐다 — 아래 effect 가 선만 숨긴다.
-  }, [ohlcv, unit, P, liveDate, stale, missingDate, badgeText, badgeTitle])
+  }, [ohlcv, unit, P, liveDate, stale, missingDate, badgeText, badgeTitle, strip])
 
   useEffect(() => {
     overlaysRef.current = overlays
@@ -267,6 +295,25 @@ export default function LightweightDailyChart({ ohlcv, unit, palette: P, overlay
     repaintRef.current?.()
     fitBottomRef.current?.()
   }, [overlays, ohlcv, unit, P, badgeText, badgeTitle])
+
+  if (strip) {
+    return (
+      <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column' }}>
+        <div
+          ref={legendRef}
+          style={{
+            // 세 줄(17px)+위아래 4px+테두리 1px — 첫 그리기 전에도 자리를 잡아 둬 차트가 밀려 내려오지 않는다.
+            flexShrink: 0, padding: '4px 10px', minHeight: 3 * 17 + 8 + 1, borderBottom: `1px solid ${P.border}`,
+            fontSize: 12, lineHeight: '17px', color: P.text, fontVariantNumeric: 'tabular-nums',
+            wordBreak: 'keep-all', pointerEvents: 'none',
+          }}
+        />
+        <div style={{ position: 'relative', flex: 1, minHeight: 0 }}>
+          <div ref={hostRef} style={{ position: 'absolute', inset: 0 }} />
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div style={{ position: 'relative', width: '100%', height: '100%' }}>

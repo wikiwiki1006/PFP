@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Search, ChevronLeft, ChevronRight, X } from 'lucide-react'
-import { useIsMobile } from '@/lib/useIsMobile'
+import { LANDSCAPE_PHONE_QUERY, useCompactTiming, useMediaQuery, useShortWideTouch } from './compactLayout'
 import { getSignalScan, getSignalScore } from '@/api'
 import { getMarket } from '@/lib/market'
 import BollingerChart from './BollingerChart'
@@ -10,7 +10,7 @@ import { scoreStaleness, shortDay } from './asOf'
 import type { SignalScanPick, SignalScanResult } from '@/types'
 import TickerLabel from '@/components/TickerLabel'
 import SuggestionList from '@/components/SuggestionList'
-import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
+import { useTickerNames, displayTicker, tickerName } from '@/lib/useTickerNames'
 import { useTickerSearch } from '@/lib/useTickerSearch'
 
 /** 서버가 준 실패 사유. 없으면 null (호출부가 기본 문구를 쓴다).
@@ -24,9 +24,11 @@ function scanErrorMessage(err: unknown): string | null {
 
 function ScoreBar({ label, value, max, color }: { label: string; value: number; max: number; color: string }) {
   const pct = Math.max(0, Math.min(100, (value / max) * 100))
+  // 9px 그대로 둔다 — 휴대폰은 mobile.css 가 12px 로 올린다. `text-xs md:text-[9px]` 는 줄 높이(1rem)가
+  // 데스크탑에 남아 카드가 18px 커졌고, `text-[12px]` 는 index.css 가 모든 폭에서 14px !important 로 올린다.
   return (
     <div className="flex items-center gap-1.5">
-      <span className="text-[9px] text-[#64748b] w-8 shrink-0">{label}</span>
+      <span className="text-[9px] text-[#64748b] w-11 md:w-8 shrink-0">{label}</span>
       <div className="flex-1 h-1 rounded bg-[#1e2d40] overflow-hidden">
         <div className="h-full rounded" style={{ width: `${pct}%`, background: color }} />
       </div>
@@ -42,9 +44,9 @@ function PickRow({
   return (
     <button
       onClick={onClick}
-      className={`w-full text-left px-3 py-2 rounded border transition-colors ${selected ? 'border-[#10b981] bg-[#10b981]/10' : 'border-[#1e2d40] hover:bg-[#0a1525]'}`}
+      className={`w-full text-left px-3 py-2.5 md:py-2 rounded border transition-colors ${selected ? 'border-[#10b981] bg-[#10b981]/10' : 'border-[#1e2d40] hover:bg-[#0a1525]'}`}
     >
-      <div className="flex justify-between items-center">
+      <div className="flex flex-nowrap justify-between items-center gap-2">
         {/* 한국은 종목명이 주, 코드가 보조. 미국은 반대 (TickerLabel 참고) */}
         <TickerLabel ticker={p.ticker} name={p.name} />
         {/* 이 숫자는 상세 화면의 같은 방향 점수와 **같은 값**이다 — 둘 다 스캔이 같은
@@ -60,7 +62,9 @@ function PickRow({
         <span>Vol×{p.volume_ratio.toFixed(1)}</span>
         <span style={{ color: macdUp ? COLOR_UP : COLOR_DOWN }}>MACD {macdUp ? '▲' : '▼'}</span>
       </div>
-      <div className="mt-1.5 space-y-1">
+      {/* 휴대폰은 두 줄(이름·점수 / RSI·Vol·MACD)만 — 막대 셋까지 넣으면 한 칸이 134px 이라
+          매수 10개를 지나야 매도 목록이 나왔다. 막대는 상세 서랍에 같은 값이 있다. */}
+      <div className="hidden md:block mt-1.5 space-y-1">
         <ScoreBar label="수급"   value={p.components.volume}   max={40} color={color} />
         <ScoreBar label="모멘텀" value={p.components.momentum} max={30} color={color} />
         <ScoreBar label="RSI"    value={p.components.rsi}      max={30} color={color} />
@@ -71,15 +75,17 @@ function PickRow({
 
 /** 매수 또는 매도 목록 한 칸. 렌더 안에서 컴포넌트를 정의하면 렌더마다 새 타입이
     되어 React 가 목록 전체를 다시 마운트한다 — 모듈 수준에 둔다. */
-function SideList({ title, color, picks, level, note, kind, selected, onSelect }: {
+function SideList({ title, color, picks, level, note, kind, selected, onSelect, hideTitle = false }: {
   title: string; color: string; picks: SignalScanPick[]
   level?: number; note?: string; kind: 'long' | 'short'
   selected: string | null; onSelect: (t: string) => void
+  /** 휴대폰은 위 매수/매도 전환 버튼이 제목 역할을 한다 */
+  hideTitle?: boolean
 }) {
   return (
     <div>
       <div className="text-[11px] font-bold tracking-widest mb-1.5 flex items-center gap-1.5 flex-wrap" style={{ color }}>
-        {title} <span className="text-[#374151]">{picks.length}</span>
+        {!hideTitle && <>{title} <span className="text-[#374151]">{picks.length}</span></>}
         {!!level && (
           <span className="text-[9px] font-normal text-[#f59e0b] normal-case tracking-normal"
             title="원래 기준으로 top 10이 안 채워져 조건을 완화했습니다.">
@@ -106,8 +112,11 @@ function SideList({ title, color, picks, level, note, kind, selected, onSelect }
     `listAsOf` 는 왼쪽 목록의 기준일(스캔 날짜)이다. 상세가 스캔 스냅샷(basis=scan)인데 그 점수가
     나온 스캔의 날짜(`scan_as_of`)가 목록과 다르면 — 목록을 받은 뒤 스캔이 새로 돌았다 — `onStale` 로 목록을 다시
     받는다. 그러지 않으면 같은 종목이 목록과 상세에서 다른 날의 점수로 나온다. */
-function TickerScoreCard({ ticker, listAsOf, onStale }: {
+function TickerScoreCard({ ticker, listAsOf, onStale, compact = false }: {
   ticker: string; listAsOf?: string | null; onStale?: () => void
+  /** 휴대폰 서랍: 점수 두 개를 한 줄 알약으로, 막대는 '자세히' 안에 — 카드 둘(각 240px)이
+      서랍 첫 화면을 다 차지해 차트가 안 보였다 (모바일 검수 timing-02). */
+  compact?: boolean
 }) {
   const q = useQuery({
     // 시장을 키에 넣는다 (§1.1) — 같은 문자열 티커가 시장마다 다른 응답일 수 있다.
@@ -159,8 +168,41 @@ function TickerScoreCard({ ticker, listAsOf, onStale }: {
         </span>
       )}
     </div>
+    {compact ? (
+      <details className="group">
+        <summary className="list-none [&::-webkit-details-marker]:hidden cursor-pointer select-none flex flex-nowrap items-center gap-2 min-h-[44px]">
+          {sides.map(({ key, side, pass, label, color }) => (
+            <span key={key} className={`flex-1 min-w-0 h-10 px-1 flex flex-nowrap items-center justify-center gap-1 rounded-full border whitespace-nowrap overflow-hidden ${side ? '' : 'border-[#1e2d40]'}`}
+              style={side ? { borderColor: `${color}55`, background: `${color}12` } : undefined}>
+              <span className="text-[12px]" style={{ color: side ? color : '#64748b' }}>{label}</span>
+              {side ? (
+                <span className="font-mono font-bold" style={{ color }}>
+                  <span className="text-[17px]">{side.score}</span><span className="text-[11px] text-[#64748b]">/100</span>
+                </span>
+              ) : (
+                <span className="text-[12px] text-[#64748b]">계산 불가</span>
+              )}
+              {side && !pass && <span className="text-[11px] text-[#64748b]" title="1차 필터 미통과 · 참고용">참고</span>}
+            </span>
+          ))}
+          <span className="shrink-0 text-[12px] text-[#94a3b8] flex flex-nowrap items-center gap-0.5">
+            자세히<span className="transition-transform group-open:rotate-180" aria-hidden>▾</span>
+          </span>
+        </summary>
+        <div className="grid grid-cols-1 gap-2 mt-2">
+          {renderSides()}
+        </div>
+      </details>
+    ) : (
     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-      {sides.map(({ key, side, pass, label, color }) => {
+      {renderSides()}
+    </div>
+    )}
+    </div>
+  )
+
+  function renderSides() {
+    return sides.map(({ key, side, pass, label, color }) => {
         if (!side) {
           return (
             <div key={key} className="border border-[#1e2d40] rounded p-2.5 flex items-center justify-center text-[11px] text-[#374151]">
@@ -188,10 +230,8 @@ function TickerScoreCard({ ticker, listAsOf, onStale }: {
             </div>
           </div>
         )
-      })}
-    </div>
-    </div>
-  )
+      })
+  }
 }
 
 export default function TradeSignalsPanel() {
@@ -200,8 +240,16 @@ export default function TradeSignalsPanel() {
   const [sidebarOpen,  setSidebarOpen]  = useState(true)
   // 모바일: 종목을 고르면 오른쪽에서 상세 서랍이 나온다. 예전에는 목록 아래에 상세가
   // 쌓여 차트를 보려면 목록을 끝까지 내려야 했고, 다른 종목을 보려면 다시 올라와야 했다.
-  const isMobile = useIsMobile()
+  // 휴대폰 = 좁은 화면 또는 가로로 눕힌 휴대폰(키 낮은 터치). 폭만 보면 아이폰 13 을 눕히는 순간
+  // 데스크탑 배치로 바뀌어 서랍·전체 화면 차트가 닫혔다 (compactLayout.ts).
+  const isMobile = useCompactTiming()
+  const shortWide = useShortWideTouch()
+  // 가로로 눕힌 휴대폰은 서랍에서 차트를 점수 카드보다 먼저 둔다 — 키 360~412px 에 점수 카드(약 100px)가
+  // 위에 있으면 처음 열었을 때 캔들이 화면 아래로 밀렸다 (모바일 최종 점검).
+  const landscape = useMediaQuery(LANDSCAPE_PHONE_QUERY)
   const [drawerOpen, setDrawerOpen] = useState(false)
+  // 휴대폰은 매수·매도 목록을 한 번에 하나만 (위 전환 버튼). 데스크탑은 둘 다 쌓아 보인다.
+  const [mobileSide, setMobileSide] = useState<'long' | 'short'>('long')
   const pick = useCallback((t: string) => { setSelected(t); setDrawerOpen(true) }, [])
   // 검색칸 — 상단 검색과 같은 자동완성·코드 해석 (Q-12). 한국은 이름으로 찾는다 — 코드를
   // 화면 어디에도 안 보여 주므로 사용자가 코드를 알 방법이 없다. 고르면 칸을 비운다.
@@ -237,8 +285,11 @@ export default function TradeSignalsPanel() {
   // 모바일에서는 목록과 차트를 좌우로 나눌 폭이 없다.
   // 위아래로 쌓아 차트가 화면 폭을 온전히 쓰게 한다.
   return (
-    <div className="md:h-full flex flex-col md:flex-row relative">
-      {/* sidebar toggle tab */}
+    <div className={shortWide ? 'flex flex-col relative' : 'md:h-full flex flex-col md:flex-row relative'}>
+      {/* sidebar toggle tab — 데스크탑 전용. 휴대폰에는 접을 옆 칸이 없다: 그려 두면 목록 위에 떠
+          점수를 가리고, 누르면 목록이 통째로 사라졌다 (모바일 검수 timing-01). `hidden md:flex` 만으로는
+          전역 mobile.css 의 아이콘 버튼 규칙(display:inline-flex)에 져서 렌더 자체를 막는다. */}
+      {!isMobile && (
       <button
         onClick={() => setSidebarOpen(v => !v)}
         title={sidebarOpen ? '패널 닫기' : '패널 열기'}
@@ -247,10 +298,13 @@ export default function TradeSignalsPanel() {
       >
         {sidebarOpen ? <ChevronLeft className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
       </button>
+      )}
 
-      {/* left list panel */}
-      {sidebarOpen && (
-        <div className="w-full md:w-[300px] flex-shrink-0 md:overflow-y-auto border-b md:border-b-0 md:border-r border-[#1e2d40] p-3 space-y-3">
+      {/* left list panel — 휴대폰은 늘 연다 (접는 단추가 없다) */}
+      {(sidebarOpen || isMobile) && (
+        <div className={shortWide
+          ? 'w-full flex-shrink-0 border-b border-[#1e2d40] p-3 space-y-3'
+          : 'w-full md:w-[300px] flex-shrink-0 md:overflow-y-auto border-b md:border-b-0 md:border-r border-[#1e2d40] p-3 space-y-3'}>
           {/* search */}
           <div className="relative">
             <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#374151]" />
@@ -280,14 +334,34 @@ export default function TradeSignalsPanel() {
 
           {scanQ.data && (() => {
             const d = scanQ.data
+            const showLong  = !isMobile || mobileSide === 'long'
+            const showShort = !isMobile || mobileSide === 'short'
             return (
               <>
+                {/* 휴대폰: 매수/매도 전환. 둘을 쌓으면 매도 목록이 매수 10칸(~1,400px) 아래에 있었다. */}
+                {isMobile && (
+                  <div className="flex flex-nowrap gap-1.5" role="tablist" aria-label="신호 방향">
+                    {([['long', '매수 신호', COLOR_UP, d.long_picks.length], ['short', '매도 신호', COLOR_DOWN, d.short_picks.length]] as const)
+                      .map(([k, label, color, n]) => (
+                        <button key={k} type="button" role="tab" aria-selected={mobileSide === k}
+                          onClick={() => setMobileSide(k)}
+                          className={`flex-1 min-w-0 h-10 rounded border text-[13px] font-bold whitespace-nowrap transition-colors ${mobileSide === k ? '' : 'border-[#1e2d40] text-[#64748b]'}`}
+                          style={mobileSide === k ? { color, borderColor: color, background: `${color}1a` } : undefined}>
+                          {label} <span className="font-normal opacity-80">{n}</span>
+                        </button>
+                      ))}
+                  </div>
+                )}
+                {showLong && (
                 <SideList title="매수 신호" color={COLOR_UP} kind="long" picks={d.long_picks}
                   level={d.long_filter_level} note={d.long_filter_note}
-                  selected={selected} onSelect={pick} />
+                  selected={selected} onSelect={pick} hideTitle={isMobile} />
+                )}
+                {showShort && (
                 <SideList title="매도 신호" color={COLOR_DOWN} kind="short" picks={d.short_picks}
                   level={d.short_filter_level} note={d.short_filter_note}
-                  selected={selected} onSelect={pick} />
+                  selected={selected} onSelect={pick} hideTitle={isMobile} />
+                )}
                 {/* 스캔 대상 이름은 서버가 유니버스를 고르는 자리에서 같이 준다
                     (`universe_label`). 화면이 "S&P500" 을 박아 두면 한국 화면이 미국
                     유니버스를 스캔했다고 말한다(§1.1). 이름이 없으면 지어내지 않는다. */}
@@ -323,7 +397,7 @@ export default function TradeSignalsPanel() {
         ) : (
           <>
             {/* 한국은 종목명 (사전에 없으면 티커). 이름에는 고정폭을 쓰지 않는다. */}
-            <div className={`text-lg font-bold text-[#e2e8f0] mb-3${names[selected] ? '' : ' font-mono'}`}>
+            <div className={`text-lg font-bold text-[#e2e8f0] mb-3${tickerName(selected, names) ? '' : ' font-mono'}`}>
               {displayTicker(selected, names)}
             </div>
             <TickerScoreCard key={`score-${selected}`} ticker={selected}
@@ -334,39 +408,43 @@ export default function TradeSignalsPanel() {
       </div>
       )}
 
-      {/* 모바일 상세 서랍 — 오른쪽에서 밀려 나온다. 바깥(어두운 막)이나 닫기를 누르면 접힌다. */}
+      {/* 모바일 상세 서랍 — 오른쪽에서 밀려 나온다. 휴대폰 폭에서는 화면을 꽉 채운다(차트 폭이 곧 읽기 쉬움 —
+          예전 94vw 는 차트에서 22px 를 깎았다). 닫기(✕)를 누르면 접힌다. 차트 높이는 BollingerChart 가 화면 높이로 정한다. */}
       {isMobile && selected && (
         <>
           <div
             onClick={() => setDrawerOpen(false)}
             className={`fixed inset-0 z-[60] bg-black/50 transition-opacity ${drawerOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
           />
+          {/* 전역 mobile.css 의 `[role=dialog] > div` (max-height:88vh · 자체 스크롤) 이 머리줄과 본문에
+              걸려 서랍 아래가 비고 머리줄이 따로 스크롤됐다 (timing-14). 직계 자식을 section 으로 감싼다. */}
           <div
             role="dialog" aria-modal="true" aria-label={`${displayTicker(selected, names)} 상세`}
-            className={`fixed top-0 bottom-0 right-0 z-[61] w-[94vw] max-w-[520px] bg-[#0b0f1a] border-l border-[#1e2d40] shadow-2xl flex flex-col transition-transform duration-200 ${drawerOpen ? 'translate-x-0' : 'translate-x-full'}`}
+            className={`fixed top-0 bottom-0 right-0 z-[61] w-full max-w-[520px] bg-[#0b0f1a] border-l border-[#1e2d40] shadow-2xl transition-transform duration-200 ${drawerOpen ? 'translate-x-0' : 'translate-x-full'}`}
           >
-            <div className="flex-shrink-0 flex items-center gap-2 px-3 py-2.5 border-b border-[#1e2d40] bg-[#060b14] pt-[max(0.625rem,env(safe-area-inset-top))]">
-              <button onClick={() => setDrawerOpen(false)} aria-label="상세 닫기"
-                className="min-w-[44px] min-h-[44px] -ml-2 flex items-center justify-center text-[#94a3b8] active:text-[#e2e8f0]">
-                <ChevronRight className="w-5 h-5" />
-              </button>
-              <div className={`flex-1 min-w-0 truncate text-base font-bold text-[#e2e8f0]${names[selected] ? '' : ' font-mono'}`}>
+            <section className="h-full flex flex-col">
+            <div className="flex-shrink-0 flex flex-nowrap items-center gap-2 pl-3 pr-1 py-1.5 border-b border-[#1e2d40] bg-[#060b14] pt-[max(0.375rem,env(safe-area-inset-top))]">
+              <div className={`flex-1 min-w-0 truncate text-base font-bold text-[#e2e8f0]${tickerName(selected, names) ? '' : ' font-mono'}`}>
                 {displayTicker(selected, names)}
               </div>
+              {/* 44px 고정 크기 — min-w-[..] 는 mobile.css 가 0 으로 지운다 (timing-05) */}
               <button onClick={() => setDrawerOpen(false)} aria-label="닫기"
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center text-[#94a3b8] active:text-[#e2e8f0]">
+                className="w-11 h-11 shrink-0 flex items-center justify-center text-[#94a3b8] active:text-[#e2e8f0]">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="flex-1 overflow-y-auto overscroll-contain p-2 pb-[max(1rem,env(safe-area-inset-bottom))]">
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-2 pb-[max(1rem,env(safe-area-inset-bottom))]">
               {drawerOpen && (
-                <>
-                  <TickerScoreCard key={`score-${selected}`} ticker={selected}
-                    listAsOf={scanQ.data?.as_of ?? null} onStale={refetchScan} />
-                  <BollingerChart key={selected} ticker={selected} height={400} />
-                </>
+                <div className={landscape ? 'flex flex-col' : undefined}>
+                  <div className={landscape ? 'order-2 mt-2' : undefined}>
+                    <TickerScoreCard key={`score-${selected}`} ticker={selected} compact
+                      listAsOf={scanQ.data?.as_of ?? null} onStale={refetchScan} />
+                  </div>
+                  <BollingerChart key={selected} ticker={selected} height={340} />
+                </div>
               )}
             </div>
+            </section>
           </div>
         </>
       )}

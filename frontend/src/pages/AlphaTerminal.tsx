@@ -8,13 +8,13 @@ import ReactMarkdown from 'react-markdown'
 import {
   MessageSquare, RefreshCw,
   Plus, Trash2, Edit3, Check, X, Play, FileText, ChevronRight, ChevronLeft,
-  Download, History, Search, Briefcase,
+  Download, History, Search, Briefcase, Newspaper,
 } from 'lucide-react'
 import {
   getPortfolioMetrics, getEquityCurve, getHoldingsDetail, getSectorWeights,
   getMarketSnapshot, getMarketNews, getMacroData, getEarnings,
   getAnalystFeedback, getMarketSectors,
-  postTrade, postCashFlow, updateHolding, deleteHolding, getHoldings, getHoldingDeletePreview,
+  postTrade, postCashFlow, deleteHolding, getHoldings, getHoldingDeletePreview,
   startDailyBrief, getReportJob, cancelReportJob, getDailyBriefHistory, getDailyBriefFile,
   getIndexPrices, getTrades, updateTrade, deleteTrade, getTickerPrice, searchTickers,
   autoDetectSectors,
@@ -31,6 +31,7 @@ import ConfirmDialog from '@/components/auth/ConfirmDialog'
 import { useDemoQuery } from '@/lib/useDemoQuery'
 import { useAuth } from '@/lib/AuthContext'
 import { useIsMobile } from '@/lib/useIsMobile'
+import { useShortWideTouch } from '@/components/timing/compactLayout'
 // 예시 데이터는 **전부 시장별 접근자(함수)로** 받고, 렌더할 때 부른다. 상수로 받으면
 // 모듈 최상위에서 한 번 고른 값이 박히고, 그건 시장 전환이 전체 새로고침을 유지하는
 // 동안만 맞다.
@@ -46,8 +47,10 @@ import { formatPrice, formatMoney, formatIndex,
 import { macroRows, macroMissingNote, macroSourceLabel, macroMatchesMarket } from '@/lib/macroRows'
 import { formatEventDate } from '@/lib/eventDate'
 import { briefToRestore, createLoadGuard } from '@/lib/briefRestore'
+import { BRIEF_MD_COMPONENTS, briefUrlTransform } from '@/lib/briefLinks'
+import { collectLinkRects, pdfLinkBoxes, snapLinkRectsToInk, PDF_LINK_COLOR } from '@/lib/pdfLinks'
 import { useMarket } from '@/lib/useMarket'
-import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
+import { useTickerNames, displayTicker, tickerName } from '@/lib/useTickerNames'
 import TickerLabel from '@/components/TickerLabel'
 import EquityLwcChart, { EQUITY_LWC_ENABLED } from '@/components/EquityLwcChart'
 import { useTheme } from '@/lib/ThemeContext'
@@ -74,6 +77,7 @@ import {
   tradeTypeLabel, tradeTypeColor, isBuyType, isSellType, adjustSummary, fmtQty,
   moneyMarketOf, hasMarketPrice, shownPnlPct, shownChgPct, sortHoldings,
   deletePreviewMessage, depositNoticeText, historyNoteText, afterHoursLabel, exDividendLabel,
+  HOLDING_SORT_CHOICES, sortChoiceValue, sortFromChoice,
   type HoldingSortKey, type SortDir,
 } from '@/lib/portfolioView'
 import type { EquityCurvePoint, HoldingDeletePreview, PortfolioMetrics } from '@/types'
@@ -360,20 +364,78 @@ const AUTO_SECTOR_TRIES = 3
 const AUTO_SECTOR_RETRY_MS = 4_000
 
 // ── Metric Pill ───────────────────────────────────────────────────────────────
-function Pill({ label, value, color, title }: { label: string; value: string; color?: string; title?: string }) {
+// md 이상은 가로 띠의 알약, 휴대폰은 격자의 칸 (모바일 감사 T-09 — 8개 알약 띠가 711px 이라
+// 누적 수익·실현 손익·베타·변동성이 옆으로 밀어야만 보였다). 휴대폰 크기는 여기 클래스가 정한다 —
+// mobile.css 의 `.metric-pill*` 규칙(띠용 여백·11px 라벨)이 걸리지 않게 그 클래스 이름은 쓰지 않는다.
+// phone: 가로로 눕힌 휴대폰(폭 768 이상)의 카드 모양 — `md:` 클래스를 빼고 4열 격자에 한 칸씩
+// (휴대폰 6열 격자의 col-span 도 뺀다). 순서(order-first)는 휴대폰과 같다: 총 자산·실현 손익이 맨 앞.
+const phoneCls = (c?: string) => c?.split(/\s+/).filter(t => !t.startsWith('md:') && !t.startsWith('col-span-')).join(' ')
+function Pill({ label, value, color, title, className, phone = false }: {
+  label: string; value: string; color?: string; title?: string; className?: string; phone?: boolean
+}) {
   return (
-    <div className="metric-pill text-center px-6 py-3 border-r border-[#1e2d40] last:border-r-0 flex-shrink-0"
+    <div className={cn(
+      'min-w-0 rounded-md border border-[#1e2d40] bg-[#0b1220] px-2.5 py-1.5 text-left',
+      !phone && 'md:rounded-none md:border-0 md:border-r md:bg-transparent md:text-center md:px-6 md:py-3 md:last:border-r-0 md:flex-shrink-0',
+      phone ? phoneCls(className) : className,
+    )}
          title={title}>
-      <div className="metric-pill-label text-[14px] text-[#94a3b8] font-bold tracking-widest uppercase">{label}</div>
+      <div className={cn('text-[0.75rem] text-[#94a3b8] font-bold tracking-normal uppercase whitespace-nowrap', !phone && 'md:text-[17px] md:tracking-widest')}>{label}</div>
       {/* 색 미지정(중립) 값은 인라인 style 대신 클래스로 — 라이트모드에서 light-theme.css 가
           text-[#e2e8f0] 를 검정으로 재정의해야 흰 배경에서 읽힌다. 인라인 style 은 그 재정의가 닿지 않는다. */}
       <div
-        className={`metric-pill-value text-[22px] font-mono font-bold mt-0.5 tabular-nums${color ? '' : ' text-[#e2e8f0]'}`}
+        className={`text-[15px]${phone ? '' : ' md:text-[22px]'} font-mono font-bold mt-0.5 tabular-nums whitespace-nowrap${color ? '' : ' text-[#e2e8f0]'}`}
         style={color ? { color } : undefined}
       >{value}</div>
     </div>
   )
 }
+
+// ── 휴대폰 입력 화면 ─────────────────────────────────────────────────────────
+// 매수/매도·매도·입출금·거래 수정을 휴대폰에서는 **화면 전체**로 연다 (md 이상은 각자 인라인).
+//
+// 예전에는 아래에서 올라오는 시트(items-end)였다. 두 가지가 깨졌다 (모바일 감사 T-01·T-08):
+//  - 화상 키보드는 보이는 영역만 줄인다(iOS·안드로이드 크롬 기본). 바닥에 붙은 시트의 입력칸·
+//    확인 버튼이 키보드 뒤로 갔고, 종목 제안 목록은 위로 펴져 제목과 ✕ 를 덮었다.
+//  - 배경을 누르면 닫혔는데, 시트를 연 손가락의 합성 click 이 막 생긴 배경에 떨어져 열리자마자
+//    닫혔다 (매도 버튼이 pointerdown 으로 열던 때). 전체 화면에는 '배경' 이 없다.
+// 입력칸이 화면 위쪽에 있으니 키보드가 올라와도 가리지 않고, 닫기는 머리글의 ✕ 하나다.
+function MobileSheet({ label, title, titleClass, onClose, children }: {
+  label: string
+  title: React.ReactNode
+  titleClass?: string
+  onClose: () => void
+  children: React.ReactNode
+}) {
+  return (
+    <div role="dialog" aria-modal="true" aria-label={label}
+      className="md:hidden fixed inset-0 z-[110] flex flex-col bg-[#0b0f1a]">
+      <div className="flex-shrink-0 flex flex-nowrap items-center justify-between gap-2 border-b border-[#1e2d40] bg-[#060b14] pl-4 pr-1.5 py-1.5 pt-[max(0.375rem,env(safe-area-inset-top))]">
+        <h3 className={cn('min-w-0 text-[15px] font-bold text-[#e2e8f0] break-keep', titleClass)}>{title}</h3>
+        <button type="button" onClick={onClose} aria-label="닫기"
+          className="flex h-11 w-11 flex-shrink-0 [align-items:center] justify-center rounded-lg text-[#94a3b8] hover:bg-[#0d1526] hover:text-[#e2e8f0]">
+          <X className="w-5 h-5" />
+        </button>
+      </div>
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-4 pb-[calc(1.5rem+env(safe-area-inset-bottom))] space-y-4">
+        {children}
+      </div>
+    </div>
+  )
+}
+
+/** 휴대폰 입력 화면의 칸 하나 — 자리표시자만으로는 무슨 칸인지 입력하는 동안 사라진다. */
+function SheetField({ label, children, className }: { label: string; children: React.ReactNode; className?: string }) {
+  return (
+    <label className={cn('block min-w-0', className)}>
+      <span className="mb-1 block text-[12px] font-semibold text-[#94a3b8] break-keep">{label}</span>
+      {children}
+    </label>
+  )
+}
+
+// 휴대폰 입력 화면의 입력칸 — 높이 44px, 폭은 칸을 꽉 채운다. 글씨 16px 은 iOS 확대 방지.
+const SHEET_INPUT = 'block w-full min-w-0 h-11 rounded-lg border border-[#1e2d40] bg-[#0b1220] px-3 text-[16px] text-[#e2e8f0] placeholder-[#334155] focus:outline-none focus:border-[#10b981]'
 
 // ── Clock ─────────────────────────────────────────────────────────────────────
 function Clock() {
@@ -392,11 +454,11 @@ function Clock() {
                     gap-3 md:gap-2 px-3 md:px-5 py-1 md:py-3">
       <div className="flex items-center gap-1.5 md:gap-3">
         <span className="text-[9px] md:text-[11px] text-[#64748b] md:text-[#94a3b8] font-bold tracking-wide">서울</span>
-        <span className="text-[11px] md:text-[16px] font-mono font-semibold md:font-bold text-[#94a3b8] md:text-[#e2e8f0] tabular-nums">{kr}</span>
+        <span className="text-[11px] md:text-[13px] font-mono font-semibold md:font-bold text-[#94a3b8] md:text-[#e2e8f0] tabular-nums">{kr}</span>
       </div>
       <div className="flex items-center gap-1.5 md:gap-3">
         <span className="text-[9px] md:text-[11px] text-[#64748b] md:text-[#94a3b8] font-bold tracking-wide">뉴욕</span>
-        <span className="text-[11px] md:text-[16px] font-mono font-semibold md:font-bold text-[#94a3b8] md:text-[#cbd5e1] tabular-nums">{ny}</span>
+        <span className="text-[11px] md:text-[13px] font-mono font-semibold md:font-bold text-[#94a3b8] md:text-[#cbd5e1] tabular-nums">{ny}</span>
       </div>
     </div>
   )
@@ -882,11 +944,15 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
 
   return (
     <div className="px-4 pt-3 pb-3 border-b border-[#1e2d40]">
-      <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
-        <div className="flex items-center gap-4 flex-wrap">
-          <span className="text-[11px] text-[#cbd5e1] font-bold tracking-[3px] uppercase">포트폴리오 수익률</span>
-          <div className="flex items-center gap-2">
-            <svg width="20" height="5"><line x1="0" y1="2.5" x2="20" y2="2.5" stroke="#00e6ff" strokeWidth="2.5" /></svg>
+      {/* 휴대폰: 제목 한 줄 → 범례 2열 → 비교 지수·기간 선택을 각각 화면 폭 한 줄 (모바일 감사 T-13).
+          한 줄에 흘리면 자간 3px 제목이 '포 트 폴 리 오' 로 벌어지고, 벤치마크 범례가 홀로 다음 줄로
+          떨어져 선(---)과 값이 갈라졌다. md 이상은 예전 그대로 한 줄. */}
+      <div className="flex flex-col gap-2 mb-3 md:flex-row md:items-center md:justify-between md:flex-wrap">
+        <div className="flex flex-col gap-1.5 md:flex-row md:items-center md:gap-4 md:flex-wrap">
+          <span className="text-[11px] text-[#cbd5e1] font-bold tracking-normal md:tracking-[3px] uppercase">포트폴리오 수익률</span>
+          <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-x-3 gap-y-1 md:flex md:items-center md:gap-4 md:flex-wrap">
+          <div className="flex flex-nowrap items-center gap-2 whitespace-nowrap">
+            <svg width="20" height="5" className="flex-shrink-0 self-center"><line x1="0" y1="2.5" x2="20" y2="2.5" stroke="#00e6ff" strokeWidth="2.5" /></svg>
             <span className="text-sm font-mono font-bold tabular-nums"
               style={{ color: portPct == null ? '#64748b' : portPct >= 0 ? '#10b981' : '#ef4444' }}>
               {fp(portPct, 2)}
@@ -900,8 +966,8 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
             )}
           </div>
           {(bm === 'benchmark' || bm === 'both') && (
-            <div className="flex items-center gap-2">
-              <svg width="20" height="5">
+            <div className="flex flex-nowrap items-center gap-2 whitespace-nowrap min-w-0">
+              <svg width="20" height="5" className="flex-shrink-0 self-center">
                 <line x1="0" y1="2.5" x2="5" y2="2.5" stroke="#dc143c" strokeWidth="1.5" />
                 <line x1="7" y1="2.5" x2="12" y2="2.5" stroke="#dc143c" strokeWidth="1.5" />
                 <line x1="14" y1="2.5" x2="20" y2="2.5" stroke="#dc143c" strokeWidth="1.5" />
@@ -912,8 +978,8 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
             </div>
           )}
           {(bm === 'nasdaq' || bm === 'both') && (
-            <div className="flex items-center gap-2">
-              <svg width="20" height="5">
+            <div className="flex flex-nowrap items-center gap-2 whitespace-nowrap min-w-0">
+              <svg width="20" height="5" className="flex-shrink-0 self-center">
                 <line x1="0" y1="2.5" x2="5" y2="2.5" stroke="#a78bfa" strokeWidth="1.5" />
                 <line x1="7" y1="2.5" x2="12" y2="2.5" stroke="#a78bfa" strokeWidth="1.5" />
                 <line x1="14" y1="2.5" x2="20" y2="2.5" stroke="#a78bfa" strokeWidth="1.5" />
@@ -923,19 +989,20 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
               </span>
             </div>
           )}
+          </div>
           {zoomDomain && (
             <button onClick={resetZoom}
-              className="text-[10px] font-bold px-2 py-0.5 rounded border border-[#f59e0b]/50 text-[#f59e0b] hover:bg-[#f59e0b]/10 transition-colors">
+              className="self-start md:self-auto text-[10px] font-bold px-2 py-0.5 rounded border border-[#f59e0b]/50 text-[#f59e0b] hover:bg-[#f59e0b]/10 transition-colors">
               줌 초기화
             </button>
           )}
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="flex gap-0.5 bg-[#070d18] border border-[#1e2d40] rounded p-0.5">
+        <div className="flex flex-col gap-1.5 md:flex-row md:items-center md:gap-2">
+          <div className="flex flex-nowrap w-full md:w-auto gap-0.5 bg-[#070d18] border border-[#1e2d40] rounded p-0.5">
             {BM_BTNS.map(b => (
               <button key={b.key} onClick={() => setBm(b.key)}
-                className={cn('text-[11px] px-2.5 py-1 rounded font-bold transition-colors duration-100',
+                className={cn('flex-1 md:flex-none min-h-10 md:min-h-0 whitespace-nowrap text-[11px] px-2.5 py-1 rounded font-bold transition-colors duration-100',
                   bm === b.key ? '' : 'text-[#94a3b8] hover:text-[#94a3b8]'
                 )}
                 style={bm === b.key ? { backgroundColor: b.color + '28', color: b.color } : {}}>
@@ -943,13 +1010,13 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
               </button>
             ))}
           </div>
-          <div className="flex gap-0.5 bg-[#070d18] border border-[#1e2d40] rounded p-0.5">
+          <div className="flex flex-nowrap w-full md:w-auto gap-0.5 bg-[#070d18] border border-[#1e2d40] rounded p-0.5">
             {(['1M', '3M', '1Y', 'ALL'] as const).map(r => (
               <button key={r} onClick={() => changeRange(r)}
                 // 차트 기간은 **달력** 기준이다 (아래 cutoff.setMonth). 위 지표 바의 1Month 는
                 // 21거래일이라 값이 다를 수 있다 — 기준을 밝힌다 (QA 2026-11-30).
                 title={r === 'ALL' ? '전체 기간' : `달력 기준 최근 ${r === '1M' ? '1개월' : r === '3M' ? '3개월' : '1년'}`}
-                className={cn('text-[11px] px-2.5 py-1 rounded font-bold transition-colors duration-100',
+                className={cn('flex-1 md:flex-none min-h-10 md:min-h-0 whitespace-nowrap text-[11px] px-2.5 py-1 rounded font-bold transition-colors duration-100',
                   range === r ? 'bg-[#00e6ff]/15 text-[#00e6ff]' : 'text-[#94a3b8] hover:text-[#94a3b8]'
                 )}>
                 {r === 'ALL' ? '전체' : r}
@@ -1131,7 +1198,7 @@ const HOLDING_COLS: { label: string; key?: HoldingSortKey; cls?: string }[] = [
   { label: '__chg__', key: 'chg_pct' },          // 머리글은 dailyChangeHeader 가 정한다
   { label: '누적수익률', key: 'pnl_pct' },
   { label: '비중', key: 'weight' },
-  { label: '' },                                  // 매도 · 정정 · 기록에서 지우기 (한 칸)
+  { label: '' },                                  // 매도 · 기록에서 지우기 (한 칸)
 ]
 
 function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = false, rawError = false, onTickerClick }: {
@@ -1166,6 +1233,9 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
   const curLabel = tradeMarket === 'KR' ? 'KRW' : 'USD'
   const qc = useQueryClient()
   const { isAuthed } = useAuth()
+  // 입출금·거래 수정 입력을 어느 쪽(인라인 / 휴대폰 입력 화면)에 **하나만** 그릴지. 둘 다 그려 CSS 로
+  // 숨기면 autoFocus·같은 값의 입력칸이 두 벌 생긴다.
+  const isMobile = useIsMobile()
   const [view, setView] = useState<'holdings' | 'history'>('holdings')
   // 등록 마법사 — 'new' 는 기존 포트폴리오를 지우고 새로 만드는 경우다.
   const [wizard, setWizard] = useState<null | 'first' | 'new'>(null)
@@ -1232,13 +1302,8 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
   // 각 행이 as_of·is_live 를 갖고 있으므로 여기서 파생한다 (metrics 를 prop 으로 받지 않음).
   const chgHeader = dailyChangeHeader(holdQ.data)
 
-  // ── Holdings edit state ────────────────────────────────────────────────
-  const [editTicker, setEditTicker] = useState<string | null>(null)
-  const [editVals,   setEditVals]   = useState({ q: 0, avg: 0, sector: 'Other' })
-  const editValsRef = useRef({ q: 0, avg: 0, sector: 'Other' })
-
-  // editValsRef: stale closure 방지용 — 입력값 최신 상태 추적
-  useEffect(() => { editValsRef.current = editVals }, [editVals])
+  // 보유 표에는 ✎ 정정이 없다 (운영자 결정 2026-11-30). 보유는 거래 내역을 재생한 결과라
+  // (CLAUDE.md §2.9) 고치는 자리도 거래 내역 하나다 — 거래 ✎ 수정·삭제가 보유를 다시 계산한다.
 
   // ── SELL 인라인 폼 state ───────────────────────────────────────────────
   const [sellTicker,       setSellTicker]       = useState<string | null>(null)
@@ -1384,14 +1449,6 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
     qc.invalidateQueries({ queryKey: ['portfolio-metrics'] })
   }
 
-  // ✎ 보유 수정 = **정정 거래**를 남긴다 (서버가 수량·원가 차이를 ADJUST 로 기록, 현금 영향 없음).
-  // 예전에는 보유 행만 고쳐 거래 내역에 안 남았고, 다음 재생 때 조용히 되돌아갔다 (ISSUES P-2).
-  // 저장 뒤 보유·거래 내역·지표·자산곡선을 전부 다시 받는다 (_invalidateAll).
-  const updateMut = useMutation({
-    mutationFn: ({ ticker, q, avg, sector }: any) => updateHolding(ticker, { q, avg, sector }),
-    onSuccess: _invalidateAll,
-    onError: (e: any) => setCashAlert(`보유 정정 실패: ${errorText(e)}`),
-  })
   const deleteMut = useMutation({
     mutationFn: (ticker: string) => deleteHolding(ticker),
     onSuccess: _invalidateAll,
@@ -1500,7 +1557,8 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
     setConfirmDlg({
       title: `${holdingLabel(h)} 기록에서 지울까요?`,
       message: deletePreviewMessage(preview, moneyMarketOf(h.ticker, tradeMarket), failed),
-      confirmText: '기록에서 지우기',
+      // 휴대폰 확인 창의 반쪽 버튼에서는 '기록에서 지우/기' 로 꺾였다 — 제목이 이미 '기록에서 지울까요?' 다.
+      confirmText: isMobile ? '지우기' : '기록에서 지우기',
       onOk: () => deleteMut.mutate(h.ticker),
     })
   }
@@ -1551,7 +1609,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
   ) => {
     const my = ++tickerSeq.current       // 오는 중인 검색·해석은 버린다
     if (debounceRef.current) clearTimeout(debounceRef.current)
-    const label = selectionLabel(tradeMarket, s.ticker, s.name || names[s.ticker])
+    const label = selectionLabel(tradeMarket, s.ticker, s.name || tickerName(s.ticker, names))
     setForm(f => ({ ...f, ticker: s.ticker }))
     setTickerText(label)
     setSuggestions([]); setShowSug(false); setSugIdx(-1); setTickerError('')
@@ -1685,6 +1743,21 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
 
   // History 최신순
   const trades = (tradesQ.data || []).slice().reverse()
+  // 거래 ✎·🗑 — 데스크탑 표와 휴대폰 카드가 같이 쓴다.
+  const startTradeEdit = (t: any) => {
+    setEditTradeId(t.id)
+    setEditTradeVals({ date: t.date, q: t.q, price: t.price || 0, memo: t.memo || '' })
+  }
+  const askTradeDelete = (t: any) => setConfirmDlg(t.type === 'ADJUST' ? {
+    title: '이 정정을 지울까요?',
+    message: '지우면 보유 수량·평단이 정정 전으로 다시 계산됩니다. 현금은 바뀌지 않습니다.',
+    onOk: () => deleteTradeMut.mutate(t.id),
+  } : {
+    title: '이 거래를 삭제할까요?',
+    message: '삭제하면 보유 수량과 현금 잔고가 다시 계산됩니다.',
+    onOk: () => deleteTradeMut.mutate(t.id),
+  })
+  const editingTrade = editTradeId == null ? null : trades.find((t: any) => t.id === editTradeId) ?? null
 
   // 보유 표의 행 — 현금 제외, 머리글을 눌렀으면 그 순서로 (값 없음은 늘 맨 아래).
   const stockRows: any[] = (holdQ.data || []).filter((h: any) => h.ticker !== 'CASH')
@@ -1692,16 +1765,15 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
 
   // 매수/매도 입력 필드 — 데스크탑 하단 바와 모바일 팝업이 이 하나를 공유한다.
   // (똑같은 마크업을 두 곳에 따로 두면 나중에 한쪽만 고쳐 어긋나기 쉽다.)
-  const renderTradeFields = (inMobilePopup = false) => (
-    <>
-      {tickerError && (
-        <div className="text-[11px] text-[#ef4444] flex items-center gap-1">
-          <X className="w-3 h-3" />{tickerError}
-        </div>
-      )}
-      <div className="flex items-center gap-2 flex-wrap">
-        {/* Ticker — 시장별 상장 종목 검색 (한국은 이름으로도 찾는다) */}
-        <div className="relative">
+  // 거래 기록 — 데스크탑 '+' 와 휴대폰 '매수 기록' 이 같이 쓴다.
+  // 예전에는 onPointerDown 으로 보냈다(종목 칸 blur 보다 먼저 발화하려고). 터치에서는 스크롤하려고
+  // 버튼 위에서 시작한 손가락이 그대로 거래를 보냈다 (모바일 감사 T-06). 이제 onClick 으로 보내고,
+  // blur 경주는 onMouseDown 의 preventDefault 로 막는다 — 누르는 동안 종목 칸이 포커스를 잃지 않는다.
+  const canSubmitTrade = !!form.ticker && !!form.q && !!form.price && !tradeMut.isPending
+  const submitTrade = () => { if (canSubmitTrade) tradeMut.mutate(form) }
+
+  const renderTickerInput = (inMobilePopup: boolean) => (
+        <div className={cn('relative', inMobilePopup && 'w-full')}>
           <input
             ref={inMobilePopup ? tickerInputRefMobile : tickerInputRef}
             autoFocus={inMobilePopup}
@@ -1712,15 +1784,19 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
             onKeyDown={handleTickerKeyDown}
             placeholder={MARKETS[tradeMarket].tickerExample}
             autoComplete="off"
+            aria-label="종목"
             className={cn(
-              'w-32 bg-[#0b1220] border border-[#1e2d40] text-sm text-[#e2e8f0] rounded px-2 py-1.5 placeholder-[#334155] focus:outline-none focus:border-[#10b981]',
+              inMobilePopup
+                ? SHEET_INPUT
+                : 'w-32 bg-[#0b1220] border border-[#1e2d40] text-sm text-[#e2e8f0] rounded px-2 py-1.5 placeholder-[#334155] focus:outline-none focus:border-[#10b981]',
               // 이름(한글)에는 고정폭을 쓰지 않는다 — 글자 사이가 벌어진다.
               tradeMarket !== 'KR' && 'font-mono',
             )}
           />
           {/* 목록은 입력칸 **아래**로 편다 (아래가 모자랄 때만 위로). 보유 패널이
               overflow-hidden 이라 칸 옆에 absolute 로 붙이면 패널 경계에서 잘려
-              첫 줄만 보였다 — 그래서 body 로 띄운다 (SuggestionList 주석). */}
+              첫 줄만 보였다 — 그래서 body 로 띄운다 (SuggestionList 주석). 휴대폰 입력 화면은
+              이 칸이 맨 위라 아래로 펴지고, 머리글(제목·✕)을 덮지 않는다. */}
           <SuggestionList
             anchorRef={inMobilePopup ? tickerInputRefMobile : tickerInputRef}
             open={showSug}
@@ -1730,6 +1806,77 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
             minWidth={180}
           />
         </div>
+  )
+
+  // 휴대폰 입력 화면 — 칸마다 라벨을 붙이고 2열 격자로 (모바일 감사 T-08). 고정 폭 칸을 줄바꿈으로
+  // 흘리면 줄이 들쭉날쭉했고, 종목을 고르면 '현재가' 칸이 끼어들며 배치가 튀었다.
+  const renderMobileTradeFields = () => (
+    <>
+      <SheetField label="종목">{renderTickerInput(true)}</SheetField>
+      {/* 현재가 — 참고용 표시 전용. 단가 칸에 자동으로 들어가지 않는다. 자리를 늘 잡아 두어 배치가 튀지 않게. */}
+      <div className="-mt-2 min-h-[20px] text-[12px] text-[#64748b]"
+        title="현재 시장가 — 참고용입니다. 자동으로 입력되지 않습니다.">
+        {form.ticker && (
+          <>현재가 <span className="font-mono text-[#cbd5e1]">{priceLoading ? '…' : formatPrice(currentPrice)}</span> · 참고용 (자동 입력 안 됨)</>
+        )}
+      </div>
+      {tickerError && (
+        <div className="flex items-start gap-1 text-[12px] text-[#ef4444] break-keep [overflow-wrap:anywhere]">
+          <X className="mt-0.5 w-3.5 h-3.5 flex-shrink-0" /><span>{tickerError}</span>
+        </div>
+      )}
+      <div role="radiogroup" aria-label="거래 유형"
+        className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-1 rounded-lg border border-[#1e2d40] bg-[#070d18] p-1">
+        {([['BUY', '매수', '#10b981'], ['SELL', '매도', '#f59e0b']] as const).map(([v, l, c]) => (
+          <button key={v} type="button" role="radio" aria-checked={form.type === v}
+            onClick={() => setForm(f => ({ ...f, type: v }))}
+            className={cn('h-10 rounded-md text-[14px] font-bold transition-colors',
+              form.type === v ? '' : 'text-[#94a3b8]')}
+            style={form.type === v ? { backgroundColor: c + '26', color: c } : undefined}>
+            {l}
+          </button>
+        ))}
+      </div>
+      <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-3">
+        <SheetField label="수량">
+          <input type="number" inputMode="decimal" value={form.q || ''}
+            onChange={e => setForm(f => ({ ...f, q: +e.target.value }))}
+            placeholder="0" min={0} step="any"
+            className={cn(SHEET_INPUT, 'font-mono')} />
+        </SheetField>
+        <SheetField label={`${form.type === 'SELL' ? '매도가' : '매수가'} (${curLabel})`}>
+          <input {...amountInputProps(form.price || '', price => setForm(f => ({ ...f, price })), tradeMarket)}
+            placeholder="0"
+            className={cn(SHEET_INPUT, 'font-mono')} />
+        </SheetField>
+      </div>
+      <SheetField label="거래일">
+        <input type="date" value={form.date}
+          onChange={e => setForm(f => ({ ...f, date: e.target.value }))}
+          max={todayStr}
+          className={cn(SHEET_INPUT, 'font-mono [color-scheme:dark]')} />
+      </SheetField>
+      <button type="button"
+        onMouseDown={e => e.preventDefault()}
+        onClick={submitTrade}
+        disabled={!canSubmitTrade}
+        className={cn('h-11 w-full rounded-lg text-[15px] font-bold text-white transition-colors disabled:opacity-40',
+          form.type === 'SELL' ? 'bg-[#d97706] hover:bg-[#b45309]' : 'bg-[#10b981] hover:bg-[#059669]')}>
+        {tradeMut.isPending ? '기록 중…' : form.type === 'SELL' ? '매도 기록' : '매수 기록'}
+      </button>
+    </>
+  )
+
+  const renderTradeFields = (inMobilePopup = false) => inMobilePopup ? renderMobileTradeFields() : (
+    <>
+      {tickerError && (
+        <div className="text-[11px] text-[#ef4444] flex items-center gap-1">
+          <X className="w-3 h-3" />{tickerError}
+        </div>
+      )}
+      <div className="flex items-center gap-2 flex-wrap">
+        {/* Ticker — 시장별 상장 종목 검색 (한국은 이름으로도 찾는다) */}
+        {renderTickerInput(false)}
 
         {/* BUY / SELL */}
         <select value={form.type} onChange={e => setForm(f => ({ ...f, type: e.target.value }))}
@@ -1771,14 +1918,11 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           className="bg-[#0b1220] border border-[#1e2d40] text-sm font-mono text-[#cbd5e1] rounded px-2 py-1.5 focus:outline-none focus:border-[#10b981] [color-scheme:dark]"
         />
 
-        {/* Submit — onPointerDown으로 ticker blur보다 먼저 발화 */}
-        <button type="button"
-          onPointerDown={e => {
-            e.preventDefault()
-            if (!form.ticker || !form.q || !form.price || tradeMut.isPending) return
-            tradeMut.mutate(form)
-          }}
-          disabled={!form.ticker || !form.q || !form.price || tradeMut.isPending}
+        {/* Submit — 누르는 동안 종목 칸 포커스를 지킨다(onMouseDown). 보내기는 onClick (submitTrade 주석). */}
+        <button type="button" aria-label="거래 기록"
+          onMouseDown={e => e.preventDefault()}
+          onClick={submitTrade}
+          disabled={!canSubmitTrade}
           className="bg-[#10b981] hover:bg-[#059669] disabled:opacity-40 text-white rounded px-3 py-1.5 transition-colors text-sm font-bold">
           <Plus className="w-4 h-4" />
         </button>
@@ -1788,36 +1932,47 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      {/* 탭 헤더 */}
-      <div className="flex items-center border-b border-[#1e2d40] flex-shrink-0 bg-[#070d18]">
+      {/* 탭 헤더 — 휴대폰: 1줄 두 탭(반반) · 2줄 '추가 매수/매도' 화면 폭 버튼 (모바일 감사 T-11).
+          예전에는 한 줄에 넷을 흘려 '포트폴리오 새로 등록' 만 둘째 줄 오른쪽에 홀로 떨어졌다.
+          그 버튼(기존 기록을 지우는 드문 동작)은 휴대폰에서 패널 맨 아래 작은 줄로 옮겼다. */}
+      <div className="flex-shrink-0 border-b border-[#1e2d40] bg-[#070d18]">
+      <div className="flex flex-nowrap items-center">
         <button onClick={() => setView('holdings')}
-          className={cn('text-[11px] font-bold tracking-[3px] uppercase px-3 py-2.5 transition-colors',
+          className={cn('flex-1 md:flex-none min-h-10 md:min-h-0 whitespace-nowrap text-[11px] font-bold tracking-normal md:tracking-[3px] uppercase px-3 py-2.5 transition-colors',
             view === 'holdings' ? 'text-[#e2e8f0] border-b-2 border-[#10b981]' : 'text-[#94a3b8] hover:text-[#94a3b8]')}>
           보유 종목
         </button>
         <button onClick={() => setView('history')}
-          className={cn('flex items-center gap-1.5 text-[11px] font-bold tracking-[3px] uppercase px-3 py-2.5 transition-colors',
+          className={cn('flex-1 md:flex-none min-h-10 md:min-h-0 whitespace-nowrap flex [align-items:center] justify-center md:justify-start gap-1.5 text-[11px] font-bold tracking-normal md:tracking-[3px] uppercase px-3 py-2.5 transition-colors',
             view === 'history' ? 'text-[#e2e8f0] border-b-2 border-[#10b981]' : 'text-[#94a3b8] hover:text-[#94a3b8]')}>
-          <History className="w-3 h-3" />거래 내역
+          <History className="w-3 h-3 flex-shrink-0" />거래 내역
         </button>
 
-        {/* 모바일 전용 — 상시 노출 거래 입력 폼 대신 버튼+팝업으로 (화면 사용 효율) */}
-        {isAuthed && (
-          <button
-            onClick={() => setShowTradeModal(true)}
-            className="md:hidden ml-auto mr-2 flex items-center gap-1 rounded border border-[#10b981]/40 bg-[#10b981]/10 px-2 py-1 text-[10px] font-bold text-[#10b981]">
-            <Plus className="w-2.5 h-2.5" />추가 매수/매도
-          </button>
-        )}
-
         {/* 이미 등록된 상태에서만 노출 — 비어 있으면 가운데 큰 버튼으로 유도한다 */}
+        {/* 숨김은 감싼 div 에 건다 — mobile.css 의 '아이콘 버튼' 규칙(display:inline-flex)이
+            버튼 자신의 hidden 을 이긴다. */}
         {isAuthed && !isEmptyPortfolio && (
+          <div className="hidden md:block ml-auto mr-2">
           <button
             onClick={() => setWizard('new')}
             title="기존 포트폴리오를 지우고 새로 등록합니다"
-            className="ml-auto mr-2 flex items-center gap-1 rounded border border-[#1e2d40] px-2 py-1 text-[10px] text-[#4a5568] transition hover:border-[#10b981]/40 hover:text-[#94a3b8]">
+            className="flex items-center gap-1 rounded border border-[#1e2d40] px-2 py-1 text-[10px] text-[#4a5568] transition hover:border-[#10b981]/40 hover:text-[#94a3b8]">
             <Plus className="w-2.5 h-2.5" />포트폴리오 새로 등록
           </button>
+          </div>
+        )}
+      </div>
+
+        {/* 휴대폰 전용 — 상시 노출 거래 입력 바 대신 버튼 + 입력 화면. 데스크탑의 입력 바처럼
+            등록된 포트폴리오가 있을 때만 (비어 있으면 가운데 '등록하기' 로 유도한다). */}
+        {isAuthed && !isEmptyPortfolio && (
+          <div className="md:hidden px-3 pb-2.5 pt-2">
+            <button
+              onClick={() => setShowTradeModal(true)}
+              className="flex h-10 w-full [align-items:center] justify-center gap-1.5 rounded-lg border border-[#10b981]/50 bg-[#10b981]/15 text-[13px] font-bold text-[#10b981]">
+              <Plus className="w-4 h-4" />추가 매수/매도
+            </button>
+          </div>
         )}
       </div>
 
@@ -1935,7 +2090,110 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
             ) : stockRows.length === 0 ? (
               <EmptyHoldings />
             ) : (
-            <table className="w-full">
+            <>
+            {/* 휴대폰 — 종목 하나를 카드 하나로 (모바일 감사 T-05). 9열 표는 390px 에서 724px(한국
+                857px)이라 일변동·수익률·비중·매도가 옆으로 밀어야만 보였고, 현재가가 숫자 중간에서
+                잘렸다. 표의 정렬 머리글 대신 select 하나 (같은 정렬 상태를 쓴다). */}
+            <div className="md:hidden">
+              <div className="flex flex-nowrap items-center justify-between gap-2 border-b border-[#0f172a] px-3 py-1.5">
+                {/* 카드의 '일변동' 기준(어느 종가 · 실시간)은 여기 한 번 — 카드마다 쓰면 좁은 칸에서 잘렸다. */}
+                <span data-testid="holding-chg-basis" className="min-w-0 text-[12px] text-[#94a3b8] break-keep">{chgHeader}</span>
+                <span className="flex flex-nowrap items-center gap-2 flex-shrink-0">
+                <label htmlFor="holding-sort-m" className="text-[12px] text-[#64748b]">정렬</label>
+                <select id="holding-sort-m"
+                  value={sortChoiceValue(sort)}
+                  onChange={e => setSort(sortFromChoice(e.target.value))}
+                  className="h-10 rounded-lg border border-[#1e2d40] bg-[#0b1220] px-2 text-[#cbd5e1] focus:outline-none focus:border-[#10b981]">
+                  {HOLDING_SORT_CHOICES.map(c => <option key={c.value} value={c.value}>{c.label}</option>)}
+                </select>
+                </span>
+              </div>
+              <ul className="divide-y divide-[#0f172a]">
+                {shownRows.map((h: any) => {
+                  const mk = moneyMarketOf(h.ticker, tradeMarket)
+                  const priced = hasMarketPrice(h)
+                  const pnlShown = shownPnlPct(h)
+                  const chgShown = shownChgPct(h)
+                  const exDiv = chgShown != null ? exDividendLabel(h) : null
+                  const label = holdingLabel(h)
+                  const valueShown = priced || h.price_source === 'cost' ? formatPrice(h.market_value, mk) : NA
+                  return (
+                    <li key={h.ticker} data-testid="holding-card" className="px-3 py-2.5">
+                      {/* 1줄: 이름(누르면 종목 상세) · 평가액 | 매도 · 기록에서 지우기 */}
+                      <div className="flex flex-nowrap items-start gap-2">
+                        <button type="button"
+                          onClick={() => onTickerClick?.(h.ticker)}
+                          disabled={!onTickerClick}
+                          className="flex-1 min-w-0 min-h-10 text-left">
+                          <span className="block text-[15px] font-bold leading-snug text-[#e2e8f0] break-keep [overflow-wrap:anywhere]">{label}</span>
+                          <span className="block text-[12px] text-[#94a3b8]"
+                            title={h.price_source === 'cost' ? '원가 기준 평가액 (시세 없음)' : undefined}>
+                            평가액 <span className="font-mono text-[#cbd5e1]">{valueShown}</span>
+                          </span>
+                        </button>
+                        <button type="button"
+                          onClick={() => { void openSell(h) }}
+                          className="h-10 flex-shrink-0 rounded-lg border border-[#f59e0b]/50 px-3.5 text-[13px] font-bold text-[#f59e0b] whitespace-nowrap hover:bg-[#f59e0b]/15">
+                          매도
+                        </button>
+                        <button type="button" title="기록에서 지우기" aria-label={`${label} 기록에서 지우기`}
+                          disabled={deletePreviewing === h.ticker}
+                          onClick={() => { void askDelete(h) }}
+                          className="flex h-10 w-10 flex-shrink-0 [align-items:center] justify-center rounded-lg border border-[#1e2d40] text-[#94a3b8] hover:text-[#ef4444] disabled:opacity-40">
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                      {/* 2·3줄: 3열 격자 — 라벨 위 값 아래 */}
+                      <dl className="mt-1.5 grid grid-cols-[repeat(3,minmax(0,1fr))] gap-x-2 gap-y-2">
+                        <div className="min-w-0">
+                          <dt className="text-[12px] text-[#64748b]">현재가</dt>
+                          <dd className="font-mono text-[13px] text-[#e2e8f0] whitespace-nowrap">{priced ? formatPrice(h.current_price, mk) : NA}</dd>
+                          {!priced && (
+                            <dd title="시세를 받지 못했습니다. 총 자산·비중은 원가로 계산합니다."
+                              className="mt-0.5 inline-block rounded border border-[#f59e0b]/40 px-1 text-[12px] font-bold text-[#f59e0b] whitespace-nowrap">시세 없음</dd>
+                          )}
+                          {priced && h.is_live && h.extended_hours === true && (
+                            <dd title="정규장 밖 체결 가격입니다 (프리·애프터마켓 / 시간외). 정규장 종가가 아닙니다."
+                              className="mt-0.5 inline-block rounded border border-[#a78bfa]/40 px-1 text-[12px] text-[#a78bfa] whitespace-nowrap">시간외 가격</dd>
+                          )}
+                          {priced && h.price_source === 'last_close' && (
+                            <dd title={`${h.as_of ? `${h.as_of} ` : ''}마지막 종가 — 최근 시세를 받지 못했습니다`}
+                              className="mt-0.5 inline-block rounded border border-[#64748b]/40 px-1 text-[12px] text-[#94a3b8] whitespace-nowrap">지난 종가</dd>
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <dt className="text-[12px] text-[#64748b]" title={chgHeader}>일변동</dt>
+                          <dd className="font-mono text-[14px] font-bold whitespace-nowrap" style={{ color: chgColor(chgShown) }}>{fp(chgShown, 2)}</dd>
+                          {exDiv && (
+                            <dd title={exDiv.title}
+                              className="mt-0.5 inline-block rounded border border-[#60a5fa]/40 px-1 text-[12px] text-[#60a5fa] whitespace-nowrap">{exDiv.text}</dd>
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <dt className="text-[12px] text-[#64748b]">누적수익률</dt>
+                          <dd className="font-mono text-[14px] font-bold whitespace-nowrap" style={{ color: chgColor(pnlShown) }}>{fp(pnlShown, 2)}</dd>
+                        </div>
+                        <div className="min-w-0">
+                          <dt className="text-[12px] text-[#64748b]">평단가</dt>
+                          <dd className="font-mono text-[13px] text-[#cbd5e1] whitespace-nowrap">{formatPrice(h.avg_cost, mk)}</dd>
+                        </div>
+                        <div className="min-w-0">
+                          <dt className="text-[12px] text-[#64748b]">수량</dt>
+                          <dd className="font-mono text-[13px] text-[#cbd5e1] whitespace-nowrap">{fmtQty(h.qty)}</dd>
+                        </div>
+                        <div className="min-w-0">
+                          <dt className="text-[12px] text-[#64748b]">비중</dt>
+                          <dd className="font-mono text-[13px] text-[#cbd5e1] whitespace-nowrap">
+                            {isNA(h.weight) ? NA : `${fn((h.weight as number) * 100, (h.weight as number) * 100 < 1 ? 2 : 1)}%`}
+                          </dd>
+                        </div>
+                      </dl>
+                    </li>
+                  )
+                })}
+              </ul>
+            </div>
+            <table className="hidden md:table w-full">
               <thead className="sticky top-0 bg-[#07101c] z-10">
                 <tr className="text-[#94a3b8] border-b border-[#1e2d40]">
                   {HOLDING_COLS.map((c, i) => {
@@ -1971,56 +2229,6 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                   return (
                   <React.Fragment key={h.ticker}>
                   <tr className="border-b border-[#0f172a] hover:bg-[#0a1525] group transition-colors">
-                    {editTicker === h.ticker ? (
-                      <>
-                        <td className="py-2 px-2.5"><TickerLabel ticker={h.ticker} name={h.name} primaryClass="text-sm font-bold" /></td>
-                        <td className="py-2 px-2.5">
-                          <input {...amountInputProps(editVals.avg, avg => setEditVals(v => ({ ...v, avg })), mk)}
-                            aria-label="평단가"
-                            className="w-20 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1" />
-                        </td>
-                        <td className="py-2 px-2.5">
-                          <input type="number" step="any" value={editVals.q}
-                            aria-label="수량"
-                            onChange={e => setEditVals(v => ({ ...v, q: +e.target.value }))}
-                            className="w-16 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1" />
-                        </td>
-                        <td colSpan={5} />
-                        <td className="py-2 px-2.5">
-                          <div className="flex gap-1.5">
-                            {/* onPointerDown: blur보다 먼저 발화, editValsRef로 최신값 보장 */}
-                            <button type="button" title="정정 저장"
-                              onPointerDown={e => {
-                                e.preventDefault()
-                                const v = editValsRef.current
-                                // 입력칸을 비우면 +'' === 0 이 되어 수량 0·평단 0 이 그대로 저장된다.
-                                // 저장 전에 막고 편집 상태를 유지해 값을 되찾을 수 있게 한다.
-                                if (!Number.isFinite(v.q) || v.q <= 0) {
-                                  setCashAlert('수량은 0보다 커야 합니다.')
-                                  return
-                                }
-                                if (!Number.isFinite(v.avg) || v.avg < 0) {
-                                  setCashAlert('평단가가 올바르지 않습니다.')
-                                  return
-                                }
-                                setEditTicker(null)
-                                updateMut.mutate({ ticker: h.ticker, q: v.q, avg: v.avg, sector: h.sector })
-                              }}
-                              className="text-[#10b981] hover:text-[#34d399]">
-                              <Check className="w-4 h-4" />
-                            </button>
-                            <button type="button" title="취소"
-                              onPointerDown={e => {
-                                e.preventDefault()
-                                setEditTicker(null)
-                              }}
-                              className="text-[#ef4444] hover:text-[#f87171]">
-                              <X className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </td>
-                      </>
-                    ) : (
                       <>
                         <td className="py-2 px-2.5">
                           {/* 한국 종목은 코드(034020.KS)만으로 회사를 알 수 없다 —
@@ -2084,30 +2292,17 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                             ? NA
                             : `${fn((h.weight as number) * 100, (h.weight as number) * 100 < 1 ? 2 : 1)}%`}
                         </td>
-                        {/* 매도 · 정정 · 기록에서 지우기 — 데스크탑은 hover 시에만, 모바일은 hover 가 없어
+                        {/* 매도 · 기록에서 지우기 — 데스크탑은 hover 시에만, 모바일은 hover 가 없어
                             항상 보인다. 한 칸에 둔다 — 평가액 열이 생기면서 두 칸이면 '매/도' 로 꺾이고
                             휴지통이 패널 밖으로 밀렸다 (1440px 실측). */}
                         <td className="py-2 px-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
                           <div className="flex items-center gap-1.5 whitespace-nowrap">
+                            {/* onClick — 예전 onPointerDown 은 터치에서 연 시트를 같은 손가락의 합성
+                                click 이 곧바로 닫았고, 표를 밀려고 댄 손가락도 시트를 열었다 (T-01·T-06). */}
                             <button type="button"
-                              onPointerDown={e => { e.preventDefault(); openSell(h) }}
+                              onClick={() => { void openSell(h) }}
                               className="text-[10px] font-bold text-[#f59e0b] border border-[#f59e0b]/40 rounded px-1.5 py-0.5 hover:bg-[#f59e0b]/15 transition-colors whitespace-nowrap">
                               매도
-                            </button>
-                            <button type="button" title="보유 정정 (정정 거래로 남습니다)" aria-label="보유 정정"
-                              onPointerDown={e => {
-                                e.preventDefault()
-                                setEditTicker(h.ticker)
-                                // 원값으로 시작한다 — 표의 수량·평단은 반올림한 표시값이라, 고치지 않은 칸을
-                                // 그대로 저장해도 반올림 차이만큼 정정 거래가 생긴다.
-                                const rawAvg = Number(rawHoldings?.[h.ticker]?.avg)
-                                const newVals = { q: heldQty(h), avg: Number.isFinite(rawAvg) ? rawAvg : h.avg_cost,
-                                                  sector: h.sector || 'Other' }
-                                setEditVals(newVals)
-                                editValsRef.current = newVals
-                              }}
-                              className="text-[#94a3b8] hover:text-[#10b981] transition-colors">
-                              <Edit3 className="w-3.5 h-3.5" />
                             </button>
                             <button type="button" title="기록에서 지우기" aria-label="기록에서 지우기"
                               disabled={deletePreviewing === h.ticker}
@@ -2118,18 +2313,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           </div>
                         </td>
                       </>
-                    )}
                   </tr>
-                  {/* ✎ 보유 정정의 뜻 — 거래 내역에 '정정' 으로 남고 현금은 그대로다 (P-2). 예전에는
-                      보유 행만 고쳐 내역에 안 남았고 다음 재생 때 되돌아갔다. 매매는 매매로 적게 한다. */}
-                  {editTicker === h.ticker && (
-                    <tr className="border-b border-[#a78bfa]/20 bg-[#0a0e18]">
-                      <td colSpan={9} className="px-3 py-1.5 text-[11px] leading-relaxed text-[#a78bfa]">
-                        보유 정정 — 바꾼 수량·평단의 차이가 거래 내역에 <span className="font-bold">정정 거래로 남습니다</span>.
-                        현금은 바뀌지 않습니다. 실제로 사고판 것이면 정정하지 말고 아래 입력란이나 '매도'로 기록하세요.
-                      </td>
-                    </tr>
-                  )}
                   {/* 인라인 SELL 폼 — 데스크탑 전용. 모바일은 아래 팝업(모달)으로 대신한다. */}
                   {sellTicker === h.ticker && (
                     <tr className="hidden md:table-row border-b border-[#f59e0b]/20 bg-[#0a0e18]">
@@ -2179,6 +2363,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                 })}
               </tbody>
             </table>
+            </>
             )}
           </div>
 
@@ -2191,108 +2376,135 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
         </>
       )}
 
-      {/* 모바일 전용 매수/매도 팝업 — 상단 "추가 매수/매도" 버튼으로 연다 */}
+      {/* 휴대폰 전용 매수/매도 화면 — 상단 "추가 매수/매도" 버튼으로 연다 */}
       {showTradeModal && (
-        <div
-          role="dialog" aria-modal="true" aria-label="추가 매수/매도"
-          className="md:hidden fixed inset-0 z-[110] flex items-end justify-center bg-black/70 backdrop-blur-sm"
-          onClick={() => setShowTradeModal(false)}
-        >
-          <div
-            className="w-full max-h-[80vh] overflow-y-auto rounded-t-2xl border border-[#1e2d40] bg-[#0b0f1a] p-4 space-y-3"
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-[#e2e8f0]">추가 매수/매도</h3>
-              <button onClick={() => setShowTradeModal(false)} className="text-[#94a3b8] hover:text-[#e2e8f0]">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            {renderTradeFields(true)}
-          </div>
-        </div>
+        <MobileSheet label="추가 매수/매도" title="추가 매수/매도" onClose={() => setShowTradeModal(false)}>
+          {renderTradeFields(true)}
+        </MobileSheet>
       )}
 
-      {/* 모바일 전용 매도 팝업 — 보유 종목 행의 "매도" 버튼으로 연다 */}
-      {sellTicker && (
-        <div
-          role="dialog" aria-modal="true" aria-label={`${labelOf(sellTicker)} 매도`}
-          className="md:hidden fixed inset-0 z-[110] flex items-end justify-center bg-black/70 backdrop-blur-sm"
-          onClick={() => setSellTicker(null)}
-        >
-          <div
-            className="w-full max-h-[80vh] overflow-y-auto rounded-t-2xl border border-[#1e2d40] bg-[#0b0f1a] p-4 space-y-3"
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              {/* 이름(한글)에는 고정폭을 쓰지 않는다 — 글자 사이가 벌어진다. */}
-              <h3 className={cn('text-sm font-bold text-[#f59e0b]', tradeMarket !== 'KR' && 'font-mono')}>매도 {labelOf(sellTicker)}</h3>
-              <button onClick={() => setSellTicker(null)} className="text-[#94a3b8] hover:text-[#e2e8f0]">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            {/* 현재가 — 참고용 표시 전용. 매도가 입력에 자동으로 들어가지 않는다. */}
-            <div className="text-[11px] text-[#64748b] font-mono"
-              title="현재 시장가 — 참고용입니다. 자동으로 입력되지 않습니다.">
-              현재가 {sellPriceLoading ? '…' : formatPrice(sellCurrentPrice, moneyMarketOf(sellTicker, tradeMarket))}
-            </div>
-            <div className="flex items-center gap-2 flex-wrap">
-              {/* 데스크탑 매도 행과 같다 — 수량 원값 · 전량 버튼 (P-11). */}
-              <input type="number" value={sellVals.q || ''}
+      {/* 휴대폰 전용 매도 화면 — 보유 카드의 "매도" 버튼으로 연다 */}
+      {sellTicker && (() => {
+        const sellMk = moneyMarketOf(sellTicker, tradeMarket)
+        const sellCur = sellMk === 'KR' ? 'KRW' : 'USD'
+        return (
+        <MobileSheet label={`${labelOf(sellTicker)} 매도`}
+          // 이름(한글)에는 고정폭을 쓰지 않는다 — 글자 사이가 벌어진다.
+          title={`매도 · ${labelOf(sellTicker)}`}
+          titleClass={cn('text-[#f59e0b]', tradeMarket !== 'KR' && 'font-mono')}
+          onClose={() => setSellTicker(null)}>
+          {/* 현재가 — 참고용 표시 전용. 매도가 입력에 자동으로 들어가지 않는다. */}
+          <div className="text-[13px] text-[#94a3b8]"
+            title="현재 시장가 — 참고용입니다. 자동으로 입력되지 않습니다.">
+            현재가 <span className="font-mono text-[#e2e8f0]">{sellPriceLoading ? '…' : formatPrice(sellCurrentPrice, sellMk)}</span>
+            <span className="text-[12px] text-[#64748b]"> · 참고용 (자동 입력 안 됨)</span>
+          </div>
+          {/* 데스크탑 매도 행과 같다 — 수량 원값 · 전량 버튼 (P-11). */}
+          <SheetField label="매도 수량">
+            <div className="flex flex-nowrap gap-2">
+              <input type="number" inputMode="decimal" value={sellVals.q || ''}
                 onChange={e => setSellVals(v => ({ ...v, q: +e.target.value }))}
-                placeholder="수량" min={0} step="any" aria-label="매도 수량"
-                className="w-24 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1.5" />
+                placeholder="0" min={0} step="any" aria-label="매도 수량"
+                className={cn(SHEET_INPUT, 'flex-1 font-mono')} />
               <button type="button"
                 onClick={() => setSellVals(v => ({ ...v, q: heldQty({ ticker: sellTicker }) }))}
-                className="text-[11px] font-bold text-[#f59e0b] border border-[#f59e0b]/40 rounded px-2 py-1.5 hover:bg-[#f59e0b]/15 transition-colors">
+                title={`보유 수량 전부 (${fmtQty(heldQty({ ticker: sellTicker }))})`}
+                className="h-11 flex-shrink-0 rounded-lg border border-[#f59e0b]/50 px-4 text-[14px] font-bold text-[#f59e0b] whitespace-nowrap hover:bg-[#f59e0b]/15">
                 전량
               </button>
-              <input {...amountInputProps(sellVals.price || '', price => setSellVals(v => ({ ...v, price })), moneyMarketOf(sellTicker, tradeMarket))}
-                placeholder="매도가"
-                className="w-28 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1.5" />
-              <input type="date" value={sellVals.date}
-                onChange={e => setSellVals(v => ({ ...v, date: e.target.value }))}
-                max={todayStr}
-                className="bg-[#1e2d40] border border-[#334155] text-sm text-[#cbd5e1] rounded px-2 py-1.5 [color-scheme:dark]" />
             </div>
-            <div className="flex items-center gap-2 pt-1">
-              <button type="button"
-                onClick={() => {
-                  const v = sellValsRef.current
-                  const t = sellTicker
-                  if (t && v.q > 0 && v.price > 0 && !sellMut.isPending)
-                    sellMut.mutate({ ticker: t, q: v.q, price: v.price, date: v.date })
-                }}
-                disabled={sellMut.isPending}
-                className="flex-1 bg-[#f59e0b]/15 border border-[#f59e0b]/40 text-[#f59e0b] rounded px-3 py-2 text-sm font-bold hover:bg-[#f59e0b]/25 transition-colors disabled:opacity-50">
-                {sellMut.isPending ? '처리 중…' : '매도 확인'}
-              </button>
-              <button type="button" onClick={() => setSellTicker(null)}
-                className="px-4 py-2 text-sm text-[#94a3b8] hover:text-[#cbd5e1]">취소</button>
-            </div>
+          </SheetField>
+          <SheetField label={`매도가 (${sellCur})`}>
+            <input {...amountInputProps(sellVals.price || '', price => setSellVals(v => ({ ...v, price })), sellMk)}
+              placeholder="0"
+              className={cn(SHEET_INPUT, 'font-mono')} />
+          </SheetField>
+          <SheetField label="매도일">
+            <input type="date" value={sellVals.date}
+              onChange={e => setSellVals(v => ({ ...v, date: e.target.value }))}
+              max={todayStr}
+              className={cn(SHEET_INPUT, 'font-mono [color-scheme:dark]')} />
+          </SheetField>
+          <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2 pt-1">
+            <button type="button" onClick={() => setSellTicker(null)}
+              className="h-11 rounded-lg border border-[#2d3f56] text-[14px] text-[#94a3b8] hover:text-[#cbd5e1]">취소</button>
+            <button type="button"
+              onClick={() => {
+                const v = sellValsRef.current
+                const t = sellTicker
+                if (t && v.q > 0 && v.price > 0 && !sellMut.isPending)
+                  sellMut.mutate({ ticker: t, q: v.q, price: v.price, date: v.date })
+              }}
+              disabled={sellMut.isPending || !(sellVals.q > 0) || !(sellVals.price > 0)}
+              className="h-11 rounded-lg bg-[#d97706] text-[14px] font-bold text-white hover:bg-[#b45309] disabled:opacity-40">
+              {sellMut.isPending ? '처리 중…' : '매도 기록'}
+            </button>
           </div>
-        </div>
-      )}
+        </MobileSheet>
+        )
+      })()}
 
       {/* 현금 잔고 — 항상 표시 */}
       <div className="flex-shrink-0 border-t border-[#1e2d40] px-3 py-2 bg-[#060b14]">
-        {!cashOpen ? (
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] text-[#94a3b8] font-bold tracking-wider uppercase">현금 잔고</span>
-            <div className="flex items-center gap-2">
-              <span className="font-mono text-[13px] text-[#cbd5e1]">
+        {/* 입금/출금 입력은 데스크탑은 이 줄에서, 휴대폰은 입력 화면으로 (모바일 감사 T-15 — 라벨 없는
+            칸들이 줄바꿈으로 들쭉날쭉했다). 휴대폰은 입력 화면이 열려 있는 동안에도 잔고 줄을 둔다. */}
+        {(!cashOpen || isMobile) && (
+          <div className={cn('flex flex-nowrap items-center justify-between gap-2', cashOpen && 'md:hidden')}>
+            <span className="text-[11px] text-[#94a3b8] font-bold tracking-wider uppercase whitespace-nowrap">현금 잔고</span>
+            <div className="flex flex-nowrap items-center gap-2 min-w-0">
+              <span className="font-mono text-[13px] text-[#cbd5e1] whitespace-nowrap">
                 {cashKnown && hasCash ? formatPrice(cashBalance) : '—'}
               </span>
               {cashKnown && (
                 <button
                   onClick={() => { setCashOpen(true); setCashType('deposit'); setCashAmt(0) }}
-                  className="text-[11px] text-[#10b981] hover:text-[#34d399] border border-[#1e3a5f] rounded px-2 py-0.5 transition-colors">
+                  className="min-h-10 md:min-h-0 whitespace-nowrap text-[11px] text-[#10b981] hover:text-[#34d399] border border-[#1e3a5f] rounded px-3 md:px-2 py-0.5 transition-colors">
                   {hasCash ? '입금/출금' : '+ 초기 투자금 설정'}
                 </button>
               )}
             </div>
           </div>
-        ) : (
+        )}
+        {cashOpen && isMobile && (
+          <MobileSheet label="현금 입금/출금" title={hasCash ? '현금 입금/출금' : '초기 투자금 설정'} onClose={() => setCashOpen(false)}>
+            <div className="text-[13px] text-[#94a3b8]">
+              현재 잔고 <span className="font-mono text-[#e2e8f0]">{hasCash ? formatPrice(cashBalance) : '—'}</span>
+            </div>
+            <div role="radiogroup" aria-label="입금 또는 출금"
+              className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-1 rounded-lg border border-[#1e2d40] bg-[#070d18] p-1">
+              {([['deposit', '입금', '#10b981'], ['withdraw', '출금', '#f59e0b']] as const).map(([v, l, c]) => (
+                <button key={v} type="button" role="radio" aria-checked={cashType === v}
+                  onClick={() => setCashType(v)}
+                  className={cn('h-10 rounded-md text-[14px] font-bold transition-colors', cashType === v ? '' : 'text-[#94a3b8]')}
+                  style={cashType === v ? { backgroundColor: c + '26', color: c } : undefined}>
+                  {l}
+                </button>
+              ))}
+            </div>
+            <SheetField label={`금액 (${curLabel})`}>
+              <input {...amountInputProps(cashAmt || '', setCashAmt, tradeMarket)}
+                placeholder="0" autoFocus
+                className={cn(SHEET_INPUT, 'font-mono')} />
+            </SheetField>
+            <SheetField label="날짜">
+              <input type="date" value={cashDate}
+                onChange={e => setCashDate(e.target.value)}
+                max={todayStr}
+                className={cn(SHEET_INPUT, 'font-mono [color-scheme:dark]')} />
+            </SheetField>
+            <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2 pt-1">
+              <button type="button" onClick={() => setCashOpen(false)}
+                className="h-11 rounded-lg border border-[#2d3f56] text-[14px] text-[#94a3b8] hover:text-[#cbd5e1]">취소</button>
+              <button type="button"
+                onClick={() => { if (cashAmt > 0 && !cashMut.isPending) cashMut.mutate() }}
+                disabled={!cashAmt || cashMut.isPending}
+                className="h-11 rounded-lg bg-[#10b981] text-[14px] font-bold text-white hover:bg-[#059669] disabled:opacity-40">
+                {cashMut.isPending ? '처리 중…' : cashType === 'withdraw' ? '출금 기록' : '입금 기록'}
+              </button>
+            </div>
+          </MobileSheet>
+        )}
+        {cashOpen && !isMobile && (
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-[11px] text-[#94a3b8] font-bold">현금</span>
             <select
@@ -2330,10 +2542,118 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
         <div className="flex-1 overflow-y-auto min-h-0">
           {tradesQ.isLoading && <div className="text-center py-4 text-sm text-[#94a3b8]">로드 중…</div>}
           {!tradesQ.isLoading && trades.length === 0 && (
-            <div className="flex items-center justify-center h-full text-sm text-[#94a3b8]">거래 기록 없음</div>
+            <div className="flex items-center justify-center h-full py-6 text-sm text-[#94a3b8]">거래 기록 없음</div>
           )}
+          {/* 휴대폰 — 거래 하나를 카드 하나로 (모바일 감사 T-07). 7열 표는 ✎·🗑 가 옆으로 밀어야만
+              보였고 날짜가 '2026- / 11-29' 로 꺾였다. 수정은 칸 안이 아니라 입력 화면에서 한다. */}
           {trades.length > 0 && (
-          <table className="w-full">
+          <ul className="md:hidden divide-y divide-[#0f172a]">
+            {trades.map((t: any) => {
+              const tmk = moneyMarketOf(t.ticker, tradeMarket)
+              const isCash = t.ticker === 'CASH'
+              return (
+                <li key={t.id} data-testid="trade-card" className="flex flex-nowrap items-start gap-2 px-3 py-2.5">
+                  <div className="flex-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="font-mono text-[12px] text-[#94a3b8] whitespace-nowrap">{t.date}</span>
+                      <span className="rounded border px-1.5 text-[12px] font-bold whitespace-nowrap"
+                        style={{ color: tradeTypeColor(t.type), borderColor: tradeTypeColor(t.type) + '66' }}>
+                        {tradeTypeLabel(t.type)}
+                      </span>
+                    </div>
+                    {!isCash && (
+                      <div className="mt-0.5 text-[14px] font-bold text-[#e2e8f0] break-keep [overflow-wrap:anywhere]">
+                        {tradeMarket === 'KR' ? displayTicker(t.ticker, names) : t.ticker}
+                        {tradeMarket !== 'KR' && tickerName(t.ticker, names) && (
+                          <span className="ml-1.5 text-[12px] font-normal text-[#94a3b8]">{tickerName(t.ticker, names)}</span>
+                        )}
+                      </div>
+                    )}
+                    <div className="mt-0.5 font-mono text-[13px] text-[#cbd5e1] [overflow-wrap:anywhere]">
+                      {t.type === 'ADJUST'
+                        ? adjustSummary(t, tmk)
+                        : isCash
+                          ? formatMoney(t.q, tradeMarket)
+                          : <>{fmtQty(t.q)}주 × {formatPrice(t.price, tmk)}</>}
+                    </div>
+                    {t.memo && (
+                      <div className="mt-0.5 text-[12px] text-[#94a3b8] break-keep [overflow-wrap:anywhere] whitespace-pre-wrap">{t.memo}</div>
+                    )}
+                  </div>
+                  <div className="flex flex-nowrap flex-shrink-0 gap-1">
+                    {/* 정정 거래는 고치지 않는다 — 표의 같은 자리 주석. */}
+                    {t.type !== 'ADJUST' && (
+                      <button type="button" title="거래 수정" aria-label="거래 수정" onClick={() => startTradeEdit(t)}
+                        className="flex h-10 w-10 [align-items:center] justify-center rounded-lg border border-[#1e2d40] text-[#94a3b8] hover:text-[#10b981]">
+                        <Edit3 className="w-4 h-4" />
+                      </button>
+                    )}
+                    <button type="button" title="거래 삭제" aria-label="거래 삭제" onClick={() => askTradeDelete(t)}
+                      className="flex h-10 w-10 [align-items:center] justify-center rounded-lg border border-[#1e2d40] text-[#94a3b8] hover:text-[#ef4444]">
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+          )}
+          {/* 휴대폰 거래 수정 화면 — 데스크탑은 표 행 안에서 고친다. */}
+          {isMobile && editingTrade && (() => {
+            const t = editingTrade
+            const isCash = t.ticker === 'CASH'
+            const tmk = moneyMarketOf(t.ticker, tradeMarket)
+            return (
+              <MobileSheet label="거래 수정" onClose={() => setEditTradeId(null)}
+                title={<>거래 수정 · <span style={{ color: tradeTypeColor(t.type) }}>{tradeTypeLabel(t.type)}</span>{!isCash && <> · {tradeMarket === 'KR' ? displayTicker(t.ticker, names) : t.ticker}</>}</>}>
+                <SheetField label="거래일">
+                  <input type="date" value={editTradeVals.date} max={todayStr}
+                    onChange={e => setEditTradeVals(v => ({ ...v, date: e.target.value }))}
+                    className={cn(SHEET_INPUT, 'font-mono [color-scheme:dark]')} />
+                </SheetField>
+                {isCash ? (
+                  // 현금은 **금액**을 고친다 (저장 형식 q=금액 — 표의 같은 자리 주석).
+                  <SheetField label={`금액 (${tradeMarket === 'KR' ? 'KRW' : 'USD'})`}>
+                    <input {...amountInputProps(editTradeVals.q, q => setEditTradeVals(v => ({ ...v, q })), tradeMarket)}
+                      aria-label="입출금 금액"
+                      className={cn(SHEET_INPUT, 'font-mono')} />
+                  </SheetField>
+                ) : (
+                  <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-3">
+                    <SheetField label="수량">
+                      <input type="number" inputMode="decimal" step="any" value={editTradeVals.q}
+                        onChange={e => setEditTradeVals(v => ({ ...v, q: +e.target.value }))}
+                        className={cn(SHEET_INPUT, 'font-mono')} />
+                    </SheetField>
+                    <SheetField label={`가격 (${tmk === 'KR' ? 'KRW' : 'USD'})`}>
+                      <input {...amountInputProps(editTradeVals.price, price => setEditTradeVals(v => ({ ...v, price })), tmk)}
+                        className={cn(SHEET_INPUT, 'font-mono')} />
+                    </SheetField>
+                  </div>
+                )}
+                <SheetField label="메모">
+                  <input value={editTradeVals.memo}
+                    onChange={e => setEditTradeVals(v => ({ ...v, memo: e.target.value }))}
+                    className={SHEET_INPUT} />
+                </SheetField>
+                <p className="text-[12px] leading-relaxed text-[#64748b] break-keep">
+                  저장하면 보유 수량·평단·현금 잔고가 거래 내역 전체로 다시 계산됩니다.
+                </p>
+                <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2 pt-1">
+                  <button type="button" onClick={() => setEditTradeId(null)}
+                    className="h-11 rounded-lg border border-[#2d3f56] text-[14px] text-[#94a3b8] hover:text-[#cbd5e1]">취소</button>
+                  <button type="button"
+                    onClick={() => updateTradeMut.mutate({ id: t.id, ticker: t.ticker, type: t.type, vals: editTradeVals })}
+                    disabled={updateTradeMut.isPending}
+                    className="h-11 rounded-lg bg-[#10b981] text-[14px] font-bold text-white hover:bg-[#059669] disabled:opacity-40">
+                    {updateTradeMut.isPending ? '저장 중…' : '저장'}
+                  </button>
+                </div>
+              </MobileSheet>
+            )
+          })()}
+          {trades.length > 0 && (
+          <table className="hidden md:table w-full">
             <thead className="sticky top-0 bg-[#07101c] z-10">
               <tr className="text-[#94a3b8] border-b border-[#1e2d40]">
                 {/* 입출금 행은 '가격' 칸에 **금액**을 그린다 — 머리글이 둘 다 말한다. */}
@@ -2354,7 +2674,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           onChange={e => setEditTradeVals(v => ({ ...v, date: e.target.value }))}
                           className="w-28 bg-[#1e2d40] border border-[#334155] text-[12px] text-[#e2e8f0] rounded px-1 py-1 [color-scheme:dark]" />
                       </td>
-                      <td className="py-1.5 px-2"><TickerLabel ticker={t.ticker} name={names[t.ticker]} primaryClass="text-sm font-bold" /></td>
+                      <td className="py-1.5 px-2"><TickerLabel ticker={t.ticker} name={tickerName(t.ticker, names)} primaryClass="text-sm font-bold" /></td>
                       <td className="py-1.5 px-2 text-[12px]"
                         style={{ color: tradeTypeColor(t.type) }}>
                         {tradeTypeLabel(t.type)}
@@ -2409,7 +2729,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                   ) : (
                     <>
                       <td className="py-2 px-2 font-mono text-[11px] text-[#94a3b8]">{t.date}</td>
-                      <td className="py-2 px-2"><TickerLabel ticker={t.ticker} name={names[t.ticker]} primaryClass="text-[13px] font-bold" stacked /></td>
+                      <td className="py-2 px-2"><TickerLabel ticker={t.ticker} name={tickerName(t.ticker, names)} primaryClass="text-[13px] font-bold" stacked /></td>
                       {/* 유형은 한글로 (P-17 — 예전에는 ADD·SOLD·DEPOSIT 원시 코드). */}
                       <td className="py-2 px-2 text-[11px] font-bold whitespace-nowrap"
                         style={{ color: tradeTypeColor(t.type) }}>
@@ -2438,7 +2758,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                       <td className="py-2 px-2 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
                         <div className="flex gap-1">
                           {/* 정정 거래는 고치지 않는다 — 변화량(±)을 직접 고치면 무엇이 바뀌는지
-                              읽기 어렵다. 지우고 보유 표의 ✎ 로 다시 정정한다. */}
+                              읽기 어렵다. 지우고 원래 거래를 ✎ 로 고친다 (보유 표에는 ✎ 가 없다). */}
                           {t.type !== 'ADJUST' && (
                             <button title="거래 수정" onClick={() => {
                               setEditTradeId(t.id)
@@ -2465,6 +2785,18 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
             </tbody>
           </table>
           )}
+        </div>
+      )}
+
+      {/* 휴대폰 — '포트폴리오 새로 등록'(기존 기록을 지운다)은 드문 동작이라 맨 아래 작은 줄로.
+          데스크탑은 탭 머리글 오른쪽 그대로. */}
+      {isAuthed && !isEmptyPortfolio && (
+        <div className="md:hidden flex-shrink-0 border-t border-[#1e2d40] px-3 py-1 text-right">
+          <button
+            onClick={() => setWizard('new')}
+            className="min-h-10 px-1 text-[12px] text-[#64748b] underline underline-offset-2 hover:text-[#94a3b8]">
+            포트폴리오 새로 등록 (기존 기록 삭제)
+          </button>
         </div>
       )}
     </div>
@@ -2509,7 +2841,7 @@ function SectorsPanel({
           startAngle={startAngle} endAngle={endAngle} fill={fill} opacity={0.4} />
         <Sector cx={cx} cy={cy} innerRadius={innerRadius} outerRadius={outerRadius + 5}
           startAngle={startAngle} endAngle={endAngle} fill={fill} />
-        <text x={cx} y={cy - 12} textAnchor="middle" fill="#94a3b8" fontSize={11} fontFamily="ui-monospace,monospace">
+        <text x={cx} y={cy - 12} textAnchor="middle" fill="#94a3b8" fontSize={12} fontFamily="ui-monospace,monospace">
           {sectorLabel(payload.name)}
         </text>
         <text x={cx} y={cy + 12} textAnchor="middle" fill={fill} fontSize={20} fontWeight="700" fontFamily="ui-monospace,monospace">
@@ -2524,14 +2856,15 @@ function SectorsPanel({
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      <div className="text-[11px] text-[#cbd5e1] font-bold tracking-[3px] uppercase px-3 py-2.5 border-b border-[#1e2d40] flex-shrink-0 bg-[#070d18]">
+      <div className="text-[11px] text-[#cbd5e1] font-bold tracking-normal md:tracking-[3px] uppercase px-3 py-2.5 border-b border-[#1e2d40] flex-shrink-0 bg-[#070d18]">
         섹터 비중
       </div>
-      <div className="flex flex-1 min-h-0 overflow-hidden">
+      {/* 휴대폰: 도넛 위 · 범례 아래 2열. 나란히 두면 210px 도넛이 반쪽 칸(180px)을 넘어 잘렸고
+          범례의 비율이 오른쪽 끝에서 잘렸다 (모바일 감사 T-02 관찰). */}
+      <div className="flex flex-col md:flex-row flex-1 min-h-0 md:overflow-hidden">
         {/* 원형 그래프 — 40% 증가: 150→210 */}
         <div
-          className="flex items-center justify-center relative"
-          style={{ width: '50%' }}
+          className="flex items-center justify-center relative w-full md:w-1/2 flex-shrink-0"
           onMouseMove={e => setMousePos({ x: e.clientX, y: e.clientY })}
         >
           <PieChart width={210} height={210}>
@@ -2559,14 +2892,15 @@ function SectorsPanel({
           {/* 마우스 옆 섹터 종목 툴팁 */}
           {hoveredSector && tooltipTickers.length > 0 && (
             <div
-              className="fixed z-50 bg-[#0b1220] border border-[#1e2d40] rounded shadow-lg px-3 py-2 pointer-events-none"
-              style={{ left: mousePos.x + 16, top: mousePos.y - 10 }}>
+              className="fixed z-50 bg-[#0b1220] border border-[#1e2d40] rounded shadow-lg px-3 py-2 pointer-events-none max-w-[calc(100vw-16px)]"
+              // 손가락 옆에 띄우면 좁은 화면에서 오른쪽으로 넘어간다 — 화면 안으로 당긴다.
+              style={{ left: Math.max(8, Math.min(mousePos.x + 16, (typeof window !== 'undefined' ? window.innerWidth : 9999) - 200)), top: mousePos.y - 10 }}>
               <div className="text-[10px] text-[#94a3b8] font-bold tracking-wider mb-1.5 uppercase">
                 {sectorLabel(hoveredSector!)}
               </div>
               {/* 한국은 이름으로 (사전에 없으면 티커). 이름에는 고정폭을 쓰지 않는다. */}
               {tooltipTickers.map(t => (
-                <div key={t} className={cn('text-[12px] text-[#cbd5e1]', !names[t] && 'font-mono')}>
+                <div key={t} className={cn('text-[12px] text-[#cbd5e1]', !tickerName(t, names) && 'font-mono')}>
                   {displayTicker(t, names)}
                 </div>
               ))}
@@ -2574,17 +2908,22 @@ function SectorsPanel({
           )}
         </div>
 
-        <div className="flex-1 overflow-y-auto py-2 pr-3 space-y-1.5">
+        {/* 휴대폰 범례: 400px 미만은 1열, 그 이상은 2열. 360·390px 의 2열은 이름 칸이 58·73px 라
+            '커뮤니케이션'이 '커뮤니…'로 잘려 어느 섹터인지 읽을 수 없었다 (모바일 검증 2026-11-30). */}
+        <div className="grid grid-cols-1 min-[400px]:grid-cols-[repeat(2,minmax(0,1fr))] gap-x-2 gap-y-0.5 px-3 pb-3 md:block md:flex-1 md:overflow-y-auto md:py-2 md:pl-0 md:pr-3 md:pb-2 md:space-y-1.5">
           {data.map((s, i) => (
             <div key={s.name} onMouseEnter={() => { setActive(i); setHoveredSector(s.name) }}
               onMouseLeave={() => setHoveredSector(null)}
-              className={cn('flex items-center gap-2 px-1.5 py-1 rounded cursor-pointer transition-all',
+              onClick={() => setActive(i)}
+              className={cn('flex flex-nowrap items-center gap-2 px-1.5 py-1 min-h-9 md:min-h-0 rounded cursor-pointer transition-all',
                 active === i ? 'bg-[#0f172a]' : 'hover:bg-[#0a1020]'
               )}>
               <div className="w-2.5 h-2.5 rounded-full flex-shrink-0"
                 style={{ backgroundColor: s.fill, opacity: active === i ? 1 : 0.65 }} />
-              <span className="text-[12px] truncate flex-1 transition-colors"
-                style={{ color: active === i ? '#cbd5e1' : '#94a3b8' }}>
+              {/* 글자색은 클래스로 — 인라인 색은 light-theme.css 치환을 받지 못해, 밝은 테마에서
+                  선택된 항목(#cbd5e1)이 하이라이트 배경 위에서 가장 흐리게 보였다. */}
+              <span className={cn('text-[12px] truncate flex-1 min-w-0 break-keep transition-colors',
+                active === i ? 'text-[#e2e8f0] font-semibold' : 'text-[#94a3b8]')}>
                 {sectorLabel(s.name)}
               </span>
               <div className="sector-legend-bar w-12 h-2 bg-[#1e2d40] rounded-full overflow-hidden flex-shrink-0">
@@ -2595,8 +2934,9 @@ function SectorsPanel({
                     opacity: active === i ? 1 : 0.5,
                   }} />
               </div>
-              <span className="text-[12px] font-mono font-bold w-12 text-right flex-shrink-0 tabular-nums whitespace-nowrap"
-                style={{ color: active === i ? s.fill : '#94a3b8' }}>
+              <span className={cn('text-[12px] font-mono font-bold w-12 text-right flex-shrink-0 tabular-nums whitespace-nowrap',
+                active !== i && 'text-[#94a3b8]')}
+                style={active === i ? { color: s.fill } : undefined}>
                 {s.value}%
               </span>
             </div>
@@ -2645,13 +2985,14 @@ function SectorPerfPanel({ sectorTableQ }: { sectorTableQ: any }) {
   return (
     <div className="flex flex-col h-full overflow-hidden">
       {/* Header */}
-      <div className="flex items-center justify-between px-3 py-2.5 border-b border-[#1e2d40] flex-shrink-0 bg-[#070d18]">
-        <span className="text-[11px] text-[#cbd5e1] font-bold tracking-[3px] uppercase">섹터 변동율</span>
-        <div className="tab-row flex gap-0.5">
+      {/* 휴대폰: 제목 한 줄 · 기간 버튼은 화면 폭을 나눠 갖는 한 줄 (누르기 40px). */}
+      <div className="flex flex-col gap-1.5 md:flex-row md:items-center md:justify-between px-3 py-2 md:py-2.5 border-b border-[#1e2d40] flex-shrink-0 bg-[#070d18]">
+        <span className="text-[11px] text-[#cbd5e1] font-bold tracking-normal md:tracking-[3px] uppercase">섹터 변동율</span>
+        <div className="flex flex-nowrap gap-0.5">
           {PERF_PERIODS.map(p => (
             <button key={p.key} onClick={() => setPeriod(p.key)}
               className={cn(
-                'px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-colors',
+                'flex-1 md:flex-none min-h-10 md:min-h-0 px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-colors',
                 period === p.key
                   ? 'bg-[#1e2d40] text-[#00e6ff]'
                   : 'text-[#94a3b8] hover:text-[#cbd5e1]'
@@ -2663,20 +3004,22 @@ function SectorPerfPanel({ sectorTableQ }: { sectorTableQ: any }) {
       </div>
 
       {/* Bars */}
-      <div className="flex-1 min-h-0 px-3 py-2 overflow-hidden">
+      <div className="flex-1 min-h-0 px-3 py-2 pb-3 md:pb-2 md:overflow-hidden">
         {sectorTableQ.isLoading ? (
           <div className="flex h-full items-center justify-center text-[11px] text-[#94a3b8]">로딩 중...</div>
         ) : sorted.length === 0 ? (
           <div className="flex h-full items-center justify-center text-[11px] text-[#94a3b8]">데이터 없음</div>
         ) : (
-          <div className="flex flex-col h-full justify-around">
+          <div className="flex flex-col gap-2 md:gap-0 md:h-full md:justify-around">
             {sorted.map(s => {
               const known = s.val != null
               const pos = (s.val ?? 0) >= 0
               const barW = known ? (Math.abs(s.val as number) / maxAbs) * 100 : 0
               return (
-                <div key={s.etf} className="flex items-center gap-2">
-                  <span className="text-[10px] text-[#94a3b8] w-[60px] text-right flex-shrink-0 font-medium truncate">
+                <div key={s.etf} className="flex flex-nowrap items-center gap-2">
+                  {/* 휴대폰은 이름 칸을 넓히고 자르지 않는다 ('커뮤니케…' 였다, T-12). */}
+                  <span className="text-[10px] text-[#94a3b8] w-[84px] md:w-[60px] text-right flex-shrink-0 font-medium whitespace-nowrap break-keep md:truncate"
+                    title={s.name}>
                     {s.name}
                   </span>
                   <div className="flex-1 h-[14px] bg-[#0a1422] rounded-sm overflow-hidden">
@@ -2690,12 +3033,13 @@ function SectorPerfPanel({ sectorTableQ }: { sectorTableQ: any }) {
                     />
                   </div>
                   <span className={cn(
-                    'text-[10px] font-mono font-bold w-[50px] text-right flex-shrink-0 tabular-nums whitespace-nowrap',
+                    'text-[10px] font-mono font-bold w-[56px] md:w-[50px] text-right flex-shrink-0 tabular-nums whitespace-nowrap',
                     !known ? 'text-[#64748b]' : pos ? 'text-[#10b981]' : 'text-[#ef4444]'
                   )}>
                     {known ? `${pos ? '+' : ''}${(s.val as number).toFixed(1)}%` : '—'}
                   </span>
-                  <span className="text-[9px] text-[#1e3a5f] w-[34px] flex-shrink-0 truncate" title={s.etf}>{sectorEtfLabel(s.etf)}</span>
+                  {/* ETF 이름은 데스크탑만 — 휴대폰 34px 칸에서는 'KOD…' 로만 보여 정보가 없었다 (T-12). */}
+                  <span className="hidden md:inline text-[9px] text-[#1e3a5f] w-[34px] flex-shrink-0 truncate" title={s.etf}>{sectorEtfLabel(s.etf)}</span>
                 </div>
               )
             })}
@@ -2985,9 +3329,13 @@ function DailyBriefPanel() {
         #pfp-pdf-body table      { width:100%!important; border-collapse:collapse!important; font-size:12px!important; }
         #pfp-pdf-body th         { background:#f9fafb!important; color:#374151!important; border:1px solid #e5e7eb!important; padding:6px 8px!important; font-weight:600!important; }
         #pfp-pdf-body td         { color:#4b5563!important; border:1px solid #e5e7eb!important; padding:6px 8px!important; }
+        #pfp-pdf-body a          { color:${PDF_LINK_COLOR}!important; text-decoration:underline!important; }
       `
       document.head.appendChild(overrideStyle)
       await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+      // 뉴스 링크 위치 — 캡처 직전 레이아웃에서 잰다. 이미지 PDF 위에 링크 주석으로 얹는다 (lib/pdfLinks).
+      const wrapRect  = wrap.getBoundingClientRect()
+      const linkRects = collectLinkRects(body, wrapRect)
 
       const canvas = await html2canvas(wrap, { scale: 2, backgroundColor: '#ffffff', useCORS: true, logging: false, windowWidth: 800 })
       document.body.removeChild(wrap)
@@ -3010,6 +3358,13 @@ function DailyBriefPanel() {
         if (page > 0) pdf.addPage()
         pdf.addImage(slice.toDataURL('image/jpeg', 0.92), 'JPEG', 0, 0, pageW, rowH / pxPerMm)
         srcY += slicePx; page++
+      }
+      // html2canvas 는 글자를 DOM 보다 아래에 그린다 — 링크 상자를 그려진 링크 글자에 맞춘 뒤 얹는다.
+      const cssToCanvas = canvas.width / wrapRect.width
+      const inkRects = snapLinkRectsToInk(linkRects, canvas, cssToCanvas)
+      for (const b of pdfLinkBoxes(inkRects, { cssToCanvas, pxPerMm, slicePx, pageCount: page })) {
+        pdf.setPage(b.page + 1)
+        pdf.link(b.x, b.y, b.w, b.h, { url: b.url })
       }
       // 파일 이름에 시장을 넣는다 — 미·한 브리핑이 둘 다 daily_brief_20261122_2352.pdf 였다 (Q-26).
       // 날짜는 브리핑 파일의 시각, 없으면 로컬 날짜 (toISOString 은 UTC 라 한국 오전에 어제가 된다).
@@ -3135,7 +3490,7 @@ function DailyBriefPanel() {
             : <Download className="w-3.5 h-3.5" />}
           <span>PDF</span>
         </button>
-        <button onClick={() => setShowHist(h => !h)}
+        <button onClick={() => setShowHist(h => !h)} aria-label="지난 브리핑 기록" title="지난 브리핑 기록"
           className={cn('px-3 py-2 rounded border transition-colors',
             showHist ? 'bg-[#1e2d40] border-[#64748b]/50 text-[#cbd5e1]' : 'border-[#1e2d40] text-[#94a3b8] hover:text-[#cbd5e1]'
           )}>
@@ -3238,12 +3593,9 @@ function DailyBriefPanel() {
         )}
         {shownContent && !isActivelyGenerating && (
           <div ref={contentRef} className="p-4 brief-md">
-            {/* 뉴스 출처 링크는 새 탭으로 연다 — 같은 탭이면 브리핑을 잃는다. */}
-            <ReactMarkdown components={{
-              a: ({ href, children }) => (
-                <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
-              ),
-            }}>{shownContent}</ReactMarkdown>
+            {/* 뉴스 제목 링크(서버가 수집한 기사 URL 로만 건다)는 새 탭으로 연다 — 같은 탭이면
+                브리핑을 잃는다. http(s) 가 아닌 링크·이미지는 그리지 않는다 (lib/briefLinks). */}
+            <ReactMarkdown components={BRIEF_MD_COMPONENTS} urlTransform={briefUrlTransform}>{shownContent}</ReactMarkdown>
             {/* 2026-10 이전에 만든 브리핑에는 AI 생성물 표기가 없다. 기록에서 열어도
                 끝에 표기가 나오게 보충한다 (PDF 는 이 영역을 그대로 캡처한다).
                 판정은 **마지막 줄**로 한다 — 본문(LLM 이 쓴 시장 상황·뉴스 요약)에
@@ -3271,52 +3623,19 @@ export default function AlphaTerminal() {
   // 모바일 전용 — 브리핑·피드백·뉴스 패널을 기본은 접어 두고(배너만), 배너를
   // 누르면 전체화면으로 연다. 데스크탑은 이 값과 무관하게 항상 인라인으로 보인다.
   const [rightPanelOpen, setRightPanelOpen] = useState(false)
-
-  // 배너의 세로 위치(뷰포트 높이 대비 %) — 사용자가 위아래로 드래그해 옮길 수
-  // 있다. 탭(누르기)과 드래그(옮기기)를 구분해야 해서 onClick 대신 포인터
-  // down/move/up 을 직접 다룬다: 눌렀다 뗄 때까지 거의 안 움직였으면 탭(=열기),
-  // 일정량 이상 움직였으면 드래그(=위치만 바꾸고 열지 않음)로 본다.
-  const [bannerTop, setBannerTop] = useState<number>(() => {
-    try {
-      const s = Number(localStorage.getItem('pfp_brief_banner_top'))
-      return Number.isFinite(s) && s > 5 && s < 95 ? s : 42
-    } catch { return 42 }
-  })
-  const bannerTopRef = useRef(bannerTop)
-  useEffect(() => { bannerTopRef.current = bannerTop }, [bannerTop])
-  const bannerDragRef = useRef<{ startY: number; startTop: number; moved: boolean } | null>(null)
-
-  const handleBannerPointerDown = (e: React.PointerEvent) => {
-    bannerDragRef.current = { startY: e.clientY, startTop: bannerTopRef.current, moved: false }
-  }
-  useEffect(() => {
-    function onMove(e: PointerEvent) {
-      const d = bannerDragRef.current
-      if (!d) return
-      const dy = e.clientY - d.startY
-      if (Math.abs(dy) > 6) d.moved = true
-      if (!d.moved) return
-      const vh = window.innerHeight || 800
-      const nextTop = Math.min(92, Math.max(8, d.startTop + (dy / vh) * 100))
-      setBannerTop(nextTop)
-    }
-    function onUp() {
-      const d = bannerDragRef.current
-      if (!d) return
-      if (d.moved) {
-        try { localStorage.setItem('pfp_brief_banner_top', String(bannerTopRef.current)) } catch {}
-      } else {
-        setRightPanelOpen(true)   // 거의 안 움직였다 = 탭 = 열기
-      }
-      bannerDragRef.current = null
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-    return () => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-    }
-  }, [])
+  // 휴대폰 로그인 안내 카드를 본문 흐름 맨 앞에 둘지 (AuthOverlay 가 카드를 숨기는 조건과 같다).
+  const { isAuthed: authed, loading: authLoading } = useAuth()
+  const showMobileAuthCard = !authLoading && !authed
+  // 휴대폰에서 패널을 여는 자리는 본문 흐름 안의 카드다 (아래 m-order-3). 예전에는 화면 오른쪽
+  // 가장자리에 붙은 '브리핑' 세로 탭(fixed · 드래그로 위치 이동)이었는데, 스크롤 어디서나 그 아래의
+  // 검색 버튼·휴지통·기록 수정 ✓/✕·도넛 비율을 덮고 그 탭을 가로챘다 (모바일 감사 T-02).
+  const openRightPanel = (tab: number) => { setRightTab(tab); setRightPanelOpen(true) }
+  // 가로로 눕힌 휴대폰(폭 768 이상·키 500 이하·터치 — 아이폰 13 844×390)은 `md:` 가 켜져 데스크탑의
+  // 높이 고정 배치가 됐다. 차트·보유 표가 높이 134px 짜리 안쪽 스크롤 칸에 갇혀 첫 화면에 안 보였고
+  // 지표 줄은 '1MON…' 에서 잘렸다 (모바일 최종 점검). 이 화면에서는 휴대폰 흐름 배치(페이지 전체 스크롤,
+  // 높이 고정·안쪽 스크롤 없음)를 쓴다. 배치를 가르는 클래스만 고른다 — 마우스 화면은 예전 그대로다.
+  // 본문 구역 순서(m-order-*)는 styles/mobile.css 의 같은 조건 블록이 맞춘다.
+  const shortWide = useShortWideTouch()
 
   // ── 우측 패널(브리핑·피드백·뉴스) 폭 — 드래그로 조절, 값은 기억해 둔다.
   // 인라인 style 로 CSS 변수만 세팅하고 실제 width 는 Tailwind 클래스
@@ -3421,7 +3740,7 @@ export default function AlphaTerminal() {
   // 아예 안 내려간다 — 실제로 그렇게 막혀 있었다.
   // 데스크탑은 기존대로 화면에 맞추고 패널별로 스크롤한다.
   return (
-    <div className="flex flex-col md:h-full bg-[#0b0f1a] md:overflow-hidden">
+    <div className={cn('flex flex-col bg-[#0b0f1a]', !shortWide && 'md:h-full md:overflow-hidden')}>
 
       {/* ── Ticker Detail Modal ── */}
       {tickerModal && (
@@ -3434,8 +3753,10 @@ export default function AlphaTerminal() {
       {/* ── Metrics bar ── */}
       {/* 모바일: 지표 줄과 시계를 세로로 쌓되 각자 제 높이만 쓴다.
           items-stretch 를 그대로 두면 한 줄이 통째로 늘어나 헤더만 193px 을 먹었다. */}
-      <div data-tour="metrics" className="flex-shrink-0 bg-[#060b14] border-b border-[#1e2d40] flex flex-col md:flex-row md:items-stretch">
-        <div className="flex flex-1 min-w-0 overflow-x-auto">
+      <div data-tour="metrics" className={cn('flex-shrink-0 bg-[#060b14] border-b border-[#1e2d40] flex flex-col', !shortWide && 'md:flex-row md:items-stretch')}>
+        {/* 휴대폰은 옆으로 밀지 않는다 (아래 격자) — overflow-x-auto 를 md 에만 둔다. 그대로 두면
+            mobile.css 의 지표 띠 규칙(오른쪽 끝 흐림)이 격자의 오른쪽 열을 지운다. */}
+        <div className={cn('flex flex-1 min-w-0', !shortWide && 'md:overflow-x-auto')}>
           {/* 실패를 '0원 포트폴리오'로 위장하지 않는다 — 조회 실패와 빈 포트폴리오는 다르다.
               빈 포트폴리오는 **응답**에서 읽는다(`is_empty`). 예전에는 400 을 보고
               판단했는데, 그건 서버가 정상 상태를 오류라고 부르는 동안만 맞았다. */}
@@ -3457,22 +3778,26 @@ export default function AlphaTerminal() {
               EmptyHoldings 와 0원 지표 바가 함께 뜬다. */}
           {!metricsQ.isError && m && !m.is_empty && typeof m.total_equity === 'number' && (
             <LockedPreview silent>
-            <div className="flex items-stretch">
+            {/* 휴대폰: 6열 격자 — 1줄 총 자산 · 실현 손익(반반), 2·3줄 나머지 여섯(셋씩). 옆으로 밀지 않는다.
+                grid-cols-[…] 로 쓴다 — mobile.css 가 grid-cols-6 을 2열(380px 이하 1열)로 바꾼다. */}
+            {/* 가로 휴대폰은 4열 두 줄 — 6열 세 줄은 키 390px 화면의 절반(210px)을 먹었다. */}
+            <div className={cn('grid w-full gap-1.5 px-3 py-2.5', shortWide ? 'grid-cols-[repeat(4,minmax(0,1fr))]'
+              : 'grid-cols-[repeat(6,minmax(0,1fr))] md:flex md:w-auto md:items-stretch md:gap-0 md:p-0')}>
               {/* 총 자산은 축약하지 않는다. formatCompact 는 ₩1,235만 / $1.23M 처럼
                   끊어 원·센트 단위가 사라지는데, 내 자산 총액은 반올림된 값이
                   아니라 실제 금액으로 보여야 한다. */}
-              <Pill label="총 자산" value={formatPrice(m.total_equity)} />
-              <Pill
+              <Pill phone={shortWide} label="총 자산" value={formatPrice(m.total_equity)} className="col-span-3 order-first md:order-none" />
+              <Pill phone={shortWide} className="col-span-2"
                 label={m.market_open ? '1Day · LIVE' : m.as_of ? `1Day (${m.as_of.slice(5).replace('-', '/')})` : '1Day'}
                 value={fp(m.today_change_pct)}
                 color={chgColor(m.today_change_pct)} />
               {/* 기간은 **거래일 수**다 (portfolio_calculator `_perf(5)`·`_perf(21)`). 차트의 '1M' 은
                   달력 한 달이라 둘이 다른 값을 낸다 — 기준을 마우스를 올리면 밝힌다 (QA 2026-11-30). */}
-              <Pill label="1Week"        value={fp(m.perf_1w)}   color={chgColor(m.perf_1w)}
+              <Pill phone={shortWide} label="1Week"        value={fp(m.perf_1w)}   color={chgColor(m.perf_1w)} className="col-span-2"
                     title="최근 5거래일 수익률 (시간가중, 입출금 제외)" />
-              <Pill label="1Month"       value={fp(m.perf_1m)}   color={chgColor(m.perf_1m)}
+              <Pill phone={shortWide} label="1Month"       value={fp(m.perf_1m)}   color={chgColor(m.perf_1m)} className="col-span-2"
                     title="최근 21거래일 수익률 (시간가중, 입출금 제외) — 차트의 1M(달력 한 달)과 기준이 다르다" />
-              <Pill label="누적 수익"  value={fp(m.total_return_pct)}  color={chgColor(m.total_return_pct)}
+              <Pill phone={shortWide} label="누적 수익"  value={fp(m.total_return_pct)}  color={chgColor(m.total_return_pct)} className="col-span-2"
                     title="보유 중인 주식의 평가손익. 매도로 확정한 손익은 옆의 '실현 손익' 에 있다." />
               {/* 값은 **금액**이다. 옆 칸들이 전부 포트폴리오 기준 비율인데
                   realized_pnl_pct 의 분모는 '매도된 주식의 취득원가' 라, 나란히
@@ -3481,14 +3806,14 @@ export default function AlphaTerminal() {
 
                   0 과 '—' 를 색으로도 가른다: chgColor 가 0 을 회색으로 주므로
                   "안 팔았다" 가 초록으로 칠해지지 않는다. */}
-              <Pill label="실현 손익"
+              <Pill phone={shortWide} label="실현 손익" className="col-span-3 order-first md:order-none"
                     value={fmtRealized(m.realized_pnl)}
                     color={chgColor(m.realized_pnl)}
                     title={realizedTitle(m)} />
               {/* 라벨은 '베타' 만 쓴다 — 괄호 출처는 사용자 요청으로 뺐다. 서버가
                   시장별 벤치마크로 계산한다는 사실(^GSPC / ^KS11)은 사라지면 안
                   되므로 마우스를 올렸을 때 제목으로 밝힌다. */}
-              <Pill label="베타"
+              <Pill phone={shortWide} label="베타" className="col-span-2"
                     title={m.benchmark_label ? `${m.benchmark_label} 대비 베타` : undefined}
                     value={fn(m.portfolio_beta)} />
               {/* 값(`m.vix`)은 **그 시장의** 내재 변동성 지수다 — 미국 VIX, 한국
@@ -3512,14 +3837,15 @@ export default function AlphaTerminal() {
                   적고 가르므로, 첫째 자리로 적으면 20.0·30.0 이 되는 값에서는 둘의
                   등급이 한 칸 다르다 (실측: 19.99 칸 초록·AI 주의, 29.99 칸 노랑·AI
                   위험. 19.95 는 파이썬이 19.9 로 적어 둘 다 정상). */}
-              <Pill label="변동성" value={fn(m.vix)}
+              <Pill phone={shortWide} label="변동성" value={fn(m.vix)} className="col-span-2"
                     title={market === 'KR' ? 'VKOSPI — 코스피200 변동성 지수' : 'VIX — S&P 500 변동성 지수'}
                     color={volColor(m.vix)} />
             </div>
             </LockedPreview>
           )}
         </div>
-        <Clock />
+        {/* 시계는 휴대폰처럼 뺀다 — 가로 휴대폰에서 지표 줄 폭을 먹어 '1MONTH' 값이 잘렸다. */}
+        {!shortWide && <Clock />}
       </div>
 
       {/* ── Marquee ── */}
@@ -3534,7 +3860,7 @@ export default function AlphaTerminal() {
           <input
             {...topSearch.inputProps}
             placeholder="종목 검색 (티커·이름)…"
-            className="flex-1 sm:flex-none min-w-0 bg-[#0b1220] border border-[#1e2d40] text-[#e2e8f0] rounded-l text-[12px] focus:outline-none focus:border-[#10b981]"
+            className="flex-1 sm:flex-none min-w-0 h-10 md:h-auto bg-[#0b1220] border border-[#1e2d40] text-[#e2e8f0] rounded-l text-[12px] focus:outline-none focus:border-[#10b981]"
             style={{ padding: '5px 10px', width: 280 }}
           />
           <button
@@ -3556,11 +3882,21 @@ export default function AlphaTerminal() {
       {/* relative: 로그인 안내를 이 영역 한가운데에 띄우기 위한 기준점 */}
       {/* 모바일에서는 좌우로 나눌 폭이 없다. 세로로 쌓고 바깥(main)에서 스크롤한다 —
           좁은 화면에서 스크롤 영역을 안쪽에 또 만들면 어디를 밀어야 할지 헷갈린다. */}
-      <div className="relative flex flex-col md:flex-row md:flex-1 md:min-h-0">
-        <AuthOverlay />
+      <div className={cn('relative flex flex-col', !shortWide && 'md:flex-row md:flex-1 md:min-h-0')}>
+        {/* 데스크탑: 잠긴 영역 한가운데에 띄운다 (display:contents — 위치 기준은 이 영역 그대로). */}
+        {!shortWide && <div className="hidden md:contents"><AuthOverlay /></div>}
+        {/* 휴대폰: 잠긴 영역이 2,700~3,400px 라 한가운데에 띄우면 카드가 세 화면쯤 아래에 있었고,
+            첫 화면들에는 흐린 예시만 보였다 (모바일 검증 2026-11-30). 본문 흐름 맨 앞(order 0 —
+            나머지 구역은 m-order-1 부터)에 둔다. 카드는 AuthOverlay 그대로 — 이 상자를 채워 가운데에 놓인다.
+            카드가 절대 위치라 상자 높이를 직접 준다 (휴대폰 카드 실측 128px + 위아래 12px). */}
+        {showMobileAuthCard && (
+          <div data-testid="mobile-auth-card" className={cn('relative h-[152px] flex-shrink-0 border-b border-[#1e2d40]', !shortWide && 'md:hidden')}>
+            <AuthOverlay />
+          </div>
+        )}
 
         {/* ═══ LEFT PANEL ═══ */}
-        <div className="mobile-flatten md:overflow-y-auto border-b md:border-b-0 md:border-r border-[#1e2d40] flex-1 min-w-0">
+        <div className={cn('mobile-flatten border-b border-[#1e2d40] flex-1 min-w-0', !shortWide && 'md:overflow-y-auto md:border-b-0 md:border-r')}>
 
           {/* A: Equity Curve — 개인 자산 추이 (모바일 1번째) */}
           <div data-tour="equity" className="m-order-1">
@@ -3570,7 +3906,7 @@ export default function AlphaTerminal() {
           </div>
 
           {/* B: Holdings (모바일 2번째) */}
-          <div data-tour="holdings" className="m-order-2 border-b border-[#1e2d40] md:h-[460px]">
+          <div data-tour="holdings" className={cn('m-order-2 border-b border-[#1e2d40]', !shortWide && 'md:h-[460px]')}>
             <LockedPreview silent>
               <HoldingsPanel holdQ={holdQ} rawHoldings={rawHoldQ.data || {}}
                              rawLoading={rawHoldQ.isLoading} rawFetching={rawHoldQ.isFetching}
@@ -3580,8 +3916,10 @@ export default function AlphaTerminal() {
           </div>
 
           {/* B2: 섹터 비중 + 섹터 변동율 (모바일 4·5번째) */}
-          <div className="m-order-4 border-b border-[#1e2d40] flex flex-col md:flex-row md:h-[300px]">
-            <div className="border-b md:border-b-0 md:border-r border-[#1e2d40] w-full md:w-1/2 h-[260px] md:h-auto">
+          {/* 가로 휴대폰은 두 칸을 위아래로 — 반씩(약 390px) 나누면 보유 비중 범례의 섹터 이름이 한 글자만 남았다. */}
+          <div className={cn('m-order-4 border-b border-[#1e2d40] flex flex-col', !shortWide && 'md:flex-row md:h-[300px]')}>
+            {/* 휴대폰은 높이를 내용에 맡긴다 — 도넛 위·범례 아래로 쌓으면서 고정 260px 로는 범례가 잘린다. */}
+            <div className={cn('border-b border-[#1e2d40] w-full', !shortWide && 'md:border-b-0 md:border-r md:w-1/2 md:h-auto')}>
               <LockedPreview silent>
                 <SectorsPanel
                   sectorData={sectorQ.data || {}}
@@ -3589,7 +3927,7 @@ export default function AlphaTerminal() {
                 />
               </LockedPreview>
             </div>
-            <div className="w-full md:w-1/2 h-[300px] md:h-auto">
+            <div className={cn('w-full', !shortWide && 'md:w-1/2 md:h-auto')}>
               {/* 공개 데이터지만, 옆 칸(보유 비중)과 한 행이라 함께 흐리게 처리한다 */}
               <LockedPreview silent>
                 <SectorPerfPanel sectorTableQ={sectorTableQ} />
@@ -3602,7 +3940,7 @@ export default function AlphaTerminal() {
             <div className="tab-row flex bg-[#060b14] border-b border-[#1e2d40] sticky top-0 z-10">
               {BOT_TABS.map((t, i) => (
                 <button key={t} onClick={() => setBotTab(i)}
-                  className={cn('px-5 py-2.5 text-[11px] font-bold tracking-widest transition-colors uppercase',
+                  className={cn('px-5 py-2.5 text-[11px] font-bold tracking-normal md:tracking-widest transition-colors uppercase',
                     botTab === i ? 'text-[#10b981] border-b-2 border-[#10b981]' : 'text-[#94a3b8] hover:text-[#cbd5e1]'
                   )}>
                   {t}
@@ -3619,7 +3957,32 @@ export default function AlphaTerminal() {
               )}
               {botTab === 0 && !!holdTickers && earningsQ.data && (
                 <LockedPreview silent>
-                <table className="w-full">
+                {/* 휴대폰 — 종목 하나를 카드 하나로, 세 날짜·수익률은 3열 (모바일 감사 T-03). 4열 표는
+                    스크롤 상자 없이 화면 밖으로 잘려 배당수익률을 볼 방법이 없었다. */}
+                <ul className="md:hidden space-y-2">
+                  {earningsQ.data.map(e => (
+                    <li key={e.ticker} data-testid="earnings-card" className="rounded-lg border border-[#1e2d40] bg-[#060b14] px-3 py-2.5">
+                      <TickerLabel ticker={e.ticker} name={tickerName(e.ticker, names)} primaryClass="text-[15px] font-bold" />
+                      <dl className="mt-2 grid grid-cols-[repeat(3,minmax(0,1fr))] gap-2">
+                        <div className="min-w-0">
+                          <dt className="text-[12px] text-[#64748b] whitespace-nowrap">실적발표일</dt>
+                          <dd className="text-[13px] text-[#cbd5e1] whitespace-nowrap">{formatEventDate(e.earn_date_iso, e.earn_date, market)}</dd>
+                        </div>
+                        <div className="min-w-0">
+                          <dt className="text-[12px] text-[#64748b] whitespace-nowrap">배당락일</dt>
+                          <dd className="text-[13px] text-[#cbd5e1] whitespace-nowrap">{formatEventDate(e.div_date_iso, e.div_date, market)}</dd>
+                        </div>
+                        <div className="min-w-0">
+                          <dt className="text-[12px] text-[#64748b] whitespace-nowrap">배당수익률</dt>
+                          {/* null 은 '—' — 배당 없음과 조회 실패를 0 으로 섞지 않는다 (표의 같은 자리 주석). */}
+                          <dd className="text-[13px] font-mono font-bold whitespace-nowrap"
+                            style={{ color: e.div_yield == null ? '#64748b' : '#10b981' }}>{e.div_yield ?? '—'}</dd>
+                        </div>
+                      </dl>
+                    </li>
+                  ))}
+                </ul>
+                <table className="hidden md:table w-full">
                   <thead>
                     <tr className="text-[#94a3b8] border-b border-[#1e2d40]">
                       {['Ticker', '실적발표일', '배당락일', '배당수익률'].map(h => (
@@ -3630,7 +3993,7 @@ export default function AlphaTerminal() {
                   <tbody>
                     {earningsQ.data.map(e => (
                       <tr key={e.ticker} className="border-b border-[#0f172a] hover:bg-[#0a1020]">
-                        <td className="py-2.5 px-3"><TickerLabel ticker={e.ticker} name={names[e.ticker]} primaryClass="text-base font-bold" /></td>
+                        <td className="py-2.5 px-3"><TickerLabel ticker={e.ticker} name={tickerName(e.ticker, names)} primaryClass="text-base font-bold" /></td>
                         {/* 날짜는 ISO 를 시장 표기로 — 'Jan 27' 은 연도가 없고 한국 화면에 영어 월이었다 */}
                         <td className="py-2.5 px-3 text-sm text-[#cbd5e1] whitespace-nowrap">{formatEventDate(e.earn_date_iso, e.earn_date, market)}</td>
                         <td className="py-2.5 px-3 text-sm text-[#cbd5e1] whitespace-nowrap">{formatEventDate(e.div_date_iso, e.div_date, market)}</td>
@@ -3660,17 +4023,20 @@ export default function AlphaTerminal() {
                   const note = macroMissingNote(macroQ.data, market)
                   return note && <div className="mb-2 text-[11px] text-[#f59e0b]">{note}</div>
                 })()}
-                <div className="grid grid-cols-3 gap-3">
+                {/* 휴대폰 2열 · md 이상 3열. 390px 에서 3열 + text-2xl 은 숫자를 가운데서 끊었다
+                    ('₩1,3 / 28', '3.84 / 1%' — 모바일 감사 T-04). 2열은 grid-cols-[…] 로 쓴다 —
+                    mobile.css 가 380px 이하에서 grid-cols-2·3 을 1열로 내리지 않게. 값은 줄바꿈하지 않는다. */}
+                <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] md:grid-cols-3 gap-2 md:gap-3">
                   {macroRows(macroQ.data, market).map(item => (
-                    <div key={item.key} className="bg-[#060b14] border border-[#1e2d40] rounded p-3">
-                      <div className="text-[11px] text-[#94a3b8] font-bold tracking-wider uppercase mb-1">{item.label}</div>
+                    <div key={item.key} className="min-w-0 bg-[#060b14] border border-[#1e2d40] rounded p-2.5 md:p-3">
+                      <div className="text-[11px] text-[#94a3b8] font-bold tracking-normal md:tracking-wider uppercase mb-1 break-keep">{item.label}</div>
                       <div
-                        className={`text-2xl font-mono font-bold${item.color ? '' : ' text-[#e2e8f0]'}`}
+                        className={`text-lg md:text-2xl font-mono font-bold whitespace-nowrap tabular-nums${item.color ? '' : ' text-[#e2e8f0]'}`}
                         style={item.color ? { color: item.color } : undefined}
                       >{item.value}</div>
                       {/* 지표마다 발표 주기가 달라 같은 칸에 한 달 묵은 CPI 와 어제 금리가 같이 있다 */}
                       {item.asOf && (
-                        <div className="mt-1 text-[10px] text-[#64748b] font-mono">기준 {item.asOf}</div>
+                        <div className="mt-1 text-[10px] text-[#64748b] font-mono whitespace-nowrap">기준 {item.asOf}</div>
                       )}
                     </div>
                   ))}
@@ -3683,31 +4049,32 @@ export default function AlphaTerminal() {
         </div>
 
         {/* 리사이즈 핸들 — 데스크탑에서만 (모바일은 세로로 쌓이므로 폭 조절이 의미 없다) */}
-        <div
+        {!shortWide && <div
           onPointerDown={handlePanelResizeStart}
           title="드래그해서 패널 폭 조절"
           className="hidden md:block w-1.5 flex-shrink-0 cursor-col-resize hover:bg-[#10b981]/30 active:bg-[#10b981]/50 transition-colors"
-        />
+        />}
 
-        {/* 모바일 전용 배너 — 우측 가장자리에 세로 탭처럼 붙여 두고, 누르면 패널이
-            오른쪽에서 왼쪽으로 슬라이드해 들어온다(닫을 땐 반대로 왼쪽→오른쪽).
-            화살표는 "누르면 이 방향으로 열린다"는 뜻 — 세로 위치는 드래그로 옮길 수 있다.
-            데스크탑에서는 패널이 항상 인라인으로 보이므로 필요 없다. */}
-        <button
-          onPointerDown={handleBannerPointerDown}
-          style={{ top: `${bannerTop}%`, touchAction: 'none' }}
-          className={cn(
-            'md:hidden fixed right-0 z-30 -translate-y-1/2 flex flex-col items-center gap-1 rounded-l-lg',
-            'border border-r-0 border-[#2d3f56] bg-[#1a2035] px-1.5 py-2.5 text-[10px] font-bold',
-            'tracking-widest text-[#94a3b8] shadow-lg select-none transition-opacity',
-            rightPanelOpen ? 'opacity-0 pointer-events-none' : 'opacity-100',
-          )}
-        >
-          <ChevronLeft className="w-3.5 h-3.5 flex-shrink-0" />
-          {/* 세로쓰기에서도 줄바꿈은 일어난다 — 높이가 모자라면 두 번째 '열'로
-              접혀 글자가 두 줄처럼 보인다. nowrap 으로 한 줄을 보장한다. */}
-          <span style={{ writingMode: 'vertical-rl', whiteSpace: 'nowrap' }}>브리핑</span>
-        </button>
+        {/* 휴대폰 전용 — 브리핑·AI 피드백·뉴스로 들어가는 카드. 본문 흐름 안(보유 종목 다음, m-order-3)에
+            두어 아무것도 덮지 않는다 (예전 가장자리 세로 탭은 T-02). 누르면 그 탭으로 패널이 열린다.
+            데스크탑에서는 패널이 항상 인라인으로 보이므로 없다. */}
+        {/* data-tour="brief-mobile": 휴대폰 투어의 '전날 브리핑' 단계가 가리킬 자리. data-tour="brief" 는
+            화면 밖(translate-x-full)에 있는 패널이라 휴대폰에서는 아무것도 안 가리켰다. */}
+        <div data-tour="brief-mobile" className={cn('m-order-3 border-b border-[#1e2d40] bg-[#060b14] px-3 py-3', !shortWide && 'md:hidden')}>
+          <div className="mb-2 text-[13px] font-bold text-[#cbd5e1] break-keep">전날 브리핑 · AI 피드백 · 뉴스</div>
+          <div className="grid grid-cols-[repeat(3,minmax(0,1fr))] gap-2">
+            {RIGHT_TABS.map((t, i) => {
+              const Icon = i === 0 ? FileText : i === 1 ? MessageSquare : Newspaper
+              return (
+                <button key={t} type="button" onClick={() => openRightPanel(i)}
+                  className="flex min-h-[52px] flex-col [align-items:center] justify-center gap-1 rounded-lg border border-[#1e2d40] bg-[#0b1220] px-1 py-2 text-[13px] font-bold text-[#cbd5e1] whitespace-nowrap hover:border-[#10b981]/40 hover:text-[#10b981]">
+                  <Icon className="w-4 h-4 text-[#10b981]" />
+                  {t}
+                </button>
+              )
+            })}
+          </div>
+        </div>
 
         {/* ═══ RIGHT PANEL — 데스크탑엔 항상 보임, 모바일에선 배너를 눌러야 오른쪽에서
             왼쪽으로 슬라이드해 열리고, 닫기를 누르면 왼쪽에서 오른쪽으로 슬라이드해 닫힌다.
@@ -3720,15 +4087,17 @@ export default function AlphaTerminal() {
             'm-order-3 flex-shrink-0 min-h-0 flex-col fixed inset-0 z-40 flex bg-[#0b0f1a]',
             'transition-transform duration-300 ease-out',
             rightPanelOpen ? 'translate-x-0' : 'translate-x-full pointer-events-none',
-            'md:flex md:flex-row md:static md:inset-auto md:z-auto md:bg-transparent md:translate-x-0 md:pointer-events-auto md:transition-none',
-            'w-full md:w-[var(--right-panel-w)] md:min-w-[260px] min-h-[420px] md:min-h-0',
+            !shortWide && 'md:flex md:flex-row md:static md:inset-auto md:z-auto md:bg-transparent md:translate-x-0 md:pointer-events-auto md:transition-none',
+            // 휴대폰에서는 fixed inset-0 이 높이를 정한다. 예전 min-h-[420px] 는 키 360~390px 가로 화면에서
+            // 패널을 화면보다 30~60px 길게 만들어 안쪽 스크롤의 끝(브리핑 마지막 줄)이 화면 밖에 남았다.
+            'w-full', !shortWide && 'md:w-[var(--right-panel-w)] md:min-w-[260px] md:min-h-0',
           )}>
           <div className="flex flex-col min-h-0 flex-1 overflow-hidden">
             {/* 모바일 전용 닫기 헤더 — 데스크탑엔 없음 */}
             {/* 닫기는 왼쪽에 둔 '오른쪽 화살표'다. 배너를 왼쪽으로 당겨 열었으니
                 오른쪽으로 밀어 닫는 것이 손의 방향과 맞는다. X 는 어느 쪽으로
                 사라지는지 알려주지 않는다. */}
-            <div className="md:hidden flex-shrink-0 flex items-center gap-2 px-3 py-3 border-b border-[#1e2d40] bg-[#060b14]">
+            <div className={cn('flex-shrink-0 flex items-center gap-2 px-3 py-3 border-b border-[#1e2d40] bg-[#060b14]', !shortWide && 'md:hidden')}>
               <button
                 onClick={() => setRightPanelOpen(false)}
                 aria-label="브리핑 패널 닫기"
@@ -3741,7 +4110,7 @@ export default function AlphaTerminal() {
             <div className="tab-row flex-shrink-0 bg-[#060b14] border-b border-[#1e2d40] flex">
               {RIGHT_TABS.map((t, i) => (
                 <button key={t} onClick={() => setRightTab(i)}
-                  className={cn('flex-1 py-2.5 text-[10px] font-bold tracking-widest uppercase transition-colors',
+                  className={cn('flex-1 py-2.5 text-[10px] font-bold tracking-normal md:tracking-widest uppercase transition-colors',
                     rightTab === i ? 'text-[#10b981] border-b-2 border-[#10b981] bg-[#10b981]/5' : 'text-[#94a3b8] hover:text-[#cbd5e1]'
                   )}>
                   {t}
@@ -3799,7 +4168,8 @@ export default function AlphaTerminal() {
                   )}
                   {feedbackQ.data && !feedbackQ.isFetching && (
                     <>
-                      <p className="text-sm text-[#cbd5e1] leading-relaxed whitespace-pre-wrap">{feedbackQ.data.feedback}</p>
+                      {/* 한글은 어절 단위로 꺾는다 — 기본(음절)이면 '포트폴/리오' 로 끊겼다 (모바일 감사 T-10). */}
+                      <p className="text-sm text-[#cbd5e1] leading-relaxed whitespace-pre-wrap break-keep [overflow-wrap:anywhere]">{feedbackQ.data.feedback}</p>
                       {/* 한 장에 한 번 만들고 다음 장이 열리기 전까지 재사용한다 — 같은 장에서
                           '다시 불러오기' 는 저장본을 다시 보여 줄 뿐 새로 만들지 않는다. */}
                       {feedbackQ.data.generated_at && (
@@ -3855,6 +4225,7 @@ export default function AlphaTerminal() {
         @keyframes marquee { 0%{transform:translateX(0)} 100%{transform:translateX(-50%)} }
         .animate-marquee { animation: marquee 60s linear infinite; }
 
+        .brief-md { word-break:keep-all; overflow-wrap:anywhere; }
         .brief-md h1,.brief-md h2,.brief-md h3 { font-size:13px; color:#cbd5e1; font-weight:700; margin-top:12px; margin-bottom:4px; }
         .brief-md h1 { font-size:14px; color:#e2e8f0; border-bottom:1px solid #1e2d40; padding-bottom:5px; }
         .brief-md p  { font-size:13px; color:#cbd5e1; line-height:1.65; margin-bottom:6px; }
@@ -3867,6 +4238,18 @@ export default function AlphaTerminal() {
         .brief-md table { font-size:12px; width:100%; }
         .brief-md th { color:#94a3b8; border-bottom:1px solid #1e2d40; padding:4px 6px; text-align:left; font-weight:600; }
         .brief-md td { color:#cbd5e1; padding:4px 6px; border-bottom:1px solid #0f172a; }
+        /* 휴대폰: '주요 관련 뉴스' 처럼 링크로 시작하는 목록 줄(lib/briefLinks 의 brief-link-item)은
+           줄 전체(위아래 12px 여백 포함, 40px 이상)를 그 기사의 누르는 자리로 만든다. 예전에는
+           높이 16~34px 링크가 붙어 있어 옆 기사를 잘못 누르기 쉬웠다 (모바일 검증 2026-11-30).
+           링크에 인라인 padding 을 주는 방법은 같은 줄의 '(출처 / 시각)' 줄과 겹쳐 아래쪽이 안 눌렸다.
+           링크가 하나인 줄만 — 둘 이상이면 어느 기사인지 정할 수 없다. 본문 문장 속 링크는 그대로 둔다. */
+        @media (max-width: 767px) {
+          .brief-md li.brief-link-item { position:relative; padding:12px 0; margin-bottom:0; line-height:1.6; }
+          .brief-md li.brief-link-item > p { margin-bottom:0; }
+          .brief-md li.brief-link-item > a:only-of-type::after,
+          .brief-md li.brief-link-item > p:only-of-type > a:only-of-type::after { content:''; position:absolute; inset:0; }
+          .brief-md li.brief-link-item:active { background:rgba(59,130,246,.08); }
+        }
       `}</style>
     </div>
   )

@@ -85,7 +85,7 @@ export default function AccountSettings({ open, onClose }: Props) {
       onClick={onClose}
       role="dialog" aria-modal="true" aria-label="계정 설정"
     >
-      <div className="w-full max-w-md rounded-2xl border border-[#1e2d40] bg-[#060b14] shadow-2xl"
+      <div className="modal-panel w-full max-w-md rounded-2xl border border-[#1e2d40] bg-[#060b14] shadow-2xl"
            onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-[#1e2d40] px-6 py-4">
           <h2 className="text-lg font-semibold text-[#e2e8f0]">계정 설정</h2>

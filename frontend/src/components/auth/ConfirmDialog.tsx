@@ -42,6 +42,11 @@ const CONFIRM_BG: Record<Tone, string> = {
   success: 'bg-[#10b981] hover:bg-[#059669]',
 }
 
+/** 이보다 긴 버튼 글자는 한 줄을 다 쓰고 안에서 줄바꿈한다 (아래 버튼 줄 주석). 10자 ≈ 360 화면 한 줄. */
+const LONG_LABEL = 10
+const labelFit = (label: string) =>
+  label.length > LONG_LABEL ? 'basis-full whitespace-normal break-keep' : 'whitespace-nowrap'
+
 export default function ConfirmDialog({
   open, title, message, confirmText = '확인', cancelText = '취소',
   tone = 'default', alert = false, onConfirm, onCancel,
@@ -69,24 +74,33 @@ export default function ConfirmDialog({
       aria-label={title}
     >
       <div
-        className="w-full max-w-sm rounded-2xl border border-[#1e2d40] bg-[#060b14] p-6 shadow-2xl"
+        className="modal-panel w-full max-w-sm rounded-2xl border border-[#1e2d40] bg-[#060b14] p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex flex-col items-center text-center">
+        {/* 한국어는 어절 단위로 줄을 바꾼다(break-keep) — 기본값은 음절마다 끊어 가운데 정렬된
+            본문이 '되돌릴 수 없습니 / 다' 처럼 쪼개졌다. 휴대폰은 여러 줄 본문을 왼쪽 정렬한다 —
+            가운데 정렬된 긴 문단은 줄머리가 들쭉날쭉해 읽기 어렵다 (모바일 최종 점검). */}
+        <div className="flex flex-col items-center text-center max-md:items-start max-md:text-left">
           <Icon size={26} className={`mb-3 ${ACCENT[tone]}`} />
-          <h3 className="text-base font-semibold text-[#e2e8f0]">{title}</h3>
+          <h3 className="break-keep text-base font-semibold text-[#e2e8f0]">{title}</h3>
           {message && (
-            <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-[#7d8ca3]">
+            <p className="mt-2 whitespace-pre-line break-keep text-sm leading-relaxed text-[#7d8ca3]">
               {message}
             </p>
           )}
         </div>
 
-        <div className="mt-6 flex gap-2">
+        {/* 두 버튼은 글자가 한 줄에 들어가면 나란히, 안 들어가면 위아래로 쌓는다(wrap-reverse —
+            확인이 위, 취소가 아래). 글자는 줄바꿈하지 않는다 — 버튼 안에서 '지우고 / 등록' 으로 접혔다.
+            `!` 는 mobile.css 의 `main .flex { flex-wrap: wrap }` 보다 앞서기 위해서다
+            (포트폴리오 화면의 확인창은 main 안에 그려진다).
+            한 줄에 다 안 들어갈 만큼 긴 글자(LONG_LABEL 초과)는 처음부터 한 줄을 다 쓰고 버튼 안에서
+            어절 단위로 줄바꿈한다 — 줄바꿈 없이 두면 360 에서 확인창 밖으로 삐져나갔다. */}
+        <div className="mt-6 flex !flex-wrap-reverse gap-2">
           {!alert && (
             <button
               onClick={onCancel}
-              className="flex-1 rounded-lg border border-[#2d3f56] px-4 py-2.5 text-sm font-medium text-[#94a3b8] transition hover:border-[#3d5270] hover:bg-[#0d1526]"
+              className={`flex-1 ${labelFit(cancelText)} rounded-lg border border-[#2d3f56] px-4 py-2.5 text-sm font-medium text-[#94a3b8] transition hover:border-[#3d5270] hover:bg-[#0d1526]`}
             >
               {cancelText}
             </button>
@@ -94,7 +108,7 @@ export default function ConfirmDialog({
           <button
             onClick={onConfirm}
             autoFocus
-            className={`flex-1 rounded-lg px-4 py-2.5 text-sm font-semibold text-white transition ${CONFIRM_BG[tone]}`}
+            className={`flex-1 ${labelFit(confirmText)} rounded-lg px-4 py-2.5 text-sm font-semibold text-white transition ${CONFIRM_BG[tone]}`}
           >
             {confirmText}
           </button>

@@ -27,11 +27,17 @@
      text-[10px] 같은 절대 px 값은 루트 폰트 크기를 키워도 그대로 작다.
      휴대폰에서는 읽히지 않으므로 최소선까지 올린다. 레이아웃이 터지지 않도록
      과하게 키우지 않고, 아래 그리드 단순화로 확보한 가로 폭으로 흡수한다. */
-  .text-\[9px\]  { font-size: 11px !important; line-height: 1.45 !important; }
+  /* 본문 글씨 최소선은 12px (모바일 검수 shell-10 — 9px→11px 은 여전히 읽기 어려웠다).
+     10~14px 은 넓은 화면과 같은 '20% 증가' 값이다(index.css). 예전에는 index.css 의 같은 규칙이
+     모든 폭에 걸려 여기 적힌 12.5/13/13.5px 를 덮고 있었다 — 실제로 그려지던 값을 여기에 옮겨
+     적었다(화면은 그대로). index.css 의 규칙은 이제 768px 이상에만 걸린다. */
+  .text-\[8px\],
+  .text-\[9px\]  { font-size: 12px !important; line-height: 1.45 !important; }
   .text-\[10px\] { font-size: 12px !important; line-height: 1.45 !important; }
-  .text-\[11px\] { font-size: 12.5px !important; line-height: 1.5 !important; }
-  .text-\[12px\] { font-size: 13px !important; line-height: 1.5 !important; }
-  .text-\[13px\] { font-size: 13.5px !important; line-height: 1.5 !important; }
+  .text-\[11px\] { font-size: 13px !important; line-height: 1.5 !important; }
+  .text-\[12px\] { font-size: 14px !important; line-height: 1.5 !important; }
+  .text-\[13px\] { font-size: 16px !important; line-height: 1.5 !important; }
+  .text-\[14px\] { font-size: 17px !important; }
 
   /* 긴 티커·숫자·영문이 칸을 밀어내지 않게 한다 */
   body { overflow-wrap: break-word; }
@@ -73,8 +79,12 @@
      안쪽 텍스트는 min-width:0 으로 알아서 접히게 두면 넘치지 않는다. */
   main .flex.items-center:has(> svg:first-child) {
     flex-wrap: nowrap !important;
-    /* 설명이 두 줄로 접히면 세로 가운데 정렬은 아이콘을 제목이 아니라
-       설명 옆에 놓는다. 첫 줄(제목)에 맞춘다. 한 줄일 때는 차이가 없다. */
+  }
+  /* 설명이 두 줄로 접히면 세로 가운데 정렬은 아이콘을 제목이 아니라
+     설명 옆에 놓는다. 첫 줄(제목)에 맞춘다. 한 줄일 때는 차이가 없다.
+     누르는 것·입력칸 묶음은 뺀다 — 40px 로 키운 버튼과 입력칸 상자에서 아이콘이
+     위로 붙어 글자와 어긋났다 (리서치 검색 돋보기가 14px 위, 모바일 후속 점검). */
+  main .flex.items-center:has(> svg:first-child):not(button, a, label, [role="button"]):not(:has(input, select, textarea)) {
     align-items: flex-start;
   }
   main .flex.items-center:has(> svg:first-child) > :not(svg) { min-width: 0; }
@@ -100,7 +110,8 @@
      아이콘 + 제목 + 설명이 세로로 100px 넘게 먹는다. 좁은 화면에서는
      주 기능이 첫 화면에 보이는 편이 제목보다 중요하다. 제목은 남기되 눌러 담는다. */
   main h1 { font-size: 15px !important; line-height: 1.25 !important; }
-  main h1 + p { font-size: 11.5px !important; line-height: 1.35 !important; }
+  /* 본문 최소선 12px (11.5px 는 최적화 화면 설명이 기준 밑이었다) */
+  main h1 + p { font-size: 12px !important; line-height: 1.35 !important; }
   main .p-5 { padding: 0.7rem !important; }
   main .pb-3 { padding-bottom: 0.5rem !important; }
   main .pt-3 { padding-top: 0.5rem !important; }
@@ -179,8 +190,12 @@
   }
 
   /* 고정 폭 ───────────────────────────────────────────────────────────────
-     화면보다 넓은 최소 폭은 그대로 두면 페이지 전체가 옆으로 밀린다. */
-  [class*="min-w-\["] { min-width: 0 !important; }
+     화면보다 넓은 최소 폭은 그대로 두면 페이지 전체가 옆으로 밀린다.
+     누르는 것·입력칸은 뺀다 — 그쪽의 min-w-[..] 는 손가락 자리(44px)나 '이만큼 안
+     남으면 다음 줄로' 를 뜻한다. 0 으로 지우면 신호 서랍의 닫기 버튼이 24px 이 되고,
+     최적화 종목 입력칸이 칩 줄 끝에서 3px 로 쪼그라들었다 (모바일 후속 점검).
+     그래서 이 칸들에는 화면 폭(약 330px)을 넘는 min-w-[..] 를 쓰지 않는다. */
+  [class*="min-w-\["]:not(button, a, input, select, textarea, [role="button"]) { min-width: 0 !important; }
   /* 단, 표는 좁히면 읽을 수 없다 — 최소 폭을 지키되 자기 안에서 스크롤시킨다 */
   table[class*="min-w-\["] { min-width: 540px !important; }
   .overflow-x-auto { -webkit-overflow-scrolling: touch; }
@@ -200,20 +215,38 @@
 
   /* 누를 수 있는 것 ───────────────────────────────────────────────────────
      손가락은 마우스 포인터보다 훨씬 뭉툭하다. 너무 작은 버튼은 옆 버튼이
-     눌리거나 아무것도 안 눌린다. 44px 은 손가락 접촉면의 실측 기준이다. */
+     눌리거나 아무것도 안 눌린다. 44px 은 손가락 접촉면의 실측 기준이다.
+     최소선은 40px — 36px 은 시장 전환·로그인·모달 닫기가 전부 기준 밑이었다 (shell-09). */
   button:not([role="switch"]):not(.tab-compact),
   a[role="button"],
   select {
-    min-height: 36px;
+    min-height: 40px;
   }
+  /* 위 최소선은 특이도(0,2,1)가 높아 컴포넌트가 스스로 준 **더 큰** 최소 높이(min-h-[44px] 등,
+     0,1,0)까지 40px 로 깎았다. 큰 값은 같은 특이도 이상으로 다시 세워 컴포넌트 값이 이기게 한다.
+     최소선을 :where() 로 낮추지 않는 이유: 그러면 min-h-0·min-h-[36px] 같은 작은 값도 이겨
+     버튼이 40px 밑으로 내려간다. (쓰는 값만 적는다 — 새 큰 값을 쓰면 여기에 더한다.) */
+  :is(button:not([role="switch"]):not(.tab-compact), a[role="button"]).min-h-11,
+  :is(button:not([role="switch"]):not(.tab-compact), a[role="button"]).min-h-\[44px\] { min-height: 44px; }
+  :is(button:not([role="switch"]):not(.tab-compact), a[role="button"]).min-h-\[48px\],
+  :is(button:not([role="switch"]):not(.tab-compact), a[role="button"]).min-h-12 { min-height: 48px; }
+  :is(button:not([role="switch"]):not(.tab-compact), a[role="button"]).min-h-\[52px\] { min-height: 52px; }
   /* 아이콘만 있는 버튼은 폭도 함께 확보한다.
      수정·삭제처럼 나란히 붙어 있는 아이콘 버튼이 18px 폭이면
      옆 버튼이 눌린다 — 삭제 버튼에서 이건 실제 사고가 된다. */
-  button:has(> svg:only-child) {
-    min-width: 34px;
-    display: inline-flex;
+  /* `:only-child` 는 요소만 센다 — 아이콘 + 글자(텍스트 노드) 버튼도 걸린다. 그래서
+     메뉴 줄(w-full)·정렬을 스스로 정한 버튼(justify-*)은 건드리지 않는다. 계정 메뉴의
+     '계정 설정·로그아웃' 이 가운데로 몰렸었다 (shell-05). */
+  button:has(> svg:only-child):not(.w-full):not([class*="justify-"]) {
+    min-width: 40px;
     align-items: center;
     justify-content: center;
+  }
+  /* display 는 특이도 0(:where) 으로 따로 준다. 위 규칙에 함께 두면 특이도가 Tailwind 의
+     `hidden`·`md:flex` 를 이겨, 데스크탑 전용으로 숨긴 버튼(신호 목록 접기 탭)이 휴대폰에
+     나타나 카드 점수를 덮었다. 이제 display 유틸리티가 있으면 그게 이긴다. */
+  :where(button:has(> svg:only-child):not(.w-full):not([class*="justify-"])) {
+    display: inline-flex;
   }
   button > svg:only-child { min-width: 16px; min-height: 16px; }
 
@@ -224,10 +257,17 @@
 
   /* 모달 ─────────────────────────────────────────────────────────────────
      데스크탑용 큰 모달은 휴대폰 화면을 넘어간다. 화면 안에 넣고
-     내용이 길면 모달 안에서 스크롤되게 한다. */
-  [role="dialog"] > div {
-    max-height: 88vh;
+     내용이 길면 모달 안에서 스크롤되게 한다.
+
+     예전에는 `[role="dialog"] > div` 전부에 걸었다. 그러면 투어 막(전체 화면 배경)까지
+     88vh 로 잘려 하단 탭 바가 밝게 남고, 말풍선 화살표가 잘리고, 신호 서랍의 머리글이
+     스크롤 상자가 됐다 (shell-04). 실제 모달 패널에만 `.modal-panel` 을 붙인다.
+     100dvh 는 화상 키보드·주소창 변화를 따라간다. */
+  .modal-panel {
+    max-height: calc(100vh - 2rem);
+    max-height: calc(100dvh - 2rem);
     overflow-y: auto;
+    overscroll-behavior: contain;
     width: 100%;
   }
 
@@ -257,9 +297,9 @@
      recharts 는 부모 폭을 재서 그린다. 부모가 화면을 넘지 않게만 해주면 된다. */
   .recharts-responsive-container { max-width: 100% !important; }
   .recharts-wrapper { max-width: 100% !important; }
-  /* 축 글씨는 위 규칙과 무관하게 SVG 라 따로 키운다 */
-  .recharts-cartesian-axis-tick-value { font-size: 11px !important; }
-  .recharts-legend-item-text { font-size: 11px !important; }
+  /* 축 글씨는 위 규칙과 무관하게 SVG 라 따로 키운다. 최소선 12px (11px 는 기준 밑). */
+  .recharts-cartesian-axis-tick-value { font-size: 12px !important; }
+  .recharts-legend-item-text { font-size: 12px !important; }
 
   /* 페이지가 통째로 옆으로 밀리는 일은 없어야 한다 */
   html, body { max-width: 100%; overflow-x: hidden; }
@@ -275,4 +315,18 @@
   .grid-cols-7 {
     grid-template-columns: minmax(0, 1fr) !important;
   }
+}
+
+/* ── 가로로 눕힌 휴대폰 (폭 768 이상 · 키 500 이하 · 터치) ──────────────────
+   폭만 보면 데스크탑이라 위 블록이 걸리지 않는다. 포트폴리오 화면(AlphaTerminal)은 이 화면에서
+   휴대폰 흐름 배치를 쓰므로(useShortWideTouch) 구역 순서도 휴대폰과 같게 맞춘다 — 순서를 빼면
+   '브리핑·피드백·뉴스' 카드가 본문 맨 아래로 밀린다. 기준은 components/timing/compactLayout.ts 의
+   SHORT_WIDE_QUERY 와 같다. 마우스 화면은 해당하지 않는다. */
+@media (min-width: 768px) and (max-height: 500px) and (pointer: coarse) {
+  main .mobile-flatten { display: contents; }
+  main .m-order-1 { order: 1; }
+  main .m-order-2 { order: 2; }
+  main .m-order-3 { order: 3; }
+  main .m-order-4 { order: 4; }
+  main .m-order-6 { order: 6; }
 }

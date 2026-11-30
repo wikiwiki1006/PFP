@@ -170,20 +170,22 @@ def ticker_names(tickers: str = "", market: str = Depends(market_param)):
     이름이 필요하다. 화면마다 종목 수만큼 왕복하면 목록이 느려지므로 한 번에
     받아 프론트에서 캐시한다.
 
-    tickers 를 주면 그것만, 비우면 그 시장의 전체 사전을 돌려준다
-    (한국은 스캔 유니버스 350종목 — 응답이 작아 통째로 보내도 된다).
+    tickers 를 주면 그것만(`markets.name_map_for` — 사전에 없으면 상장목록에서 코드로 찾는다),
+    비우면 그 시장의 전체 사전(`korea_universe.name_map` — 상장 전체 + ETF·ETN + 시총 상위)을
+    돌려준다. 예전 전체 사전은 시총 상위 350종 + ETF 뿐이라 중소형주가 화면에 코드로 보였다.
     """
     if market != "KR":
         # 미국은 티커가 곧 이름 역할을 해서 이 사전이 필요 없다.
         return {}
+    wanted = [t.strip().upper() for t in tickers.split(",") if t.strip()]
     try:
+        if wanted:
+            from backend.services.markets import name_map_for
+            found = name_map_for(wanted, "KR")
+            # 못 찾은 종목은 넣지 않는다 — 화면이 코드로 떨어진다 (이름 칸에 코드를 넣지 않는다).
+            return {t: n for t, n in found.items() if n and n != t}
         from backend.services.korea_universe import name_map
-        names = name_map()
+        return name_map()
     except Exception as e:
         logger.warning(f"종목명 사전 조회 실패: {e}")
         return {}
-
-    wanted = [t.strip().upper() for t in tickers.split(",") if t.strip()]
-    if not wanted:
-        return names
-    return {t: names[t] for t in wanted if t in names}

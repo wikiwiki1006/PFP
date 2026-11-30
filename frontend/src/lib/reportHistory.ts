@@ -16,6 +16,8 @@
  * (e2e/unit/reportHistory.test.mjs).
  */
 
+import { displayTicker } from './tickerNames.ts'
+
 /** 이력 행 중 제목을 정하는 데 쓰는 필드. */
 export interface HistoryRowLike {
   name: string
@@ -104,7 +106,7 @@ export function prettyReportName(
   if (/^lens_/.test(name)) {
     const slug = base.replace(/^lens_/, '').replace(/_\d{8}_\d{4}$/, '')
     const t = tickerFromSlug(slug, names)
-    if (t) return names[t] && names[t] !== t ? names[t] : t
+    if (t) return displayTicker(t, names)
     return slug.toUpperCase() || '종목 리포트'
   }
 
@@ -131,8 +133,7 @@ export function historyRowTitle(
   if (t) return t
   const names = opts.names ?? {}
   if (row.ticker) {
-    const n = names[row.ticker] || names[row.ticker.toUpperCase()]
-    return n && n !== row.ticker ? n : row.ticker
+    return displayTicker(row.ticker, names)
   }
   return prettyReportName(row.name, opts)
 }

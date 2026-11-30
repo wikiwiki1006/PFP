@@ -4,7 +4,10 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="/favicon.png?v=2" />
     <link rel="apple-touch-icon" href="/favicon.png?v=2" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- viewport-fit=cover: 노치·홈 인디케이터 기기에서 env(safe-area-inset-*) 가 실제 값을 갖게 한다.
+         없으면 그 값이 늘 0 이라 하단 탭 바·서랍 머리글의 safe-area 여백이 동작하지 않는다.
+         대신 화면 가장자리까지 그리므로 상단 바·하단 탭·가로 모드 좌우는 Layout.tsx 가 띄운다. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>ZOOPZOOP | 주식 포트폴리오 관리·시장 정보</title>
     <meta name="description" content="보유 종목 기록, 수익률·위험 지표, 시장 지수와 산업 정보를 한 곳에서 확인하는 주식 포트폴리오 관리 도구입니다. 투자자문·매매 권유를 제공하지 않습니다." />
     <meta name="keywords" content="주식관리, 포트폴리오 관리, 수익률 계산, 자산관리, 시장 정보, 산업 리포트" />

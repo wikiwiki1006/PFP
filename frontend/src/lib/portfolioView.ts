@@ -150,6 +150,38 @@ export function sortHoldings<T extends SortableHolding>(
     .map(x => x.h)
 }
 
+/** 휴대폰 보유 카드의 정렬 고르기. 카드에는 누를 머리글이 없어 select 하나로 고른다.
+ *  값은 `'key:dir'`, 정렬 해제는 `''`. 표 머리글과 **같은 상태**를 쓰므로 (화면 폭을
+ *  바꿔도 순서가 그대로) 머리글로 만들 수 있는 조합은 전부 여기에도 있어야 한다 —
+ *  없으면 select 가 '기본 순서' 를 가리키는데 목록은 정렬된 채로 보인다. */
+export const HOLDING_SORT_CHOICES: readonly { value: string; label: string }[] = [
+  { value: '',                  label: '기본 순서' },
+  { value: 'market_value:desc', label: '평가액 큰 순' },
+  { value: 'market_value:asc',  label: '평가액 작은 순' },
+  { value: 'pnl_pct:desc',      label: '수익률 높은 순' },
+  { value: 'pnl_pct:asc',       label: '수익률 낮은 순' },
+  { value: 'chg_pct:desc',      label: '일변동 높은 순' },
+  { value: 'chg_pct:asc',       label: '일변동 낮은 순' },
+  { value: 'weight:desc',       label: '비중 큰 순' },
+  { value: 'weight:asc',        label: '비중 작은 순' },
+  { value: 'ticker:asc',        label: '이름 오름차순' },
+  { value: 'ticker:desc',       label: '이름 내림차순' },
+]
+
+const SORT_KEYS: readonly HoldingSortKey[] = ['ticker', 'weight', 'market_value', 'pnl_pct', 'chg_pct']
+
+export function sortChoiceValue(sort: { key: HoldingSortKey; dir: SortDir } | null): string {
+  return sort ? `${sort.key}:${sort.dir}` : ''
+}
+
+/** select 값 → 정렬 상태. 모르는 값은 정렬 해제(null) — 지어낸 순서로 늘어놓지 않는다. */
+export function sortFromChoice(value: string): { key: HoldingSortKey; dir: SortDir } | null {
+  const [k, d] = String(value ?? '').split(':')
+  if (!SORT_KEYS.includes(k as HoldingSortKey)) return null
+  if (d !== 'asc' && d !== 'desc') return null
+  return { key: k as HoldingSortKey, dir: d }
+}
+
 // ── 보유 '기록에서 지우기' 미리보기 ───────────────────────────────────────────
 
 /** 확인 창 본문. 보유 삭제는 '팔았다' 가 아니라 **기록을 지운다** — 평가액이 아니라

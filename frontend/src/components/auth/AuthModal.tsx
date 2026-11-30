@@ -188,7 +188,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
         className="pointer-events-auto fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
         role="dialog" aria-modal="true" aria-label="회원가입 완료"
       >
-        <div className="w-full max-w-md rounded-2xl border border-[#1e2d40] bg-[#060b14] p-6 shadow-2xl">
+        <div className="modal-panel w-full max-w-md rounded-2xl border border-[#1e2d40] bg-[#060b14] p-6 shadow-2xl">
           <div className="flex flex-col items-center text-center">
             <CheckCircle2 size={28} className="mb-3 text-[#10b981]" />
             <h2 className="text-lg font-semibold text-[#e2e8f0]">회원가입이 완료되었습니다</h2>
@@ -479,7 +479,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
       aria-label={title}
     >
       <div
-        className="w-full max-w-md rounded-2xl border border-[#1e2d40] bg-[#060b14] shadow-2xl"
+        className="modal-panel w-full max-w-md rounded-2xl border border-[#1e2d40] bg-[#060b14] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 헤더 */}
@@ -503,8 +503,11 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
           {/* ── 로그인: 이메일·비밀번호를 위에, 소셜을 아래에 ── */}
           {mode === 'login' && (
             <form onSubmit={submit} className="space-y-3">
-              <div className="flex gap-2.5">
-                <div className="flex-1 space-y-2">
+              {/* 휴대폰(< sm)에서는 입력 두 칸 아래에 버튼을 가로로 길게 둔다. 옆에 세로 버튼을
+                  두면 입력칸의 최소 폭(16px 글씨) 때문에 줄이 넘쳐 버튼이 패널 밖으로 잘렸다
+                  (모바일 검수 shell-02 — 360px 에서 아예 안 보였다). min-w-0 이 그 넘침을 막는다. */}
+              <div className="flex flex-col gap-2.5 sm:flex-row">
+                <div className="min-w-0 flex-1 space-y-2">
                   <LabeledInput
                     label="이메일"
                     inputRef={firstFieldRef}
@@ -521,11 +524,11 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
                     autoComplete="current-password"
                   />
                 </div>
-                {/* 두 줄 높이를 채우는 세로형 로그인 버튼 */}
+                {/* 넓은 화면: 두 줄 높이를 채우는 세로형 로그인 버튼 */}
                 <button
                   type="submit"
                   disabled={!!busy}
-                  className="flex w-[86px] shrink-0 flex-col items-center justify-center rounded-lg bg-[#10b981] text-sm font-bold text-white transition hover:bg-[#059669] disabled:opacity-50"
+                  className="flex h-11 w-full shrink-0 flex-col items-center justify-center rounded-lg bg-[#10b981] text-sm font-bold text-white transition hover:bg-[#059669] disabled:opacity-50 sm:h-auto sm:w-[86px]"
                 >
                   {busy === 'submit'
                     ? <Loader2 size={18} className="animate-spin" />
@@ -533,26 +536,28 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
                 </button>
               </div>
 
-              <div className="flex items-center justify-between text-xs">
-                <label className="flex cursor-pointer select-none items-center gap-1.5 text-[#7d8ca3]">
+              {/* 휴대폰은 두 줄(체크박스 / 링크)로 나눈다. 한 줄에 몰면 360px 에서
+                  '로그인 상태 유 / 지' 처럼 어절 가운데서 끊겼다 (shell-08). */}
+              <div className="flex flex-col items-start gap-0.5 text-xs sm:flex-row sm:items-center sm:justify-between">
+                <label className="flex min-h-10 cursor-pointer select-none items-center gap-2 whitespace-nowrap break-keep text-[#7d8ca3] sm:min-h-0 sm:gap-1.5">
                   <input
                     type="checkbox"
                     checked={remember}
                     onChange={(e) => setRemember(e.target.checked)}
-                    className="h-3.5 w-3.5 accent-[#10b981]"
+                    className="h-5 w-5 accent-[#10b981] sm:h-3.5 sm:w-3.5"
                   />
                   로그인 상태 유지
                 </label>
                 <div className="flex items-center gap-2 text-[#7d8ca3]">
                   <button type="button"
                           onClick={() => { setMode('signup'); setError(''); setNotice('') }}
-                          className="transition hover:text-[#e2e8f0]">
+                          className="whitespace-nowrap transition hover:text-[#e2e8f0]">
                     회원가입
                   </button>
                   <span className="text-[#1e2d40]">|</span>
                   <button type="button"
                           onClick={() => { setMode('reset'); setError(''); setNotice('') }}
-                          className="transition hover:text-[#e2e8f0]">
+                          className="whitespace-nowrap transition hover:text-[#e2e8f0]">
                     비밀번호 찾기
                   </button>
                 </div>
@@ -650,7 +655,8 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
           {mode !== 'reset' && (
             <>
               <div className="my-4 h-px bg-[#1e2d40]" />
-              <div className="grid grid-cols-2 gap-2" aria-busy={providersStatus === 'loading'}>
+              {/* 휴대폰은 한 줄에 하나 — 두 칸이면 '네이버 로…' 처럼 잘렸다 (shell-08). */}
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" aria-busy={providersStatus === 'loading'}>
                 <SocialButton
                   label={mode === 'signup' ? '네이버로 가입' : '네이버 로그인'}
                   icon={<NaverIcon />}
@@ -771,8 +777,9 @@ function LabeledInput({
   inputRef?: React.RefObject<HTMLInputElement>
 }) {
   return (
-    <label className="flex items-center gap-2.5">
-      <span className="w-14 shrink-0 text-right text-xs text-[#7d8ca3]">{label}</span>
+    // 휴대폰은 라벨을 입력칸 위에 둔다 — 입력칸이 패널 폭을 다 쓴다.
+    <label className="flex flex-col items-stretch gap-1 sm:flex-row sm:items-center sm:gap-2.5">
+      <span className="shrink-0 text-left text-xs text-[#7d8ca3] sm:w-14 sm:text-right">{label}</span>
       <input
         ref={inputRef}
         type={type}

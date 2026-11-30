@@ -8,6 +8,8 @@
  * 따로 물으면 목록 하나에 수십 번 왕복이 생긴다. 시장당 한 번만 받아 캐시한다.
  *
  * 미국은 빈 사전이 온다 — 티커가 곧 이름 역할을 해서 바꿀 필요가 없다.
+ * 한국 사전은 상장 전체 + ETF·ETN 이다 (중소형주 포함). 화면은 이 사전을 직접 인덱싱하지 말고
+ * `tickerName` / `displayTicker` 로 읽는다 — 접미사(.KS/.KQ) 어긋남까지 그쪽이 맞춘다.
  */
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/api'
@@ -27,15 +29,5 @@ export function useTickerNames(): Record<string, string> {
   return q.data ?? {}
 }
 
-/**
- * 목록에서 종목을 부를 이름. 한국은 이름, 미국은 티커.
- * 이름을 못 찾으면 티커를 그대로 쓴다 — 빈 칸으로 두면 무슨 종목인지 알 수 없다.
- */
-export function displayTicker(
-  ticker: string | null | undefined,
-  names: Record<string, string>,
-): string {
-  if (!ticker) return ''
-  const n = names[ticker] || names[ticker.toUpperCase()]
-  return n && n !== ticker ? n : ticker
-}
+// 이름을 고르는 규칙은 lib/tickerNames.ts 한 곳에 있다 (순수 함수 — e2e/unit/tickerNames.test.mjs).
+export { tickerName, displayTicker } from './tickerNames'

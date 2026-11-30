@@ -9,54 +9,137 @@
  * 대상 주변만 밝게 남기는 대신 화면 전체에 옅은 막을 덮고 대상에 테두리를 준다.
  * 구멍을 뚫는 방식(clip-path)은 스크롤·리사이즈마다 좌표를 다시 계산해야 하고
  * 조금만 어긋나도 엉뚱한 곳이 뚫려 더 어수선해진다.
+ *
+ * 자리 잡기는 tourPlacement.ts 가 한다 — 휴대폰은 하단 시트, 넓은 화면은 대상 옆이고
+ * 어느 쪽이든 버튼은 화면 안에 있다 (모바일 검수 shell-01).
  */
-import { useEffect, useLayoutEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronLeft, ChevronRight, X } from 'lucide-react'
-import { useTour } from '@/lib/TourContext'
+import { useTour, tourBody } from '@/lib/TourContext'
+import { useMarket } from '@/lib/useMarket'
+import {
+  placeTourCard, tourScrollBlock, tourNeedsScroll, tourAnchorCandidates, pickTourTarget, EDGE, SHEET_MAX_W,
+  type TourRect,
+} from './tourPlacement'
 
-interface Box { top: number; left: number; width: number; height: number }
+/**
+ * 이 단계가 가리킬 요소. `<anchor>-mobile` · `<anchor>` 중 지금 보이는 것을 고른다
+ * (tourAnchorCandidates · pickTourTarget). 휴대폰의 전날 브리핑처럼 데스크탑용 요소가
+ * 화면 밖 서랍이면, 본문 안에 실제로 보이는 쪽을 가리킨다.
+ */
+function findTourTarget(anchor: string): HTMLElement | null {
+  const els = tourAnchorCandidates(anchor)
+    .map(name => document.querySelector<HTMLElement>(`[data-tour="${name}"]`))
+  const rects = els.map(el => {
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { top: r.top, left: r.left, width: r.width, height: r.height }
+  })
+  const i = pickTourTarget(rects, window.innerWidth)
+  return i >= 0 ? els[i] : null
+}
 
-const GAP = 12          // 대상과 말풍선 사이 간격
 // 말풍선 폭 (좁은 화면에서는 아래에서 줄어든다). 300 이면 '이전·건너뛰기·다음' 세 버튼(약 266px)이
 // 테두리 안쪽 폭(266px)에 딱 걸려 '다음' 이 다음 줄로 밀렸다 (QA 2026-11-30). 한 줄에 들어가게 넓힌다.
 const CARD_W = 320
+// 첫 그림에서는 말풍선 높이를 아직 모른다. 잰 뒤 다시 놓는다.
+const CARD_H_GUESS = 220
+// 대상이 이만큼 같은 자리에 멈춰 있어야 '자리 잡았다' 고 보고 다시 스크롤한다 (부드러운 스크롤과 싸우지 않게).
+const STILL_MS = 300
 
 export default function TourOverlay() {
   const { active, current, step, total, next, prev, skip } = useTour()
-  const [box, setBox] = useState<Box | null>(null)
-  const [vw, setVw] = useState(() => window.innerWidth)
+  const market = useMarket()
+  const [box, setBox] = useState<TourRect | null>(null)
+  const [vp, setVp] = useState(() => ({ w: window.innerWidth, h: window.innerHeight }))
+  const [cardH, setCardH] = useState(CARD_H_GUESS)
+  const cardRef = useRef<HTMLDivElement>(null)
 
   // 대상 위치를 따라간다. 스크롤·리사이즈·레이아웃 변화에 모두 반응해야 해서
   // 이벤트와 함께 짧은 주기 폴링도 둔다 — 차트가 늦게 그려지며 위치가 밀린다.
+  //
+  // 스크롤은 단계 시작에 한 번으로 끝나지 않는다. 휴대폰 6단계(전날 브리핑)는 스크롤한 뒤
+  // 위쪽의 자산 그래프·보유 종목이 늦게 그려지며 길어져, 대상이 화면 아래(top 962 / 화면 664~839)로
+  // 밀려나 테두리 없이 시트만 뜨는 일이 약 4번에 1번 있었다 (모바일 최종 점검). 그래서 매번 잰
+  // 자리가 **멈춰 있는데(STILL_MS 동안 같은 자리) 화면의 좋은 자리 밖이면** 다시 옮긴다
+  // (tourNeedsScroll). 움직이는 중(부드러운 스크롤·레이아웃 변화)에는 건드리지 않아 스크롤과
+  // 싸우지 않고, 옮겨도 그 자리에서 더 움직이지 않으면(페이지 끝 등) 같은 자리로는 다시 옮기지 않는다.
   useLayoutEffect(() => {
     if (!active || !current) { setBox(null); return }
     if (!current.anchor) { setBox(null); return }
+    const anchor = current.anchor
 
-    let raf = 0
-    const measure = () => {
-      const el = document.querySelector<HTMLElement>(`[data-tour="${current.anchor}"]`)
-      if (!el) { setBox(null); return }
-      const r = el.getBoundingClientRect()
-      if (r.width === 0 && r.height === 0) { setBox(null); return }
-      setBox({ top: r.top, left: r.left, width: r.width, height: r.height })
+    let timer = 0
+    let last: TourRect | null = null
+    let stableSince = 0
+    let lastFixTop: number | null = null
+    let fixes = 0
+    const started = Date.now()
+
+    const scrollTo = (el: HTMLElement, behavior: ScrollBehavior) => {
+      el.scrollIntoView({ block: tourScrollBlock(window.innerWidth), behavior })
     }
-    const loop = () => { measure(); raf = window.setTimeout(loop, 300) }
 
-    // 대상이 화면 밖이면 먼저 보이게 옮긴다.
-    const el = document.querySelector<HTMLElement>(`[data-tour="${current.anchor}"]`)
-    el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    const measure = () => {
+      const el = findTourTarget(anchor)
+      if (!el) { last = null; setBox(null); return }
+      const r = el.getBoundingClientRect()
+      if (r.width === 0 && r.height === 0) { last = null; setBox(null); return }
+      const rect = { top: r.top, left: r.left, width: r.width, height: r.height }
+      // 같은 자리면 다시 그리지 않는다 — 처음 6초는 120ms 마다 잰다.
+      setBox(prev => (prev && prev.top === rect.top && prev.left === rect.left
+        && prev.width === rect.width && prev.height === rect.height) ? prev : rect)
+
+      const now = Date.now()
+      const same = last != null && Math.abs(last.top - rect.top) < 1 && Math.abs(last.height - rect.height) < 1
+      if (!same) stableSince = now
+      last = rect
+      const vpNow = { w: window.innerWidth, h: window.innerHeight }
+      // 좋은 자리에 한 번 들어오면 '같은 자리로는 다시 안 옮김' 기억을 지운다 — 나중에 또 밀려나면 또 옮긴다.
+      if (!tourNeedsScroll(rect, vpNow)) lastFixTop = null
+      if (now - stableSince >= STILL_MS && fixes < 20 && tourNeedsScroll(rect, vpNow)
+          && (lastFixTop == null || Math.abs(lastFixTop - rect.top) >= 1)) {
+        fixes += 1
+        lastFixTop = rect.top
+        scrollTo(el, 'auto')
+      }
+    }
+    // 처음 몇 초는 레이아웃이 계속 바뀌므로 촘촘히, 그다음은 느슨하게 잰다.
+    const loop = () => {
+      measure()
+      timer = window.setTimeout(loop, Date.now() - started < 6000 ? 120 : 300)
+    }
+
+    // 대상이 화면 밖이면 먼저 보이게 옮긴다. 휴대폰은 하단 시트가 아래를 덮으므로
+    // 대상을 위쪽에 둔다 (tourScrollBlock). 아직 안 그려졌으면 위 measure 가 자리를 잡은 뒤 옮긴다.
+    const el = findTourTarget(anchor)
+    if (el) scrollTo(el, 'smooth')
 
     loop()
-    const onResize = () => { setVw(window.innerWidth); measure() }
+    const onResize = () => { setVp({ w: window.innerWidth, h: window.innerHeight }); measure() }
     window.addEventListener('resize', onResize)
     window.addEventListener('scroll', measure, true)
+    // 위쪽 내용이 자라며 대상이 밀리는 것을 폴링보다 먼저 알아챈다.
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => measure()) : null
+    const main = document.querySelector('main')
+    if (ro && main) {
+      ro.observe(main)
+      if (main.firstElementChild) ro.observe(main.firstElementChild)
+    }
     return () => {
-      window.clearTimeout(raf)
+      window.clearTimeout(timer)
+      ro?.disconnect()
       window.removeEventListener('resize', onResize)
       window.removeEventListener('scroll', measure, true)
     }
   }, [active, current])
+
+  // 말풍선 높이를 잰다 — 화면 안으로 끌어오려면 높이를 알아야 한다.
+  useLayoutEffect(() => {
+    const h = cardRef.current?.offsetHeight
+    if (h && Math.abs(h - cardH) > 1) setCardH(h)
+  })
 
   // 투어 중 Esc 로 건너뛰기
   useEffect(() => {
@@ -68,22 +151,27 @@ export default function TourOverlay() {
 
   if (!active || !current) return null
 
-  const narrow = vw < 640
-  const cardW = narrow ? Math.min(vw - 24, CARD_W) : CARD_W
+  const sheet = vp.w < SHEET_MAX_W
+  const cardW = sheet ? vp.w - EDGE * 2 : Math.min(vp.w - EDGE * 2, CARD_W)
+  const place = placeTourCard(box, vp, { w: cardW, h: cardH })
 
-  // 말풍선 위치 — 대상 아래에 두되, 아래 공간이 모자라면 위로 올린다.
+  // 말풍선 위치 — 휴대폰은 하단 시트(하단 탭 바 위), 넓은 화면은 대상 옆.
+  // 어느 쪽이든 버튼이 화면 밖으로 나가지 않는다 (tourPlacement.ts).
   let cardStyle: React.CSSProperties
   let arrow: 'up' | 'down' | null = null
-  if (box) {
-    const below = window.innerHeight - (box.top + box.height)
-    const putBelow = below > 190 || below > box.top
-    const top = putBelow ? box.top + box.height + GAP : box.top - GAP
-    let left = box.left + box.width / 2 - cardW / 2
-    left = Math.max(12, Math.min(left, vw - cardW - 12))
-    cardStyle = putBelow
-      ? { top, left, width: cardW }
-      : { top, left, width: cardW, transform: 'translateY(-100%)' }
-    arrow = putBelow ? 'up' : 'down'
+  let arrowX = 0
+  if (place.mode === 'sheet') {
+    cardStyle = {
+      left: EDGE, right: EDGE,
+      // 하단 탭 바(52px) + 홈 인디케이터 위에 띄운다.
+      bottom: 'calc(env(safe-area-inset-bottom, 0px) + 64px)',
+      maxHeight: 'calc(100dvh - 140px)',
+      overflowY: 'auto',
+    }
+  } else if (place.mode === 'anchored') {
+    cardStyle = { top: place.top, left: place.left, width: cardW }
+    arrow = place.arrow
+    arrowX = place.arrowX
   } else {
     cardStyle = {
       top: '50%', left: '50%', width: cardW,
@@ -99,8 +187,8 @@ export default function TourOverlay() {
           어디까지 봤는지 알 수 없다. 넘기려면 버튼을 쓰게 한다. */}
       <div className="absolute inset-0 bg-black/55" />
 
-      {/* 가리키는 대상 테두리 */}
-      {box && (
+      {/* 가리키는 대상 테두리 — 화면 밖(가로로 옮겨 둔 서랍 등)에 있으면 그리지 않는다 */}
+      {box && place.highlight && (
         <div
           className="absolute rounded-lg ring-2 ring-[#10b981] pointer-events-none transition-all duration-200"
           style={{
@@ -113,14 +201,17 @@ export default function TourOverlay() {
 
       {/* 말풍선 */}
       <div
+        ref={cardRef}
+        data-tour-card={place.mode}
         className="absolute rounded-xl border border-[#2d3f56] bg-[#0b1220] p-4 shadow-2xl"
         style={cardStyle}
       >
         {/* 화살표 */}
         {arrow && (
           <div
+            style={{ left: arrowX }}
             className={
-              'absolute left-1/2 -translate-x-1/2 h-3 w-3 rotate-45 border-[#2d3f56] bg-[#0b1220] ' +
+              'absolute -translate-x-1/2 h-3 w-3 rotate-45 border-[#2d3f56] bg-[#0b1220] ' +
               (arrow === 'up'
                 ? '-top-[7px] border-l border-t'
                 : '-bottom-[7px] border-b border-r')
@@ -141,7 +232,7 @@ export default function TourOverlay() {
         {/* 한국어는 단어(어절) 단위로 줄을 바꾼다 — 기본값은 음절마다 끊을 수 있어 좁은
             말풍선에서 '이\n전' · '건너뛰\n기' 처럼 쪼개졌다 (QA 2026-11-30, 1440px). */}
         <h3 className="text-sm font-bold text-[#e2e8f0] break-keep">{current.title}</h3>
-        <p className="mt-1.5 text-[12px] leading-relaxed text-[#94a3b8] break-keep">{current.body}</p>
+        <p className="mt-1.5 text-[12px] leading-relaxed text-[#94a3b8] break-keep">{tourBody(current, market)}</p>
 
         {/* 버튼은 줄바꿈하지 않고 줄지도 않는다. 자리가 모자라면 버튼째 다음 줄로 (flex-wrap). */}
         <div className="mt-4 flex flex-wrap items-center gap-2">

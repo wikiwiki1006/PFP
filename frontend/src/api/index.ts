@@ -120,8 +120,8 @@ export const postTrade = async (trade: TradeForm): Promise<{
 export const postCashFlow = async (flow: CashFlowTrade): Promise<{ ok: boolean; record: Trade }> =>
   (await api.post('/api/portfolio/trades', flow)).data
 
-export const updateHolding =async (ticker: string, body: { q: number; avg: number; sector?: string; date?: string }): Promise<void> =>
-  { await api.put(`/api/portfolio/holdings/${ticker}`, body) }
+// 보유 ✎ 정정(PUT /holdings/{ticker})은 화면에서 뺐다 (운영자 결정 2026-11-30) — 고치는 자리는
+// 거래 내역뿐이다 (updateTrade). 서버 엔드포인트는 남아 있다 (옛 클라이언트·스크립트 호환).
 
 export const addHolding = async (ticker: string, body: { q: number; avg: number; sector: string; date?: string }): Promise<void> =>
   { await api.post(`/api/portfolio/holdings/${ticker}`, body) }

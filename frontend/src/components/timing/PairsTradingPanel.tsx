@@ -15,10 +15,11 @@ import type { HoldingsMap } from '@/types'
 import { useMarket } from '@/lib/useMarket'
 import {
   axisTickFormatter, formatUnitPrice, priceDomain, priceUnitOf, roundTicks, sharedAxisStyles,
+  type PriceUnit,
 } from '@/lib/priceAxis'
 import { toKoSector } from '@/lib/sectors'
 import { matchSectorBadges, pairsSectorNote } from './pairsSector'
-import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
+import { useTickerNames, displayTicker, tickerName } from '@/lib/useTickerNames'
 import { useTickerSearch } from '@/lib/useTickerSearch'
 import { retryUnlessClientError } from '@/lib/queryRetry'
 import { stringDetail } from '@/components/serverError'
@@ -44,6 +45,35 @@ function PairsTooltip({ active, payload, label, tickerA, tickerB, unitA, unitB }
   )
 }
 
+// 휴대폰: 떠 있는 툴팁 대신 가격 차트 바로 위에 고정된 읽기 줄. 스프레드 차트를 짚으면 syncId
+// 툴팁이 **위** 가격 차트 안에 떠서, 위 차트가 스크롤로 반쯤 가려지면 날짜·첫 종목 값이 잘리고
+// 손가락이 스프레드 값을 덮었다 (모바일 검수 timing-09). 짚은 곳이 없으면 마지막 날.
+function PairsReadout({ row, tickerA, tickerB, unitA, unitB }: {
+  row: { date: string; a?: number | null; b?: number | null; spread?: number | null } | undefined
+  tickerA: string; tickerB: string; unitA: PriceUnit; unitB: PriceUnit
+}) {
+  if (!row) return null
+  return (
+    // 탭 줄 바로 아래에 붙는다 (TimingEngine 의 --timing-tabs-h) — 스프레드 차트까지 내려 짚어도 읽힌다.
+    <div className="sticky top-[var(--timing-tabs-h,0px)] z-[5] bg-[#0b0f1a] px-1 py-1 text-[12px] leading-[18px] tabular-nums" aria-live="off">
+      <div className="flex flex-nowrap items-baseline justify-between gap-2">
+        <span className="text-[#64748b] whitespace-nowrap">{row.date}</span>
+        <span className="font-mono font-bold whitespace-nowrap" style={{ color: '#8b5cf6' }}>
+          스프레드 {row.spread != null ? `${Number(row.spread).toFixed(2)}%p` : '—'}
+        </span>
+      </div>
+      <div className="flex flex-wrap gap-x-3">
+        <span className="min-w-0 [word-break:keep-all]" style={{ color: '#3b82f6' }}>
+          {tickerA} {row.a != null ? formatUnitPrice(Number(row.a), unitA) : '—'}
+        </span>
+        <span className="min-w-0 [word-break:keep-all]" style={{ color: '#f59e0b' }}>
+          {tickerB} {row.b != null ? formatUnitPrice(Number(row.b), unitB) : '—'}
+        </span>
+      </div>
+    </div>
+  )
+}
+
 interface PairsTradingPanelProps {
   holdings?: HoldingsMap
 }
@@ -59,6 +89,12 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
   const [selectedPair, setSelectedPair]     = useState<string | null>(null)
   const { tooltipActive, onPointerDown, onPointerUp } = useTouchDismissTooltip()
   const isMobile = useIsMobile()
+  // 휴대폰 읽기 줄이 가리키는 차트 행 (null = 마지막 날)
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null)
+  const onChartMove = useCallback((st: { activeTooltipIndex?: number } | undefined) => {
+    const i = st?.activeTooltipIndex
+    if (typeof i === 'number' && i >= 0) setHoverIdx(prev => (prev === i ? prev : i))
+  }, [])
 
   const applyThreshold = () => {
     const th = parseFloat(thresholdInput)
@@ -162,8 +198,10 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
       <div className="text-[11px] text-[#64748b] font-bold tracking-widest uppercase">페어 트레이딩 — 자동 유사종목 탐색</div>
 
       {/* 입력 */}
-      <div className="flex items-end gap-2">
-        <div className="flex-1">
+      {/* 휴대폰(sm 미만)은 두 줄: 기준 종목을 꽉 채우고, 아래에 임계값 + 탐색.
+          한 줄이면 360px 에서 종목 칸이 128px 로 가장 좁았다 (timing-12). */}
+      <div className="flex flex-wrap sm:flex-nowrap items-end gap-2">
+        <div className="basis-full sm:basis-0 sm:flex-1 min-w-0">
           <label className="text-[11px] text-[#64748b] block mb-1">기준 종목</label>
           <input
             {...search.inputProps}
@@ -176,24 +214,25 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
               search.inputProps.onKeyDown(e)
             }}
             placeholder={market === 'KR' ? "예: 삼성전자" : "예: KO"}
-            className="w-full bg-[#060b14] border border-[#1e2d40] rounded px-3 py-2 text-sm text-[#e2e8f0] placeholder:text-[#374151] focus:outline-none focus:border-[#10b981]"
+            className="w-full h-10 sm:h-auto bg-[#060b14] border border-[#1e2d40] rounded px-3 py-2 text-sm text-[#e2e8f0] placeholder:text-[#374151] focus:outline-none focus:border-[#10b981]"
           />
           {/* 목록은 body 로 띄운다 (SuggestionList 주석). 한국은 이름만 보인다. */}
           <SuggestionList {...search.listProps} minWidth={240} />
         </div>
-        <div className="w-[120px]">
+        <div className="w-24 sm:w-[120px]">
           <label className="text-[11px] text-[#64748b] block mb-1">임계값 %</label>
           <input
             type="number"
+            inputMode="decimal"
             value={thresholdInput}
             onChange={(e) => setThresholdInput(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && submit()}
-            className="w-full bg-[#060b14] border border-[#1e2d40] rounded px-3 py-2 text-sm text-[#e2e8f0] focus:outline-none focus:border-[#10b981]"
+            className="w-full h-10 sm:h-auto bg-[#060b14] border border-[#1e2d40] rounded px-3 py-2 text-sm text-[#e2e8f0] focus:outline-none focus:border-[#10b981]"
           />
         </div>
         {/* 누르는 순간 입력칸 포커스를 뺏지 않는다 (상단 검색과 같은 처리). */}
         <button onMouseDown={e => e.preventDefault()} onClick={submit} disabled={search.resolving}
-          className="px-4 py-2 bg-[#10b981]/10 border border-[#10b981]/25 text-[#10b981] text-sm rounded hover:bg-[#10b981]/18 font-bold whitespace-nowrap disabled:opacity-60">
+          className="flex-1 sm:flex-none h-10 sm:h-auto px-4 py-2 bg-[#10b981]/10 border border-[#10b981]/25 text-[#10b981] text-sm rounded hover:bg-[#10b981]/18 font-bold whitespace-nowrap disabled:opacity-60">
           {search.resolving ? '확인 중…' : '탐색'}
         </button>
       </div>
@@ -205,10 +244,10 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
             <Star className="w-3 h-3 text-[#f59e0b]" />
             <span className="text-[10px] text-[#64748b] font-bold tracking-widest uppercase">보유 종목</span>
           </div>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap gap-2 md:gap-1.5">
             {holdingTickers.map(t => (
               <button key={t} onClick={() => pickHolding(t)}
-                className={`px-2.5 py-1 text-[11px] rounded border transition-colors ${
+                className={`h-10 md:h-auto px-3 md:px-2.5 py-1 text-[11px] whitespace-nowrap rounded border transition-colors ${
                   ticker === t
                     ? 'border-[#f59e0b] text-[#f59e0b] bg-[#f59e0b]/10'
                     : 'border-[#1e2d40] text-[#64748b] hover:text-[#94a3b8]'
@@ -287,23 +326,25 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
               const note = pairsSectorNote(q.data)
               return note ? <div className="text-[10px] text-[#f59e0b] mb-1.5">{note}</div> : null
             })()}
-            <div className="flex flex-wrap gap-1.5">
+            {/* 휴대폰은 한 줄에 하나씩 꽉 찬 44px 행 (이름 왼쪽, 유사도·섹터 오른쪽). 데스크탑은 칩. */}
+            <div className="flex flex-col gap-1.5 md:flex-row md:flex-wrap">
               {q.data.matches.map(m => {
                 const badge = matchSectorBadges(m, q.data.base_sector)
                 return (
                 <button
                   key={m.ticker}
                   onClick={() => setSelectedPair(m.ticker)}
-                  className={`text-left text-[11px] font-mono px-2.5 py-1 rounded border transition-colors ${
+                  className={`w-full md:w-auto h-11 md:h-auto flex md:block flex-nowrap items-center justify-between gap-2 text-left text-[11px] ${tickerName(m.ticker, names) ? 'md:font-mono' : 'font-mono'} px-3 md:px-2.5 py-1 rounded border transition-colors ${
                     activePair === m.ticker
                       ? 'border-[#10b981] bg-[#10b981]/10 text-[#10b981]'
                       : 'border-[#1e2d40] text-[#94a3b8] hover:border-[#10b981]/50 hover:text-[#e2e8f0]'
                   }`}
                 >
-                  <span>{displayTicker(m.ticker, names)}</span>
-                  <span className="ml-1 text-[10px] opacity-60">{m.correlation.toFixed(2)}</span>
+                  <span className="min-w-0 truncate md:overflow-visible">{displayTicker(m.ticker, names)}</span>
+                  <span className="ml-1 shrink-0 whitespace-nowrap">
+                  <span className="text-[10px] opacity-60">{m.correlation.toFixed(2)}</span>
                   {badge.sector && (
-                    <span className={`ml-1 text-[9px] opacity-70 ${
+                    <span className={`ml-1 text-[9px] max-md:font-sans opacity-70 ${
                       !badge.other ? 'text-[#10b981]' : ''
                     }`}>
                       {badge.sector}
@@ -312,6 +353,7 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
                   {badge.other && (
                     <span className="ml-1 text-[9px] font-sans text-[#f59e0b]">{badge.other}</span>
                   )}
+                  </span>
                 </button>
                 )
               })}
@@ -329,8 +371,10 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
             onPointerDown={onPointerDown}
             onPointerUp={onPointerUp}
             className={cn(
-              'overflow-hidden',
-              isMobile ? '' : 'border border-[#1e2d40] rounded-lg',
+              // 휴대폰은 overflow-hidden 을 걸지 않는다 — 걸면 안의 읽기 줄 sticky 가 이 상자에 갇힌다.
+              // touch-pan-y: 가로로 끄는 손가락은 차트(읽기 줄)로, 세로만 페이지 스크롤로. 지정하지 않으면
+              // 스프레드 차트를 가로로 끈 뒤 브라우저가 '뒤로 가기' 스와이프로 읽어 화면을 떠났다 (실측 2026-11-30).
+              isMobile ? 'touch-pan-y' : 'overflow-hidden border border-[#1e2d40] rounded-lg',
             )}
           >
             <div className="flex items-center justify-between px-1 md:px-3 pt-3 pb-1">
@@ -339,9 +383,17 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
               </span>
               <span className="text-[10px] text-[#374151]">임계값 초과 시점 {activeBreaches.length}건</span>
             </div>
+            {isMobile && (
+              <PairsReadout
+                row={activeChart[hoverIdx != null && hoverIdx < activeChart.length ? hoverIdx : activeChart.length - 1]}
+                tickerA={displayTicker(q.data.ticker, names)} tickerB={displayTicker(activePair, names)}
+                unitA={unitA} unitB={unitB} />
+            )}
 
-            <ResponsiveContainer width="100%" height={240}>
-              <ComposedChart data={activeChart} syncId="pairs-chart" margin={{ top: 5, right: isMobile ? 15 : 60, left: 0, bottom: 0 }}>
+            {/* 휴대폰은 두 차트가 한 화면에 들어오게 낮춘다 (240+200 → 200+150) */}
+            <ResponsiveContainer width="100%" height={isMobile ? 200 : 240}>
+              <ComposedChart data={activeChart} syncId="pairs-chart" margin={{ top: 5, right: isMobile ? 15 : 60, left: 0, bottom: 0 }}
+                onMouseMove={isMobile ? onChartMove : undefined}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#1e2d40" vertical={false} />
                 <XAxis dataKey="date" tick={false} tickLine={false} axisLine={false} height={4} />
                 <YAxis
@@ -361,21 +413,27 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
                   domain={axisB.domain ?? ['auto', 'auto']} ticks={axisB.ticks.length ? axisB.ticks : undefined}
                   tickFormatter={(v: number) => axisB.fmt(Number(v))}
                 />
-                <Tooltip active={tooltipActive} content={<PairsTooltip tickerA={displayTicker(q.data.ticker, names)} tickerB={displayTicker(activePair, names)} unitA={unitA} unitB={unitB} />} />
+                <Tooltip active={tooltipActive} content={isMobile ? () => null : <PairsTooltip tickerA={displayTicker(q.data.ticker, names)} tickerB={displayTicker(activePair, names)} unitA={unitA} unitB={unitB} />} />
                 <Legend wrapperStyle={{ fontSize: '11px', color: '#64748b' }} />
                 <Line yAxisId="left"  type="monotone" dataKey="a" stroke="#3b82f6" strokeWidth={2} dot={false} name={displayTicker(q.data.ticker, names)}  isAnimationActive={false} />
                 <Line yAxisId="right" type="monotone" dataKey="b" stroke="#f59e0b" strokeWidth={2} dot={false} name={displayTicker(activePair ?? q.data.best.ticker, names)} isAnimationActive={false} />
               </ComposedChart>
             </ResponsiveContainer>
 
-            <ResponsiveContainer width="100%" height={200}>
-              <ComposedChart data={activeChart} syncId="pairs-chart" margin={{ top: 0, right: isMobile ? 15 : 60, left: 0, bottom: 0 }}>
+            <ResponsiveContainer width="100%" height={isMobile ? 150 : 200}>
+              <ComposedChart data={activeChart} syncId="pairs-chart" margin={{ top: 0, right: isMobile ? 15 : 60, left: 0, bottom: 0 }}
+                onMouseMove={isMobile ? onChartMove : undefined}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#1e2d40" vertical={false} />
                 <XAxis dataKey="date" tick={{ fill: '#64748b', fontSize: 10 }} tickLine={false} axisLine={false} minTickGap={50} />
                 {/* 좌측 축 폭을 위 차트와 맞춰 두 패널의 x좌표를 정렬한다 */}
                 <YAxis yAxisId="left"  tick={{ fill: '#64748b', fontSize: 10 }} tickLine={false} axisLine={false} width={axisWidth}
                   tickFormatter={(v: number) => `${v.toFixed(0)}%`} />
                 <YAxis yAxisId="right" orientation="right" tick={false} tickLine={false} axisLine={false} width={axisWidth} />
+                {/* 휴대폰: 보이지 않는 툴팁. recharts 는 Tooltip 이 있는 차트에만 터치 이동(touchmove)을 연결한다 —
+                    없으면 스프레드 차트를 손가락으로 끌어도 onMouseMove 가 오지 않아 위 읽기 줄이 멈춰 있었다
+                    (모바일 검수 timing-09-residual). 값은 읽기 줄(PairsReadout)에 나오고, 여기서는 세로 커서만 그린다.
+                    데스크탑은 위 가격 차트의 툴팁 하나로 읽는다 (그대로). */}
+                {isMobile && <Tooltip content={() => null} cursor={{ stroke: '#64748b', strokeDasharray: '3 3' }} isAnimationActive={false} />}
                 <ReferenceLine yAxisId="left" y={threshold}  stroke={COLOR_DOWN} strokeDasharray="4 2" />
                 <ReferenceLine yAxisId="left" y={-threshold} stroke={COLOR_DOWN} strokeDasharray="4 2" />
                 <ReferenceLine yAxisId="left" y={0}          stroke="#374151" />

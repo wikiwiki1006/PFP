@@ -920,55 +920,69 @@ def _code_index(rows: "list[dict]") -> "dict[str, dict]":
     return idx
 
 
+# 이름 사전이 비었을 때 시총 페이지를 다시 부르지 않는 시간 (실패가 요청마다 네이버를 두드리지 않게).
+_TOP_NAMES_RETRY_SEC = 30 * 60
+_top_names_retry_after = 0.0
+
+
 def name_map() -> dict[str, str]:
-    """티커 → 종목명. 화면에 코드 대신 이름을 보여줄 때 쓴다.
+    """티커 → 종목명 — **한국 종목 이름의 단일 출처.** 화면·리포트에 코드 대신 이름을 보일 때 쓴다.
 
-    유니버스를 만들 때 네이버에서 함께 받아 둔 이름을 먼저 쓴다. KRX KIND
-    상장목록은 전 종목을 담고 있어 더 넓지만 해외 IP 에서 403 이라, 서버가
-    한국 밖에 있으면 그 경로만으로는 이름이 하나도 나오지 않는다.
+    세 겹을 아래에서 위로 쌓는다 (위가 이긴다):
+      ① ETF·ETN — 네이버 ETF 목록 (`etf_listing`, shared_cache 하루 한 번)
+      ② 상장 전체 — KIND / 네이버 전 페이지 (`get_listed_all`, DB 30일 · 수집기가 7일마다 예열)
+      ③ 시총 상위 — 네이버 시총 페이지 (`_NAME_KEY`, 수집기의 유니버스 재생성이 갱신 — 개명이 빨리 든다)
+
+    예전에는 ③ 이 있으면 ③ + ① 만 돌려줬다. ③ 은 유니버스 재생성이 시총 상위 350종으로 다시
+    쓰는 값이라(만료된 사전 위에 합치면 350종만 남는다 — 개발 DB 실측 354종 vs 상장목록 2,662종)
+    휴니드테크놀러지스·기가레인 같은 중소형주는 이름 사전에 없었다. 보유 표는 종목별
+    조회(`markets.name_map_for` → 상장목록)로 이름을 찾아 이름이 보였지만, 이 사전을 그대로 내려받는
+    화면(`/api/market/ticker-names` — 거래 내역·실적표·차트 툴팁·종목 상세)은 코드를 그렸다
+    (운영 신고 2026-11-30). 그래서 ② 를 언제나 바닥에 깐다.
+
+    요청마다 원천으로 나가지 않는다 — ①·② 는 받아 둔 캐시이고(없을 때만 각자의 단일 수집),
+    ③ 은 ①·② 가 모두 비었을 때만 직접 받는다(실패하면 30분 쉰다). 못 찾은 종목은 사전에 없고,
+    부르는 쪽이 코드로 떨어진다 (빈 이름을 넣지 않는다).
     """
-    from backend.db.market_cache import save_common
-
-    cached = _common(_NAME_KEY)          # 메모리(10분) → DB (Q-14: 첫 로드 10초)
-    if cached:
-        return _with_etf_names(cached)
-    # 방금 이 프로세스가 직접 채운 사전(저장이 실패했어도)이 있으면 그것을 쓴다 —
-    # DB 가 비어 있는 동안 요청마다 네이버·KRX 로 다시 나가지 않는다.
-    stale = _stale(_NAME_KEY)
-    if stale:
-        return _with_etf_names(stale)
-
-    # 캐시가 없으면 직접 채운다. 유니버스가 이미 만들어져 있으면 재생성이
-    # 걸리지 않아 이름만 영영 비는데, 시총 페이지 조회는 2초면 끝난다.
-    # 넓은 쪽(상장 전체)을 바닥에 깔고 좁고 신선한 쪽(시총 상위)을 위에 얹는다.
-    # 순서를 뒤집으면 시총 상위 350종만 남아 나머지가 코드로 보인다.
     names: dict[str, str] = {}
     try:
-        names.update({r["ticker"]: r.get("name", "") for r in get_listed_all()
-                      if r.get("ticker") and r.get("name")})
+        names.update({r["ticker"]: r["name"] for r in etf_listing()
+                      if r.get("ticker") and (r.get("name") or "").strip()})
     except Exception as e:
-        logger.warning("상장목록에서 종목명 조회 실패: %s", e)
+        logger.warning("한국 ETF·ETN 이름 조회 실패 — ETF 는 코드로 보일 수 있다: %s", e)
+    try:
+        names.update({r["ticker"]: r["name"] for r in get_listed_all()
+                      if r.get("ticker") and (r.get("name") or "").strip()})
+    except Exception as e:
+        logger.warning("상장목록에서 종목명 조회 실패 — 시총 상위 밖 종목은 코드로 보일 수 있다: %s", e)
+    top = _top_names(listing_known=bool(names))
+    names.update({t: n for t, n in (top or {}).items() if t and (n or "").strip()})
+    if not names:
+        logger.warning("한국 종목명을 한 곳에서도 받지 못했습니다 — 화면에 코드만 나옵니다")
+    return names
 
+
+def _top_names(listing_known: bool) -> "dict[str, str]":
+    """시총 상위 이름 (③). 캐시(메모리 10분 → DB) 에 없고 다른 겹도 비었을 때만 네이버에서 받는다."""
+    global _top_names_retry_after
+    from backend.db.market_cache import save_common
+
+    cached = _common(_NAME_KEY) or _stale(_NAME_KEY)    # 메모리(10분) → DB (Q-14: 첫 로드 10초)
+    if cached:
+        return cached
+    # 상장목록·ETF 로 이미 이름이 있으면 시총 페이지를 기다리지 않는다 — 수집기가 채운다.
+    if listing_known or time.monotonic() < _top_names_retry_after:
+        return {}
     try:
         _, top = fetch_top_by_marketcap()
-        names.update(top)
     except Exception as e:
-        logger.warning("네이버 종목명 수집 실패: %s", e)
-
-    if names:
-        save_common(_NAME_KEY, names, ttl_seconds=86400 * 7)
-        _remember(_NAME_KEY, names)
+        logger.warning("네이버 종목명 수집 실패 — %d분 동안 다시 부르지 않는다: %s",
+                       _TOP_NAMES_RETRY_SEC // 60, e)
+        top = {}
+    if top:
+        save_common(_NAME_KEY, top, ttl_seconds=86400 * 7)
+        _remember(_NAME_KEY, top)
     else:
-        # 둘 다 실패했다. 빈 사전을 캐시에 넣으면 그 상태가 7일 굳는다.
-        logger.warning("한국 종목명을 한 곳에서도 받지 못했습니다 — 화면에 코드만 나옵니다")
-    return _with_etf_names(names)
-
-
-def _with_etf_names(names: dict) -> "dict[str, str]":
-    """이름 사전 + 받아 둔 ETF·ETN 이름 (사전에 이미 있는 이름이 이긴다). 네트워크를 타지 않는다.
-
-    저장된 사전(`_NAME_KEY`)에는 넣지 않는다 — 수집기가 시총 상위로 다시 합치는 값이다. 화면은
-    069500.KS 를 코드가 아니라 'KODEX 200' 으로 본다."""
-    out = {r["ticker"]: r.get("name") or "" for r in etf_listing(fetch=False) if r.get("ticker")}
-    out.update(names or {})
-    return out
+        # 빈 사전을 캐시에 넣으면 그 상태가 7일 굳는다 — 저장하지 않고 잠시 쉰다.
+        _top_names_retry_after = time.monotonic() + _TOP_NAMES_RETRY_SEC
+    return top

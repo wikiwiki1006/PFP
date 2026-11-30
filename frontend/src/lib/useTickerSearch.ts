@@ -17,7 +17,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { checkTickerExists, searchTickers } from '@/api'
 import { useMarket } from './useMarket'
-import { useTickerNames } from './useTickerNames'
+import { useTickerNames, tickerName } from './useTickerNames'
 import {
   moveHighlight, pickOnEnter, resolveTickerInput, selectionLabel, type Suggestion,
 } from './suggestions'
@@ -64,7 +64,7 @@ export function useTickerSearch({ onChoose, clearOnChoose = false, indices = fal
   const choose = useCallback((ticker: string, name?: string) => {
     seq.current++
     if (timer.current) clearTimeout(timer.current)
-    const label = selectionLabel(market, ticker, name || names[ticker])
+    const label = selectionLabel(market, ticker, name || tickerName(ticker, names))
     setTextState(clearOnChoose ? '' : label)
     setItems([]); setOpen(false); setHighlighted(-1)
     onChoose(ticker, label)

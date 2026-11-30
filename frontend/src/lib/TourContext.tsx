@@ -20,6 +20,7 @@ import {
 } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { storedTourStep, visibleTourStep, type TourOwner } from './tourGate'
+import type { Market } from './market'
 
 /** 투어 한 단계. anchor 는 화면에서 가리킬 요소의 data-tour 값. */
 export interface TourStep {
@@ -28,7 +29,13 @@ export interface TourStep {
   /** 가리킬 요소 — data-tour="..." 로 표시해 둔다. 없으면 화면 가운데에 띄운다. */
   anchor?: string
   title: string
-  body: string
+  /** 시장마다 문장이 다르면 함수로 준다 — 비교 지수 이름 등 (CLAUDE.md §2.1). 읽을 때는 tourBody(). */
+  body: string | ((market: Market) => string)
+}
+
+/** 단계 본문을 현재 시장 기준 문장으로. */
+export function tourBody(step: TourStep, market: Market): string {
+  return typeof step.body === 'function' ? step.body(market) : step.body
 }
 
 export const TOUR_STEPS: TourStep[] = [
@@ -50,7 +57,8 @@ export const TOUR_STEPS: TourStep[] = [
   {
     route: '/terminal', anchor: 'equity',
     title: '자산 추이',
-    body: '내 포트폴리오와 S&P 500·나스닥을 같은 기간으로 비교합니다.',
+    // 한국 화면의 비교 지수는 코스피·코스닥이다. 예전엔 한국에서도 'S&P 500·나스닥' 이라고 했다.
+    body: m => `내 포트폴리오와 ${m === 'KR' ? '코스피·코스닥' : 'S&P 500·나스닥'}을 같은 기간으로 비교합니다.`,
   },
   {
     route: '/terminal', anchor: 'holdings',

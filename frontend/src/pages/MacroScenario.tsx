@@ -3,6 +3,7 @@ import { useQuery, useMutation } from '@tanstack/react-query'
 import { Globe, Play, ChevronDown, ChevronRight, Download, History, X, Square, Lock } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import { MARKDOWN_PLUGINS } from '@/lib/markdown'
+import { REPORT_MD_COMPONENTS } from '@/lib/MarkdownTable'
 import { ErrorMessage } from '@/components/LoadingSpinner'
 import { FinancialTips } from '@/components/FinancialTips'
 import { getMacroModes, startMacroAnalysis, getMacroJob, cancelMacroJob, getMacroReportHistory, getMacroReportFile } from '@/api'
@@ -197,7 +198,7 @@ function AgentCard({
             <div className="text-xs text-[#94a3b8] leading-relaxed">{LEGACY_IMPACT_NOTICE}</div>
           ) : (
             <div className="macro-md">
-              <ReactMarkdown remarkPlugins={MARKDOWN_PLUGINS}>{agent.text}</ReactMarkdown>
+              <ReactMarkdown remarkPlugins={MARKDOWN_PLUGINS} components={REPORT_MD_COMPONENTS}>{agent.text}</ReactMarkdown>
             </div>
           )}
         </div>
@@ -221,12 +222,49 @@ function ImpactTable({ impacts }: { impacts: Array<Record<string, unknown>> }) {
   const names = useTickerNames()
   const market = useMarket()
   if (!impacts.length) return null
+  // 행 하나의 표시값 — 표(md 이상)와 카드(휴대폰)가 같은 값을 쓴다.
+  const rowView = (a: Record<string, unknown>) => {
+    const imp     = String(a.impact ?? '')
+    const horizon = String(a.horizon ?? '—')
+    return {
+      // 한국은 종목명으로 (사전에 없는 값 — AI 가 지어낸 심볼 등 — 은 받은 그대로).
+      label:   a.ticker == null ? '—' : displayTicker(String(a.ticker), names),
+      impact:  String(a.impact ?? '—'),
+      pill:    /긍정|POSITIVE/i.test(imp) ? 'bg-[#10b981]/20 text-[#10b981]'
+             : /부정|NEGATIVE/i.test(imp) ? 'bg-[#ef4444]/20 text-[#ef4444]'
+             : 'bg-[#64748b]/20 text-[#94a3b8]',
+      horizon,
+      horColor: HORIZON_COLOR[horizon] ?? '#94a3b8',
+      reason:  String(a.reason ?? '—'),
+    }
+  }
   return (
     <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg overflow-hidden">
       <div className="px-4 py-2.5 border-b border-[#1e2d40]">
         <span className="text-[11px] text-[#64748b] font-bold tracking-wider">종목별 이벤트 영향</span>
       </div>
-      <div className="overflow-x-auto">
+      {/* 휴대폰: 종목마다 카드 한 장. 4열 표를 360px 에 넣으면 종목명·'단기(1개월)' 이
+          한 글자씩 세로로 쌓이고 근거 열은 오른쪽 밖으로 밀렸다 (모바일 감사 LM-1). */}
+      <div className="md:hidden divide-y divide-[#1e2d40]" data-testid="impact-cards">
+        {impacts.map((a, i) => {
+          const v = rowView(a)
+          return (
+            <div key={i} className="px-3 py-3 space-y-1.5">
+              <div className="flex flex-nowrap items-start justify-between gap-2">
+                <span className={cn('min-w-0 text-sm font-bold text-[#f1f5f9] break-keep', market !== 'KR' && 'font-mono')}>
+                  {v.label}
+                </span>
+                <span className={cn('flex-shrink-0 whitespace-nowrap text-xs px-2.5 py-1 rounded-full font-bold', v.pill)}>
+                  {v.impact}
+                </span>
+              </div>
+              <div className="text-xs font-semibold whitespace-nowrap" style={{ color: v.horColor }}>{v.horizon}</div>
+              <p className="text-sm text-[#cbd5e1] leading-relaxed break-keep">{v.reason}</p>
+            </div>
+          )
+        })}
+      </div>
+      <div className="hidden md:block overflow-x-auto">
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b border-[#1e2d40]">
@@ -237,30 +275,20 @@ function ImpactTable({ impacts }: { impacts: Array<Record<string, unknown>> }) {
           </thead>
           <tbody>
             {impacts.map((a, i) => {
-              const imp    = String(a.impact ?? '')
-              const isPos  = /긍정|POSITIVE/i.test(imp)
-              const isNeg  = /부정|NEGATIVE/i.test(imp)
-              const horizon = String(a.horizon ?? '—')
-              const horColor = HORIZON_COLOR[horizon] ?? '#94a3b8'
+              const v = rowView(a)
               return (
                 <tr key={i} className="border-b border-[#0f172a] hover:bg-[#0a1628]">
-                  {/* 한국은 종목명으로 (사전에 없는 값 — AI 가 지어낸 심볼 등 — 은
-                      받은 그대로). 이름에는 고정폭을 쓰지 않는다. */}
+                  {/* 이름에는 고정폭을 쓰지 않는다. */}
                   <td className={cn('py-3 px-4 font-bold text-[#f1f5f9]', market !== 'KR' && 'font-mono')}>
-                    {a.ticker == null ? '—' : displayTicker(String(a.ticker), names)}
+                    {v.label}
                   </td>
                   <td className="py-3 px-4">
-                    <span className={cn(
-                      'text-xs px-2.5 py-1 rounded-full font-bold',
-                      isPos  ? 'bg-[#10b981]/20 text-[#10b981]'
-                      : isNeg ? 'bg-[#ef4444]/20 text-[#ef4444]'
-                      : 'bg-[#64748b]/20 text-[#94a3b8]'
-                    )}>
-                      {String(a.impact ?? '—')}
+                    <span className={cn('text-xs px-2.5 py-1 rounded-full font-bold', v.pill)}>
+                      {v.impact}
                     </span>
                   </td>
-                  <td className="py-3 px-4 text-xs font-semibold" style={{ color: horColor }}>{horizon}</td>
-                  <td className="py-3 px-4 text-sm text-[#cbd5e1] leading-relaxed">{String(a.reason ?? '—')}</td>
+                  <td className="py-3 px-4 text-xs font-semibold" style={{ color: v.horColor }}>{v.horizon}</td>
+                  <td className="py-3 px-4 text-sm text-[#cbd5e1] leading-relaxed">{v.reason}</td>
                 </tr>
               )
             })}
@@ -736,16 +764,20 @@ export default function MacroScenario() {
   const modes  = Object.keys(modesQ.data?.modes ?? { fast: [], standard: [], full: [] })
 
   return (
-    <div className="p-5 space-y-4 max-w-full">
+    // max-md:break-keep — 휴대폰에서 한국어가 낱말 중간('분석합니/다')에서 끊겼다.
+    // word-break 는 상속되므로 이 화면 전체(설명·본문 마크다운·모달)에 걸린다 (모바일 감사 LM-5).
+    <div className="p-5 space-y-4 max-w-full max-md:break-keep">
       {modalEl}
 
       {/* 히스토리 모달 */}
       {showHist && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60" onClick={() => setShowHist(false)}>
+        // p-4: 휴대폰에서 패널이 화면 가장자리에 붙지 않게 (데스크탑은 max-w-lg 라 차이 없음).
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setShowHist(false)}>
           <div className="bg-[#0a1628] border border-[#1e2d40] rounded-xl w-full max-w-lg max-h-[70vh] flex flex-col" onClick={e => e.stopPropagation()}>
             <div className="flex items-center justify-between px-4 py-3 border-b border-[#1e2d40]">
               <span className="text-sm font-bold text-[#e2e8f0]">저장된 레포트</span>
-              <button onClick={() => setShowHist(false)} className="text-[#64748b] hover:text-[#e2e8f0]">
+              <button onClick={() => setShowHist(false)} aria-label="닫기"
+                className="text-[#64748b] hover:text-[#e2e8f0] max-md:w-10 max-md:h-10 max-md:-my-2 max-md:-mr-2">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -772,7 +804,8 @@ export default function MacroScenario() {
                   disabled={loadHistMut.isPending}
                   className="w-full text-left px-4 py-3 hover:bg-[#0f172a] transition-colors"
                 >
-                  <div className="text-xs font-medium text-[#e2e8f0] truncate">{title}</div>
+                  {/* 휴대폰은 두 줄까지 — 한 줄로 자르면 비슷한 시나리오를 구별할 수 없다. */}
+                  <div className="text-xs font-medium text-[#e2e8f0] truncate max-md:whitespace-normal max-md:line-clamp-2">{title}</div>
                   <div className="text-[10px] text-[#475569] mt-0.5">
                     {[when, modeText && `${modeText} 모드`].filter(Boolean).join(' · ')}
                   </div>
@@ -797,7 +830,7 @@ export default function MacroScenario() {
             onClick={() => requireLogin(() => setShowHist(true))}
             disabled={isRunning}
             title={isAuthed ? '저장된 분석 보기' : '로그인 후 사용 가능합니다'}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0] hover:border-[#10b981]/40 rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0] hover:border-[#10b981]/40 rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed max-md:!items-center max-md:!min-h-[40px]"
           >
             {isAuthed ? <History className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
             과거 레포트
@@ -807,7 +840,7 @@ export default function MacroScenario() {
               onClick={downloadPDF}
               disabled={pdfBusy}
               className={cn(
-                'flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] rounded font-bold transition-colors',
+                'flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] rounded font-bold transition-colors max-md:!items-center max-md:!min-h-[40px]',
                 pdfBusy
                   ? 'border border-[#1e2d40] text-[#64748b] opacity-50 cursor-not-allowed'
                   : 'border border-[#059669]/50 bg-[#059669]/10 text-[#34d399] hover:bg-[#059669]/20'
@@ -880,28 +913,36 @@ export default function MacroScenario() {
           </div>
         </div>
 
+        {/* 휴대폰: 모드 3칸 한 줄 + 고른 모드의 설명은 그 아래 한 줄, 등급 2칸 한 줄,
+            실행 버튼은 자기 줄 전체. 예전에는 모드가 2+1 로 접히고(전체만 한 줄 통째) 설명이
+            낱말 중간에서 끊겼으며, 등급 버튼은 내용 폭이라 위아래 줄이 어긋났다 (모바일 감사 LM-8).
+            md 이상은 예전 그대로 (option-row flex). grid-cols-3 대신 임의값을 쓰는 이유:
+            mobile.css 가 ~380px 에서 .grid-cols-3 을 1열로 내린다. */}
         <div className="flex flex-wrap gap-4 items-end">
-          <div>
+          <div className="w-full md:w-auto">
             <div className="text-[10px] text-[#4a5568] font-bold tracking-wider mb-1.5">분석 모드</div>
-            <div className="option-row flex gap-2">
+            <div className="option-row grid grid-cols-[repeat(3,minmax(0,1fr))] gap-2 md:flex">
               {modes.map(m => (
                 <button key={m} onClick={() => setMode(m)} disabled={isRunning}
                   className={cn(
-                    'px-3 py-1.5 text-left rounded font-medium transition-colors min-w-[90px] disabled:opacity-40 disabled:cursor-not-allowed',
+                    'px-3 py-1.5 text-left rounded font-medium transition-colors min-w-[90px] disabled:opacity-40 disabled:cursor-not-allowed max-md:text-center max-md:!min-h-[40px]',
                     mode === m ? 'bg-[#10b981] text-white' : 'bg-[#0b0f1a] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0]'
                   )}>
                   <div className="text-[11px] font-bold">{MODE_LABELS[m] ?? m}</div>
-                  <div className={cn('text-[9px] mt-0.5 leading-tight', mode === m ? 'text-emerald-200' : 'text-[#475569]')}>
+                  <div className={cn('hidden md:block text-[9px] mt-0.5 leading-tight', mode === m ? 'text-emerald-200' : 'text-[#475569]')}>
                     {MODE_DESCRIPTIONS[m]}
                   </div>
                 </button>
               ))}
             </div>
+            <div data-testid="mode-description" className="md:hidden mt-1.5 text-xs text-[#64748b] leading-snug">
+              {MODE_LABELS[mode] ?? mode} — {MODE_DESCRIPTIONS[mode] ?? ''}
+            </div>
           </div>
           {/* 분석 등급 */}
-          <div>
+          <div className="w-full md:w-auto">
             <div className="text-[10px] text-[#4a5568] font-bold tracking-wider mb-1.5">분석 등급</div>
-            <div className="option-row flex gap-2">
+            <div className="option-row grid grid-cols-2 gap-2 md:flex">
               {([['haiku', '기본 분석', '빠른 분석'], ['sonnet', '심층 분석', '정밀 분석']] as const).map(([m, label, desc]) => {
                 // 관리자가 심층 분석을 잠그면 고를 수 없다 (서버도 동일하게 막는다).
                 const locked = m === 'sonnet' && !features.deep_analysis_enabled
@@ -910,23 +951,23 @@ export default function MacroScenario() {
                 <button key={m} onClick={() => setModel(m)} disabled={isRunning || locked}
                   title={locked ? '심층 분석은 현재 사용할 수 없습니다' : undefined}
                   className={cn(
-                    'px-3 py-1.5 text-left rounded font-medium transition-colors min-w-[90px] disabled:opacity-40 disabled:cursor-not-allowed',
+                    'px-3 py-1.5 text-left rounded font-medium transition-colors min-w-[90px] disabled:opacity-40 disabled:cursor-not-allowed max-md:!min-h-[40px]',
                     model === m ? 'bg-[#10b981] text-white' : 'bg-[#0b0f1a] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0]'
                   )}>
                   <div className="text-[11px] font-bold whitespace-nowrap">{label}</div>
-                  <div className={cn('text-[9px] mt-0.5 leading-tight', model === m ? 'text-emerald-200' : 'text-[#475569]')}>
+                  <div className={cn('text-xs md:text-[9px] mt-0.5 leading-tight', model === m ? 'text-emerald-200' : 'text-[#475569]')}>
                     {locked ? '사용 불가' : limited ? '하루 1회 · ' + desc : desc}
                   </div>
                 </button>
               )})}
             </div>
           </div>
-          <div className="flex items-center gap-2 ml-auto">
+          <div className="flex items-center gap-2 ml-auto w-full md:w-auto">
             {isRunning && (
               <button
                 onClick={cancelAnalysis}
                 disabled={cancelMut.isPending}
-                className="flex items-center gap-1.5 px-3 py-2 bg-[#ef4444]/10 hover:bg-[#ef4444]/20 border border-[#ef4444]/40 text-[#f87171] text-sm font-bold rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                className="flex items-center justify-center gap-1.5 px-3 py-2 bg-[#ef4444]/10 hover:bg-[#ef4444]/20 border border-[#ef4444]/40 text-[#f87171] text-sm font-bold rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed max-md:flex-1 max-md:!items-center max-md:!min-h-[44px]"
               >
                 <Square className="w-3 h-3 fill-current" />
                 중단
@@ -935,7 +976,7 @@ export default function MacroScenario() {
             <button
               onClick={() => requireLogin(startAnalysis)}
               disabled={isRunning || !event.trim()}
-              className="flex items-center gap-1.5 px-4 py-2 bg-[#10b981] hover:bg-[#059669] disabled:opacity-50 text-white text-sm font-bold rounded transition-colors"
+              className="flex items-center justify-center gap-1.5 px-4 py-2 bg-[#10b981] hover:bg-[#059669] disabled:opacity-50 text-white text-sm font-bold rounded transition-colors max-md:flex-1 max-md:!items-center max-md:!min-h-[44px]"
             >
               {isAuthed ? <Play className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
               {isRunning ? '분석 중...' : '분석 실행'}
@@ -1026,6 +1067,15 @@ export default function MacroScenario() {
         .macro-md code { background: #0f172a; color: #10b981; padding: 2px 5px; border-radius: 3px; font-size: 12px; }
         .macro-md blockquote { border-left: 3px solid #10b981; padding-left: 10px; color: #94a3b8; margin: 6px 0; }
         .macro-md hr { border-color: #1e2d40; margin: 12px 0; }
+        /* 휴대폰: 3열 이상 표는 카드로 바뀐다 (lib/MarkdownTable.tsx). 남은 2열 표는
+           머리글이 nowrap 으로 폭을 다 가져가 첫 열이 31px 로 눌리고 '기준금리' 가 한 글자씩
+           쌓였다 (모바일 감사 LM-3). 낱말 단위로만 접고, 첫 열에 최소 폭을 준다.
+           overflow-wrap 은 break-word — anywhere 는 최소 폭 계산까지 줄여 같은 일이 난다. */
+        @media (max-width: 767px) {
+          .macro-md th, .macro-md td { word-break: keep-all; overflow-wrap: break-word; }
+          .macro-md th { white-space: normal; }
+          .macro-md td:first-child { min-width: 5.5em; }
+        }
       `}</style>
     </div>
   )

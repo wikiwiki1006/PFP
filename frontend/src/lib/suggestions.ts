@@ -12,6 +12,8 @@
  * 바로 읽을 수 있어야 테스트가 **진짜 소스**를 부른다 (CLAUDE.md §6).
  */
 
+import { tickerName } from './tickerNames.ts'
+
 export interface Suggestion {
   ticker: string
   name: string
@@ -225,7 +227,7 @@ export async function resolveTickerInput(
     try {
       const r = await exists(typed.toUpperCase())
       if (r?.exists && r.ticker && krCode(r.ticker) === typed.toUpperCase()) {
-        return { kind: 'ticker', ticker: r.ticker, name: r.name || names[r.ticker] || undefined }
+        return { kind: 'ticker', ticker: r.ticker, name: r.name || tickerName(r.ticker, names) || undefined }
       }
     } catch {
       // 확인이 안 되면 입력을 그대로 보낸다 — 서버가 이유(detail)를 말해 준다.

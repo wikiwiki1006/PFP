@@ -140,3 +140,29 @@
 /* 흰 화면 위의 검은 70% 오버레이는 지나치게 무겁다 */
 [data-theme="light"] .bg-black\/70 { background-color: rgb(15 23 42 / 45%) !important; }
 [data-theme="light"] .bg-black\/60 { background-color: rgb(15 23 42 / 40%) !important; }
+
+/* ── 오류·완료 안내 상자 (Tailwind 이름 색) ───────────────────────────────── */
+/* `bg-red-950/40 text-red-300` 처럼 다크 전용 이름 색으로 칠한 안내 상자. 생성기(gen-light-theme.py)는
+   임의값 클래스(`bg-[#…]`)만 다루므로 여기서 맞춘다. 흰 패널 위에서는 반투명 진홍 배경과 연한 글자가
+   섞여 명암비가 1.34:1 이었다 (관리자 설정 저장 실패·로그인 오류 — 모바일 최종 점검).
+   라이트에서는 연한 빨강 바탕에 진한 빨강 글자(#991b1b, #fef2f2 위 8.0:1). 다크는 그대로다.
+   글자색은 상자 클래스로 잡는다 — `text-red-300` 자체를 바꾸면 다른 곳의 같은 글자색까지 바뀐다. */
+[data-theme="light"] .bg-red-950\/40 {
+  background-color: #fef2f2 !important;
+  border-color: #fca5a5 !important;
+  color: #991b1b !important;
+}
+[data-theme="light"] .bg-emerald-950\/40 {
+  background-color: #ecfdf5 !important;
+  border-color: #6ee7b7 !important;
+  color: #065f46 !important;
+}
+/* 메뉴의 '회원 탈퇴' 처럼 마우스를 올렸을 때만 칠하는 진홍 바탕 */
+[data-theme="light"] .hover\:bg-red-950\/30:hover {
+  background-color: #fef2f2 !important;
+}
+/* 같은 이름 색의 상태 글자 — 관리자 설정의 '사용 가능/차단됨'·메뉴의 '회원 탈퇴'.
+   400 계열은 흰 바탕에서 2:1 남짓이라 진하게 내린다 (각 클래스는 앱에서 그 자리에만 쓴다). */
+[data-theme="light"] .text-emerald-400 { color: #047857 !important; }
+[data-theme="light"] .text-amber-400   { color: #b45309 !important; }
+[data-theme="light"] .text-red-400     { color: #dc2626 !important; }

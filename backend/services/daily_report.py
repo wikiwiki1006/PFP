@@ -5,6 +5,7 @@ backend/services/daily_report.py
 """
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import re
@@ -1073,6 +1074,242 @@ def _macro_line(parts: list[tuple[str, dict | None, str]]) -> str:
     return "  ".join(_bench_text(label, info, unit) for label, info, unit in parts)
 
 
+# ── 뉴스 제목 링크 (운영자 요청 2026-11-30) ─────────────────────────────────────
+# 브리핑의 '주요 관련 뉴스' 제목을 눌러 기사를 열 수 있게 한다. **URL 은 모델이 쓰지 않는다.**
+# 프롬프트의 종목 헤드라인마다 번호 표식([N3])을 붙이고 모델에게 인용할 때 그 표식만 옮기게
+# 한 뒤, 생성이 끝나면 `link_cited_news` 가 표식을 수집한 기사의 URL 로 바꾼다. 모델이 직접 쓴
+# 링크는 수집한 URL 이 아니면 전부 글자로 푼다 — 지어낸 URL 이 사용자 화면에서 눌리면 안 된다.
+# 웹 수집 블록(Perplexity)은 응답이 준 출처 주소에 [W2] 번호를 매긴다 (`_number_web_sources`) —
+# 같은 표식·검증·치환을 쓴다. 웹 출처는 제목 대조를 하지 않는다: 블록은 요약(한국은 영문 번역)
+# 이라 인용 제목이 원문 제목과 다르다. 대신 주소는 그 API 응답에 있던 것만이다.
+
+_NEWS_ID_PREFIX = "N"
+_WEB_ID_PREFIX = "W"
+_NEWS_MARKER_RE = re.compile(r"\[([NW]\d{1,3})\]")
+# 본문에 남은 표식을 지운다 — 한 괄호에 모은 꼴([N1, N2]) · 이어 쓴 꼴([N1], [N2]) · 괄호로 감싼
+# 꼴(([N1], [N2]) → 빈 괄호가 남지 않게 괄호째). 실측(2026-11-30 미국 라이브): 모델이 본문 문장에
+# '…기대가 높아졌고([N1], [N2])' 처럼 인용 표식을 달았고, 표식만 지우면 '(,)' 가 남았다.
+_ONE_MARKER = r"\[[NW]\d{1,3}(?:[ \t]*[,·/][ \t]*[NW]?\d{1,3})*\]"
+_MARKER_RUN = _ONE_MARKER + r"(?:[ \t]*[,·/]?[ \t]*" + _ONE_MARKER + r")*"
+_NEWS_MARKER_ANY_RE = re.compile(
+    r"[ \t]?[(（][ \t]*" + _MARKER_RUN + r"[ \t]*[)）]|[ \t]?" + _MARKER_RUN)
+_QUOTE_OPEN, _QUOTE_CLOSE = "\"“", "\"”"
+# 따옴표 안 제목 — 닫는 따옴표 뒤가 출처 괄호·대시·줄 끝일 때까지 늘린다. 제목 안에 따옴표가
+# 있어도(한국 기사 제목에 흔하다: 삼성 "HBM 공급" 확대) 중간 따옴표에서 끊지 않는다.
+_QUOTED_TAIL = r"(?=[ \t]*(?:[(（—–\-·,]|\[[NW]\d|$))"
+_MARKER_THEN_QUOTE_RE = re.compile(
+    r"\[([NW]\d{1,3})\][ \t]*[\"“](?P<t>[^\n]+?)[\"”]" + _QUOTED_TAIL, re.M)
+# 표식을 따옴표 안에 넣은 꼴 — "[N20] 제목" (실측 2026-11-30).
+_MARKER_IN_QUOTE_RE = re.compile(
+    r"[\"“]\[([NW]\d{1,3})\][ \t]*(?P<t>[^\n]+?)[\"”]" + _QUOTED_TAIL, re.M)
+_QUOTE_THEN_MARKER_RE = re.compile(
+    r"[\"“](?P<t>[^\n\"“”]+)[\"”][ \t]*\[([NW]\d{1,3})\]", re.M)
+# 위 둘의 느슨한 꼴 — 닫는 따옴표 뒤가 문장으로 이어지는 본문 인용('…" 헤드라인(Reuters …)').
+# 제목 안 따옴표는 허용하지 않는다 (어디서 끝나는지 모른다). 엄격한 꼴을 먼저 돌린다.
+_MARKER_THEN_QUOTE_LOOSE_RE = re.compile(r"\[([NW]\d{1,3})\][ \t]*[\"“](?P<t>[^\n\"“”]+)[\"”]")
+_MARKER_IN_QUOTE_LOOSE_RE = re.compile(r"[\"“]\[([NW]\d{1,3})\][ \t]*(?P<t>[^\n\"“”]+)[\"”]")
+_ANY_QUOTED_RE = re.compile(r"[\"“](?P<t>[^\n\"“”]+?)[\"”]")
+# 마크다운 인라인 링크·이미지 · 자동 링크 · 참조 정의 — 모델이 직접 쓴 것을 검사한다.
+_MD_LINK_RE = re.compile(
+    r"(?P<img>!?)\[(?P<text>(?:\\.|[^\[\]\\\n])*)\]"
+    r"\(\s*(?P<dest><[^<>\n]*>|[^\s()<>]*(?:\([^\s()]*\)[^\s()<>]*)*)"
+    r"(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'))?\s*\)")
+_AUTOLINK_RE = re.compile(r"<(?P<u>[A-Za-z][A-Za-z0-9+.\-]{1,31}:[^<>\s]*)>")
+# 참조 정의는 대상이 주소 꼴일 때만 본다 — '[모니터링 리스크]: VIX ...' 같은 본문 줄을 지우지 않게.
+_REF_DEF_RE = re.compile(
+    r"^[ ]{0,3}\[[^\]\n]+\]:[ \t]*<?(?P<u>(?:[A-Za-z][A-Za-z0-9+.\-]*://|"
+    r"(?i:javascript|vbscript|data|file):)[^\s>]*)>?[^\n]*$\n?", re.M)
+
+
+def _safe_news_url(raw) -> str | None:
+    """기사 URL 을 링크 대상으로 쓸 수 있으면 마크다운에 넣을 꼴로, 아니면 None.
+
+    http(s) 이고 호스트가 있어야 한다. 공백·제어문자가 든 주소는 버린다 (실제 기사 주소에는
+    없다 — 있으면 응답이 이상한 것이다). 괄호·꺾쇠는 퍼센트 인코딩 — 마크다운 링크 대상이
+    그 문자에서 끊긴다.
+    """
+    from urllib.parse import urlparse
+    s = str(raw or "").strip()
+    if not s or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in s):
+        return None
+    try:
+        p = urlparse(s)
+    except ValueError:
+        return None
+    if p.scheme.lower() not in ("http", "https") or not p.netloc:
+        return None
+    for ch, enc in (("\\", "%5C"), ("(", "%28"), (")", "%29"), ("<", "%3C"), (">", "%3E"),
+                    ('"', "%22")):
+        s = s.replace(ch, enc)
+    return s
+
+
+def _news_catalog(news: dict, price_data: dict) -> list[tuple[str, str, dict]]:
+    """프롬프트에 싣는 종목 헤드라인의 번호 목록 [(번호, 티커, 기사)].
+
+    `_build_prompt` 와 `link_cited_news` 가 **같은 함수로** 번호를 매긴다 — 순서를 두 곳에서
+    따로 정하면 표식이 엉뚱한 기사로 이어진다. 순서는 프롬프트의 종목 순서(등락 오름차순).
+    """
+    stock_keys = sorted([k for k in price_data if not k.startswith("__")],
+                        key=lambda t: price_data[t]["chg_pct"])
+    out: list[tuple[str, str, dict]] = []
+    for t in stock_keys:
+        for n in (news or {}).get(t) or []:
+            out.append((f"{_NEWS_ID_PREFIX}{len(out) + 1}", t, n))
+    return out
+
+
+def _title_key(s: str) -> str:
+    import html
+    import unicodedata
+    s = unicodedata.normalize("NFKC", html.unescape(str(s or ""))).lower()
+    return "".join(c for c in s if c.isalnum())
+
+
+def _same_title(cited: str, original: str) -> bool:
+    """모델이 옮긴 제목이 그 번호의 기사 제목인가. 번호를 잘못 붙인 인용에 링크를 걸지 않는다.
+
+    원문 그대로 옮기라고 시키지만 말줄임·공백·따옴표 차이는 있다 — 정규화한 뒤 거의 같거나
+    한쪽이 다른 쪽을 (충분히 길게) 품으면 같은 기사로 본다. 번역된 제목은 링크하지 않는다.
+    """
+    from difflib import SequenceMatcher
+    a, b = _title_key(cited.rstrip("…").rstrip(".")), _title_key(original)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    if len(short) >= 8 and short in long_:
+        return True
+    return SequenceMatcher(None, a, b).ratio() >= 0.8
+
+
+def _md_link_text(s: str) -> str:
+    """링크 글자 안의 마크다운 메타 문자를 막는다 — 제목의 [단독] 이 링크 문법을 깨지 않게."""
+    return re.sub(r"([\\\[\]<>`*_])", r"\\\1", s)
+
+
+def link_cited_news(report: str, catalog: list[tuple[str, str, dict]]) -> str:
+    """브리핑 본문의 뉴스 인용을 수집한 기사 링크로 바꾼다. 링크는 **수집한 URL 로만** 건다.
+
+    1) 모델이 직접 쓴 링크(인라인·이미지·자동 링크·참조 정의)는 수집한 URL 이 아니면 글자로 푼다.
+    2) `[N3] "제목"` · `"제목" [N3]` → `"[제목](url)"` — 그 번호의 기사이고 제목이 맞을 때만.
+       웹 출처 `[W2]` 는 그 API 응답의 주소로 링크한다 (제목 대조 없음 — 위 머리 주석).
+    3) 표식 없이 수집한 기사 제목을 그대로 옮긴 인용도 같은 기사 하나로만 읽히면 링크한다.
+    4) 남은 표식은 지운다 (모르는 번호·URL 없는 기사·제목 불일치).
+    """
+    if not report:
+        return report
+    by_id: dict[str, tuple[str, str | None]] = {}
+    web_ids: set[str] = set()
+    for nid, _t, n in catalog:
+        by_id[nid] = (str(n.get("title") or ""), _safe_news_url(n.get("link")))
+        if nid.startswith(_WEB_ID_PREFIX):
+            web_ids.add(nid)
+    allowed = {u for _, u in by_id.values() if u}
+
+    unlinked: list[str] = []
+
+    def _dest_ok(dest: str) -> bool:
+        d = dest.strip()
+        if d.startswith("<") and d.endswith(">"):
+            d = d[1:-1].strip()
+        return d in allowed or _safe_news_url(d) in allowed
+
+    def _unlink(m: re.Match) -> str:
+        if not m.group("img") and _dest_ok(m.group("dest")):
+            return m.group(0)
+        unlinked.append(m.group("dest"))
+        return m.group("text")
+
+    out = _MD_LINK_RE.sub(_unlink, report)
+
+    def _unlink_auto(m: re.Match) -> str:
+        if _dest_ok(m.group("u")):
+            return m.group(0)
+        unlinked.append(m.group("u"))
+        return m.group("u")
+
+    out = _AUTOLINK_RE.sub(_unlink_auto, out)
+    def _drop_ref(m: re.Match) -> str:
+        if _dest_ok(m.group("u")):
+            return m.group(0)
+        unlinked.append(m.group("u"))
+        return ""
+
+    out = _REF_DEF_RE.sub(_drop_ref, out)
+
+    linked = dropped = 0
+
+    def _link(nid: str, cited: str) -> str | None:
+        # 번호 정규화 — 모델이 [N03] 처럼 써도 같은 번호다.
+        key = f"{nid[0]}{int(nid[1:])}"
+        title, url = by_id.get(key, ("", None))
+        if not url or not cited.strip():
+            return None
+        # 웹 출처([W])는 제목을 대조하지 않는다 — 블록이 요약·번역이라 인용 제목이 원문과 다르다.
+        # 주소는 그 API 응답에 있던 것뿐이다 (`_number_web_sources`).
+        if key in web_ids or _same_title(cited, title):
+            return f"\"[{_md_link_text(cited)}]({url})\""
+        return None
+
+    def _sub_marker_first(m: re.Match) -> str:
+        nonlocal linked, dropped
+        got = _link(m.group(1), m.group("t"))
+        if got:
+            linked += 1
+            return got
+        dropped += 1
+        return f"\"{m.group('t')}\""
+
+    def _sub_marker_after(m: re.Match) -> str:
+        nonlocal linked, dropped
+        got = _link(m.group(2), m.group("t"))
+        if got:
+            linked += 1
+            return got
+        dropped += 1
+        return f"\"{m.group('t')}\""
+
+    out = _MARKER_THEN_QUOTE_RE.sub(_sub_marker_first, out)
+    out = _MARKER_IN_QUOTE_RE.sub(_sub_marker_first, out)
+    out = _MARKER_THEN_QUOTE_LOOSE_RE.sub(_sub_marker_first, out)
+    out = _MARKER_IN_QUOTE_LOOSE_RE.sub(_sub_marker_first, out)
+    out = _QUOTE_THEN_MARKER_RE.sub(_sub_marker_after, out)
+
+    # 표식을 빠뜨린 인용 — 제목이 수집한 기사와 **정확히** 같고 그 제목이 한 URL 로만 읽힐 때.
+    url_by_title: dict[str, set] = {}
+    for title, url in by_id.values():
+        if url and _title_key(title):
+            url_by_title.setdefault(_title_key(title), set()).add(url)
+
+    def _sub_plain(m: re.Match) -> str:
+        nonlocal linked
+        t = m.group("t")
+        urls = url_by_title.get(_title_key(t))
+        if t.startswith("[") or not urls or len(urls) != 1:
+            return m.group(0)
+        linked += 1
+        return f"\"[{_md_link_text(t)}]({next(iter(urls))})\""
+
+    out = _ANY_QUOTED_RE.sub(_sub_plain, out)
+
+    leftover = _NEWS_MARKER_ANY_RE.findall(out)
+    if leftover:
+        dropped += len(leftover)
+        out = _NEWS_MARKER_ANY_RE.sub("", out)
+
+    if unlinked:
+        # 모델이 수집하지 않은 주소를 썼다 — 화면에서 눌리지 않게 풀었다. 지어낸 URL 일 수 있다.
+        logger.warning("브리핑 뉴스 링크: 수집하지 않은 링크 %d개를 글자로 풀었다 — %s",
+                       len(unlinked), unlinked[:5])
+    if dropped:
+        logger.info("브리핑 뉴스 링크: 표식 %d개는 링크하지 않았다 (모르는 번호·URL 없음·제목 불일치)",
+                    dropped)
+    logger.info("브리핑 뉴스 링크: %d개 연결 (수집 기사 %d건)", linked, len(catalog))
+    return out
+
+
 def _build_prompt(holdings: dict, price_data: dict, news: dict,
                   market: str = "US", *, kr_press: str | None = None,
                   web_ctx: str = "", names: dict | None = None) -> str:
@@ -1199,6 +1436,9 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
     # 마감 뒤(유예 안) 기사는 원인 재료와 **다른 블록**에 싣는다. 같은 목록에 '장 마감 직후
     # 보도' 꼬리표만 달았을 때는 그 뜻을 프롬프트가 말하지 않아, 16:20 ET 실적 발표가 그 세션
     # 등락의 원인으로 인용될 수 있었다. 버리지 않는 것은 섹션 3(오늘 볼 것)의 재료라서다.
+    # 헤드라인마다 번호 표식([N3])을 붙인다 — 인용한 기사에 링크를 거는 열쇠다
+    # (`link_cited_news`). 번호는 `_news_catalog` 하나가 매긴다.
+    nid_of = {id(n): nid for nid, _t, n in _news_catalog(news, price_data)}
     news_text = ""
     after_lines: list[str] = []
     for t in stock_keys:
@@ -1207,8 +1447,8 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
         if before:
             news_text += f"\n[{_lbl(t)} 관련 뉴스]\n"
             for n in before:
-                news_text += f"  - \"{n['title']}\" ({n['publisher']}, {n['time']})\n"
-        after_lines += [f"  - [{_lbl(t)}] \"{n['title']}\" ({n['publisher']}, {n['time']})\n"
+                news_text += f"  - [{nid_of[id(n)]}] \"{n['title']}\" ({n['publisher']}, {n['time']})\n"
+        after_lines += [f"  - [{_lbl(t)}] [{nid_of[id(n)]}] \"{n['title']}\" ({n['publisher']}, {n['time']})\n"
                         for n in items if n.get("_after_close")]
     if after_lines:
         news_text += f"\n[{_AFTER_CLOSE_HEADER}]\n" + "".join(after_lines)
@@ -1245,6 +1485,20 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
         "주요 관련 뉴스의 출처는 위 목록에 적힌 매체명을 그대로 옮긴다. 웹 수집 블록에서 인용하면 그 "
         "블록에 적힌 매체명만 쓰고, 매체명이 없으면 '웹 수집(매체 미상)' 이라고 적어라. "
         f"{'·'.join(repr(x) for x in _VAGUE_SOURCES)} 처럼 뭉뚱그린 출처를 지어내지 마라.\n"
+        # 링크: 시스템이 번호 표식을 수집한 기사 주소로 바꾼다 (`link_cited_news`). 모델은 주소를 모른다.
+        "위 목록의 기사를 인용할 때는 그 기사 앞의 번호 표식(예: [N3])을 따옴표 제목 바로 앞에 그대로 "
+        "붙이고, 제목은 목록의 원문 그대로(번역·요약 없이) 옮겨라. 웹 수집 블록에서 인용하면 그 내용에 "
+        "달린 출처 번호(예: [W2], 블록 끝 '출처 목록' 참고)를 같은 자리에 붙인다. 번호가 없는 기사에는 "
+        "번호를 지어 붙이지 마라. 번호 표식은 따옴표 제목 바로 앞에만 쓰고 본문 문장 안에는 쓰지 "
+        "마라. URL·마크다운 링크는 쓰지 마라 — 링크는 시스템이 번호로 붙인다. 그 종목의 [N] 기사가 "
+        "있으면 '주요 관련 뉴스' 에 그 기사를 먼저 싣고 웹 수집 블록 기사는 그 뒤에 둬라.\n"
+        + (
+            # 한국: 네이버 종목 헤드라인([N])은 시각이 확인된 국내 기사이고 주소가 있다. 웹 수집은
+            # 영문 요약이다 — 라이브(2026-11-30)에서 모델이 [N] 12건을 두고 웹 요약만 인용했다.
+            "한국 종목의 '관련 뉴스' 목록([N])은 게시 시각이 확인된 국내 기사다. 섹션 2(Why It Moved)의 "
+            "핵심 원인과 주요 관련 뉴스는 이 목록을 첫 근거로 삼고, 그 종목에 [N] 기사가 있으면 주요 "
+            "관련 뉴스에 반드시 1개 이상 [N] 번호와 원문 제목으로 싣는다. 웹 수집 블록은 [N] 에 없는 "
+            "맥락(수급·정책)을 보탤 때만 쓴다.\n" if is_kr else "")
         + REVIEW_TONE_RULE
     )
     # 출력 형식에서 종목을 가리키는 자리. 한국은 종목명 — 코드로 쓴 소제목
@@ -1308,7 +1562,7 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
 ### 🚀 [{stock_slot}] ([+X.XX%]) — [핵심 이유 한 줄 요약]
 * **핵심 원인:** [구체적 원인 2문장]
 * **주요 관련 뉴스:**
-  - "[헤드라인]" (출처 / MM/DD HH:MM {news_zone})
+  - [N번호] "[헤드라인]" (출처 / MM/DD HH:MM {news_zone})
 
 ---
 
@@ -1324,10 +1578,68 @@ def _perplexity_search(query: str, market: str = "US") -> str:
 
     두 경우 모두 "" 를 돌려주므로, 어느 쪽이었는지는 로그에만 남는다.
     호출자가 추측해서 기록하면 진단이 엉뚱한 곳으로 간다.
+
+    브리핑 생성 중(`generate_daily_report` 가 `_WEB_SOURCES` 를 연 동안)에는 응답의 출처 주소에
+    [W] 번호를 매겨 본문 인용 번호를 바꾸고 출처 목록을 붙인다 (`_number_web_sources`).
     """
     from backend.services import perplexity
-    return perplexity.search(query, market=market, max_tokens=1500,
-                             label="daily-report")
+    registry = _WEB_SOURCES.get()
+    if registry is None:
+        return perplexity.search(query, market=market, max_tokens=1500,
+                                 label="daily-report")
+    got: list = []
+    text = perplexity.search(query, market=market, max_tokens=1500,
+                             label="daily-report", sources=got)
+    return _number_web_sources(text, got, registry)
+
+
+# 브리핑 한 번의 웹 출처 번호표. `generate_daily_report` 가 열고 닫는다. 인자로 넘기지 않는 것은
+# 수집 함수(`_collect_*_news`·`_generate_with_claude`)의 시그니처를 바꾸지 않기 위해서다 — 잡 스레드
+# 하나가 브리핑 하나를 만들므로 컨텍스트 변수가 그 브리핑에만 묶인다.
+_WEB_SOURCES: "contextvars.ContextVar[list | None]" = contextvars.ContextVar(
+    "daily_brief_web_sources", default=None)
+_PPLX_CITE_RE = re.compile(r"([ \t]*)\[(\d{1,2})\]")
+
+
+def _number_web_sources(text: str, sources: list[dict], registry: list[dict]) -> str:
+    """웹 수집 본문의 인용 번호([1])를 브리핑 전체 번호([W3])로 바꾸고 출처 목록을 붙인다.
+
+    `sources` 는 그 응답의 출처(`perplexity.response_sources`). http(s) 주소만 번호를 받고
+    `registry` 에 쌓인다 — 링크 단계(`link_cited_news`)가 이 표로만 주소를 붙인다. 번호를 못 받은
+    인용([7] 인데 출처 7 이 없거나 주소가 이상함)은 지운다 — 모델이 엉뚱한 번호로 옮기지 않게.
+    """
+    from urllib.parse import urlparse
+    if not text:
+        return text
+    local: dict[int, str] = {}
+    lines = []
+    for s in sources:
+        url = _safe_news_url(s.get("url"))
+        if not url:
+            continue
+        wid = f"{_WEB_ID_PREFIX}{len(registry) + 1}"
+        registry.append({"id": wid, "title": str(s.get("title") or ""), "link": url,
+                         "date": str(s.get("date") or "")})
+        local[int(s.get("n") or 0)] = wid
+        host = urlparse(url).netloc.lower()
+        host = host[4:] if host.startswith("www.") else host
+        meta = ", ".join(x for x in (host, str(s.get("date") or "")[:10]) if x)
+        title = str(s.get("title") or "").strip()
+        lines.append(f"  - [{wid}] " + (f"\"{title}\" ({meta})" if title else f"({meta})"))
+
+    def _renumber(m: re.Match) -> str:
+        wid = local.get(int(m.group(2)))
+        return f"{m.group(1)}[{wid}]" if wid else ""
+
+    body = _PPLX_CITE_RE.sub(_renumber, text)
+    if lines:
+        body += "\n출처 목록 (본문의 [W] 번호):\n" + "\n".join(lines)
+    return body
+
+
+def _web_catalog(registry: list[dict] | None) -> list[tuple[str, str, dict]]:
+    """웹 출처 번호표를 `link_cited_news` 의 목록 꼴로."""
+    return [(r["id"], "", r) for r in (registry or [])]
 
 
 def generate_daily_report(
@@ -1346,7 +1658,17 @@ def generate_daily_report(
 
     `trade_log` — 사용자의 거래 원장. 주면 그 세션 마감의 보유로 브리핑한다
     (`_fetch_price_data(trade_log=)`). 안 주면 받은 보유 그대로 (옛 호출자).
+
+    이 브리핑 동안 웹 출처 번호표(`_WEB_SOURCES`)를 연다 — 웹 수집 인용에 링크를 거는 재료다.
     """
+    token = _WEB_SOURCES.set([])
+    try:
+        return _generate_daily_report(holdings, log, market, on_progress, trade_log)
+    finally:
+        _WEB_SOURCES.reset(token)
+
+
+def _generate_daily_report(holdings, log, market, on_progress, trade_log) -> tuple[str, dict]:
     _progress = on_progress or (lambda pct, stage: None)
     anthropic_key = os.getenv("ANTHROPIC_API_KEY", "")
     _log = log or (lambda m: print(f"  {m}"))
@@ -1423,6 +1745,16 @@ def generate_daily_report(
     vague = _vague_sources(report)
     if vague:
         logger.warning("전날 브리핑(%s): 뭉뚱그린 출처가 남았다 — %s", market, vague)
+    # 인용한 헤드라인에 기사 링크를 건다 — 수집한 URL 로만 (`link_cited_news`). 저장 본문에
+    # 들어가므로 기록에서 다시 열어도 링크가 있다.
+    try:
+        report = link_cited_news(report, _news_catalog(news, price_data)
+                                 + _web_catalog(_WEB_SOURCES.get()))
+    except Exception:
+        # 링크는 덧붙이는 기능이다 — 실패해도 브리핑은 낸다. 다만 번호 표식이 본문에 남지 않게
+        # 지우고, 링크 없이 나갔다는 것을 남긴다 (§2.3).
+        logger.warning("전날 브리핑(%s): 뉴스 링크 연결 실패 — 링크 없이 낸다", market, exc_info=True)
+        report = _NEWS_MARKER_ANY_RE.sub("", report)
     _progress(100, "완료")
     # 고지는 본문에 직접 붙인다. 화면에만 붙이면 내려받은 브리프에는 빠진다.
     from backend.services.disclaimer import append_disclaimer, AI_LABEL_BRIEF

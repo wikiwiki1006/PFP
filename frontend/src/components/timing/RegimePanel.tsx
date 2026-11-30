@@ -12,7 +12,7 @@ import { useTouchDismissTooltip } from '@/lib/useTouchDismissTooltip'
 import { getMarket } from '@/lib/market'
 import { useMarket } from '@/lib/useMarket'
 import type { HoldingsMap } from '@/types'
-import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
+import { useTickerNames, displayTicker, tickerName } from '@/lib/useTickerNames'
 import { indexDisplayName } from '@/lib/indexNames'
 import {
   axisTickFormatter, formatUnitPrice, priceDomain, priceUnitOf, roundTicks, type PriceUnit,
@@ -138,18 +138,54 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
   const current = q.data?.current_regime
   const currentColor = regimeColor(current ?? '')
 
+  // ER 판정 근거 — 현재 값과 임계값을 함께 보여준다.
+  // 휴대폰에서는 차트 아래에 둔다: 위에 두면 설명 문단까지 차트를 한 화면 더 밀어낸다.
+  const erBox = (className: string) => {
+    const d = q.data
+    if (!d || d.current_er == null) return null
+    return (
+      <div className={`bg-[#060b14] border border-[#1e2d40] rounded px-3 py-2.5 ${className}`}>
+        <div className="flex items-center justify-between mb-1.5">
+          <span className="text-[10px] text-[#64748b] font-bold tracking-wider uppercase">
+            효율성 비율 (ER · {d.window ?? 20}일)
+          </span>
+          <span className="font-mono text-sm font-bold" style={{ color: currentColor }}>
+            {d.current_er.toFixed(3)}
+          </span>
+        </div>
+        {/* 0~1 게이지 + 임계값 마커 */}
+        <div className="relative h-1.5 bg-[#1e2d40] rounded-full overflow-hidden">
+          <div className="h-full rounded-full transition-all"
+            style={{ width: `${Math.min(100, d.current_er * 100)}%`, backgroundColor: currentColor }} />
+          {/* 임계값을 모르면 선을 긋지 않는다. 0.3 을 가정해 그리면
+              실제로 쓰인 기준과 다른 위치를 보여주게 된다. */}
+          {d.threshold != null && (
+            <div className="absolute top-0 bottom-0 w-px bg-[#94a3b8]"
+              style={{ left: `${d.threshold * 100}%` }} />
+          )}
+        </div>
+        <p className="text-[10px] text-[#4a5568] mt-1.5 leading-relaxed">
+          기간 순변동 ÷ 일별 절대변동 합. 1에 가까울수록 한 방향으로 직진, 0에 가까울수록 제자리 등락.
+          {d.threshold != null
+            ? `임계값 ${d.threshold.toFixed(2)} 미만이면 횡보로 판정합니다.`
+            : '판정 임계값을 서버에서 받지 못했습니다.'}
+        </p>
+      </div>
+    )
+  }
+
   return (
     <div className="p-4 space-y-4">
       <div className="text-[11px] text-[#64748b] font-bold tracking-widest uppercase">종목별 시장 상황 — 카우프만 효율성 비율(ER) 추세 판단</div>
 
       {/* 검색 */}
-      <div className="flex items-center gap-2">
-        <div className="relative flex-1">
+      <div className="flex flex-nowrap items-center gap-2">
+        <div className="relative flex-1 min-w-0">
           <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#374151]" />
           <input
             {...search.inputProps}
             placeholder={MARKET_DEFAULTS[market].hint}
-            className="w-full bg-[#060b14] border border-[#1e2d40] rounded pl-8 pr-3 py-2 text-sm text-[#e2e8f0] placeholder:text-[#374151] focus:outline-none focus:border-[#10b981]"
+            className="w-full h-10 md:h-auto bg-[#060b14] border border-[#1e2d40] rounded pl-8 pr-3 py-2 text-sm text-[#e2e8f0] placeholder:text-[#374151] focus:outline-none focus:border-[#10b981]"
           />
           {/* 목록은 body 로 띄운다 (SuggestionList 주석). 한국은 이름만 보인다. */}
           <SuggestionList {...search.listProps} minWidth={240} />
@@ -158,7 +194,7 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
             같은 입력이 Enter 와 다르게 처리된다 (상단 검색과 같은 처리). */}
         <button onMouseDown={e => e.preventDefault()} onClick={() => void search.submit()}
           disabled={search.resolving}
-          className="px-3 py-2 bg-[#10b981]/10 border border-[#10b981]/25 text-[#10b981] text-sm rounded hover:bg-[#10b981]/18 font-bold whitespace-nowrap disabled:opacity-60">
+          className="h-10 md:h-auto px-4 md:px-3 py-2 bg-[#10b981]/10 border border-[#10b981]/25 text-[#10b981] text-sm rounded hover:bg-[#10b981]/18 font-bold whitespace-nowrap disabled:opacity-60">
           {search.resolving ? '확인 중…' : '조회'}
         </button>
       </div>
@@ -170,10 +206,12 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
             <Star className="w-3 h-3 text-[#f59e0b]" />
             <span className="text-[10px] text-[#64748b] font-bold tracking-widest uppercase">보유 종목</span>
           </div>
-          <div className="flex flex-wrap gap-1.5">
+          {/* 휴대폰은 40px 높이·넓은 간격 (손가락). 고정폭 글꼴은 코드일 때만 — 한글 이름에
+              쓰면 자간이 벌어진다 (모바일 검수 timing-16). */}
+          <div className="flex flex-wrap gap-2 md:gap-1.5">
             {holdingTickers.map(t => (
-              <button key={t} onClick={() => setTicker(t)}
-                className={`px-2.5 py-1 text-[11px] font-mono rounded border ${ticker === t ? 'border-[#f59e0b] text-[#f59e0b] bg-[#f59e0b]/10' : 'border-[#1e2d40] text-[#64748b] hover:text-[#94a3b8]'}`}>
+              <button key={t} onClick={() => setTicker(t)} title={t}
+                className={`h-10 md:h-auto px-3 md:px-2.5 py-1 text-[11px] whitespace-nowrap ${tickerName(t, names) ? '' : 'font-mono'} rounded border ${ticker === t ? 'border-[#f59e0b] text-[#f59e0b] bg-[#f59e0b]/10' : 'border-[#1e2d40] text-[#64748b] hover:text-[#94a3b8]'}`}>
                 {displayTicker(t, names)}
               </button>
             ))}
@@ -182,11 +220,12 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
       )}
 
       {/* 기간 선택 */}
-      <div className="flex items-center gap-1.5">
-        <span className="text-[10px] text-[#64748b] font-bold tracking-widest">기간</span>
+      {/* 휴대폰은 꽉 찬 4칸 버튼 (40px) — 42×36 짜리 작은 버튼이 붙어 있었다 (timing-11). */}
+      <div className="flex flex-nowrap items-center gap-1.5">
+        <span className="text-[10px] text-[#64748b] font-bold tracking-widest whitespace-nowrap">기간</span>
         {YEAR_OPTIONS.map(y => (
           <button key={y} onClick={() => setYears(y as 1 | 2 | 3 | 5)}
-            className={`px-2.5 py-1 text-[11px] font-mono rounded border transition-colors ${years === y ? 'border-[#10b981] text-[#10b981] bg-[#10b981]/10' : 'border-[#1e2d40] text-[#64748b] hover:text-[#94a3b8]'}`}>
+            className={`flex-1 md:flex-none h-10 md:h-auto px-2.5 py-1 text-[11px] font-mono rounded border transition-colors ${years === y ? 'border-[#10b981] text-[#10b981] bg-[#10b981]/10' : 'border-[#1e2d40] text-[#64748b] hover:text-[#94a3b8]'}`}>
             {y}Y
           </button>
         ))}
@@ -225,53 +264,29 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
             </span>
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
+          {/* 세 칸은 어느 폭에서도 한 줄. `grid-cols-3` 를 쓰면 mobile.css 가 380px 이하에서 1열로
+              내려 '21%' 같은 짧은 값 셋이 화면 하나를 세로로 차지했다 (timing-08). */}
+          <div className="grid grid-cols-[repeat(3,minmax(0,1fr))] gap-2">
             {(['Bull', 'Sideways', 'Bear'] as const).map(r => {
               const pct = q.data!.regime_pct[r] ?? 0
               return (
-                <div key={r} className="bg-[#060b14] border border-[#1e2d40] rounded p-2.5 text-center">
+                <div key={r} className="bg-[#060b14] border border-[#1e2d40] rounded p-2 md:p-2.5 text-center">
                   <div className="text-[10px] font-bold tracking-wider uppercase" style={{ color: regimeColor(r) }}>
                     {regimeLabel(r)}
                   </div>
-                  <div className="text-lg font-mono font-bold text-[#e2e8f0]">{pct.toFixed(0)}%</div>
+                  <div className="text-base md:text-lg font-mono font-bold text-[#e2e8f0]">{pct.toFixed(0)}%</div>
                 </div>
               )
             })}
           </div>
 
-          {/* ER 판정 근거 — 현재 값과 임계값을 함께 보여준다 */}
-          {q.data.current_er != null && (
-            <div className="bg-[#060b14] border border-[#1e2d40] rounded px-3 py-2.5">
-              <div className="flex items-center justify-between mb-1.5">
-                <span className="text-[10px] text-[#64748b] font-bold tracking-wider uppercase">
-                  효율성 비율 (ER · {q.data.window ?? 20}일)
-                </span>
-                <span className="font-mono text-sm font-bold" style={{ color: currentColor }}>
-                  {q.data.current_er.toFixed(3)}
-                </span>
-              </div>
-              {/* 0~1 게이지 + 임계값 마커 */}
-              <div className="relative h-1.5 bg-[#1e2d40] rounded-full overflow-hidden">
-                <div className="h-full rounded-full transition-all"
-                  style={{ width: `${Math.min(100, q.data.current_er * 100)}%`, backgroundColor: currentColor }} />
-                {/* 임계값을 모르면 선을 긋지 않는다. 0.3 을 가정해 그리면
-                    실제로 쓰인 기준과 다른 위치를 보여주게 된다. */}
-                {q.data.threshold != null && (
-                  <div className="absolute top-0 bottom-0 w-px bg-[#94a3b8]"
-                    style={{ left: `${q.data.threshold * 100}%` }} />
-                )}
-              </div>
-              <p className="text-[10px] text-[#4a5568] mt-1.5 leading-relaxed">
-                기간 순변동 ÷ 일별 절대변동 합. 1에 가까울수록 한 방향으로 직진, 0에 가까울수록 제자리 등락.
-                {q.data.threshold != null
-                  ? `임계값 ${q.data.threshold.toFixed(2)} 미만이면 횡보로 판정합니다.`
-                  : '판정 임계값을 서버에서 받지 못했습니다.'}
-              </p>
-            </div>
-          )}
+          {erBox('hidden md:block')}
 
           {/* 터치로 짚어 값을 보다가 손을 떼면 팝업이 안 사라지는 문제 — onPointerDown/Up 으로 강제 정리 */}
-          <div onPointerDown={onPointerDown} onPointerUp={onPointerUp}>
+          {/* 휴대폰: 가로 끌기·두 손가락은 차트(값 읽기)로, 세로만 페이지 스크롤로 (max-md:touch-pan-y).
+              지정하지 않으면 가로로 끄는 손가락을 브라우저가 '뒤로 가기' 스와이프로 읽어 화면을 떠났다
+              (모바일 검수 2026-11-30, 페어 차트에서 실측). */}
+          <div onPointerDown={onPointerDown} onPointerUp={onPointerUp} className="max-md:touch-pan-y">
           <ResponsiveContainer width="100%" height={320}>
             <ComposedChart data={chartData} margin={{ top: 5, right: 10, left: 0, bottom: 0 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#1e2d40" vertical={false} />
@@ -290,6 +305,7 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
             </ComposedChart>
           </ResponsiveContainer>
           </div>
+          {erBox('md:hidden')}
         </>
       )}
     </div>

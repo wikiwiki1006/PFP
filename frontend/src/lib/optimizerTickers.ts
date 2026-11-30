@@ -18,6 +18,7 @@
  * 읽어야 테스트가 진짜 소스를 부른다. 서버 호출은 인자(`deps`)로 받는다.
  */
 import { isExactMatch, tickerByExactName, type Suggestion } from './suggestions'
+import { tickerName } from './tickerNames.ts'
 
 export type OptimizerMarket = 'US' | 'KR'
 export type ChipStatus = 'checking' | 'ok' | 'error'
@@ -200,7 +201,7 @@ export function pickCandidate(chips: readonly TickerChip[], id: number, pick: Su
 export function chipLabel(chip: TickerChip, names: Readonly<Record<string, string>>): string {
   if (chip.status !== 'ok' || !chip.ticker) return chip.input
   if (!/\.(KS|KQ)$/i.test(chip.ticker)) return chip.ticker
-  return names[chip.ticker] || chip.name || chip.ticker
+  return tickerName(chip.ticker, names) || chip.name || chip.ticker
 }
 
 export function removeChip(chips: readonly TickerChip[], id: number): TickerChip[] {
