@@ -17,6 +17,7 @@ import logging
 from typing import Optional
 
 from backend.db import get_conn, is_available
+from backend.db.jsonb import as_dict
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +42,9 @@ def get_cached(ticker: str, period: str, ttl_hours: int = TTL_HOURS) -> Optional
                 row = cur.fetchone()
         if not row:
             return None
-        payload = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+        payload = as_dict(row[0], what="ticker_analytics.payload")
+        if payload is None:
+            return None
         payload["_cache_age_hours"] = round(float(row[1]), 2)
         return payload
     except Exception as e:

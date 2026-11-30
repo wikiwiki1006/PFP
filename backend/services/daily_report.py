@@ -92,12 +92,16 @@ def _brief_session(market: str, now: datetime | None) -> date:
     판정은 market_calendar 에 묻는다. 캘린더가 실패하면(`_holidays_for_year` 는
     예외를 올린다) 그대로 올린다 — 세션을 모르는 채로 만든 브리프는 숫자가 틀려도
     티가 안 난다. 호출부(`routers/reports.py`)가 500 과 사유로 돌려준다.
+
+    한국은 15:30 캘린더가 아니라 16:00 KST 확정 세션이다 (`last_settled_kr_session`) — 저장
+    가드가 16:00 전 같은 날 행을 받지 않아, 15:30~16:00 에 만들면 머리는 오늘인데 숫자는 전날
+    이었고 뒤처짐 판정도 16:00 기준이라 경고 없이 오늘 세션으로 저장됐다 (2026-11-30 검토).
     """
     from backend.services.market_calendar import (
-        ET, KST, last_completed_kr_session, last_completed_session,
+        ET, KST, last_completed_session, last_settled_kr_session,
     )
     if market == "KR":
-        return last_completed_kr_session(now.astimezone(KST) if now is not None else None)
+        return last_settled_kr_session(now.astimezone(KST) if now is not None else None)
     return last_completed_session(now.astimezone(ET) if now is not None else None)
 
 
@@ -295,12 +299,16 @@ _NEWS_WINDOW_H = 72      # 브리프는 '전날' 이다 — 주말을 건너도 
 
 # 'Why It Moved' 는 기준 세션의 등락을 설명한다. 그 세션 **마감 뒤** 기사는 원인일 수 없다
 # (장 마감 후 실적 발표·다음 날 아침 기사가 전날 하락의 원인으로 인용될 수 있었다 —
-# ISSUES 낮음). 종목 헤드라인은 그 종목 시장의 마감(미국 16:00 ET · 한국 15:30 KST)
-# + 아래 유예 이내에 나온 것만 프롬프트에 싣는다. 유예는 마감 직후의 장 마감 정리 기사
-# ("Apple shares close lower …")를 살리려는 것이고, 유예 안의 기사는 '장 마감 직후 보도'
-# 로 표시해 원인과 구별하게 한다. 한계: 미국 조기 폐장일(13:00 ET)·수능일 같은 KRX
-# 시간 변경은 캘린더에 없어 정규 마감으로 자른다 — 몇 시간 더 받아들이는 쪽으로 틀린다.
+# ISSUES 낮음). 종목 헤드라인은 그 종목 시장의 마감(미국 16:00 ET · 조기 폐장일 13:00 ET ·
+# 한국 15:30 KST) + 아래 유예 이내에 나온 것만 프롬프트에 싣는다.
+# 유예 안(마감 뒤)의 기사는 **원인 재료와 다른 블록**에 싣는다(`_build_prompt`). 미국 실적은
+# 대개 16:01~16:30 ET 에 나오고 한국 공시도 15:30 직후에 몰린다 — 같은 목록에 꼬리표만
+# 붙여 두었더니 '장 마감 직후 보도' 가 무슨 뜻인지 프롬프트가 말하지 않아, 장 마감 후 실적이
+# 그 세션 등락의 원인으로 인용될 수 있었다. 버리지 않고 따로 두는 이유: 그 실적·공시는
+# 섹션 3(오늘 볼 것)의 가장 중요한 재료다.
+# 한계: 수능일 같은 KRX 시간 변경은 캘린더에 없어 15:30 으로 자른다.
 _NEWS_CLOSE_GRACE_MIN = 30
+_AFTER_CLOSE_HEADER = "장 마감 뒤 보도 — 그 세션 등락의 원인 아님"
 
 
 def _news_tz(ticker: str, market: str | None = None):
@@ -325,35 +333,48 @@ def _news_epoch(raw, naive_tz=None) -> int | None:
     `YYYY-MM-DD HH:MM:SS`. 시간대가 없는 문자열은 `naive_tz` 가 있을 때만 그 시간대로
     읽고(FMP 는 미 동부 — `_fetch_fmp_news` 참고), 없으면 None 이다. 0·음수·2000년 이전·
     2100년 이후는 값이 아니라 결측으로 본다.
+
+    문자열은 **시각(시:분)이 적혀 있어야** 한다. `fromisoformat` 은 `2026-11-25` ·
+    `2026-W48-3` · `20261125` 같은 날짜만 있는 문자열도 받아 그날 00:00 으로 만든다 —
+    그러면 저녁 기사가 '00:00 ET' 장전 기사로 마감 컷을 통과했다. 날짜만 있으면 None.
+    이 함수는 예외를 내지 않는다 — 터무니없는 연도(`… 99999999999 …`)의 OverflowError 가
+    수집 루프를 지나 브리프 잡 전체를 죽였다.
     """
     if raw is None or isinstance(raw, bool):
         return None
     ts: float | None = None
-    if isinstance(raw, (int, float)):
-        ts = float(raw)
-    else:
-        s = str(raw).strip()
-        if not s:
-            return None
-        if re.fullmatch(r"\d+(\.\d+)?", s):
-            ts = float(s)
+    try:
+        if isinstance(raw, (int, float)):
+            ts = float(raw)
         else:
-            dt = None
-            try:
-                dt = datetime.fromisoformat(s.replace("Z", "+00:00").replace("z", "+00:00"))
-            except ValueError:
-                try:
-                    from email.utils import parsedate_to_datetime
-                    dt = parsedate_to_datetime(s)
-                except (TypeError, ValueError, IndexError):
-                    dt = None
-            if dt is None:
+            s = str(raw).strip()
+            if not s:
                 return None
-            if dt.tzinfo is None:
-                if naive_tz is None:
+            if re.fullmatch(r"\d+(\.\d+)?", s):
+                ts = float(s)
+            else:
+                # 시각이 있는가: ISO 의 `T10:30`·`T1030`, 공백 뒤 `10:30` (FMP·RFC 822).
+                if not re.search(r"T\d{2}(?::?\d{2})|\s\d{1,2}:\d{2}", s):
                     return None
-                dt = dt.replace(tzinfo=naive_tz)
-            ts = dt.timestamp()
+                dt = None
+                try:
+                    dt = datetime.fromisoformat(s.replace("Z", "+00:00").replace("z", "+00:00"))
+                except ValueError:
+                    try:
+                        from email.utils import parsedate_to_datetime
+                        dt = parsedate_to_datetime(s)
+                    except (TypeError, ValueError, IndexError, OverflowError):
+                        dt = None
+                if dt is None:
+                    return None
+                if dt.tzinfo is None:
+                    if naive_tz is None:
+                        return None
+                    dt = dt.replace(tzinfo=naive_tz)
+                ts = dt.timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        logger.debug("뉴스 시각을 읽지 못했다: %r", raw, exc_info=True)
+        return None
     if ts != ts:              # NaN
         return None
     if ts > 1e12:             # 밀리초
@@ -375,11 +396,25 @@ def _news_time_label(ts: int | None, ticker: str, market: str | None = None) -> 
     return datetime.fromtimestamp(ts, tz=tz).strftime("%m/%d %H:%M") + f" {label}"
 
 
+def _session_close_label(ticker: str, session: date, market: str | None = None) -> str:
+    """그 세션의 정규 마감 표기 — `15:30 KST` · `16:00 ET` · 조기 폐장일 `13:00 ET`."""
+    from datetime import time as _dtime
+    from backend.services.market_calendar import us_close_time
+    _, label = _news_tz(ticker, market)
+    close = _dtime(15, 30) if label == "KST" else us_close_time(session)
+    return f"{close.strftime('%H:%M')} {label}"
+
+
 def _session_close_cutoff(ticker: str, session: date, market: str | None = None) -> tuple[int, int]:
-    """(마감 시각, 마감 + 유예) 유닉스 초 — 그 종목 시장의 정규 마감 기준."""
+    """(마감 시각, 마감 + 유예) 유닉스 초 — 그 종목 시장의 그날 정규 마감 기준.
+
+    미국은 `market_calendar.us_close_time` 이 준다 — 조기 폐장일(추수감사절 다음 날 등)은
+    13:00 ET 다. 16:00 으로 자르면 그날 13:00~16:30 의 장 마감 뒤 기사가 장중 기사로 들어왔다.
+    """
     from datetime import time as _dtime, timedelta
+    from backend.services.market_calendar import us_close_time
     tz, label = _news_tz(ticker, market)
-    close = _dtime(15, 30) if label == "KST" else _dtime(16, 0)
+    close = _dtime(15, 30) if label == "KST" else us_close_time(session)
     close_dt = datetime.combine(session, close, tzinfo=tz)
     return (int(close_dt.timestamp()),
             int((close_dt + timedelta(minutes=_NEWS_CLOSE_GRACE_MIN)).timestamp()))
@@ -387,8 +422,14 @@ def _session_close_cutoff(ticker: str, session: date, market: str | None = None)
 
 def _screen_news_for_session(ticker: str, items: list[dict], session: date | None,
                              *, market: str | None = None, ts_key: str = "_ts",
-                             max_items: int | None = None) -> list[dict]:
+                             max_items: int | None = None,
+                             max_after_close: int | None = None) -> list[dict]:
     """기준 세션 마감(+유예) 전에 나온 기사만 남긴다. 원래 항목은 고치지 않는다.
+
+    건수 상한은 마감 전(원인 재료)과 마감 뒤 유예(`_after_close`)를 **따로** 센다 —
+    `max_items` 는 마감 전 기사, `max_after_close` 는 마감 뒤 기사(None 이면 `max_items` 와 같다).
+    한 상한을 같이 쓰면 최신순이라 실적 발표 저녁의 마감 뒤 기사 5건이 자리를 다 차지해,
+    세션 기사를 받아 놓고도 'Why It Moved' 에 원인 목록이 하나도 안 갔다.
 
     · 게시 시각을 못 읽은 항목은 **버린다** — 세션 전 기사인지 알 수 없는 것을 원인 근거로
       믿지 않는다(시각 없는 기사가 세션 뒤 기사일 수 있다).
@@ -403,9 +444,14 @@ def _screen_news_for_session(ticker: str, items: list[dict], session: date | Non
                        ticker, len(items))
         return []
     close_ts, cutoff_ts = _session_close_cutoff(ticker, session, market)
+    cap_after = max_items if max_after_close is None else max_after_close
     kept: list[dict] = []
+    n_before = n_after = 0
     late = untimed = 0
     for n in items:
+        if (max_items is not None and n_before >= max_items
+                and cap_after is not None and n_after >= cap_after):
+            break
         ts = _news_epoch(n.get(ts_key))
         if ts is None:
             untimed += 1
@@ -413,13 +459,41 @@ def _screen_news_for_session(ticker: str, items: list[dict], session: date | Non
         if ts > cutoff_ts:
             late += 1
             continue
-        kept.append({**n, "_after_close": ts > close_ts})
-        if max_items is not None and len(kept) >= max_items:
-            break
+        after = ts > close_ts
+        if after:
+            if cap_after is not None and n_after >= cap_after:
+                continue
+            n_after += 1
+        else:
+            if max_items is not None and n_before >= max_items:
+                continue
+            n_before += 1
+        kept.append({**n, "_after_close": after})
     if late or untimed:
         logger.info("브리프 뉴스(%s): 세션 %s 마감+%d분 뒤 %d건 · 시각 미상 %d건 제외",
                     ticker, session, _NEWS_CLOSE_GRACE_MIN, late, untimed)
     return kept
+
+
+def _is_after(ts, close_ts: int | None) -> bool:
+    return close_ts is not None and ts is not None and ts > close_ts
+
+
+def _fits_cap(out: list[dict], ts, close_ts: int | None, max_items: int) -> bool:
+    """수집 단계의 건수 상한 — 이 기사를 담을 자리가 있는가. 마감 전과 마감 뒤(유예)를 **따로**
+    센다 (`close_ts` 가 None 이면 — 뉴스 탭 — 전체 건수). `_screen_news_for_session` 과 같은
+    이유: 최신순이라 한 상한을 같이 쓰면 실적 발표 저녁의 마감 뒤 기사가 자리를 다 차지한다."""
+    if close_ts is None:
+        return len(out) < max_items
+    after = _is_after(ts, close_ts)
+    return sum(1 for n in out if _is_after(n.get("_ts"), close_ts) == after) < max_items
+
+
+def _caps_full(out: list[dict], close_ts: int | None, max_items: int) -> bool:
+    if close_ts is None:
+        return len(out) >= max_items
+    n_after = sum(1 for n in out if _is_after(n.get("_ts"), close_ts))
+    return n_after >= max_items and len(out) - n_after >= max_items
 
 
 # 기관 보유 변동 공시(13F)를 옮긴 자동 생성 기사. FMP 종목 뉴스에 많이 섞인다
@@ -483,7 +557,8 @@ def _fetch_fmp_news(ticker: str, sym: str, max_items: int,
     et = ZoneInfo("America/New_York")
     cutoff = _window_start(ticker, until)
     # 세션 뒤 기사는 건수(max_items)에 세지 않는다 — 최신순이라 세면 세션 기사가 밀려난다.
-    upper = _session_close_cutoff(ticker, until)[1] if until is not None else None
+    # 마감 뒤(유예 안) 기사는 따로 센다 (`_fits_cap`).
+    close_ts, upper = _session_close_cutoff(ticker, until) if until is not None else (None, None)
     out = []
     for item in rows:
         title = str(item.get("title") or "").strip()
@@ -496,6 +571,8 @@ def _fetch_fmp_news(ticker: str, sym: str, max_items: int,
             logger.debug("FMP 뉴스 시각을 읽지 못했다 (%s: %r)", ticker, raw)
         if ts and (ts < cutoff or (upper is not None and ts > upper)):
             continue
+        if not _fits_cap(out, ts, close_ts, max_items):
+            continue
         out.append({
             "title":     title,
             "publisher": item.get("publisher") or item.get("site") or "",
@@ -503,7 +580,7 @@ def _fetch_fmp_news(ticker: str, sym: str, max_items: int,
             "link":      item.get("url") or "",
             "_ts":       ts,
         })
-        if len(out) >= max_items:
+        if _caps_full(out, close_ts, max_items):
             break
     return out
 
@@ -545,7 +622,7 @@ def _fetch_yf_news(ticker: str, max_items: int = 5, until: date | None = None) -
         return []
     cutoff = _window_start(ticker, until)
     # 세션 뒤 기사는 건수(max_items)에 세지 않는다 — 최신순이라 세면 세션 기사가 밀려난다.
-    upper = _session_close_cutoff(ticker, until)[1] if until is not None else None
+    close_ts, upper = _session_close_cutoff(ticker, until) if until is not None else (None, None)
     # 제목에서 찾을 이름: 티커 + 회사 이름 첫 단어 ('Apple Inc.' → apple, 'NVIDIA Corporation' → nvidia)
     q = next((x for x in quotes if str(x.get("symbol", "")).upper() == base), {})
     words_ = [w for w in re.split(r"[^a-z0-9]+", str(q.get("shortname") or q.get("longname") or "").lower()) if w]
@@ -576,6 +653,8 @@ def _fetch_yf_news(ticker: str, max_items: int = 5, until: date | None = None) -
         # 종목이 걸린 배포사 기사는 뺀다 — 회사가 직접 낸 보도자료는 보통 자기 티커 하나다.
         if publisher.lower().replace(" ", "") in _WIRE_PUBLISHERS and len(related) > 1:
             continue
+        if not _fits_cap(out, ts, close_ts, max_items):
+            continue
         out.append({
             "title":     title,
             "publisher": publisher,
@@ -583,7 +662,65 @@ def _fetch_yf_news(ticker: str, max_items: int = 5, until: date | None = None) -
             "link":      item.get("link") or content.get("canonicalUrl", {}).get("url", ""),
             "_ts":       ts,      # 원 시각 (뉴스 탭 정렬 · 브리프의 세션 마감 컷)
         })
-        if len(out) >= max_items:
+        if _caps_full(out, close_ts, max_items):
+            break
+    return out
+
+
+# 브리프의 한국 종목 헤드라인을 네이버에서 몇 쪽(100건씩)까지 받는가. 종목당 요청 상한이다.
+_NAVER_BRIEF_PAGES = 3
+
+
+def _fetch_naver_stock_news(ticker: str, max_items: int, until: date) -> list[dict] | None:
+    """한국 종목 헤드라인을 네이버 뉴스 검색에서 — `_fetch_yf_news` 와 같은 모양의 목록.
+
+    **None 이면 야후로 내려가라는 뜻**이다 (한국 종목이 아니다 · 종목명을 모른다 · 네이버를
+    지금 쓸 수 없다). 빈 목록은 "네이버는 됐는데 세션 기사가 없다" (`_collect_news` 는 둘 다
+    야후로 내려간다 — 네이버는 한 쪽에 최신순 100건이라 `_NAVER_BRIEF_PAGES` 쪽까지 이어
+    받는데, 그래도 세션에 닿지 못하는 종목이 있을 수 있다).
+    야후 검색은 한국 종목에서 거의 늘 0건이라 브리프의 종목 헤드라인이 비어 있었다
+    (뉴스 탭은 이미 네이버를 쓴다 — `market_data._naver_news_items` 와 같은 검색어·제목 대조).
+    시각은 RFC 822(+0900)라 `_news_epoch` 가 그대로 읽고, 창·마감 컷은 다른 출처와 같다.
+    """
+    if not str(ticker).upper().endswith((".KS", ".KQ")):
+        return None
+    from urllib.parse import urlparse
+    from backend.services import naver_news
+    try:
+        from backend.services.korea_universe import news_query_name
+        query = news_query_name(ticker)
+    except Exception:
+        logger.warning("한국 종목명 조회 실패 (%s) — 브리프 헤드라인은 야후 경로로", ticker, exc_info=True)
+        return None
+    if not query:
+        return None
+    start = _window_start(ticker, until)
+    close_ts, upper = _session_close_cutoff(ticker, until)
+    try:
+        # 최신순 100건 한 쪽으로는 기사가 많은 종목의 세션에 닿지 않는다 — 창 시작보다 오래된
+        # 데까지(또는 `_NAVER_BRIEF_PAGES` 쪽까지) 이어 받는다.
+        hits = naver_news.search_news(query, display=100, market="KR", must_contain=query,
+                                      pages=_NAVER_BRIEF_PAGES, stop_before=int(start))
+    except naver_news.NaverNewsUnavailable:
+        return None          # 경고는 naver_news 가 실패 창마다 한 번 남겼다
+    out = []
+    for n in hits:
+        ts = _news_epoch(n.get("datetime"))
+        # 세션 뒤 기사는 건수에 세지 않는다 (최신순 — 세면 세션 기사가 밀려난다).
+        if ts is None or ts < start or ts > upper:
+            continue
+        if not _fits_cap(out, ts, close_ts, max_items):
+            continue                       # 마감 뒤(유예) 기사는 따로 센다
+        url = str(n.get("url") or "")
+        host = urlparse(url).netloc.lower()
+        out.append({
+            "title":     n.get("title") or "",
+            "publisher": host[4:] if host.startswith("www.") else host,
+            "time":      _news_time_label(ts, ticker),
+            "link":      url,
+            "_ts":       ts,
+        })
+        if _caps_full(out, close_ts, max_items):
             break
     return out
 
@@ -659,8 +796,22 @@ def _collect_news(price_data: dict, market: str = "US") -> dict:
             logger.warning("브리프 뉴스(%s): 기준 세션을 몰라 헤드라인을 싣지 않는다", t)
             news[t] = []
             continue
-        news[t] = _screen_news_for_session(t, _fetch_yf_news(t, max_items=15, until=session),
-                                           session, market=market, max_items=5)
+        try:
+            # 한국 종목은 네이버(시각 있는 국내 기사)를 먼저, 못 쓰거나 세션 기사가 없으면 야후
+            # (예전 경로). 네이버 검색은 한 쪽이 최신순 100건이라 기사가 많은 종목은 첫 쪽이
+            # 다음 날 저녁 기사로 찬다 (실측 2026-11-27 22:00 KST 삼성전자: 제목 일치 12건이
+            # 전부 17:56 뒤) — `_fetch_naver_stock_news` 가 몇 쪽 더 받는다.
+            raw = _fetch_naver_stock_news(t, 15, session)
+            if not raw:
+                raw = _fetch_yf_news(t, max_items=15, until=session)
+            news[t] = _screen_news_for_session(t, raw, session, market=market, max_items=5,
+                                               max_after_close=3)
+        except Exception:
+            # 한 종목 응답이 이상하다고 브리프 잡 전체가 죽으면 안 된다 — 그 종목만 뺀다.
+            # 조용히 빼지 않는다: 프롬프트에는 '뉴스 없음' 과 같아 보이므로 로그가 유일한 흔적.
+            logger.warning("브리프 뉴스(%s): 헤드라인 수집·선별 실패 — 이 종목 없이 진행",
+                           t, exc_info=True)
+            news[t] = []
     # 한국 종목은 야후 검색에 기사가 원래 거의 없다 — 거기서 울리면 매번 울리는 경보가
     # 되어 정작 미국 소스가 죽었을 때 묻힌다. 미국만 본다.
     if market != "KR" and len(stock_keys) >= 2 and not any(news.values()):
@@ -844,16 +995,23 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
         f"{no_cmp} 대비 성과는 판단하지 않았습니다. [포트폴리오 자체 수치로 1~2문장]"
     )
 
+    # 시각은 `_news_time_label` 이 시간대(ET/KST)를 붙여 둔다.
+    # 마감 뒤(유예 안) 기사는 원인 재료와 **다른 블록**에 싣는다. 같은 목록에 '장 마감 직후
+    # 보도' 꼬리표만 달았을 때는 그 뜻을 프롬프트가 말하지 않아, 16:20 ET 실적 발표가 그 세션
+    # 등락의 원인으로 인용될 수 있었다. 버리지 않는 것은 섹션 3(오늘 볼 것)의 재료라서다.
     news_text = ""
+    after_lines: list[str] = []
     for t in stock_keys:
         items = news.get(t, [])
-        if items:
+        before = [n for n in items if not n.get("_after_close")]
+        if before:
             news_text += f"\n[{_lbl(t)} 관련 뉴스]\n"
-            for n in items:
-                # 시각은 `_news_time_label` 이 시간대(ET/KST)를 붙여 둔다. 마감 직후(유예 안)
-                # 기사는 표시한다 — 그 세션을 정리한 기사일 수는 있어도 원인은 아니다.
-                after = ", 장 마감 직후 보도" if n.get("_after_close") else ""
-                news_text += f"  - \"{n['title']}\" ({n['publisher']}, {n['time']}{after})\n"
+            for n in before:
+                news_text += f"  - \"{n['title']}\" ({n['publisher']}, {n['time']})\n"
+        after_lines += [f"  - [{_lbl(t)}] \"{n['title']}\" ({n['publisher']}, {n['time']})\n"
+                        for n in items if n.get("_after_close")]
+    if after_lines:
+        news_text += f"\n[{_AFTER_CLOSE_HEADER}]\n" + "".join(after_lines)
 
     big_movers = [t for t in stock_keys if abs(price_data[t]["chg_pct"]) >= 3.0]
     # "전 종목 3% 미만" 은 등락을 모르는 종목까지 단정한다. 모르는 종목이 있으면 범위를 적는다.
@@ -866,11 +1024,17 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
     # 마감+유예로 잘랐다. 웹 수집 블록(Perplexity)은 시각이 없는 글이라 자를 수 없어서
     # 지시로 막는다: 마감 뒤 사건은 섹션 2(원인)가 아니라 섹션 3(오늘 볼 것)에서만.
     news_zone = "KST" if is_kr else "ET"
-    close_label = "15:30 KST" if is_kr else "16:00 ET"
+    # 마감 시각은 그 세션의 것이다 — 조기 폐장일은 13:00 ET (`market_calendar.us_close_time`).
+    brief_session = _iso_date(price_data.get("__session"))
+    close_label = (_session_close_label("MACRO", brief_session, market) if brief_session is not None
+                   else "15:30 KST" if is_kr else "16:00 ET")
     session_rule = (
-        f"종목 헤드라인은 기준 세션({date_str}) 마감({close_label}) 뒤 {_NEWS_CLOSE_GRACE_MIN}분까지 "
-        "나온 기사만 실었다. 웹 수집 블록에 그보다 늦게 나온 사건(장 마감 후 공시·다음 날 보도 등)이 "
-        "있으면 섹션 2의 원인으로 쓰지 말고 섹션 3에서만 다뤄라.\n"
+        f"'관련 뉴스' 목록은 기준 세션({date_str}) 마감({close_label}) 전에 나온 기사다. "
+        f"'{_AFTER_CLOSE_HEADER}' 블록은 마감 뒤 {_NEWS_CLOSE_GRACE_MIN}분 안에 나온 기사(장 마감 후 "
+        "실적·공시·마감 정리 기사)라 그 세션 등락의 원인이 될 수 없다 — 섹션 2의 핵심 원인·주요 관련 "
+        "뉴스로 쓰지 말고 섹션 3에서만 다뤄라. "
+        "웹 수집 블록에 마감보다 늦게 나온 사건(장 마감 후 공시·다음 날 보도 등)이 "
+        "있어도 섹션 2의 원인으로 쓰지 말고 섹션 3에서만 다뤄라.\n"
         f"뉴스 시각은 위 목록의 표기를 시간대({news_zone})까지 그대로 옮기고, 시각을 모르면 날짜만, 날짜도 모르면 적지 마라.\n"
     )
     # 출력 형식에서 종목을 가리키는 자리. 한국은 종목명 — 코드로 쓴 소제목

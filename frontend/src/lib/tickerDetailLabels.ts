@@ -57,6 +57,19 @@ export function panicRows(components: Record<string, unknown> | null | undefined
 }
 
 /**
+ * 52주 고저 줄의 이름. 서버는 체결가 일봉의 고가·저가로 잰다 (캔들과 같은 값). 그 봉을 못 받아
+ * 배당 반영 **종가**로 잰 응답(`s52w_basis: 'adjusted_close'`)이면 이름에 그 사실을 붙인다 —
+ * 같은 창의 캔들 최고가와 다른 숫자가 설명 없이 나가지 않게 (삼성전자 355,930 vs 캔들 362,500).
+ */
+export function s52wLabels(basis: string | null | undefined): { high: string; low: string; title: string | null } {
+  if (basis === 'adjusted_close') {
+    return { high: '52W 고가(종가)', low: '52W 저가(종가)',
+             title: '체결가 고가·저가를 받지 못해 배당 반영 종가로 잰 값입니다. 차트 캔들의 고가·저가와 다를 수 있습니다.' }
+  }
+  return { high: '52W 고가', low: '52W 저가', title: null }
+}
+
+/**
  * 차트 OHLC 가 수정주가인가 → 차트에 붙일 표지 (ISSUES D-2).
  *
  * 배당 반영 수정주가는 체결된 적 없는 값이다 (삼성전자 ₩286,041 — 호가 단위가

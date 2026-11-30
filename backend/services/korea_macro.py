@@ -41,6 +41,12 @@ _Y3        = ("817Y002", "D", "010200000") # 국고채 3년
 _Y10       = ("817Y002", "D", "010210000") # 국고채 10년
 
 
+def _redact_ecos(text) -> str:
+    """로그에 실어도 되는 문구 — ECOS 키(URL 경로에 든다)를 지운다."""
+    s = str(text)
+    return s.replace(ECOS_KEY, "***") if ECOS_KEY else s
+
+
 def _ecos_series(stat: str, cycle: str, item: str, months_back: int = 26) -> list[tuple[str, float]]:
     """ECOS 시계열 조회 → [(시점, 값)] 오름차순. 실패하면 빈 리스트."""
     if not ECOS_KEY:
@@ -57,7 +63,10 @@ def _ecos_series(stat: str, cycle: str, item: str, months_back: int = 26) -> lis
     try:
         data = requests.get(url, timeout=15).json()
     except Exception as e:
-        logger.warning(f"ECOS 조회 실패 {stat}/{item}: {e}")
+        # 키가 URL **경로**에 있다 — 연결 예외 문구에 URL 이 통째로 들어 있어 그대로 찍으면 키가
+        # 로그에 남는다 (2026-11-30 검토). 키 문자열을 지우고 예외 종류만 붙인다.
+        logger.warning("ECOS 조회 실패 %s/%s: %s: %s", stat, item, type(e).__name__,
+                       _redact_ecos(e))
         return []
 
     rows = (data.get("StatisticSearch") or {}).get("row") or []

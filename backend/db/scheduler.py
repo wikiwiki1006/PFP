@@ -58,6 +58,11 @@ _PAIRS_PRECOMPUTE_TICKERS = [
     "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "JPM", "JNJ", "V",
     "XOM", "UNH", "PG", "MA", "HD", "CVX", "MRK", "ABBV", "LLY", "PEP",
 ]
+# 페어 사전 계산이 한 번에 새로 조회하는 섹터 수 (sector_lookup.sector_map 의 max_fetch).
+# 대부분은 일괄 출처(미국 S&P500 구성표 · 한국 네이버 업종, 7일)가 한 번에 채운다. 여기는 그 표에 없는
+# 종목만 종목마다(yfinance `.info` 0.5~1초) — 수집 호출이 길어지지 않게 조금씩. 못 찾은 종목은
+# sector_map 이 6시간 건너뛴다 (같은 종목이 매번 상한을 다 쓰지 않게).
+_PAIRS_SECTOR_FETCH = 20
 
 
 # 요청 안에서 도는 yfinance 탐색의 상한. 종목당 1초가 넘으므로 이 수가 곧
@@ -538,6 +543,13 @@ def _update_daily_prices(max_tickers: int | None = None, market: str = "US") -> 
     # 보관 기간(5년)을 넘긴 일봉 정리 — 하루 한 번만 실제로 돈다.
     _run_safe("purge_expired_prices", purge_expired_once_a_day)
 
+    if market == "KR":
+        # 한국 전체 상장목록을 미리 받아 둔다 — 없거나 7일이 지났을 때만 (그 밖에는 DB 조회 한 번).
+        # 첫 한국 요청이 네이버 전 페이지(~11초)를 기다리지 않게 (korea_universe.warm_listing).
+        # 실패해도 가격 수집은 계속한다 — warm_listing 이 로그를 남기고, 예외는 _run_safe 가 받는다.
+        from backend.services.korea_universe import warm_listing
+        _run_safe("kr_listing_warm", warm_listing)
+
     # 미국 키는 예전 이름을 유지한다. 이미 쌓인 값이 있어 이름을 바꾸면
     # 수집이 한 번 더 처음부터 도는 것처럼 보인다.
     stamp_key = "sp500_price_update_last" if market == "US" else f"price_update_last:{market}"
@@ -630,14 +642,25 @@ def _update_daily_prices(max_tickers: int | None = None, market: str = "US") -> 
             "remaining": remaining, "scan_refreshed": scan_refreshed}
 
 
-def _pairs_cache_current(cached: dict, ticker: str, close_df: "pd.DataFrame") -> bool:
-    """저장된 페어 결과의 차트마다 마지막 점이 지금 프레임의 '두 종목 모두 거래된 마지막 날' 의
-    실제 관측치인가. 아니면(새 세션이 들어왔다 · ffill 로 만든 옛 결과 · 그 뒤 수정주가 교체)
-    다시 계산한다.
+def _pairs_cache_current(cached: dict, ticker: str, close_df: "pd.DataFrame",
+                         input_fp: "str | None") -> bool:
+    """저장된 페어 결과가 지금 입력으로 다시 계산한 것과 같은가. 아니면 다시 계산한다.
+
+    두 가지를 본다.
+      1. 입력 지문(`trading_signals.pairs_input_fingerprint`) — **창 전체**의 가격 · 후보 · 섹터 ·
+         파라미터. 수정주가 교체(`save_prices_to_db(replace_tickers=)`, 배당·분할 뒤 5년치를 통째로
+         바꾼다)는 과거 종가를 바꾸지만 마지막 종가는 그대로다 — 예전에는 아래 2 만 봐서 옛 차트·
+         스프레드·상관이 TTL(25시간) 동안 나갔다 (검토 2026-11-27). 섹터 표가 채워져 '같은 섹터'
+         후보가 바뀐 것도 여기서 잡힌다 (Q-13). 지문이 없는 옛 결과(ffill 프레임으로 만든 것 포함)는
+         다시 계산한다.
+      2. 차트마다 마지막 점이 지금 프레임의 '두 종목 모두 거래된 마지막 날' 의 실제 관측치인가
+         (새 세션이 들어왔다 · ffill 로 만든 옛 결과).
 
     예전에는 캐시가 있기만 하면 건너뛰어, 새 세션이 수집된 뒤에도 25시간 동안 전 세션에서
     끝나는 차트가 나갔다 (라우터는 그것을 '뒤처짐' 으로 정직하게 표시할 뿐 다시 계산하지 않는다).
     """
+    if not input_fp or cached.get("input_fp") != input_fp:
+        return False
     charts = dict(cached.get("charts") or {})
     best = (cached.get("best") or {}).get("ticker")
     if best and cached.get("chart") and best not in charts:
@@ -676,8 +699,15 @@ def _precompute_pairs(market: str = "US"):
     지어낸 값이 된다 — 라우터(`routers/signals._pairs_tail_observed`)가 그걸 보고 매번 다시
     계산했다. `pairs_auto_detail` 은 종목마다 dropna 한 뒤 공통 날짜만 쓰므로 두 종목이 모두
     거래된 날만 남는다.
+
+    같은 섹터 후보를 먼저 고른다 (ISSUES Q-13 — `pairs_auto_detail` 의 `sectors`). 섹터 표는
+    `pair_sectors` 가 공용 캐시에서 읽는다. 한국은 네이버 업종으로 상장 전체를 한 번에 채우고
+    (`sector_lookup._seed_kr_from_naver`, 7일), 거기 없는 종목만 호출마다 `_PAIRS_SECTOR_FETCH` 개씩
+    단건 조회한다. 표가 채워지면 입력 지문이 바뀌어 다시 계산된다.
     """
-    from backend.services.trading_signals import pairs_auto_detail
+    from backend.services.trading_signals import (
+        pair_sectors, pairs_auto_detail, pairs_input_fingerprint, pairs_precomputed_key,
+    )
     from backend.services.market_data import get_close_df
     from backend.db.market_cache import get_common, save_common
 
@@ -691,17 +721,25 @@ def _precompute_pairs(market: str = "US"):
         logger.warning(f"precompute_pairs[{market}]: 가격 데이터 없음 — 스킵")
         return
 
+    # 섹터를 못 읽어도 계산은 한다 — 그때 결과는 `sector_basis.base` 가 None 이라 화면이
+    # '섹터 미확인' 이라고 말하고, 표가 읽히는 다음 주기에 지문이 바뀌어 다시 계산된다.
+    sectors = pair_sectors(universe, market, max_fetch=_PAIRS_SECTOR_FETCH)
+    if not sectors:
+        logger.warning(f"precompute_pairs[{market}]: 섹터 표가 비어 있다 — 같은 섹터 우선 없이 계산한다")
+
     computed = 0
     for ticker in targets:
         if ticker not in close_df.columns:
             continue
-        cache_key = f"pairs_precomputed::{ticker}::5.0::5"
+        cache_key = pairs_precomputed_key(ticker, 5.0, 5)
+        candidates = [c for c in universe if c != ticker and c in close_df.columns]
         cached = get_common(cache_key)
-        if cached and _pairs_cache_current(cached, ticker, close_df):
-            continue  # 차트 끝이 지금 관측치와 같다
         try:
-            candidates = [c for c in universe if c != ticker and c in close_df.columns]
-            result = pairs_auto_detail(ticker, close_df, candidates, threshold_pct=5.0, top_n=5)
+            fp = pairs_input_fingerprint(ticker, close_df, candidates, sectors, 5.0, 5)
+            if cached and _pairs_cache_current(cached, ticker, close_df, fp):
+                continue  # 입력(창 전체 가격·후보·섹터)이 그대로다
+            result = pairs_auto_detail(ticker, close_df, candidates, threshold_pct=5.0, top_n=5,
+                                       sectors=sectors)
             save_common(cache_key, result, ttl_seconds=90000)  # 25h TTL
             computed += 1
         except Exception as e:

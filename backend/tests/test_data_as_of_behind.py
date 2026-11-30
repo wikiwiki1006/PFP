@@ -128,7 +128,9 @@ def test_behind_ohlc_cache_is_fetched_again_and_replaced_by_a_newer_frame(monkey
     old = _ohlc("2026-11-23")
     saved = []
     monkeypatch.setattr(mc, "get_common", lambda key: _cached_rows(old))
-    monkeypatch.setattr(mc, "save_common", lambda key, rows, ttl_seconds=0: saved.append(rows))
+    # 캔들 DB 캐시(`ohlc_df:raw:`) 쓰기만 센다 — 다시 받은 결과를 나누는 공용 캐시(`ohlc_df:refetch:`)는 따로다.
+    monkeypatch.setattr(mc, "save_common", lambda key, rows, ttl_seconds=0:
+                        saved.append(rows) if key.startswith("ohlc_df:raw:") else None)
     monkeypatch.setattr(md, "unadjusted_ohlcv", lambda t, start, end=None: _ohlc("2026-11-24"))
     df = sig._fetch_ohlc("005930.KS")
     assert df.index.max() == pd.Timestamp("2026-11-24")
@@ -139,7 +141,9 @@ def test_behind_ohlc_cache_is_kept_when_the_source_has_nothing_newer(monkeypatch
     old = _ohlc("2026-11-23")
     saved = []
     monkeypatch.setattr(mc, "get_common", lambda key: _cached_rows(old))
-    monkeypatch.setattr(mc, "save_common", lambda key, rows, ttl_seconds=0: saved.append(rows))
+    # 캔들 DB 캐시(`ohlc_df:raw:`) 쓰기만 센다 — 다시 받은 결과를 나누는 공용 캐시(`ohlc_df:refetch:`)는 따로다.
+    monkeypatch.setattr(mc, "save_common", lambda key, rows, ttl_seconds=0:
+                        saved.append(rows) if key.startswith("ohlc_df:raw:") else None)
     monkeypatch.setattr(md, "unadjusted_ohlcv", lambda t, start, end=None: _ohlc("2026-11-23"))
     df = sig._fetch_ohlc("005930.KS")
     assert df.index.max() == pd.Timestamp("2026-11-23")

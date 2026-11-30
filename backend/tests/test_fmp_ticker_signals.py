@@ -189,6 +189,7 @@ def detail_env(monkeypatch, fmp_stubs, no_yfinance):
         ohlcv_calls.append((ticker, start))
         return _ohlcv(start, today)
     monkeypatch.setattr(price_source, "ohlcv", fake_ohlcv)
+    monkeypatch.setattr(tr, "_raw_year_bars", lambda sym: None)    # 52주 미조정 일봉 — 바깥으로 나가지 않게
     return {"saved": saved, "ohlcv_calls": ohlcv_calls}
 
 

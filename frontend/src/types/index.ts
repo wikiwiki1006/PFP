@@ -75,6 +75,15 @@ export interface PortfolioMetrics {
    *  계산이 ^KS11 로 바뀐 뒤에도 이름이 거짓말을 계속했다. */
   alpha_vs_benchmark: number | null
   portfolio_beta_unavailable?: boolean
+  /** 자산곡선이 첫 거래보다 늦게 시작하는가 — 그러면 곡선은 `history_start` 에서 0% 로
+   *  시작한다 (서버 `history_window`, 운영자 결정 O-1). 이유는 `history_reason`:
+   *  'retention' 첫 거래가 일봉 보관 범위(최근 `history_years` 년)보다 이르다 ·
+   *  'no_prices' 보관 범위 안인데 그 앞 일봉이 없다. */
+  history_truncated?: boolean
+  history_start?: string | null
+  history_reason?: 'retention' | 'no_prices' | null
+  history_years?: number
+  first_trade_date?: string | null
   /** 일변동률의 기준 거래일 (YYYY-MM-DD). 장 외에는 마지막 확정 거래일. */
   as_of?: string | null
   /** 일변동 집계에 **실제로 반영된** 종목 수. 집계는 부분 정보로도 그럴듯한
@@ -119,6 +128,10 @@ export interface EquityCurvePoint {
   cash_flow: number | null
   trades: { ticker: string; type: string; q: number; price: number }[]
   holdings: { ticker: string; return_pct: number | null; price: number | null }[]
+  /** **마지막 점에만** 실린다 — 그 값이 어느 세션 시점의 것인가 (포트폴리오 시장의 시계).
+   *  'pre'·'post' 는 그 칸에 시간외 **체결가**가 실제로 들어갔을 때만이다 — 장 마감 뒤라도
+   *  정규장 종가면 'closed' (운영자 결정 O-3, 서버 `last_point_session`). */
+  session?: 'pre' | 'regular' | 'post' | 'closed'
 }
 
 export interface Holding {
@@ -159,9 +172,18 @@ export interface HoldingDetail {
    *  마지막 DB 종가 · 'cost' 시세가 아예 없어 **원가로 평가** (이때 수익률·손익은 null).
    *  예전에는 가격이 없으면 0 으로 쳐서 −100% 로 보였다 (ISSUES P-7). */
   price_source?: 'live' | 'close' | 'last_close' | 'cost'
-  /** 이 종목 거래소의 지금 세션 (market_calendar.market_session). 'pre'·'post' 에 실시간가면
-   *  정규장 종가가 아니라 시간외 체결이다 (ISSUES O-3). 현금은 null. */
+  /** 이 종목 거래소의 지금 세션 (market_calendar.market_session). 현금은 null.
+   *  시계일 뿐이다 — 값이 시간외 체결인지는 `extended_hours` 가 말한다. */
   session?: 'pre' | 'open' | 'post' | 'closed' | null
+  /** 실시간가가 시간외 **체결**인가 (서버 `live_prices._is_extended_trade`, ISSUES O-3).
+   *  장 마감 뒤의 실시간가는 대개 그날 정규장 종가라 false 다. */
+  extended_hours?: boolean
+  /** `as_of` 세션(그 종목 거래소의 날짜)이 배당락일인가 (서버 `services/ex_dividend`).
+   *  일변동은 수정 종가(배당 포함)라 그날은 종목 상세의 체결가 등락과 배당만큼 다르다.
+   *  null = 모름 — 표시하지 않는다. */
+  ex_dividend?: boolean | null
+  /** 그 배당락의 주당 배당 (그 종목 통화). 모르면 null. */
+  ex_dividend_amount?: number | null
 }
 
 /** `GET /api/portfolio/holdings/{ticker}/delete-preview` — 보유를 '기록에서 지우기' 전에
@@ -347,6 +369,9 @@ export interface SignalScoreResult extends DataFreshness {
   /** scan = 스캔 스냅샷(목록 점수와 같은 값) · on_demand = 유니버스 밖 종목 즉석 계산 ·
    *  scan_unavailable = 스캔을 아직 만들 수 없어 즉석 계산 (스캔 대상인지 모른다) */
   basis?: 'scan' | 'on_demand' | 'scan_unavailable'
+  /** basis=scan 일 때 그 점수가 나온 스캔의 날짜 (목록 `/signal-scan` 의 as_of 와 같은 값).
+   *  `as_of` 는 이 종목의 마지막 관측일이라 이보다 앞설 수 있다 — 목록과 같은 스캔인지는 이 값으로 본다. */
+  scan_as_of?: string | null
 }
 
 export interface TechnicalChartPoint {
@@ -386,6 +411,22 @@ interface PairsAutoMatch {
   ticker: string
   correlation: number
   sector?: string
+  /** 기준 종목과 같은 섹터인가 (ISSUES Q-13). false = '다른 섹터' — 같은 섹터 후보가 모자라 채운 것
+   *  (섹터를 모르는 후보 포함). 옛 응답에는 없다. */
+  same_sector?: boolean
+}
+
+/** 같은 섹터 우선으로 고른 근거. base = 기준 종목 섹터(모르면 null — 섹터 구분 없이 골랐다). */
+export interface PairsSectorBasis {
+  base: string | null
+  /** 조건을 통과한 같은 섹터 후보 수 */
+  same_available: number
+  /** 다른 섹터(섹터 미상 포함)로 채운 수 */
+  other_filled: number
+  /** 조건을 통과했는데 섹터를 모르는 후보 수 — 있으면 '같은 섹터 종목이 없다' 고 단정하지 않는다 */
+  unknown_available?: number
+  /** 고른 것 중 섹터를 모르는 수 */
+  unknown_filled?: number
 }
 
 interface PairsAutoChartPoint {
@@ -410,6 +451,7 @@ export interface PairsAutoResult extends DataFreshness {
   charts: Record<string, PairsAutoChartPoint[]>
   all_breaches: Record<string, PairsAutoBreach[]>
   threshold_pct: number
+  sector_basis?: PairsSectorBasis
 }
 
 // Optimizer Types
@@ -612,8 +654,11 @@ interface TickerDetailPerformance {
   ytd: number | null
   '1y': number | null
   '5y': number | null
-  s52w_high: number
-  s52w_low: number
+  s52w_high: number | null
+  s52w_low: number | null
+  /** 52주 고저를 무엇으로 쟀나. 'traded_high_low' = 체결가 일봉의 고가·저가(캔들과 같은 값),
+   *  'adjusted_close' = 체결가 봉을 못 받아 배당 반영 종가로 잰 값. 옛 응답에는 없다. */
+  s52w_basis?: 'traded_high_low' | 'adjusted_close' | null
 }
 
 interface TickerDetailRisk {

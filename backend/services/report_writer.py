@@ -2238,6 +2238,19 @@ _PRICE_RE = re.compile(r"(?P<cur>[₩$])\s?(?P<num>" + _PNUM + r")|(?<![\d.,])(?
 _UNIT_AT = re.compile(r"\s?(?:(?P<kr>조|억|만)|(?P<en>trillion|billion|million|tn|bn|mn|[TBM])(?![A-Za-z]))",
                       re.IGNORECASE)
 _RANGE_AT = re.compile(r"\s?~\s?[₩$]?\s?(?P<num>" + _PNUM + r")")
+# 대시 범위 '$438–$512' · '₩180,000—200,000' · '$438-512'. ASCII '-' 는 띄어 쓰지 않은 것만 —
+# '$280 - $150 = $130' 은 뺄셈이다. 대시 범위는 오름차순이어야 범위로 친다 (내림차순이면 뺄셈).
+# 뒤에 %·연도(2026E·2027년)·배수(22x)가 붙은 수는 범위의 끝이 아니다. B·조 같은 총액 단위는
+# 범위로 읽은 뒤 `_unit_at` 이 총액으로 뺀다 ('$1.5–2.0B').
+_DASH_RANGE_AT = re.compile(r"(?:\s?[–—]\s?|-)[₩$]?\s?(?P<num>" + _PNUM + r")"
+                            r"(?![\d.,]|\s?(?:%|년|배|×|[xEAF](?![A-Za-z])))")
+# 열 머리·행 라벨의 단위. 총액 단위(조원·억원·$B·백만)면 1주 가격 칸이 아니다 — 'DCF 가치 (조원)'
+# 열의 350.2 를 ₩350 으로 읽었다. 만원·천원은 1주 가격의 배수다.
+_HEAD_TOTAL = re.compile(
+    r"(?:조|억|십억|백만|천만)\s?원"
+    r"|(?:[$₩]|US\$|USD|KRW)\s?(?:tn|bn|mn|trillion|billion|million|[TBM])(?![A-Za-z])"
+    r"|[(（\[]\s?(?:tn|bn|mn|trillion|billion|million|[TBM]|조|억|십억|백만)\s?[)）\]]"
+    r"|(?<![A-Za-z])(?:trillions?|billions?|millions?)(?![A-Za-z])", re.IGNORECASE)
 
 
 def _unit_at(s: str, pos: int) -> tuple[Optional[float], int]:
@@ -2253,11 +2266,63 @@ def _unit_at(s: str, pos: int) -> tuple[Optional[float], int]:
     return None, um.end()
 
 
-def _prices_in(text: Optional[str], default_cur: Optional[str] = None) -> list[_Price]:
+_YEAR_NUM = re.compile(r"(?:19|20)\d{2}")
+
+
+# 연도 뒤에 흔히 오는 말 — '2027 FCF 기준' · '2030 터미널 가정' · '2027 회계연도' · 'FY' · '2027e'.
+_YEAR_CONTEXT = re.compile(r"\s*(?:FCF|FY|기준|회계|연도|터미널|terminal|fiscal|year|e(?![A-Za-z]))",
+                           re.IGNORECASE)
+
+
+def _looks_like_year_not_price(lo: float, hi_text: Optional[str], after: str = "") -> bool:
+    """대시 뒤의 수(`hi_text`, 그 뒤 글자 `after`)가 가격이 아니라 연도로 보이면 True.
+
+    '$164 — 2027 FCF 기준' · '$164-2027 회계연도' 를 $164~$2,027 로 읽으면 HEADER Bull $500 이
+    그 안에 들어가 진짜 불일치가 숨는다. 연도로 보는 것은 통화 표지·천 단위 쉼표 없는 19xx·20xx
+    이면서 ① 뒤에 연도 문맥(`_YEAR_CONTEXT`)이 오거나 ② 앞 가격의 3배를 넘을 때뿐이다 —
+    '$1,200–2000' · '$1250–1950' · '₩1,330–2026' 은 범위다(1.5배 기준은 이것들을 한 값으로 읽었다).
+    끝 값 뒤에 단위(B·억·만…)가 붙으면 금액이다 — 연도 판정보다 먼저 본다('$1200–2000B' 는 총액).
+    """
+    t = (hi_text or "").strip()
+    if not _YEAR_NUM.fullmatch(t):
+        return False
+    if _unit_at(after, 0)[0] != 1.0:
+        return False
+    if _YEAR_CONTEXT.match(after):
+        return True
+    return float(t) > lo * 3
+
+
+def _dash_range_ok(lo: float, dm: "re.Match") -> bool:
+    """`_DASH_RANGE_AT` 이 잡은 끝 값을 범위의 끝으로 믿을 수 있는가 — 오름차순이고, 통화 표지
+    없는 연도가 아니어야 한다 (`_looks_like_year_not_price`)."""
+    num = dm.group("num")
+    hi = float(num.replace(",", ""))
+    if hi <= lo:
+        return False                                          # 내림차순이면 뺄셈
+    has_cur = bool(re.search(r"[₩$]", dm.group(0)[:dm.start("num") - dm.start()]))
+    return has_cur or not _looks_like_year_not_price(lo, num, dm.string[dm.end():])
+
+
+def _head_scale(cell: Optional[str]) -> Optional[float]:
+    """열 머리·행 라벨의 단위 → 숫자만 적힌 칸에 곱할 배수. 총액 단위(조원·$B…)면 None."""
+    t = (cell or "").replace("*", "")
+    if _HEAD_TOTAL.search(t):
+        return None
+    if re.search(r"만\s?원", t):
+        return 1e4
+    if re.search(r"천\s?원", t):
+        return 1e3
+    return 1.0
+
+
+def _prices_in(text: Optional[str], default_cur: Optional[str] = None,
+               default_scale: float = 1.0) -> list[_Price]:
     """셀·줄 안의 1주 가격 (앞에서부터). 통화 표지(₩·$·원)가 있는 것만 읽는다 — 'WACC 7.5%'·
-    '2026E' 를 가격으로 읽지 않게. 셀 전체가 숫자 하나뿐이면 열 머리의 통화(`default_cur`)를 쓴다.
+    '2026E' 를 가격으로 읽지 않게. 셀 전체가 숫자 하나뿐이면 열 머리의 통화(`default_cur`)와
+    배수(`default_scale`, '(만원)' 이면 1만)를 쓴다.
     조·억·B 가 붙은 총액은 뺀다 ('₩627.26조 ÷ 706백만주 = ₩888,644원' → ₩888,644)."""
-    s = (text or "").replace("*", "").replace("−", "-").replace("–", "-").replace("～", "~")
+    s = (text or "").replace("*", "").replace("−", "-").replace("—", "–").replace("～", "~")
     out: list[_Price] = []
     for m in _PRICE_RE.finditer(s):
         num = m.group("num") or m.group("num2")
@@ -2268,6 +2333,10 @@ def _prices_in(text: Optional[str], default_cur: Optional[str] = None) -> list[_
         mult, end = _unit_at(s, m.end()) if m.group("num") else (1.0, m.end())
         hi = lo
         rm = _RANGE_AT.match(s, end) if mult is not None else None
+        if rm is None and mult is not None:
+            dm = _DASH_RANGE_AT.match(s, end)
+            if dm and _dash_range_ok(lo, dm):
+                rm = dm
         if rm:
             try:
                 hi = float(rm.group("num").replace(",", ""))
@@ -2284,10 +2353,14 @@ def _prices_in(text: Optional[str], default_cur: Optional[str] = None) -> list[_
         lo, hi = lo * mult, hi * mult
         out.append(_Price(min(lo, hi), max(lo, hi), cur))
     if not out and default_cur:
-        bare = re.fullmatch(r"\s*(" + _PNUM + r")(?:\s?~\s?(" + _PNUM + r"))?\s*(?:\[[AE]\])?\s*", s)
+        bare = re.fullmatch(r"\s*(" + _PNUM + r")(?:\s?(~|[–-])\s?(" + _PNUM + r"))?\s*(?:\[[AE]\])?\s*", s)
         if bare:
             lo = float(bare.group(1).replace(",", ""))
-            hi = float(bare.group(2).replace(",", "")) if bare.group(2) else lo
+            hi = float(bare.group(3).replace(",", "")) if bare.group(3) else lo
+            if bare.group(2) in ("–", "-") and (hi <= lo or _looks_like_year_not_price(lo, bare.group(3),
+                                                                                      s[bare.end(3):])):
+                return out                                    # '520-140' · '164–2027' 은 범위가 아니다
+            lo, hi = lo * default_scale, hi * default_scale
             out.append(_Price(min(lo, hi), max(lo, hi), default_cur))
     return out
 
@@ -2336,44 +2409,105 @@ def _md_tables(body: str) -> list[list[list[str]]]:
 
 def _table_scenarios(table: list[list[str]]) -> dict[str, _Price]:
     """시나리오 표 하나 → {시나리오: 주당 적정가}. 시나리오가 둘 이상 읽혀야 시나리오 표로 친다."""
+    return _table_read(table)[0]
+
+
+# 요약 표의 값 열 머리 — 템플릿의 '| 시나리오 | 주당 적정가 |' 와 그 변형 ('적정주가'·'목표주가').
+# 'DCF 가치'·'주당 가치' 처럼 계산 중간값을 가리키는 말은 여기 없다.
+# '최종 적정가' · '적정가' · '목표 주가' 도 요약 표다. '적정 가치' 는 계산 중간값이라 뺀다.
+_SUMMARY_KEY = re.compile(r"주당\s?적정\s?가|적정\s?주가|적정\s?가(?!\s?치)|목표\s?주가|목표가", re.IGNORECASE)
+# 시나리오별 '기여분' 열('확률가중 목표주가 기여')은 최종 적정가가 아니다 — 요약 표 뒤에 와도 이기지 않게.
+_SUMMARY_KEY_NOT = re.compile(r"기여|contribution", re.IGNORECASE)
+_SUMMARY_FINAL = re.compile(r"최종|종합|final|blended", re.IGNORECASE)
+# 요약 표의 첫 열 머리. '| 방법 | … | 목표주가 |' 멀티플 표의 'Forward P/E (보수)' 행도 시나리오로
+# 읽히므로(저장본 68) 첫 열이 시나리오라고 적힌 표만 요약 표로 친다.
+_SUMMARY_HEAD = re.compile(r"시나리오|scenario|case|케이스", re.IGNORECASE)
+# 첫 열 머리가 '구분'(HEADER 표의 하우스 스타일)이거나 비어 있으면 행 라벨과 다른 열 머리를 직접
+# 본다 — 밸류에이션 방법 이름이 붙은 행('Forward P/E (보수)' · 'PEG (기준)')이나 열('적용 P/E' —
+# 요약 표 뒤의 '| 구분 | 2027E EPS | 적용 P/E | 적정주가 |' 교차 검증 표)이 있으면 멀티플 표다.
+# 약어는 대문자 그대로 · 낱말 경계로만 — 'Severe'·'Revenue'(EV) · 'Expected'(PE) · 'Upside'(PS) ·
+# 'Super'(PER) · 'Prime'(RIM) 을 방법 이름으로 읽었다.
+_METHOD_ROW = re.compile(
+    r"(?<![A-Za-z])(?:P/?E|PER|PBR|P/?B|PSR|P/?S|EV|EBITDA|PEG|DCF|DDM|RIM|SOTP)(?![A-Za-z])"
+    r"|멀티플|배수|(?i:(?<![A-Za-z])multiples?(?![A-Za-z]))")
+
+
+def _summary_strength(head: list[str], idx: int, row_labels: list[str]) -> int:
+    """요약 표로서의 확실성 — 2: 첫 머리가 '시나리오' 라고 적혀 있다, 1: '구분'·빈 머리이고
+    방법 이름 행·열이 없다, 0: 요약 표가 아니다. `ix_fair_values` 는 높은 쪽을 먼저 쓴다."""
+    h = re.sub(r"[*_`]", "", head[0] or "").strip()
+    if _SUMMARY_HEAD.search(h):
+        return 2
+    if h in ("", "구분"):
+        others = [c for i, c in enumerate(head) if i not in (0, idx)]
+        if any(_METHOD_ROW.search(c or "") for c in others + list(row_labels)):
+            return 0
+        return 1
+    return 0
+
+
+def _table_read(table: list[list[str]]) -> tuple[dict[str, _Price], bool]:
+    """(시나리오별 주당 적정가, 요약 표인가). 요약 표 = 행이 시나리오이고 첫 열 머리가
+    `_SUMMARY_HEAD`, 값 열 머리가 `_SUMMARY_KEY` 인 표 — IX 템플릿이 끝에 두는
+    '| 시나리오 | 주당 적정가 |' 모양."""
+    vals, strength = _table_read_ex(table)
+    return vals, strength > 0
+
+
+def _table_read_ex(table: list[list[str]]) -> tuple[dict[str, _Price], int]:
+    """`_table_read` 와 같되 요약 표의 확실성(`_summary_strength`, 0~2)을 준다."""
     if len(table) < 2:
-        return {}
+        return {}, 0
     head = table[0]
     found: dict[str, _Price] = {}
-    # (가) 열이 시나리오 — 적정가 라벨이 붙은 행을 읽는다
+    # (가) 열이 시나리오 — 적정가 라벨이 붙은 행을 읽는다. 총액 단위 행('DCF 가치 (조원)')은 뺀다.
     cols: dict[str, int] = {}
     for idx, cell in enumerate(head[1:], start=1):
         sc = _scenario_of(cell)
         if sc and sc not in cols:
             cols[sc] = idx
     if len(cols) >= 2:
-        rows = [(r, row) for row in table[1:] if row
+        rows = [(r, row) for row in table[1:] if row and _head_scale(row[0]) is not None
                 for r in [_fair_rank(row[0])] if r is not None]
         if rows:
             best = min(r for r, _ in rows)
             row = [row for r, row in rows if r == best][-1]       # 같은 순위면 마지막 행 (결과 행)
             for sc, idx in cols.items():
-                if idx < len(row):
-                    ps = _prices_in(row[idx], _header_currency(head[idx]))
+                col_scale = _head_scale(head[idx])
+                if idx < len(row) and col_scale is not None:
+                    ps = _prices_in(row[idx], _header_currency(head[idx]) or _header_currency(row[0]),
+                                    col_scale * _head_scale(row[0]))
                     if ps:
                         found[sc] = ps[0]
-        return found
-    # (나) 행이 시나리오 — 적정가 라벨이 붙은 열을 읽는다
+            # '| 구분 | Bear | Base | Bull |' + '최종 목표주가' 행 — 열이 시나리오인 최종 요약 표.
+            # '최종·종합' 이 붙은 행만 — DCF 가정 표의 'DCF 적정주가' 행은 계산 중간값이다.
+            label = (row[0] or "").replace("*", "")
+            final = bool(len(found) >= 2 and _SUMMARY_KEY.search(label) and _SUMMARY_FINAL.search(label)
+                         and not _SUMMARY_KEY_NOT.search(label))
+            return found, (2 if final else 0)                 # '최종 목표주가' 라고 적힌 행
+        return found, 0
+    # (나) 행이 시나리오 — 적정가 라벨이 붙은 열을 읽는다. 총액 단위 열('DCF 가치 (조원)')은 뺀다.
     vcols = [(r, idx) for idx, cell in enumerate(head[1:], start=1)
+             if _head_scale(cell) is not None
              for r in [_fair_rank(cell)] if r is not None]
     srows = [(sc, row) for row in table[1:] if row for sc in [_scenario_of(row[0])] if sc]
     if not vcols or len({sc for sc, _ in srows}) < 2:
-        return {}
+        return {}, 0
     best = min(r for r, _ in vcols)
     # 같은 순위면 마지막 열 — AAPB 표의 'AAPL 목표가' · 'AAPB 추정 목표가' 에서 이 종목 값은 뒤쪽이다.
     idx = [i for r, i in vcols if r == best][-1]
     for sc, row in srows:
         if sc in found or idx >= len(row):
             continue
-        ps = _prices_in(row[idx], _header_currency(head[idx]))
+        ps = _prices_in(row[idx], _header_currency(head[idx]), _head_scale(head[idx]))
         if ps:
             found[sc] = ps[0]
-    return found if len(found) >= 2 else {}
+    if len(found) < 2:
+        return {}, 0
+    vhead = head[idx]
+    if not (_SUMMARY_KEY.search(vhead) and not _SUMMARY_KEY_NOT.search(vhead)):
+        return found, 0
+    return found, _summary_strength(head, idx, [row[0] for _, row in srows])
 
 
 def _strip_line_marks(ln: str) -> str:
@@ -2424,16 +2558,26 @@ def _line_scenario(ln: str) -> Optional[tuple[str, _Price]]:
 def ix_fair_values(body: Optional[str]) -> dict[str, _Price]:
     """IX 본문 → {'bull'|'base'|'bear': 주당 적정가}. 읽은 것만 담는다 (못 읽으면 빈 dict).
 
-    시나리오 표가 있으면 그 표(처음 나온 것)만 쓴다. 없으면 시나리오 이름으로 시작하는 줄을
-    읽는다. 그래도 Base 가 없으면 'DCF/기준/Base … 적정주가' 하나만 낸 값을 Base 로 본다.
+    시나리오 표가 있으면 표 하나만 쓴다 — 요약 표('| 시나리오 | 주당 적정가 |', `_table_read`)가
+    있으면 그 가운데 **마지막** 것, 없으면 처음 읽힌 표. 템플릿은 DCF 가정 표(열이 Bear/Base/Bull)
+    를 앞에, 최종 요약 표를 끝에 둔다 — 앞의 DCF 값(가중 전)을 HEADER 와 비교하면 맞게 적은
+    리포트를 틀렸다고 하고, 고쳐 쓰기가 DCF 표를 HEADER 값에 억지로 맞추게 된다.
+    없으면 시나리오 이름으로 시작하는 줄을 읽는다. 그래도 Base 가 없으면
+    'DCF/기준/Base … 적정주가' 하나만 낸 값을 Base 로 본다.
     """
     if not body:
         return {}
     found: dict[str, _Price] = {}
+    first: dict[str, _Price] = {}
+    best = 0
     for table in _md_tables(body):
-        found = _table_scenarios(table)
-        if found:
-            break
+        vals, strength = _table_read_ex(table)
+        if strength and strength >= best:
+            # 요약 표는 마지막 것 — 다만 '시나리오' 라고 적힌 표(2)가 '구분' 표(1)보다 먼저다.
+            found, best = vals, strength
+        elif vals and not first:
+            first = vals
+    found = found or first
     if not found:
         for ln in body.split("\n"):
             if ln.strip().startswith("|"):
@@ -2708,22 +2852,37 @@ def _template_blocks(prompt_text: str) -> dict[str, str]:
 
 
 def _repair_targets(issues: list[dict], kind: str, present: set[str],
-                    states_targets: frozenset = frozenset()) -> list[str]:
+                    states_targets: frozenset = frozenset(),
+                    limit: Optional[int] = None) -> list[str]:
     """`states_targets` 는 II·X 말고도 목표주가를 적은 섹션 — 종목 리포트의 IX 가 시나리오별
-    주당 적정가를 적었으면 'IX' (`ix_fair_values` 로 읽힌 경우)."""
-    t: set[str] = set()
+    주당 적정가를 적었으면 'IX' (`ix_fair_values` 로 읽힌 경우).
+
+    우선순위가 있다. 종목 IX 를 HEADER 에 맞추는 일(valuation_mismatch · target_order 의 IX 동반
+    수정)은 **한도(`_REPAIR_MAX_SECTIONS`) 안에 들 때만** 붙는다. IX 하나 때문에 섹션 수가
+    한도를 넘어 HEADER 목표주가 순서 수정까지 통째로 건너뛰었다 — 그보다 HEADER·II·X 가 먼저다.
+    IX 만 문제면 IX 만 고친다. 빠진 IX 의 경고는 재검사 뒤 경고로 남는다."""
+    cap = _REPAIR_MAX_SECTIONS if limit is None else limit
+    core: set[str] = set()
+    optional: set[str] = set()
     for i in issues:
         if i["section"]:
-            t.add(i["section"])
+            (optional if kind == "equity" and i["code"] == "valuation_mismatch" else core).add(i["section"])
         if i["code"] == "target_order":
             # 목표주가는 HEADER 말고도 요약 표(II)·결론(X)에 다시 나온다 — 같이 고쳐야
             # 고친 뒤에 서로 다른 값이 남지 않는다. IX 의 시나리오 적정가도 마찬가지다
             # (HEADER 만 고치면 재검사에서 valuation_mismatch 로 다시 걸린다).
             for extra in (("II", "X") if kind == "equity" else ("VII", "IX")):
                 if extra in present:
-                    t.add(extra)
+                    core.add(extra)
             if kind == "equity":
-                t.update(s for s in states_targets if s in present)
+                optional.update(s for s in states_targets if s in present)
+    if not core:
+        return sorted(optional, key=_order_of)
+    t = core | optional
+    if len(t) > cap and len(core) <= cap:
+        logger.info("고쳐 쓰기 한도(%d) 때문에 %s 은(는) 빼고 %s 만 고친다", cap,
+                    sorted(optional - core, key=_order_of), sorted(core, key=_order_of))
+        t = core
     return sorted(t, key=_order_of)
 
 
@@ -2830,7 +2989,10 @@ def _quality_pass(
     repaired = False
     if repair is not None and 0 < len(targets) <= _REPAIR_MAX_SECTIONS:
         try:
-            fixed = repair(_repair_prompt(raw, issues, targets, kind=kind, market=market,
+            # 한도 때문에 뺀 섹션(IX)의 문제는 지시에 싣지 않는다 — 고치지 말라는 섹션의 문제를
+            # 같이 주면 모델이 HEADER 를 그 값에 맞춰 버릴 수 있다. 재검사 뒤 경고로 남는다.
+            asked = [i for i in issues if not i["section"] or i["section"] in targets]
+            fixed = repair(_repair_prompt(raw, asked, targets, kind=kind, market=market,
                                           templates=templates))
             new_raw = _fix_units(_splice_sections(raw, fixed or "", targets))
             if new_raw.strip() != raw.strip():

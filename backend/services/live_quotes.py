@@ -45,6 +45,41 @@ def _finite(v) -> Optional[float]:
         return None
 
 
+# 일별 관측값(국채 금리 — `_poll_treasury`)의 source 칸 머리. 뒤에 관측일이 붙는다
+# (`eod:2026-11-25`). 스키마를 바꾸지 않고 관측일을 스냅샷에 남기는 자리다 — source 를
+# 읽는 곳은 이 모듈뿐이다.
+_DAILY_SOURCE = "eod"
+
+
+def _source_for(q: dict, source: str) -> str:
+    as_of = str(q.get("as_of") or "")[:10]
+    return f"{_DAILY_SOURCE}:{as_of}" if as_of else source
+
+
+def _daily_only(ticker: str) -> bool:
+    """실시간 틱이 없고 일별 관측만 있는 계열인가 — 시세 경로가 `_poll_treasury` 인 티커.
+
+    확정 종가 백필(`backfill_last_close`·`seed_closing_prices`)도 이 계열에는 관측일을 단다.
+    날짜 없이 source='close' 로 덮으면 `_poll_treasury` 가 남긴 `eod:날짜` 가 지워지고, 다음
+    읽기에서 일별 값이 방금 받은 실시간 값처럼 나간다.
+    """
+    try:
+        from backend.services.price_source import route
+        return route(ticker)[0] == "treasury"
+    except Exception:
+        logger.warning("시세 경로 판정 실패 (%s) — 일별 계열이 아닌 것으로 둔다", ticker, exc_info=True)
+        return False
+
+
+def _with_as_of(q: dict) -> dict:
+    """스냅샷 행의 source 가 `eod:날짜` 면 `as_of`(관측일)와 `daily=True` 를 단다."""
+    src = str(q.get("source") or "")
+    if src.startswith(_DAILY_SOURCE + ":") and len(src) > len(_DAILY_SOURCE) + 1:
+        q["as_of"] = src[len(_DAILY_SOURCE) + 1:][:10]
+        q["daily"] = True
+    return q
+
+
 def save_quotes(quotes: dict, source: str, session: "str | None") -> int:
     """{ticker: {price, change_1d, change_1d_pct, volume, ...}} → market_snapshot upsert.
 
@@ -52,6 +87,9 @@ def save_quotes(quotes: dict, source: str, session: "str | None") -> int:
     섞이므로 그게 기본이어야 한다 — 전역 라벨은 한쪽에 대해 항상 틀린다
     (`market_calendar.market_session` 참고). 문자열을 직접 주는 것은 그 값이
     티커와 무관하게 참일 때뿐이다 (확정 종가 백필의 "closed" 등).
+
+    시세에 `as_of`(일별 관측일)가 있으면 source 칸에 `eod:YYYY-MM-DD` 로 남긴다
+    (`_source_for` / `_read_snapshot`) — 일별 값을 실시간 틱으로 되읽지 않게.
     """
     from backend.db import get_conn, is_available
     from backend.services.market_calendar import market_session
@@ -69,7 +107,7 @@ def save_quotes(quotes: dict, source: str, session: "str | None") -> int:
             _finite(q.get("change_1d")), _finite(q.get("change_1d_pct")),
             _finite(q.get("volume")), _finite(q.get("day_high")),
             _finite(q.get("day_low")), _finite(q.get("prev_close")),
-            session if session is not None else market_session(str(t)), source,
+            session if session is not None else market_session(str(t)), _source_for(q, source),
         ))
     if not rows:
         return 0
@@ -296,6 +334,11 @@ def _poll_treasury(tickers: list[str]) -> dict:
 
     장중 틱이 아니라 일별 값이다. Starter 에서 ^TNX 시세가 402 라 이게 받을 수
     있는 가장 새 값이고, 값의 뜻(% 수익률, 4.92 = 4.92%)은 야후 ^TNX 와 같다.
+
+    그래서 시세마다 **관측일**(`as_of`, 'YYYY-MM-DD')을 단다. 받은 시각(age_sec 0)만
+    보면 일별 값이 방금 체결된 틱처럼 읽힌다 — 매크로 시나리오의 실시간 블록에
+    ^TNX·^IRX 가 오늘 HH:MM 기준 값으로 실렸다. `save_quotes` 가 그 날짜를 남기고
+    `_read_snapshot` 이 되돌려 준다 (`_DAILY_SOURCE`).
     """
     from datetime import date, timedelta
     from backend.services import fmp
@@ -318,7 +361,7 @@ def _poll_treasury(tickers: list[str]) -> dict:
             continue
         px = float(s.iloc[-1])
         prev = float(s.iloc[-2]) if len(s) >= 2 else None
-        q = {"price": px, "prev_close": prev}
+        q = {"price": px, "prev_close": prev, "as_of": str(s.index[-1])[:10]}
         if prev:
             q["change_1d"] = px - prev
             q["change_1d_pct"] = (px / prev - 1) * 100
@@ -326,65 +369,221 @@ def _poll_treasury(tickers: list[str]) -> dict:
     return out
 
 
-def _poll_yf(tickers: list[str], batch_size: int = 200, interval: str = "1m") -> dict:
-    """yfinance 일괄 다운로드로 현재가·거래량 수집 (예전 poll_quotes 본체)."""
+# 선물(CME Globex)의 거래일은 전날 18:00 ET 에 시작한다 (17:00 CT 휴장 뒤 재개). 그 뒤의
+# 체결은 다음 거래일 몫이다 — 자정으로 가르면 저녁 세션이 전날로 붙는다.
+_FUTURES_DAY_SHIFT_H = 6
+# 한 묶음에서 동시에 여는 차트 요청 수의 상한. yf.download(threads=True) 는
+# min(종목 수, cpu×2) 개를 열었다 — 운영 Cloud Run 은 cpu=2 라 묶음당 4. 8 로 고정하면
+# _yf_sem 슬롯마다 두 배로 터져 야후 IP 레이트리밋(CLAUDE §3)과 yfinance SQLite 잠금에
+# 더 걸린다 (`_yf_poll_threads`).
+_YF_POLL_THREADS = 4
+
+
+def _yf_poll_threads(n: int) -> int:
+    """묶음 하나의 동시 차트 요청 수 — min(종목 수, cpu×2, 상한 4)."""
+    import os
+    return max(1, min(int(n), (os.cpu_count() or 1) * 2, _YF_POLL_THREADS))
+
+
+def _is_futures(ticker: str, meta: "dict | None") -> bool:
+    return (str(ticker).upper().endswith("=F")
+            or str((meta or {}).get("instrumentType") or "").upper() == "FUTURE")
+
+
+def _trading_day_of(ticker: str, meta: "dict | None", tz):
+    """타임스탬프 → 그 티커 **자기 거래소**의 거래일. `_poll_yf` 의 날짜 경계는 이것 하나다.
+
+      선물        ET 18:00 에 다음 거래일이 시작한다 (CME). 야후 '전일' 도 직전 정산가다.
+      암호화폐    UTC 자정 (야후 BTC-USD 의 exchangeTimezoneName 이 UTC, previousClose 도
+                  UTC 00:00 값 — 2026-11-27 실측 60,495.95 ≈ 00:00 UTC 봉)
+      환율        야후 CCY 의 시간대(Europe/London) 자정 — 야후 previousClose 의 기준
+      그 밖       거래소 시간대의 날짜 (KRX 는 KST, NYSE 는 ET)
+    """
+    from datetime import timedelta
+    from backend.services.market_calendar import ET
+    fut = _is_futures(ticker, meta)
+
+    def day(ts):
+        if getattr(ts, "tzinfo", None) is None:
+            return ts.date()               # 시간대 없는 프레임은 이미 거래소 현지 시각이다
+        if fut and ET is not None:
+            return (ts.astimezone(ET) + timedelta(hours=_FUTURES_DAY_SHIFT_H)).date()
+        return ts.astimezone(tz).date() if tz is not None else ts.date()
+    return day
+
+
+def _quote_from_intraday(ticker: str, frame, meta: "dict | None"):
+    """티커 하나의 분봉 + 차트 메타 → (시세, 그 가격의 거래일). 쓸 가격이 없으면 (None, None).
+
+    가격·전일종가는 **야후 차트 메타가 먼저다** (`regularMarketPrice`, `previousClose`) —
+    야후가 화면에 그리는 등락의 기준이 그것이다 (선물은 직전 정산가, BTC 는 UTC 00:00).
+    메타가 없거나 분봉보다 오래됐으면 분봉에서 만들되, 날짜는 그 티커의 거래일
+    (`_trading_day_of`)로 가른다.
+
+    예전에는 여러 티커를 yf.download 한 번으로 받아 **묶음 전체의 시간대**(가장 흔한
+    거래소 시간대)로 날짜를 갈랐다. 같은 CL=F 가 혼자이거나 ^GSPC 와 받으면 ET 자정,
+    ^KS11·^KQ11 과 받으면 KST 자정 기준이 돼 2026-11-27 같은 시각에 +4.57% 와 +1.17%
+    로 갈렸다 (어느 묶음으로 받느냐가 매번 달라 상단 띠가 흔들렸다). 그날 CL=F 분봉은
+    11-25 23:55 ET 에서 끝나 있었고 메타는 11-27 08:02 ET 체결 84.93 (직전 정산 83.68,
+    +1.49%) 이었다 — 분봉만 보면 이틀 묵은 가격이 현재가로 나간다.
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    import pandas as pd
+    meta = meta or {}
+    tz = None
+    try:
+        tz = ZoneInfo(meta["exchangeTimezoneName"]) if meta.get("exchangeTimezoneName") else None
+    except Exception:
+        tz = None
+    if frame is None or getattr(frame, "empty", True) or "Close" not in frame.columns:
+        s = pd.Series(dtype=float)
+    else:
+        s = frame["Close"].dropna()
+    if tz is None and len(s) and getattr(s.index, "tz", None) is not None:
+        tz = s.index.tz
+    day_of = _trading_day_of(ticker, meta, tz)
+
+    m_px = _finite(meta.get("regularMarketPrice"))
+    m_at = None
+    if m_px is not None and m_px > 0 and meta.get("regularMarketTime") is not None:
+        ts = meta["regularMarketTime"]
+        try:
+            # yfinance 가 메타를 '정리' 하면 Timestamp 가 되기도 한다 (session_close_from_meta 주석).
+            m_at = (ts.to_pydatetime() if hasattr(ts, "to_pydatetime")
+                    else ts if isinstance(ts, datetime)
+                    else datetime.fromtimestamp(int(ts), tz or ZoneInfo("UTC")))
+        except (TypeError, ValueError, OverflowError, OSError):
+            m_at = None
+        if m_at is not None and m_at.tzinfo is None:
+            m_at = None                     # 시각을 비교할 수 없다
+    last_ts = s.index[-1] if len(s) else None
+    if last_ts is not None and getattr(last_ts, "tzinfo", None) is None:
+        use_meta = False                    # 시간대 없는 분봉과는 시각을 비교할 수 없다 — 분봉 그대로
+    else:
+        use_meta = m_at is not None and (last_ts is None or m_at >= last_ts.to_pydatetime())
+
+    if use_meta:
+        px, day = float(m_px), day_of(m_at)
+    elif last_ts is not None:
+        px, day = float(s.iloc[-1]), day_of(last_ts)
+    else:
+        return None, None
+
+    days = [day_of(ts) for ts in s.index]
+    prior = [float(v) for v, d in zip(s.values, days) if d < day]
+    prev = None
+    if use_meta:
+        prev = _finite(meta.get("previousClose"))
+        prev = prev if prev is not None and prev > 0 else None
+    if prev is None and prior:
+        prev = prior[-1]
+
+    q: dict = {"price": px, "prev_close": prev}
+    today = [float(v) for v, d in zip(s.values, days) if d == day]
+    if today:
+        # 당일 고저는 **그 거래일 봉만**으로 잰다. 2일치 프레임 전체의 max/min 이라 전날
+        # 값이 섞였다 — JPYKRW=X 의 당일 고가가 8.508 인데 8.624 (전날 고가)로 저장됐다.
+        q["day_high"], q["day_low"] = max(today + [px]), min(today + [px])
+    else:
+        # 분봉에 그 거래일이 없다 (메타만 새 날) — 메타의 고저. 0 이하는 '모름'.
+        hi, lo = _finite(meta.get("regularMarketDayHigh")), _finite(meta.get("regularMarketDayLow"))
+        q["day_high"] = hi if hi is not None and hi > 0 else None
+        q["day_low"] = lo if lo is not None and lo > 0 else None
+    if prev:
+        q["change_1d"] = px - prev
+        q["change_1d_pct"] = (px / prev - 1) * 100
+    if frame is not None and not getattr(frame, "empty", True) and "Volume" in frame.columns:
+        v = frame["Volume"].dropna()
+        v = v[[day_of(ts) == day for ts in v.index]]      # 그 거래일 거래량만
+        # 합이 0 이면 '거래가 없었다' 가 아니라 '분봉이 거래량을 싣지 않았다' 다 —
+        # 가격이 찍힌 날의 거래량 0 은 관측이 아니다 (지수·환율 분봉이 0 을 준다).
+        # 0.0 으로 저장하면 화면·API 가 '거래 없음' 으로 읽는다 (§2.3). 모름은 None.
+        if not v.empty and float(v.sum()) > 0:
+            q["volume"] = float(v.sum())
+    return q, day
+
+
+def _yf_chart_one(ticker: str, interval: str):
+    """야후 차트 요청 **한 번** — (분봉 프레임, 그 응답의 메타). 데이터 없는 심볼은 메타도 비어
+    `_quote_from_intraday` 가 None 을 주고 `_poll_yf` 가 '데이터 없음' 으로 남긴다.
+
+    `history_metadata` 속성은 쓰지 않는다. 그 속성은 받아 둔 메타에 tradingPeriods 가 없으면
+    5d·1h 차트를 **한 번 더** 요청한다 — 데이터 없는 심볼(상장폐지·오타)은 메타가 비어 있어
+    요청이 두 번 나가고, 두 번째가 KeyError('exchangeTimezoneName') 로 끝나 실패 사유가
+    엉뚱하게 남았다 (2026-11-27 검토). 첫 요청이 받아 둔 메타를 그대로 읽는다 — 쓰는 칸
+    (regularMarketPrice·regularMarketTime·previousClose·exchangeTimezoneName…)은 정리 전후가
+    같다.
+    """
     import yfinance as yf
+    t = yf.Ticker(ticker)
+    frame = t.history(period="2d", interval=interval, auto_adjust=True)
+    ph = getattr(t, "_price_history", None)
+    raw = getattr(ph, "_history_metadata", None) if ph is not None else None
+    if isinstance(raw, dict):
+        return frame, dict(raw)
+    # yfinance 내부 모양이 바뀌었으면 공개 속성으로 (요청이 하나 더 나갈 수 있다)
+    return frame, dict(t.history_metadata or {})
+
+
+def _poll_yf(tickers: list[str], batch_size: int = 200, interval: str = "1m") -> dict:
+    """yfinance 로 현재가·거래량 수집 — 티커마다 차트 요청 하나, 자기 거래소 기준.
+
+    yf.download 도 안에서 티커마다 같은 요청을 보낸다. 다른 점은 응답을 **가장 흔한
+    시간대 하나로 바꿔 합친다**는 것이다 — 그 프레임으로 날짜를 가르면 묶음 구성에 따라
+    '전일' 이 바뀐다 (`_quote_from_intraday` 주석). 그래서 합치지 않고 티커마다 읽는다.
+    """
+    from concurrent.futures import ThreadPoolExecutor
     from backend.db.market_cache import _yf_sem
     out: dict[str, dict] = {}
-    days: dict[str, object] = {}      # 티커 → 1분봉의 마지막 세션 날짜 (한국 일봉 보정용)
+    days: dict[str, object] = {}      # 티커 → 그 가격의 거래일 (한국 일봉 보정용)
     for i in range(0, len(tickers), batch_size):
-        chunk = tickers[i:i + batch_size]
+        chunk = list(dict.fromkeys(tickers[i:i + batch_size]))
+        failed: dict[str, str] = {}
+        empty: list[str] = []
+
+        def one(t):
+            try:
+                return t, _yf_chart_one(t, interval)
+            except Exception as e:
+                return t, e
         try:
             with _yf_sem:
-                data = yf.download(
-                    chunk, period="2d", interval=interval,
-                    progress=False, auto_adjust=True, threads=True,
-                )
-            if data is None or data.empty:
-                continue
-            multi = hasattr(data.columns, "levels")
-            close = data["Close"] if multi else data[["Close"]].rename(columns={"Close": chunk[0]})
-            vol   = data["Volume"] if (multi and "Volume" in data.columns.levels[0]) else None
-            for t in chunk:
-                if t not in close.columns:
-                    continue
-                s = close[t].dropna()
-                if s.empty:
-                    continue
-                px = float(s.iloc[-1])
-                # 전일 종가: 마지막 관측 '날짜' 이전의 마지막 값
-                last_day = s.index[-1].date()
-                is_last = [ts.date() == last_day for ts in s.index]
-                prior = s[[not x for x in is_last]]
-                prev = float(prior.iloc[-1]) if not prior.empty else None
-                # 당일 고저는 **마지막 날 행만**으로 잰다. 2일치 프레임 전체의 max/min
-                # 이라 전날 값이 섞였다 — JPYKRW=X 의 당일 고가가 8.508 인데 8.624
-                # (전날 고가)로 저장됐다 (§1.3b: 그럴듯한 오답).
-                today = s[is_last]
-                q = {"price": px, "prev_close": prev,
-                     "day_high": float(today.max()), "day_low": float(today.min())}
-                days[t] = last_day
-                if prev:
-                    q["change_1d"] = px - prev
-                    q["change_1d_pct"] = (px / prev - 1) * 100
-                if vol is not None and t in vol.columns:
-                    v = vol[t].dropna()
-                    v = v[[ts.date() == last_day for ts in v.index]]   # 당일 거래량만
-                    # 합이 0 이면 '거래가 없었다' 가 아니라 '분봉이 거래량을 싣지 않았다' 다 —
-                    # 가격이 찍힌 날의 거래량 0 은 관측이 아니다 (지수·환율 분봉이 0 을 준다).
-                    # 0.0 으로 저장하면 화면·API 가 '거래 없음' 으로 읽는다 (§2.3). 모름은 None.
-                    if not v.empty and float(v.sum()) > 0:
-                        q["volume"] = float(v.sum())
-                out[t] = q
+                with ThreadPoolExecutor(max_workers=_yf_poll_threads(len(chunk))) as ex:
+                    got = list(ex.map(one, chunk))
         except Exception as e:
             logger.warning(f"poll_quotes 배치 실패 ({chunk[:3]}...): {e}")
+            continue
+        for t, res in got:
+            if isinstance(res, Exception):
+                failed[t] = f"{type(res).__name__}: {str(res)[:120]}"
+                continue
+            try:
+                q, day = _quote_from_intraday(t, *res)
+            except Exception as e:
+                failed[t] = f"{type(e).__name__}: {str(e)[:120]}"
+                continue
+            if q is None:
+                empty.append(t)           # 빈 응답 — 없는 심볼·상장폐지
+                continue
+            out[t] = q
+            days[t] = day
+        if failed:
+            logger.warning("poll_quotes 시세 실패 %d/%d종목 (예: %s)", len(failed), len(chunk),
+                           "; ".join(f"{k}: {v}" for k, v in list(failed.items())[:3]))
+        if empty:
+            logger.warning("poll_quotes 데이터 없음 %d/%d종목 — 야후 차트 응답이 비었다 "
+                           "(없는 심볼·상장폐지일 수 있다, 예: %s)",
+                           len(empty), len(chunk), ", ".join(empty[:5]))
     _settle_kr_with_daily(out, days)
     return out
 
 
 # 같은 날 일봉 종가를 공식 종가로 믿는 시각 (KST). 정규장은 15:30 동시호가로 끝나지만
 # Yahoo 의 한국 시세는 약 20분 늦어, 그 전의 일봉은 동시호가 전 값일 수 있다.
-_KR_SETTLE_AT = (16, 0)
+# 규칙은 `market_calendar.KR_SETTLE_AT` 한 곳에 있다 — 이 튜플은 그 사본이다.
+from backend.services.market_calendar import KR_SETTLE_AT as _KR_SETTLE_TIME  # noqa: E402
+_KR_SETTLE_AT = (_KR_SETTLE_TIME.hour, _KR_SETTLE_TIME.minute)
 # 같은 종목의 일봉을 다시 받는 최소 간격. 전일종가는 하루 내내 같고 확정 종가는 한 번
 # 받으면 끝이다 — 매 조회마다 받으면 IP 단위로 막히는 yfinance 호출이 두 배가 된다.
 # 메타데이터 재시도도 같은 간격이다 (`_kr_close_from_meta`).
@@ -411,17 +610,15 @@ _kr_meta_tried: dict[tuple, float] = {}
 
 
 def _kr_day_is_settled(day) -> bool:
-    """그 날의 일봉 종가를 공식 종가로 믿어도 되는가."""
-    from backend.services.market_calendar import now_kst
-    n = now_kst()
-    return day < n.date() or (day == n.date() and (n.hour, n.minute) >= _KR_SETTLE_AT)
+    """그 날의 일봉 종가를 공식 종가로 믿어도 되는가 (`market_calendar.is_kr_day_settled`)."""
+    from backend.services.market_calendar import is_kr_day_settled
+    return is_kr_day_settled(day)
 
 
 def _kr_settle_epoch(day) -> float:
-    """그 날의 확정 시각(16:00 KST) — epoch 초."""
-    from datetime import datetime, time as _t
-    from backend.services.market_calendar import KST
-    return datetime.combine(day, _t(*_KR_SETTLE_AT), KST).timestamp()
+    """그 날의 확정 시각(16:00 KST) — epoch 초 (`market_calendar.kr_settle_datetime`)."""
+    from backend.services.market_calendar import kr_settle_datetime
+    return kr_settle_datetime(day).timestamp()
 
 
 def _fv(v) -> Optional[float]:
@@ -806,7 +1003,10 @@ DEFAULT_MAX_AGE = 60   # 초. 이보다 오래된 스냅샷은 출처(FMP·yfina
 
 
 def _read_snapshot(tickers: list[str]) -> dict[str, dict]:
-    """market_snapshot 에서 티커별 시세 + 경과 시간(age_sec) 조회."""
+    """market_snapshot 에서 티커별 시세 + 경과 시간(age_sec) 조회.
+
+    일별 관측값 행(source `eod:날짜`)에는 `as_of`·`daily` 가 붙는다 (`_with_as_of`) —
+    age_sec 는 '받은 지 몇 초' 지 '관측한 지 몇 초' 가 아니다."""
     from backend.db import get_conn, is_available
     if not is_available() or not tickers:
         return {}
@@ -821,7 +1021,7 @@ def _read_snapshot(tickers: list[str]) -> dict[str, dict]:
             )
             cols = ("price", "change_1d", "change_1d_pct", "volume",
                     "day_high", "day_low", "prev_close", "session", "source", "age_sec")
-            return {r[0]: dict(zip(cols, r[1:])) for r in cur.fetchall()}
+            return {r[0]: _with_as_of(dict(zip(cols, r[1:]))) for r in cur.fetchall()}
 
 
 def _is_fresh(snap: dict, max_age: int) -> bool:
@@ -884,7 +1084,7 @@ def settled_closes(tickers: list[str]) -> dict[str, tuple]:
     대상은 확정 종가가 있는 종목(`uses_session_calendar`) 중 지금 움직일 수 없는 것.
       · 한국 — 이 프로세스가 받은 공식 종가 기록(일봉 또는 메타)의 날짜와 값.
         캘린더가 아니라 기록의 날짜를 쓴다 (`kr_official_close_pending` 주석).
-      · 미국 — 스냅샷이 그 세션 확정(16:20 ET) **뒤에** 기록됐을 때만 그 값.
+      · 미국 — 스냅샷이 그 세션 확정(마감 + 20분, 조기 폐장일 13:20 ET) **뒤에** 기록됐을 때만 그 값.
     스냅샷이 옛 값이면 `get_quotes` 가 그 규칙대로 한 번 다시 받는다 (세션마다 한 번).
     """
     from backend.services.market_calendar import (
@@ -990,6 +1190,8 @@ def backfill_last_close(tickers: list[str]) -> int:
         px = float(s.iloc[-1])
         prev = float(s.iloc[-2]) if len(s) >= 2 else None
         q = {"price": px, "prev_close": prev}
+        if _daily_only(str(t)):
+            q["as_of"] = str(s.index[-1])[:10]     # 일별 관측일을 지킨다 (`_daily_only`)
         if prev:
             q["change_1d"] = px - prev
             q["change_1d_pct"] = (px / prev - 1) * 100
@@ -1017,8 +1219,10 @@ def _backfill_download_yf(tickers: list[str]):
     return data["Close"] if multi else data[["Close"]].rename(columns={"Close": tickers[0]})
 
 
-# 종가가 확정됐다고 보는 시각 — 정규장 마감 뒤 여유를 둔다 (마감 직후 값은 수정될 수 있다).
-_US_CLOSE_SETTLED = (16, 20)     # ET
+# 미국 종가가 확정됐다고 보는 시각 — 그날 정규장 마감(`market_calendar.us_close_datetime`,
+# 조기 폐장일 13:00 ET) 뒤 여유를 둔다 (마감 직후 값은 수정될 수 있다). 예전에는 16:20 ET
+# 고정이라 조기 폐장일(13:00)의 13:20~16:20 값도 '확정 전' 으로 읽혀 한 번 더 받았다.
+_US_SETTLE_MARGIN_MIN = 20
 _OTHER_MAX_IDLE_SEC = 6 * 3600   # 시장 캘린더가 없는 심볼(해외 지수 등)이 닫혀 있을 때의 상한
 
 
@@ -1032,10 +1236,11 @@ def _predates_last_close(ticker: str, snap: dict) -> bool:
     (금요일 종가 6,910, -3.7%). 상단 시세와 종목 추가 폼의 현재가가 같은 원인이었다.
     한 번 받아 오면 그 뒤 기록 시각이 확정 시각 이후가 되므로 다시 부르지 않는다.
     """
-    from datetime import datetime, time as _t, timedelta, timezone
+    from datetime import datetime, timedelta, timezone
     from backend.services.market_calendar import (
-        ET, KST, fx_weekend_closed_since, is_fx_ticker, last_completed_session,
-        last_completed_kr_session, uses_kr_session_calendar, uses_us_session_calendar,
+        ET, KST, fx_weekend_closed_since, is_fx_ticker, kr_settle_datetime,
+        last_completed_session, last_settled_kr_session, us_close_datetime,
+        uses_kr_session_calendar, uses_us_session_calendar,
     )
     age = snap.get("age_sec")
     if age is None:
@@ -1045,7 +1250,9 @@ def _predates_last_close(ticker: str, snap: dict) -> bool:
         if uses_kr_session_calendar(ticker) and KST is not None:
             if kr_official_close_pending(ticker):
                 return True           # 공식 종가를 아직 못 받았다 — 1분봉 값은 확정값이 아니다
-            settled = datetime.combine(last_completed_kr_session(), _t(*_KR_SETTLE_AT), KST)
+            # 15:30 캘린더가 아니라 16:00 확정 세션 — 15:30~16:00 에 물으면 오늘 16:00(미래)이
+            # 기준이 돼 무엇이든 '확정 전' 으로 읽힌다.
+            settled = kr_settle_datetime(last_settled_kr_session())
         elif is_fx_ticker(ticker):
             # 주말 휴장 중이면 휴장 시작(금 17:00 ET) 전에 기록된 값만 다시 받는다 (Q-4).
             closed_at = fx_weekend_closed_since()
@@ -1053,7 +1260,8 @@ def _predates_last_close(ticker: str, snap: dict) -> bool:
                 return float(age) > _OTHER_MAX_IDLE_SEC
             settled = closed_at
         elif uses_us_session_calendar(ticker) and ET is not None:
-            settled = datetime.combine(last_completed_session(), _t(*_US_CLOSE_SETTLED), ET)
+            settled = (us_close_datetime(last_completed_session())
+                       + timedelta(minutes=_US_SETTLE_MARGIN_MIN))
         else:
             return float(age) > _OTHER_MAX_IDLE_SEC
     except Exception as e:
@@ -1193,9 +1401,10 @@ def get_quotes(
                 for t, q in fresh.items():
                     q = dict(q)
                     q["age_sec"] = 0.0
-                    q["source"] = "poll"
+                    # 스냅샷에서 다시 읽은 것과 같은 모양 — 일별 관측값은 as_of·daily 가 남는다.
+                    q["source"] = _source_for(q, "poll")
                     q["session"] = market_session(t)
-                    cached[t] = q
+                    cached[t] = _with_as_of(q)
         finally:
             _poll_dedup_end(mine)
         if waited:
@@ -1236,13 +1445,13 @@ def seed_closing_prices() -> int:
     """
     from backend.db import get_conn, is_available
     from backend.services.market_calendar import (
-        last_completed_kr_session, last_completed_session,
+        last_completed_session, last_settled_kr_session, price_can_move,
         uses_kr_session_calendar, uses_session_calendar,
     )
     if not is_available():
         return 0
     d_us = last_completed_session()
-    d_kr = last_completed_kr_session()
+    d_kr = last_settled_kr_session()      # 16:00 KST — 저장 가드와 같은 기준
     d = max(d_us, d_kr)          # 넓게 뽑고 티커별로 자른다
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -1264,10 +1473,16 @@ def seed_closing_prices() -> int:
     for ticker, pdate, close, prev in rows:
         if not uses_session_calendar(ticker):
             continue   # 24시간 자산은 실시간 값을 유지 (확정 종가가 없다)
+        if price_can_move(ticker):
+            # 그 종목의 장이 열려 있다 — 실시간 값을 어제 종가로 덮지 않는다. 호출 시각은 미국
+            # 장외 기준이라, 티커별로 묻지 않으면 한국 장중에 한국 스냅샷이 전날 종가가 됐다.
+            continue
         # 티커가 속한 시장의 마지막 확정 세션을 넘는 행은 아직 종가가 아니다.
         if pdate > (d_kr if uses_kr_session_calendar(ticker) else d_us):
             continue
         q = {"price": close, "prev_close": prev}
+        if _daily_only(ticker):
+            q["as_of"] = str(pdate)[:10]           # 일별 관측일을 지킨다 (`_daily_only`)
         if prev:
             q["change_1d"] = close - prev
             q["change_1d_pct"] = (close / prev - 1) * 100

@@ -120,13 +120,18 @@ except Exception as _e:
 # 있고 여기서는 순서만 정한다 — Starlette 의 기본 lifespan 이 on_event 핸들러를
 # 부르던 것과 같다: 기동(예외는 그대로 올라가 기동 실패) → 서비스 → 종료.
 # 기동이 실패하면 종료 단계는 돌지 않는다 (on_event 때와 같다).
+# 기동이 끝난 뒤에는 어떻게 끝나든(정상 종료·lifespan 태스크 취소·예외) 종료를
+# 돈다 — Starlette 의 on_event 경로는 yield 지점에 취소가 와도 종료 핸들러를
+# 불렀다. try 없이 두면 강제 종료 때 풀 반납·스케줄러 정지를 건너뛴다.
 # 두 함수는 부를 때 모듈 전역에서 이름으로 찾는다 — 테스트가 직접 부르거나
 # 바꿔 끼울 수 있다.
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    on_startup()
-    yield
-    on_shutdown()
+    on_startup()          # try 밖 — 기동 실패는 종료 없이 그대로 올라간다
+    try:
+        yield
+    finally:
+        on_shutdown()
 
 
 app = FastAPI(

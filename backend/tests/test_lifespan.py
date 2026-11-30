@@ -59,3 +59,48 @@ def test_a_failing_startup_stops_the_app_and_skips_shutdown(monkeypatch):
         with TestClient(app_main.app):
             pass
     assert calls == ["startup"], f"shutdown ran after a failed startup: {calls}"
+
+
+def _drive_lifespan_then_cancel(app) -> None:
+    """ASGI lifespan 을 직접 몰아 기동 완료까지 보낸 뒤 그 태스크를 취소한다 —
+    강제 종료(asyncio.run 이 남은 태스크를 취소)에서 일어나는 일이다."""
+    import asyncio
+
+    async def run():
+        inbox: asyncio.Queue = asyncio.Queue()
+        await inbox.put({"type": "lifespan.startup"})
+        sent: list[str] = []
+
+        async def receive():
+            return await inbox.get()
+
+        async def send(msg):
+            sent.append(msg["type"])
+
+        task = asyncio.create_task(
+            app({"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}}, receive, send)
+        )
+        for _ in range(500):
+            if "lifespan.startup.complete" in sent:
+                break
+            await asyncio.sleep(0.01)
+        assert "lifespan.startup.complete" in sent, f"startup never completed: {sent}"
+        task.cancel()
+        try:
+            await task
+        except BaseException:  # 취소가 그대로 올라오는 것은 정상
+            pass
+
+    asyncio.run(run())
+
+
+def test_shutdown_still_runs_when_the_lifespan_task_is_cancelled(monkeypatch):
+    """기동이 끝난 뒤 lifespan 태스크가 취소돼도 종료(풀 반납·스케줄러 정지)는
+    돈다. on_event 시절 Starlette 기본 lifespan 이 그랬다 — try/finally 없이
+    `on_startup(); yield; on_shutdown()` 이면 취소 때 종료를 건너뛴다."""
+    calls: list[str] = []
+    monkeypatch.setattr(app_main, "on_startup", lambda: calls.append("startup"))
+    monkeypatch.setattr(app_main, "on_shutdown", lambda: calls.append("shutdown"))
+
+    _drive_lifespan_then_cancel(app_main.app)
+    assert calls == ["startup", "shutdown"], f"shutdown skipped on cancellation: {calls}"

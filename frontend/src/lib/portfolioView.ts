@@ -234,3 +234,56 @@ export function depositNoticeText(adj: DepositAdjusted | null | undefined, marke
   }
   return '거래 내역에서 바뀐 최초 입금 기록을 확인해 주세요.'
 }
+
+// ── 자산곡선 머리말 (운영자 결정 O-1 · O-3) ───────────────────────────────────
+
+/** `/metrics` 의 곡선 시작 필드 (서버 `portfolio_calculator.history_window`). */
+export interface HistoryWindow {
+  history_truncated?: boolean
+  history_start?: string | null
+  history_reason?: 'retention' | 'no_prices' | null
+  history_years?: number
+}
+
+/** 곡선이 첫 거래보다 늦게 시작할 때 차트 위에 붙일 문장. 안 잘렸으면 null.
+ *  이유가 둘이다 — 첫 거래가 일봉 보관 범위(최근 N년)보다 이르거나('retention'), 보관 범위
+ *  안인데 그 앞 일봉이 없거나('no_prices'). 이유를 모르는 옛 응답은 보관 범위 문장이다. */
+export function historyNoteText(h: HistoryWindow | null | undefined): string | null {
+  if (!h?.history_truncated || !h.history_start) return null
+  const years = h.history_years ?? 5
+  if (h.history_reason === 'no_prices') {
+    return `누적 수익률은 ${h.history_start}부터 계산합니다 — 첫 거래일부터 그날 전까지의 일봉이 없습니다`
+  }
+  return `누적 수익률은 최근 ${years}년(${h.history_start}~) 기준입니다 — 일봉은 최근 ${years}년만 보관합니다`
+}
+
+/** 곡선 마지막 점의 '시간외 가격' 표시 — 서버가 그 점에 시간외 **체결**이 들어갔다고 할 때만
+ *  ('pre'·'post', `last_point_session`). 정규장 종가·확정 종가('regular'·'closed')에는 없다. */
+export function afterHoursLabel(session: string | null | undefined): { text: string; title: string } | null {
+  if (session !== 'pre' && session !== 'post') return null
+  return {
+    text: '시간외 가격',
+    title: `마지막 점은 ${session === 'pre' ? '장 시작 전' : '장 마감 뒤'} 시간외 체결 가격입니다 — 정규장 종가가 아닙니다`,
+  }
+}
+
+/** 보유 행 일변동 칸의 '배당락' 표시 (운영자 결정 2026-11-30). 서버가 그 행의 `as_of` 세션이
+ *  배당락일이라고 **측정했을 때만**(`ex_dividend === true`) — 모름(null)·아님(false)은 없다.
+ *  행의 등락은 수정 종가(배당 포함 총수익)라 그날은 종목 상세의 체결가 등락과 배당만큼 다르다.
+ *  배당 금액의 통화는 화면 시장이 아니라 티커가 정한다 (§2.4). */
+export function exDividendLabel(h: {
+  ticker: string
+  as_of?: string | null
+  ex_dividend?: boolean | null
+  ex_dividend_amount?: number | null
+}): { text: string; title: string } | null {
+  if (h.ex_dividend !== true) return null
+  const amt = h.ex_dividend_amount
+  const per = amt != null && Number.isFinite(amt) && amt > 0
+    ? ` · 주당 배당 ${formatMoney(amt, priceMarketOf(h.ticker))}`
+    : ''
+  return {
+    text: '배당락',
+    title: `${h.as_of ? `${h.as_of} ` : ''}배당락일 — 배당을 포함한 등락입니다 (종목 상세의 체결가 등락과 배당만큼 다를 수 있음)${per}`,
+  }
+}

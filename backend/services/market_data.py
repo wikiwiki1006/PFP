@@ -530,29 +530,20 @@ def session_calendar_of(ticker: str) -> "str | None":
 
 
 def _kr_last_settled_session():
-    """한국의 마지막 **확정** 세션 — 오늘은 16:00 KST(`live_quotes._KR_SETTLE_AT`)를 지나야 든다.
+    """옛 이름 — `market_calendar.last_settled_kr_session` 을 부른다 (16:00 KST 확정 규칙).
 
-    `last_completed_kr_session` 은 15:30(정규장 마감)에 오늘로 넘어간다. 그런데 야후 한국 시세는
-    약 20분 늦어 그 사이의 같은 날 일봉은 동시호가 전 값일 수 있다 — 시세 정산·종목 상세는 이미
-    16:00 을 기준으로 쓴다 (`_kr_day_is_settled`). 15:30~16:00 의 일봉을 '확정' 으로 읽으면 기술
-    차트가 동시호가 전 종가를 12시간 캐시에 넣고 '11/25 종가 기준' 이라고 적었다 (2026-11-25 검토).
+    15:30~16:00 의 일봉을 '확정' 으로 읽으면 기술 차트가 동시호가 전 종가를 12시간 캐시에
+    넣고 '11/25 종가 기준' 이라고 적었다 (2026-11-25 검토). 규칙은 캘린더 모듈 한 곳에 있다.
     """
-    from backend.services.live_quotes import _kr_day_is_settled
-    from backend.services.market_calendar import KST, last_completed_kr_session, now_kst
-    n = now_kst()
-    d = last_completed_kr_session(n)
-    if d == n.date() and not _kr_day_is_settled(d):
-        # 그날 09:00 에 물으면 '직전에 끝난 세션' 이다 (`routers/ticker._official_header` 와 같은 방법)
-        from datetime import time as _time
-        d = last_completed_kr_session(datetime.combine(d, _time(9, 0), KST))
-    return d
+    from backend.services.market_calendar import last_settled_kr_session
+    return last_settled_kr_session()
 
 
 def last_session_for(ticker: str):
     """티커가 속한 거래소의 마지막 **확정** 세션 날짜. 판정할 수 없으면 None.
 
     시장은 화면이 아니라 티커로 정한다 (한국 화면에서 미국 종목을 열어도 미국 세션).
-      한국  오늘은 16:00 KST 뒤에만 (`_kr_last_settled_session`) — 그 전에는 직전 KRX 세션
+      한국  오늘은 16:00 KST 뒤에만 (`market_calendar.last_settled_kr_session`) — 그 전에는 직전 KRX 세션
       미국  `market_calendar.last_completed_session` (16:00 ET)
       그 밖 None — 24시간 자산(확정 종가 없음)과 캘린더가 없는 거래소. 둘의 차이는
             `session_calendar_of` 가 말한다 (`data_freshness` 가 False / None 으로 가른다).
@@ -562,11 +553,34 @@ def last_session_for(ticker: str):
     """
     cal = session_calendar_of(ticker)
     if cal == "KR":
-        return _kr_last_settled_session()
+        from backend.services.market_calendar import last_settled_kr_session
+        return last_settled_kr_session()
     if cal == "US":
         from backend.services.market_calendar import last_completed_session
         return last_completed_session()
     return None
+
+
+def _as_of_day(as_of) -> "str | None":
+    """기준일 → 'YYYY-MM-DD'. 날짜로 읽을 수 없으면(None·NaT·NaN·빈 문자열·'nan') None.
+
+    예전에는 `str(as_of)[:10]` 이라 빈 Series 의 `index.max()`(NaT)가 'NaT', NaN 이 'nan' 이 됐고,
+    둘 다 문자열 비교로 '2026-…' 보다 커서 behind=False 로 나갔다 — 모르는 것을 '최신' 이라고
+    말했다 (§2.3).
+    """
+    if as_of is None:
+        return None
+    try:
+        if pd.isna(as_of):
+            return None
+    except (TypeError, ValueError):
+        pass                      # 목록 같은 값 — 아래에서 날짜 모양인지 본다
+    s = str(as_of)[:10]
+    try:
+        datetime.strptime(s, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return s
 
 
 def data_freshness(ticker: str, as_of) -> dict:
@@ -578,7 +592,7 @@ def data_freshness(ticker: str, as_of) -> dict:
                       캘린더 판정이 실패한 것을 '최신' (False) 으로 말하지 않는다 (§2.3).
                       False 는 '확인했다(또는 확정 세션이 없는 24시간 자산이다)' 는 뜻이다.
     """
-    as_of_s = str(as_of)[:10] if as_of is not None and str(as_of) else None
+    as_of_s = _as_of_day(as_of)
     try:
         exp = last_session_for(ticker)
     except Exception:
@@ -981,8 +995,6 @@ def get_portfolio_news(tickers: list[str], max_per: int = 2, max_macro: int = 4,
     from backend.services import shared_cache
 
     def _fetch():
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
         def _extract(news_list, tag, max_n):
             out = []
             for n in news_list[:max_n]:
@@ -1040,12 +1052,9 @@ def get_portfolio_news(tickers: list[str], max_per: int = 2, max_macro: int = 4,
                 _logger.warning("뉴스 조회 실패 (%s)", symbol, exc_info=True)
                 return None
 
-        def _cached_one(symbol, tag, max_n):
+        def _key(symbol, tag, max_n):
             # 키: 화면 시장(한국 화면은 네이버가 먼저라 결과가 다르다) + 자리 + 건수.
-            key = f"news:v1:{market}:{tag}:{symbol}:{max_n}"
-            got = shared_cache.get_or_fetch(key, lambda: _fetch_one(symbol, tag, max_n),
-                                            ttl=ttl, neg_ttl=120, label=f"뉴스 {symbol}")
-            return list(got or [])
+            return f"news:v1:{market}:{tag}:{symbol}:{max_n}"
 
         # 종목 뉴스 + 매크로 뉴스를 한 번에 병렬 조회
         from backend.services import fmp as _fmp
@@ -1057,11 +1066,15 @@ def get_portfolio_news(tickers: list[str], max_per: int = 2, max_macro: int = 4,
             macro_sources = [(q, "MACRO", max_macro) for q in _MACRO_NEWS_QUERIES.get(market, _MACRO_NEWS_QUERIES["US"])]
         tasks = [(t, t, max_per) for t in tickers] + macro_sources
 
+        # 자리마다 get_or_fetch 를 따로 부르면 자리당 DB 왕복 넷이 12폭으로 열린다 — 묶음으로
+        # (DB 는 묶음당 읽기·표식·쓰기·해제 한 문장씩, 출처 호출만 12폭 병렬).
+        fetches = {_key(s, t, m): (lambda s=s, t=t, m=m: _fetch_one(s, t, m)) for s, t, m in tasks}
+        labels = {_key(s, t, m): f"뉴스 {s}" for s, t, m in tasks}
+        got = shared_cache.get_or_fetch_many(fetches, ttl=ttl, neg_ttl=120, label=labels.get,
+                                             max_workers=12)
         items = []
-        with ThreadPoolExecutor(max_workers=min(len(tasks), 12)) as pool:
-            futures = {pool.submit(_cached_one, sym, tag, mx): (sym, tag) for sym, tag, mx in tasks}
-            for fut in as_completed(futures):
-                items.extend(fut.result())
+        for k in fetches:
+            items.extend(got.get(k) or [])
 
         items.sort(key=lambda x: x["datetime"], reverse=True)
         # 시장 뉴스 검색어(지수 셋)는 같은 기사를 겹쳐 돌려준다 — 같은 기사가 세 번 나왔다.
@@ -1124,8 +1137,14 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
                     # 현재가로 나눈다 (약 5,913 / 183,100 ≈ 3.2%). 종목 상세와 같은 함수다.
                     # 이력이 비면 현재가를 물으러 가지 않는다 — 어차피 '모름' 이다.
                     has_divs = divs is not None and bool((pd.Series(divs).dropna() > 0).any())
-                    y = (ttm_dividend_yield(divs, _live_price(t), today=_kr_today())
-                         if has_divs else None)
+                    y = None
+                    if has_divs:
+                        px = _live_price(t)
+                        if px is None:
+                            # 배당 이력은 있는데 현재가를 못 받았다 (레이트리밋 등 일시적) —
+                            # '모름' 을 공용 캐시에 한 시간 남기지 않게 실패한 행으로 표시한다.
+                            failed = True
+                        y = ttm_dividend_yield(divs, px, today=_kr_today())
                     div_yield = None if y is None else f"{y:.2f}%"
                     return {"ticker": t, "earn_date": earn_date, "div_date": div_date,
                             "div_yield": div_yield, "_failed": failed}
@@ -1154,27 +1173,24 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
         return {"ticker": t, "earn_date": earn_date, "div_date": div_date, "div_yield": div_yield,
                 "_failed": failed}
 
-    def _cached_one(t: str) -> dict:
-        key = f"earn_div:v1:{shared_cache.ticker_market(t)}:{t}"
-        row = shared_cache.get_or_fetch(
-            key, lambda: _fetch_one(t), ttl=ttl, neg_ttl=_EARN_FAIL_TTL,
-            ttl_of=lambda r: _EARN_FAIL_TTL if r.get("_failed") else ttl,
-            label=f"실적·배당 {t}")
-        if row is None:          # _fetch_one 자체가 터졌다 (로그는 shared_cache 가 남겼다)
-            row = {"ticker": t, "earn_date": "N/A", "div_date": "-", "div_yield": None}
-        return {k: v for k, v in row.items() if k != "_failed"}
+    def _key(t: str) -> str:
+        return f"earn_div:v1:{shared_cache.ticker_market(t)}:{t}"
 
     if not tickers:
         return []
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    results: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=min(len(tickers), 8)) as pool:
-        futures = {pool.submit(_cached_one, t): t for t in tickers}
-        for fut in as_completed(futures):
-            row = fut.result()
-            results[row["ticker"]] = row
-    # 원래 순서 유지
-    return [results[t] for t in tickers if t in results]
+    # 종목마다 get_or_fetch 를 따로 부르면 종목당 DB 왕복 넷이 8폭으로 열린다 — 묶음으로.
+    fetches = {_key(t): (lambda t=t: _fetch_one(t)) for t in tickers}
+    got = shared_cache.get_or_fetch_many(
+        fetches, ttl=ttl, neg_ttl=_EARN_FAIL_TTL,
+        ttl_of=lambda r: _EARN_FAIL_TTL if r.get("_failed") else ttl,
+        label=lambda k: f"실적·배당 {k.split(':', 3)[-1]}", max_workers=8)
+    out = []
+    for t in tickers:                       # 원래 순서 유지
+        row = got.get(_key(t))
+        if row is None:          # _fetch_one 자체가 터졌다 (로그는 shared_cache 가 남겼다)
+            row = {"ticker": t, "earn_date": "N/A", "div_date": "-", "div_yield": None}
+        out.append({k: v for k, v in row.items() if k != "_failed"})
+    return out
 
 
 # 마지막 배당락이 이보다 오래됐으면 '지금의 배당수익률' 을 만들지 않는다 —
@@ -1184,8 +1200,12 @@ _DIV_PER_YEAR = {"monthly": 12, "quarterly": 4, "semi-annual": 2, "semiannual": 
                  "annual": 1, "annually": 1}
 
 
-def _fmp_dividend_yield(t: str, rows: list[tuple], today) -> "str | None":
-    """연간 배당 / 현재가 × 100 → "x.xx%". 못 구하면 None.
+def _fmp_dividend_yield(t: str, rows: list[tuple], today) -> "tuple[str | None, bool]":
+    """연간 배당 / 현재가 × 100 → ("x.xx%", False). 못 구하면 (None, 일시적 실패였나).
+
+    두 번째 값은 **현재가 조회 실패**(레이트리밋 등)일 때만 True — 호출자가 그 행을 짧게만
+    캐시하게 (공용 캐시에 '배당수익률 모름' 이 한 시간 박히지 않게, §2.3). 오래된 배당·연간
+    배당을 못 정함은 데이터 자체의 사정이라 False 다.
 
     FMP 배당 행의 `yield` 는 **그 배당락일 주가 기준**의 연율 퍼센트다 (실측
     2026-11-22: AAPL 분기 0.27 · yield 0.3015 ≈ 0.27×4/당시 주가). 주가가 크게
@@ -1199,7 +1219,7 @@ def _fmp_dividend_yield(t: str, rows: list[tuple], today) -> "str | None":
     """
     latest_d, latest = max(rows, key=lambda x: x[0])
     if (today - min(latest_d, today)).days > _DIV_YIELD_MAX_AGE_DAYS:
-        return None
+        return None, False
 
     def _amt(r):
         v = r.get("adjDividend", r.get("dividend"))
@@ -1219,7 +1239,7 @@ def _fmp_dividend_yield(t: str, rows: list[tuple], today) -> "str | None":
             annual = sum(ttm)
     if annual is None:
         _logger.warning("배당수익률 계산 불가 (%s) — 연간 배당을 정하지 못했다", t)
-        return None
+        return None, False
 
     try:
         from backend.services.live_quotes import get_quotes
@@ -1230,8 +1250,8 @@ def _fmp_dividend_yield(t: str, rows: list[tuple], today) -> "str | None":
         px = None
     if px is None or not (px > 0):
         _logger.warning("배당수익률 계산 불가 (%s) — 현재가 없음", t)
-        return None
-    return f"{annual / px * 100:.2f}%"
+        return None, True
+    return f"{annual / px * 100:.2f}%", False
 
 
 def _earnings_dividends_fmp(t: str, sym: str) -> dict:
@@ -1280,7 +1300,9 @@ def _earnings_dividends_fmp(t: str, sym: str) -> dict:
         if past:
             div_date = max(past).strftime("%b %d")
         if rows:
-            div_yield = _fmp_dividend_yield(t, rows, today)
+            div_yield, price_missing = _fmp_dividend_yield(t, rows, today)
+            if price_missing:
+                failed = True       # 현재가만 일시적으로 못 받았다 — 짧게만 캐시한다
     except fmp.FMPError as e:
         _logger.warning("배당 조회 실패 (%s, FMP) — 배당일·배당수익률이 비어 나간다: %s", t, e)
         failed = True

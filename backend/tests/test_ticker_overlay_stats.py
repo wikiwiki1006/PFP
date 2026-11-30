@@ -55,6 +55,7 @@ def _body(n=80, with_inputs=True):
 @pytest.fixture
 def env(monkeypatch):
     monkeypatch.setattr(tr, "_long_closes", lambda sym: None)
+    monkeypatch.setattr(tr, "_raw_year_bars", lambda sym: None)    # 52주 미조정 일봉 — 바깥으로 나가지 않게
     monkeypatch.setattr(tr, "_kr_dividend_yield", lambda sym, price: round(3_000 / price * 100, 4))
     monkeypatch.setattr(tr, "_session_open_now", lambda sym: False)
     monkeypatch.setattr(tr, "_exchange_today", lambda sym: "2026-11-25")

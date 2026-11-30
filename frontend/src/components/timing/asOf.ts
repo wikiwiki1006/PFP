@@ -126,3 +126,27 @@ export function statsLagDay(br: BarsFreshness | null | undefined): string | null
   if (br.expected_date && br.stats_as_of >= br.expected_date) return null
   return br.stats_as_of
 }
+
+/** 신호 점수 카드(`TradeSignalsPanel` TickerScoreCard)가 왼쪽 목록과 **다른 스캔**에서 왔는가.
+ *    'list'  점수 쪽 스캔이 더 새롭다 — 목록을 다시 받는다
+ *    'score' 목록 쪽 스캔이 더 새롭다 — 점수를 다시 받는다
+ *    null    같은 스캔이거나 알 수 없다 — 아무것도 하지 않는다
+ *
+ *  점수의 `as_of` 는 **그 종목의 마지막 관측일**이다 (서버 `_scan_score_as_of`, 2026-11-25). 그 날은
+ *  스캔 날짜보다 앞설 수 있다 — 막 끝난 세션의 일봉이 그 종목만 아직 없을 때. 예전에는 이 값을 목록의
+ *  스캔 날짜와 비교해, 뒤처진 종목을 열 때마다 점수를 한 번 더 받았고, 정작 목록을 받은 뒤 스캔이
+ *  새로 돈 것(그 종목은 여전히 뒤처짐)은 놓쳤다 (검토 2026-11-27). 그래서 스캔끼리 비교한다:
+ *  서버가 주는 `scan_as_of`(그 점수가 나온 스캔의 날짜)를 쓴다. 그 칸이 없는 옛 응답은 종목이 자기
+ *  마지막 확정 세션까지 와 있을 때(`behind === false`)만 그 날을 스캔 날짜로 본다 — 뒤처졌거나
+ *  모르면(null) 날짜 차이가 종목 자신의 지연일 수 있어 판단하지 않는다. */
+export function scoreStaleness(
+  score: { basis?: string | null; as_of?: string | null; scan_as_of?: string | null; behind?: boolean | null }
+    | null | undefined,
+  listAsOf: string | null | undefined,
+): 'list' | 'score' | null {
+  if (!score || score.basis !== 'scan' || !listAsOf) return null
+  const ref = score.scan_as_of ?? (score.behind === false ? (score.as_of ?? null) : null)
+  if (!ref || ref === listAsOf) return null
+  // YYYY-MM-DD 라 문자열 비교가 곧 날짜 비교다.
+  return ref > listAsOf ? 'list' : 'score'
+}

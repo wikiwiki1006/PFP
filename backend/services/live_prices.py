@@ -42,6 +42,25 @@ _LIVE_RETRY_FAIL = 300   # 값을 못 받은 종목의 재시도 간격 — 죽�
 _LIVE_RETRY_ERR  = 30    # 조회 자체가 예외로 끝났을 때 (DB 순간 끊김 등) 그 묶음의 재시도 간격
 
 
+def _is_extended_trade(q: dict) -> bool:
+    """이 시세가 **정규장 밖의 체결**(프리·애프터마켓 / 시간외)인가.
+
+    시계만으로는 모른다. 시세 경로 둘은 정규장 값만 준다 — FMP `quote` 는 정규장 기준이고
+    (`live_quotes.poll_quotes` docstring), yfinance 폴링은 `prepost` 없이 받은 분봉 + 차트 메타
+    (`regularMarketPrice`)다. 그래서 미국 16:00–20:00 ET · 한국 16:00–18:00 KST 에 받은 값은
+    보통 **그날 정규장 종가**다. 시간외 체결을 실어 오는 것은 스트림(`QuoteStream`,
+    source='ws')뿐이고, 그 행의 세션(`market_session` — 기록 시각 기준)이 'pre'/'post' 일 때만
+    시간외 체결이다 (운영자 결정 O-3 — 2026-11 검토: 시계로만 붙여 확정 종가에 '시간외' 가 떴다).
+    """
+    return str(q.get("source") or "") == "ws" and q.get("session") in ("pre", "post")
+
+
+def _live_extended(tickers) -> set[str]:
+    """지금 캐시된 실시간가 중 시간외 체결인 종목 (`_is_extended_trade`). 받을 때 판정해 둔 값."""
+    ext = _live_px.get("ext") or {}
+    return {t for t in tickers if ext.get(t)}
+
+
 def _get_live_prices(tickers: list[str]) -> dict[str, float]:
     """실시간 현재가 조회. 신선도와 재시도 대기는 **티커마다** 따로 판정한다.
 
@@ -86,6 +105,7 @@ def _get_live_prices(tickers: list[str]) -> dict[str, float]:
             _live_px["day"] = today_key
             _live_px["prices"] = {}
             _live_px["retry_at"] = {}
+            _live_px["ext"] = {}
         cached: dict[str, tuple[float, float]] = _live_px["prices"]
         retry_at: dict[str, float] = _live_px.setdefault("retry_at", {})
         # 신선도는 **이 시각(now)에 한 번만** 판정한다. 여기서 신선한 값은 돌려줄 값으로
@@ -130,6 +150,7 @@ def _get_live_prices(tickers: list[str]) -> dict[str, float]:
                     cached[t] = (px, got_at)
                     got[t] = px
                     _live_px["retry_at"].pop(t, None)
+                    _live_px.setdefault("ext", {})[t] = _is_extended_trade(q)
                 until = got_at + _LIVE_RETRY_FAIL
                 for t in dead:
                     _live_px["retry_at"][t] = until
@@ -352,7 +373,8 @@ def _may_add_row(ticker: str, market: "str | None") -> bool:
     return belongs_to(ticker, market)
 
 
-def _inject_live(df: pd.DataFrame, market: "str | None" = None) -> pd.DataFrame:
+def _inject_live(df: pd.DataFrame, market: "str | None" = None,
+                 extended_out: "dict | None" = None) -> pd.DataFrame:
     """가격이 변할 수 있는 종목의 **자기 세션 날짜** 행에 실시간 현재가를,
     장이 닫혔고 DB 에 아직 그 세션이 없는 종목의 **그 세션 날짜** 행에 확정 종가를 넣는다.
 
@@ -377,6 +399,9 @@ def _inject_live(df: pd.DataFrame, market: "str | None" = None) -> pd.DataFrame:
 
     `market` — 이 프레임의 시장. 주면 그 시장 종목만 새 날짜 행을 만들 수 있다
     (`_may_add_row`). 다른 시장 종목은 이미 있는 행의 자기 칸만 채운다.
+
+    `extended_out` — 주면 **시간외 체결**(`_is_extended_trade`)을 넣은 칸을 {종목: 'YYYY-MM-DD'}
+    로 적어 준다. 자산곡선 마지막 점의 '시간외 가격' 표시가 시계가 아니라 이 출처로 정한다 (O-3).
     """
     if df.empty:
         return df
@@ -388,6 +413,7 @@ def _inject_live(df: pd.DataFrame, market: "str | None" = None) -> pd.DataFrame:
     if not live and not settled:
         return df
     df = df.copy()
+    ext = _live_extended(live) if extended_out is not None else set()
 
     injected = 0
     for t, p in live.items():
@@ -400,6 +426,8 @@ def _inject_live(df: pd.DataFrame, market: "str | None" = None) -> pd.DataFrame:
             continue
         df.loc[day, t] = p
         injected += 1
+        if t in ext:
+            extended_out[t] = day.strftime("%Y-%m-%d")
     for t, (day, p, in_db) in settled.items():
         if t not in df.columns or not (p > 0) or price_can_move(t):
             continue

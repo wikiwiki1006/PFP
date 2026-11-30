@@ -283,3 +283,135 @@ def test_ix_template_asks_for_the_scenario_table(market, sym):
         assert "HEADER 의 Bull·Bear 목표주가와 같은 값" in ix
         if market == "KR":
             assert "$" not in ix
+
+
+# ── 요약 표 · 고쳐 쓰기 한도 · 열 단위 · 대시 범위 (검증 지적 2026-11-27) ─────────────────
+
+# 새 IX 템플릿 모양 — DCF 가정 표(열이 Bear/Base/Bull)가 앞, 최종 요약 표가 끝.
+_IX_TEMPLATE_SHAPE = """### DCF 가정
+| 항목 | Bear | Base | Bull |
+| --- | --- | --- | --- |
+| WACC | 9.0% | 8.0% | 7.0% |
+| DCF 주당 가치 | $120 | $190 | $300 |
+
+DCF 50% + EV/EBITDA 50% 가중으로 최종 적정가를 낸다.
+
+| 시나리오 | 주당 적정가 |
+| --- | --- |
+| Bull | ${bull} |
+| Base | ${base} |
+| Bear | ${bear} |
+"""
+_US_HEADER_280 = ("투자의견: BUY\n현재주가: $200.00 [A]\n시가총액: $500.00B [A]\n"
+                  "Bull 목표주가: $280.00\nBear 목표주가: $150.00")
+_US_FACTS_200 = {"price": 200.0, "market_cap": 500e9, "currency": "USD"}
+
+
+def test_closing_summary_table_wins_over_the_dcf_columns_table():
+    """템플릿이 끝에 두는 '| 시나리오 | 주당 적정가 |' 를 읽는다 — 앞의 DCF 표(가중 전 값)가 아니라."""
+    ix = _IX_TEMPLATE_SHAPE.format(bull=280, base=210, bear=150)
+    assert {k: p.lo for k, p in rw.ix_fair_values(ix).items()} == {"bull": 280.0, "base": 210.0, "bear": 150.0}
+    raw = _equity(_US_HEADER_280, ix)
+    assert _vm(rw.check_report(raw, kind="equity", market="US", facts=_US_FACTS_200)) == []
+
+
+def test_last_summary_table_wins_and_a_methods_table_is_not_a_summary():
+    """요약 표가 둘이면 마지막 것. '| 방법 | … | 목표주가 |' 멀티플 표는 'Forward P/E (보수)' 가
+    시나리오처럼 읽혀도 요약 표가 아니다 (저장본 68 — 앞의 DCF 시나리오 표를 그대로 쓴다)."""
+    two = ("| 시나리오 | 적정주가 ($) |\n| --- | --- |\n| Bull | $300 |\n| Bear | $120 |\n\n"
+           "본문.\n\n| 시나리오 | 주당 적정가 |\n| --- | --- |\n| Bull | $280 |\n| Bear | $150 |\n")
+    assert {k: p.lo for k, p in rw.ix_fair_values(two).items()} == {"bull": 280.0, "bear": 150.0}
+    methods = ("| 시나리오 | 기업가치 ($B) | 적정주가 ($) |\n| --- | --- | --- |\n"
+               "| **Bull (강세)** | $3,433.4 | **$290.97** |\n| **Base (기본)** | $2,313.0 | **$196.02** |\n"
+               "| **Bear (약세)** | $1,068.6 | **$90.56** |\n\n"
+               "| 방법 | 적용 멀티플 | 목표주가 ($) |\n| --- | --- | --- |\n"
+               "| **Forward P/E (보수)** | 18.5x | $188.33 |\n| **PEG 비율 (1.0 기준)** | 12.4x | $126.23 |\n")
+    assert {k: p.lo for k, p in rw.ix_fair_values(methods).items()} == {
+        "bull": 290.97, "base": 196.02, "bear": 90.56}
+
+
+def _equity_without(header: str, ix: str, drop: str) -> str:
+    title = dict(rw.EQUITY_SECTIONS)[drop]
+    raw = _equity(header, ix)
+    start = raw.index(f"## {title}\n")
+    end = raw.index("\n## ", start + 1) + 1
+    return raw[:start] + raw[end:]
+
+
+def test_ix_does_not_push_the_header_target_fix_over_the_section_limit():
+    """target_order + 빠진 VII + 값이 적힌 IX → HEADER·II·VII·X 만으로 고쳐 쓴다 (IX 를 붙이면 5개라
+    한도 4 를 넘어 HEADER 수정까지 통째로 건너뛰었다). 뺀 IX 의 문제는 지시에 싣지 않는다."""
+    header = _US_HEADER_280.replace("Bull 목표주가: $280.00", "Bull 목표주가: $180.00")   # Bull < 현재가
+    raw = _equity_without(header, _IX_TEMPLATE_SHAPE.format(bull=280, base=210, bear=150), "VII")
+    codes = [(i["code"], i["section"]) for i in rw.check_report(raw, kind="equity", market="US",
+                                                                facts=_US_FACTS_200)]
+    assert ("target_order", "HEADER") in codes and ("missing_section", "VII") in codes \
+        and ("valuation_mismatch", "IX") in codes
+    model = _Model("## HEADER\n" + _US_HEADER_280 + "\n")
+    rw._quality_pass(raw, kind="equity", market="US", facts=_US_FACTS_200, templates=_templates("US"),
+                     repair=model)
+    assert len(model.prompts) == 1, "the HEADER target-order fix must not be skipped because of IX"
+    p = model.prompts[0]
+    assert "[다시 쓸 섹션] HEADER, II, VII, X" in p
+    assert "주당 적정가($280.00)" not in p and "IX 의 Bull/Bear 시나리오 주당 적정가는 HEADER" not in p
+
+
+def test_ix_still_joins_when_within_the_limit_and_alone_it_is_fixed_alone():
+    present = {sid for sid, _ in rw.EQUITY_SECTIONS}
+    order = [{"code": "target_order", "section": "HEADER", "message": "m"}]
+    vm = [{"code": "valuation_mismatch", "section": "IX", "message": "m"}]
+    assert rw._repair_targets(order + vm, "equity", present, frozenset({"IX"})) == ["HEADER", "II", "IX", "X"]
+    assert rw._repair_targets(vm, "equity", present) == ["IX"]
+    over = order + vm + [{"code": "missing_section", "section": "VII", "message": "m"}]
+    assert rw._repair_targets(over, "equity", present, frozenset({"IX"})) == ["HEADER", "II", "VII", "X"]
+
+
+def test_totals_column_in_jo_won_is_not_read_as_a_per_share_price():
+    """'DCF 가치 (조원)' 열의 350.2 는 ₩350 이 아니다 — 1주 가격 열('주당 적정가 (원)')을 읽는다."""
+    ix = ("| 시나리오 | 주당 적정가 (원) | DCF 가치 (조원) |\n| --- | --- | --- |\n"
+          "| Bull | 520,000 | 350.2 |\n| Base | 300,000 | 280.1 |\n| Bear | 140,000 | 120.5 |")
+    v = rw.ix_fair_values(ix)
+    assert {k: (p.lo, p.currency) for k, p in v.items()} == {
+        "bull": (520000.0, "KRW"), "base": (300000.0, "KRW"), "bear": (140000.0, "KRW")}
+    assert _vm(rw.check_report(_equity(_KR_HEADER, ix), kind="equity", market="KR", facts=_KR_FACTS)) == []
+    us = ("| 시나리오 | 주당 적정가 ($) | DCF 가치 ($B) |\n| --- | --- | --- |\n"
+          "| Bull | 280 | 350.2 |\n| Bear | 150 | 120.5 |")
+    assert {k: p.lo for k, p in rw.ix_fair_values(us).items()} == {"bull": 280.0, "bear": 150.0}
+
+
+def test_totals_row_in_a_scenario_columns_table_is_skipped():
+    ix = ("| 항목 | Bear | Base | Bull |\n| --- | --- | --- | --- |\n"
+          "| 주당 적정가 (원) | 140,000 | 300,000 | 520,000 |\n| DCF 가치 (조원) | 120.5 | 280.1 | 350.2 |")
+    assert {k: p.lo for k, p in rw.ix_fair_values(ix).items()} == {
+        "bear": 140000.0, "base": 300000.0, "bull": 520000.0}
+
+
+@pytest.mark.parametrize("head, cell, value", [("주당 적정가 (만원)", "52", 520000.0),
+                                               ("주당 적정가 (천원)", "520", 520000.0)])
+def test_per_share_column_scale_is_applied(head, cell, value):
+    ix = f"| 시나리오 | {head} |\n| --- | --- |\n| Bull | {cell} |\n| Bear | 14 |"
+    v = rw.ix_fair_values(ix)
+    assert v["bull"].lo == value and v["bull"].currency == "KRW"
+
+
+@pytest.mark.parametrize("text, lo, hi", [
+    ("$438–$512", 438.0, 512.0),
+    ("$438 – $512 [E]", 438.0, 512.0),
+    ("₩180,000—200,000", 180000.0, 200000.0),
+    ("$438-512", 438.0, 512.0),
+    ("$280 - $150 = $130", 280.0, 280.0),          # 뺄셈이지 범위가 아니다
+    ("$164 – 2026E 기준", 164.0, 164.0),           # 연도
+])
+def test_dash_ranges(text, lo, hi):
+    p = rw._prices_in(text)[0]
+    assert (p.lo, p.hi) == (pytest.approx(lo), pytest.approx(hi))
+
+
+def test_dash_total_range_is_still_a_total():
+    assert rw._prices_in("₩55–65조 [E]") == [] and rw._prices_in("$1.5–2.0B") == []
+
+
+def test_en_dash_range_holding_the_header_value_passes():
+    ix = "- **Bull 시나리오** (WACC 7%): 적정주가 $438–$512\n- **Bear 시나리오** (WACC 9%): 적정주가 $150\n"
+    header = _US_HEADER_280.replace("Bull 목표주가: $280.00", "Bull 목표주가: $500.00")
+    assert _vm(rw.check_report(_equity(header, ix), kind="equity", market="US", facts=_US_FACTS_200)) == []

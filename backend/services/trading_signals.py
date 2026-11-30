@@ -632,12 +632,115 @@ def technical_chart_detail(
 # 11. 페어 트레이딩 자동 탐색 상세 (비교차트 + 스프레드)
 # ══════════════════════════════════════════════════════════════════════════════
 
+# 페어 결과의 모양이 바뀌면 올린다 — 사전 계산(25시간)·라우터 메모리 캐시(10분)의 옛 결과를
+# 읽지 않게. v2 (2026-11-27, ISSUES Q-13 운영자 결정): 같은 섹터 우선 · 다른 섹터 표시.
+# 그 전 결과는 섹터와 무관하게 상관 순이라 삼성전자의 1위가 다른 업종일 수 있었다.
+# v3 (2026-11-30): `sector_basis` 에 섹터를 **모르는** 후보 수(unknown_available · unknown_filled).
+# v2 결과는 모르는 것과 다른 것을 한 칸에 셌다 — 화면이 '같은 섹터 종목이 없다' 고 단정했다.
+PAIRS_CACHE_VERSION = "v3"
+
+
+def pairs_precomputed_key(ticker: str, threshold_pct: float = 5.0, top_n: int = 5) -> str:
+    """수집기(`scheduler._precompute_pairs`)가 쓰고 라우터(`/pairs-auto`)가 읽는 키 — 한 곳에서 만든다.
+    시장은 티커가 담는다 (005930.KS · AAPL)."""
+    return f"pairs_precomputed::{PAIRS_CACHE_VERSION}::{ticker}::{float(threshold_pct)}::{int(top_n)}"
+
+
+# 섹터를 모른다는 표기들. 'Unknown' 은 라우터가 섹터 배지를 그리지 않는 값이고 'Other' 는
+# sector_lookup 의 옛 채움값이다 — 둘 다 '같은 섹터' 의 근거가 될 수 없다.
+_NO_SECTOR = {"unknown", "other", "n/a", "none", "null", "기타", "미분류"}
+
+
+def sector_key(label) -> "str | None":
+    """섹터 비교용 키 (GICS 로 접는다 — 야후 'Consumer Cyclical' = GICS 'Consumer Discretionary').
+    모르면 None. 표시 문구는 원문을 그대로 쓰고, **같은 섹터인가** 만 이 키로 판단한다."""
+    from backend.services.sector_lookup import normalize_sector
+    s = normalize_sector(label if isinstance(label, str) else None)
+    if s is None or s.strip().lower() in _NO_SECTOR:
+        return None
+    return s
+
+
+def pair_sectors(tickers: list[str], market: str, *, max_fetch: int = 0) -> dict[str, str]:
+    """페어 후보들의 섹터 {티커: 표기}. 모르는 티커는 키가 없다.
+
+    출처는 두 공용 캐시의 합이다 (사용자 데이터 아님 — sector_lookup 의 주석):
+      · `sector_lookup.sector_map` 의 시장별 일괄 표 (GICS 표기). 미국은 S&P500 구성표 한 번으로
+        채워지고, 한국은 네이버 업종으로 한 번에 채운다(수집기가 부를 때 — `max_fetch` > 0). 둘 다에 없는 종목은 단건 조회를 `max_fetch` 개씩.
+      · `/pairs-auto` 의 단건 캐시 `sector_info::{티커}` (야후·FMP 원문 표기). 미국은 화면의 배지와 같은
+        값이라 겹치면 이쪽을 쓴다 (야후·FMP·위키피디아 GICS 는 `sector_key` 로 같은 체계로 접힌다).
+        **한국은 일괄 표(네이버 업종)가 이긴다** — 단건(야후) 값은 표에 없는 종목만 채운다. 두 체계를 섞으면
+        같은 업종이 다른 섹터가 됐다 (검토 2026-11-30: 네이버로는 SK하이닉스·SK스퀘어 모두 Technology 인데
+        7일 남은 야후 'Financial Services' 가 SK스퀘어를 덮었다). 배포 전에 쌓인 야후 값도 이 규칙으로 못 이긴다.
+    요청 경로는 `max_fetch=0`(캐시만) — 후보 200개를 그 자리에서 조회하면 60초 안에 끝나지 않는다.
+    """
+    tickers = list(dict.fromkeys(t for t in tickers if t))
+    out: dict[str, str] = {}
+    if not tickers:
+        return out
+    try:
+        from backend.services.sector_lookup import sector_map
+        out.update({t: s for t, s in sector_map(tickers, market, max_fetch=max_fetch).items()
+                    if sector_key(s)})
+    except Exception:
+        logger.warning("페어 후보 섹터 표를 읽지 못했다 (%s) — 모르는 섹터는 '다른 섹터' 로 둔다",
+                       market, exc_info=True)
+    try:
+        from backend.db.market_cache import get_common_entries
+        entries = get_common_entries([f"sector_info::{t}" for t in tickers])
+        if entries is None:
+            logger.warning("페어 후보 섹터 단건 캐시를 읽지 못했다 (%s)", market)
+        else:
+            table_wins = market == "KR"
+            for k, (v, _ttl) in entries.items():
+                t = k.split("::", 1)[1]
+                if not sector_key(v):
+                    continue
+                if table_wins and t in out:
+                    continue
+                out[t] = str(v)
+    except Exception:
+        logger.warning("페어 후보 섹터 단건 캐시 조회 실패 (%s)", market, exc_info=True)
+    return out
+
+
+def pairs_input_fingerprint(
+    ticker_a: str,
+    close_df: pd.DataFrame,
+    candidates: list[str],
+    sectors: "dict[str, str] | None" = None,
+    threshold_pct: float = 5.0,
+    top_n: int = 5,
+) -> "str | None":
+    """`pairs_auto_detail` 의 입력 지문 — **창 전체**의 가격 · 후보 · 섹터 · 파라미터.
+
+    수집기는 지문이 같으면 다시 계산하지 않는다. 차트의 마지막 점만 보면 수정주가 교체
+    (`save_prices_to_db(replace_tickers=)` — 배당·분할 뒤 5년치를 통째로 바꾼다)를 놓친다: 과거
+    종가가 바뀌어도 마지막 종가는 그대로라 옛 차트·스프레드·상관이 25시간 나갔다 (검토 2026-11-27,
+    재현: 30일 전까지 ×0.9 → 차트 211점이 다시 계산한 값과 달랐는데 '최신' 판정).
+    후보 순서는 결과에 영향이 없으므로 정렬해 넣는다 (한국 유니버스는 시총 순이라 날마다 바뀐다).
+    """
+    import hashlib
+    import json
+
+    if ticker_a not in close_df.columns:
+        return None
+    pool = sorted({t for t in candidates if t in close_df.columns and t != ticker_a})
+    frame = close_df[[ticker_a] + pool]
+    meta = [PAIRS_CACHE_VERSION, ticker_a, pool, float(threshold_pct), int(top_n),
+            None if sectors is None else {t: sectors.get(t) for t in [ticker_a] + pool}]
+    h = hashlib.sha1(json.dumps(meta, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"))
+    h.update(pd.util.hash_pandas_object(frame, index=True).to_numpy().tobytes())
+    return h.hexdigest()
+
+
 def pairs_auto_detail(
     ticker_a: str,
     close_df: pd.DataFrame,
     candidates: list[str],
     threshold_pct: float = 5.0,
     top_n: int = 5,
+    sectors: "dict[str, str] | None" = None,
 ) -> dict:
     """
     ticker_a와 가장 유사한 종목을 close_df(이미 캐시된 가격) 내에서 탐색하고,
@@ -661,6 +764,13 @@ def pairs_auto_detail(
     `/pairs` 의 기본 1년 프레임에서 다시 잰다. 창이 달라 값도 조금 다르다
     (실측: 같은 60종목 풀에서 1위가 바뀌는 종목 5/29). 창을 맞추는 것은
     라우터의 `period` 기본값 문제라 여기서 건드리지 않는다.
+
+    `sectors`({티커: 섹터 표기}, `pair_sectors`)를 주면 **같은 섹터를 먼저** 고른다 (ISSUES Q-13,
+    운영자 결정 2026-11-27). 기준 종목과 같은 섹터의 후보(위 조건 — 공통 60일 · 상관 계산 가능 — 을
+    통과한 것)를 상관 순으로 top_n 까지 채우고, 모자라면 다른 섹터 후보로 채운다. 섹터를 모르는
+    후보는 '같다' 고 할 근거가 없어 다른 섹터 쪽이다. 기준 종목의 섹터를 모르면 전부 다른 섹터 쪽 —
+    `sector_basis.base` 가 None 이라 화면이 '섹터 미확인' 이라고 말한다. 매치마다 `sector`(표기,
+    모르면 'Unknown')와 `same_sector` 를 싣는다. `sectors` 가 None 이면 예전처럼 상관 순만.
     """
     SPREAD_WINDOW = 60  # 페어 트레이딩 기본 lookback(pairs_trading_signal)과 동일한 관례
 
@@ -688,15 +798,42 @@ def pairs_auto_detail(
         return {"matches": [], "best": None}
 
     scored.sort(key=lambda x: x[1], reverse=True)
-    matches = [{"ticker": t, "correlation": round(c, 4)} for t, c, _ in scored[:top_n]]
+    sector_basis = None
+    if sectors is not None:
+        base_key = sector_key(sectors.get(ticker_a))
+        same_flag = {s[0]: base_key is not None and sector_key(sectors.get(s[0])) == base_key
+                     for s in scored}
+        same = [s for s in scored if same_flag[s[0]]]
+        other = [s for s in scored if not same_flag[s[0]]]
+        chosen = same[:top_n] + other[:max(0, top_n - len(same))]
+        same_set = {s[0] for s in same}
+        matches = [{"ticker": t, "correlation": round(c, 4),
+                    "sector": sectors.get(t) if sector_key(sectors.get(t)) else "Unknown",
+                    "same_sector": t in same_set}
+                   for t, c, _ in chosen]
+        # 섹터를 **모르는** 후보는 '다른 섹터' 와 다른 사실이다 — 실은 같은 섹터일 수 있다. 따로 센다.
+        # 화면은 이 수가 있으면 '같은 섹터 종목이 없다' 고 단정하지 않는다 (pairsSector.ts).
+        unknown = {s[0] for s in scored if sector_key(sectors.get(s[0])) is None}
+        sector_basis = {
+            "base":              sectors.get(ticker_a) if base_key else None,
+            "same_available":    len(same),       # 조건을 통과한 같은 섹터 후보 수
+            "other_filled":      sum(1 for m in matches if not m["same_sector"]),
+            "unknown_available": len(unknown),    # 조건을 통과했는데 섹터를 모르는 후보 수
+            "unknown_filled":    sum(1 for m in matches if m["ticker"] in unknown),
+        }
+        if base_key is None:
+            logger.info("페어 기준 종목 %s 의 섹터를 모른다 — 섹터 구분 없이 상관 순", ticker_a)
+    else:
+        chosen = scored[:top_n]
+        matches = [{"ticker": t, "correlation": round(c, 4)} for t, c, _ in chosen]
 
-    best_ticker = scored[0][0]
+    best_ticker = chosen[0][0]
 
     # 상위 top_n 페어 각각의 차트 데이터 계산 (실제 주가 + 롤링 기준 스프레드)
     all_charts: dict = {}
     all_breaches: dict = {}
 
-    for pair_ticker, _, pair_common in scored[:top_n]:
+    for pair_ticker, _, pair_common in chosen:
         pa = price_a.loc[pair_common]
         pb = close_df[pair_ticker].loc[pair_common]
         # 이력이 짧은 페어(최소 60일 보장선 근처)도 워밍업 구간에 전체를 다 뺏기지
@@ -727,16 +864,22 @@ def pairs_auto_detail(
         all_charts[pair_ticker] = pair_chart
         all_breaches[pair_ticker] = pair_breaches
 
-    return {
+    out = {
         "matches":       matches,
-        "best":          {"ticker": best_ticker, "correlation": round(scored[0][1], 4)},
+        "best":          {"ticker": best_ticker, "correlation": round(chosen[0][1], 4)},
         "charts":        all_charts,
         "all_breaches":  all_breaches,
         # backward-compat: best 페어 데이터를 최상위에도 노출
         "chart":         all_charts.get(best_ticker, []),
         "breaches":      all_breaches.get(best_ticker, []),
         "threshold_pct": threshold_pct,
+        # 입력 지문 — 수집기가 '그대로인가' 를 창 전체로 판단한다 (pairs_input_fingerprint)
+        "input_fp":      pairs_input_fingerprint(ticker_a, close_df, candidates, sectors,
+                                                 threshold_pct, top_n),
     }
+    if sector_basis is not None:
+        out["sector_basis"] = sector_basis
+    return out
 
 
 # ══════════════════════════════════════════════════════════════════════════════

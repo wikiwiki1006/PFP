@@ -428,6 +428,9 @@ def test_market_block_fallback_goes_through_price_source(monkeypatch):
          mock.patch("backend.services.price_source.download_close",
                     side_effect=lambda t, p: (asked.append((list(t), p)), frame)[1]), \
          mock.patch("yfinance.download", side_effect=AssertionError("yf.download 직접 호출")), \
+         mock.patch("backend.services.live_quotes.get_quotes", return_value={}), \
+         mock.patch("backend.services.market_data.volatility_index",
+                    return_value={"value": None, "change_pct": None, "as_of": None}), \
          mock.patch.object(ai_analysis, "build_macro_block", return_value=""):
         text = ai_analysis.gather_yfinance_market_data("US")
     assert asked and asked[0][1] == "5d" and "^GSPC" in asked[0][0]

@@ -144,7 +144,7 @@ def test_pairs_candidates_and_precomputed_results_exclude_funds(monkeypatch):
     monkeypatch.setattr(sig, "save_common", lambda *a, **k: None)
     monkeypatch.setattr(sig, "get_close_df", lambda t, **kw: __import__("pandas").DataFrame())
 
-    def fake_detail(ticker, close_df, candidates, threshold_pct, top_n):
+    def fake_detail(ticker, close_df, candidates, threshold_pct, top_n, **_kw):
         seen["candidates"] = list(candidates)
         return {"matches": [{"ticker": "000660.KS"}], "best": {"ticker": "000660.KS"}}
     monkeypatch.setattr(sig, "pairs_auto_detail", fake_detail)

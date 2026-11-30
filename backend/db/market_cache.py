@@ -186,6 +186,88 @@ _PERIOD_DAYS: dict[str, int] = {
 _STALE_HOURS = 12   # 가격 이력 재수집 기준 (시간)
 
 
+def _kr_settled_session():
+    """한국의 마지막 **확정** 세션 — 오늘은 16:00 KST 뒤에만 든다.
+
+    `market_data.last_session_for` 와 같은 함수(`market_calendar.last_settled_kr_session`)를
+    부른다. 저장 가드·신선도 판정이 15:30(`last_completed_kr_session`)을 쓰는 동안, 15:30~16:00
+    에 받은 야후 일봉(동시호가 전 값)이 그날 종가로 저장되고 22시간 동안 '최신' 으로 남았다 —
+    운영 11-27 삼성전자 DB 178,800 · 공식 179,100 (2026-11-27 시세 검토 #1).
+    """
+    from backend.services.market_calendar import last_settled_kr_session
+    return last_settled_kr_session()
+
+
+def _written_before_kr_settle(price_date, written_at) -> bool:
+    """그 세션의 행이 확정 시각(그날 16:00 KST) 전에 기록됐는가 — 동시호가 전 값일 수 있다.
+
+    가드가 16:00 으로 바뀐 뒤에는 새로 생기지 않는다. 그 전에 15:30~16:00 사이에 저장된 행을
+    `get_stale_tickers` 가 한 번 다시 받게 하는 데 쓴다 (다시 받으면 updated_at 이 새로 찍혀
+    다시는 걸리지 않는다). 시각을 모르면 False — 다시 받을 근거가 없다.
+    """
+    if price_date is None or written_at is None:
+        return False
+    from backend.services.market_calendar import kr_settle_datetime
+    if written_at.tzinfo is None:
+        written_at = written_at.replace(tzinfo=timezone.utc)
+    return written_at < kr_settle_datetime(price_date)
+
+
+def _pre_settle_volume_sql(kr_tickers: list[str]) -> str:
+    """`save_prices_to_db` upsert 의 조건식 — 덮어쓰는 기존 행이 한국 종목이고 그 세션 확정
+    시각(그날 16:00 KST) **전에** 기록됐는가.
+
+    그 행의 거래량은 동시호가 전 부분 값이다. 거래량 없이(`with_volume=False`, 예:
+    `market_data._bg_refresh_tickers`) 종가만 고쳐 쓰면 COALESCE 가 옛 거래량을 남기고
+    updated_at 은 16:00 뒤가 돼 어떤 신선도 검사도 그 행을 다시 잡지 않았다 (2026-11-27 검토 —
+    다음 세션 수집까지 신호 스캔의 거래량 비율이 부분 값). 그때는 거래량을 비운다(NULL = 모름,
+    §2.3) — `get_volume_stale_tickers` 가 그 날짜를 다시 받게 한다. 거래량을 같이 넘기면 그 값이 든다.
+    """
+    if not kr_tickers:
+        return "FALSE"
+    from backend.services.market_calendar import KR_SETTLE_AT
+    # 문자열 리터럴로 넣는다 (작은따옴표는 두 번). execute_values 는 SQL 의 %s 하나만 자리로
+    # 쓰므로 나머지 % 는 이스케이프한다.
+    lit = ",".join("'" + str(t).replace("'", "''") + "'" for t in kr_tickers).replace("%", "%%")
+    return (f"(market_prices.ticker = ANY(ARRAY[{lit}]::text[]) AND market_prices.updated_at < "
+            f"((market_prices.price_date + TIME '{KR_SETTLE_AT.strftime('%H:%M')}') "
+            f"AT TIME ZONE 'Asia/Seoul'))")
+
+
+# 확정 전 기록 행의 재수집(`get_stale_tickers`) 시도 횟수 — (티커, 세션) → (시도 수, 마지막 시각).
+# 다시 받아도 가드가 그 날짜를 받지 못하면(캘린더 구멍·그 세션 Close 가 NaN) updated_at 이
+# 그대로라 매 수집·페이지 로드마다 같은 종목을 다시 받았다. 간격을 두 배씩 늘리고
+# `_KR_REPAIR_MAX` 번 뒤에는 포기하고 경고를 남긴다. 프로세스 메모리다 — 인스턴스마다 따로
+# 세지만 상한은 인스턴스 수 × `_KR_REPAIR_MAX` 로 묶인다.
+_KR_REPAIR_MAX = 4
+_KR_REPAIR_BACKOFF_SEC = 20 * 60      # 첫 재시도 간격 = 수집 주기. 그 뒤 두 배씩
+_kr_repair_tries: dict[tuple, tuple[int, float]] = {}
+_kr_repair_lock = threading.Lock()
+_repair_clock = time.monotonic
+
+
+def _kr_repair_due(ticker: str, day) -> bool:
+    """확정 전 기록 행을 **지금** 다시 받아야 하는가 — 부르면 시도 한 번으로 센다."""
+    key = (str(ticker), day)
+    now = _repair_clock()
+    with _kr_repair_lock:
+        if len(_kr_repair_tries) > 5000:
+            _kr_repair_tries.clear()
+        n, last = _kr_repair_tries.get(key, (0, 0.0))
+        if n >= _KR_REPAIR_MAX:
+            return False
+        if n and now - last < _KR_REPAIR_BACKOFF_SEC * (2 ** (n - 1)):
+            return False
+        n += 1
+        _kr_repair_tries[key] = (n, now)
+    if n >= _KR_REPAIR_MAX:
+        logger.warning(
+            "한국 %s %s 행이 확정(16:00 KST) 전에 기록된 채 남아 %d번째(마지막)로 다시 받는다 — "
+            "이번에도 그대로면 이 프로세스는 더 받지 않는다. 그 날짜가 캘린더에서 빠졌거나 Close 가 "
+            "비었을 수 있다 (동시호가 전 값이 남아 있을 수 있음)", ticker, day, n)
+    return True
+
+
 def period_to_days(period: str) -> int:
     return _PERIOD_DAYS.get(period, 800)
 
@@ -342,7 +424,8 @@ def save_prices_to_db(df: pd.DataFrame, volume_df: Optional[pd.DataFrame] = None
       ① 비거래일(주말·공휴일) 행
       ② 아직 종가가 확정되지 않은 당일 행 — 장중 부분 봉
     은 저장하지 않는다. 미국은 NYSE 캘린더와 16:00 ET, 한국은 KRX 캘린더와
-    15:30 KST 가 기준이다. 이 함수가 market_prices 의 **유일한 SQL 기록 지점**
+    16:00 KST 가 기준이다 (정규장은 15:30 에 닫히지만 야후 일봉은 동시호가 결과가 약
+    20분 늦게 들어온다 — `_kr_settled_session`). 이 함수가 market_prices 의 **유일한 SQL 기록 지점**
     이므로, 어떤 호출자가 ffill 된 프레임을 넘기더라도 위조 종가가 영구 저장되지
     않는다.
 
@@ -373,14 +456,15 @@ def save_prices_to_db(df: pd.DataFrame, volume_df: Optional[pd.DataFrame] = None
         from psycopg2.extras import execute_values
         from backend.services.market_calendar import (
             is_us_trading_day, last_completed_session, uses_us_session_calendar,
-            is_kr_trading_day, last_completed_kr_session, uses_kr_session_calendar,
+            is_kr_trading_day, uses_kr_session_calendar,
         )
 
         us_cal   = {t: uses_us_session_calendar(str(t)) for t in df.columns}
         kr_cal   = {t: uses_kr_session_calendar(str(t)) for t in df.columns}
         last_ses = last_completed_session()
         # 한국 티커가 없으면 KRX 캘린더를 굳이 받아오지 않는다 (yfinance 호출 1회).
-        last_kr  = last_completed_kr_session() if any(kr_cal.values()) else None
+        # 15:30 이 아니라 16:00 — 그 사이의 같은 날 일봉은 동시호가 전 값이다 (_kr_settled_session).
+        last_kr  = _kr_settled_session() if any(kr_cal.values()) else None
 
         def _vol_at(ticker, dt) -> "float | None":
             if volume_df is None or ticker not in volume_df.columns:
@@ -435,14 +519,19 @@ def save_prices_to_db(df: pd.DataFrame, volume_df: Optional[pd.DataFrame] = None
                     keep = sorted({r[0] for r in rows} & {str(t) for t in replace_tickers})
                     if keep:
                         cur.execute("DELETE FROM market_prices WHERE ticker = ANY(%s)", (keep,))
+                kr_names = {str(t) for t, is_kr in kr_cal.items() if is_kr}
+                pre_settle = _pre_settle_volume_sql(sorted({r[0] for r in rows} & kr_names))
                 for i in range(0, len(rows), batch):
                     execute_values(
                         cur,
-                        """INSERT INTO market_prices(ticker, price_date, close_price, volume)
+                        f"""INSERT INTO market_prices(ticker, price_date, close_price, volume)
                            VALUES %s
                            ON CONFLICT(ticker, price_date) DO UPDATE
                            SET close_price=EXCLUDED.close_price,
-                               volume=COALESCE(EXCLUDED.volume, market_prices.volume),
+                               volume=CASE
+                                 WHEN EXCLUDED.volume IS NOT NULL THEN EXCLUDED.volume
+                                 WHEN {pre_settle} THEN NULL
+                                 ELSE market_prices.volume END,
                                updated_at=NOW()""",
                         rows[i:i + batch],
                     )
@@ -460,18 +549,28 @@ def get_stale_tickers(tickers: list[str], max_age_hours: int = _STALE_HOURS) -> 
     페이지 로드도 신선도를 갱신해버려 오늘 종가가 영원히 DB에 못 들어온다.
     → 실제 보유 데이터의 최신 **날짜**(MAX(price_date))가 기대치에 도달했는지도 함께 본다.
     기대치는 캘린더별로 다르다: 미국 주식은 마지막 확정 거래일, 24시간 자산은 어제.
+
+    한국 종목은 마지막 행이 그 세션의 확정 시각(16:00 KST) **전에** 기록됐으면 stale 이다
+    (`_written_before_kr_settle`). 저장 가드가 15:30 이던 때 15:30~16:00 에 들어간 동시호가
+    전 종가를 한 번 다시 받아 덮게 한다 — 시각으로만 가를 수 있다 (행에 '어느 값' 인지는 없다).
     """
     if not is_available():
         return list(tickers)
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
+                # 마지막 행의 기록 시각은 (ticker, price_date) 키로 다시 붙인다 — ARRAY_AGG(ORDER BY)
+                # 보다 싸다 (dev 1,116종목 실측 0.45s vs 0.8s, 옛 쿼리 0.4s).
                 cur.execute(
-                    """SELECT ticker, MAX(updated_at) AS last_updated,
-                              MAX(price_date)  AS last_date
-                       FROM market_prices
-                       WHERE ticker = ANY(%s)
-                       GROUP BY ticker""",
+                    """SELECT g.ticker, g.last_updated, g.last_date,
+                              p.updated_at AS last_row_updated
+                       FROM (SELECT ticker, MAX(updated_at) AS last_updated,
+                                    MAX(price_date)  AS last_date
+                             FROM market_prices
+                             WHERE ticker = ANY(%s)
+                             GROUP BY ticker) g
+                       LEFT JOIN market_prices p
+                              ON p.ticker = g.ticker AND p.price_date = g.last_date""",
                     (tickers,),
                 )
                 rows = cur.fetchall()
@@ -479,14 +578,15 @@ def get_stale_tickers(tickers: list[str], max_age_hours: int = _STALE_HOURS) -> 
             return list(tickers)
 
         from backend.services.market_calendar import (
-            last_completed_session, last_completed_kr_session,
+            last_completed_session,
             uses_us_session_calendar, uses_kr_session_calendar,
         )
         us_expected = last_completed_session()
-        # 한국 종목을 '어제' 기준으로 보면 안 된다. KRX 는 15:30 KST 에 닫히므로
-        # 그 시각을 지난 당일 종가가 이미 확정돼 있고, 반대로 연휴 중에는 어제가
-        # 거래일이 아니라 영원히 미달로 잡힌다.
-        kr_expected = last_completed_kr_session() if any(
+        # 한국 종목을 '어제' 기준으로 보면 안 된다. KRX 는 15:30 KST 에 닫히고 16:00 에는
+        # 당일 종가가 확정돼 있다. 반대로 연휴 중에는 어제가 거래일이 아니라 영원히 미달로
+        # 잡힌다. 15:30 이 아니라 16:00 — 저장 가드와 같은 기준이어야 15:30~16:00 에 '아직 안
+        # 들어온 오늘' 을 매번 stale 로 보고 헛 수집하지 않는다 (_kr_settled_session).
+        kr_expected = _kr_settled_session() if any(
             uses_kr_session_calendar(str(t)) for t in tickers
         ) else None
         # 24시간 자산은 어제까지 있으면 충분 (오늘 봉은 아직 진행 중)
@@ -494,7 +594,7 @@ def get_stale_tickers(tickers: list[str], max_age_hours: int = _STALE_HOURS) -> 
 
         now_utc = datetime.now(tz=timezone.utc)
         fresh: set[str] = set()
-        for ticker, last_updated, last_date in rows:
+        for ticker, last_updated, last_date, last_row_updated in rows:
             if last_updated is None:
                 continue
             if last_updated.tzinfo is None:
@@ -506,6 +606,12 @@ def get_stale_tickers(tickers: list[str], max_age_hours: int = _STALE_HOURS) -> 
                 expected = us_expected
             elif kr_expected is not None and uses_kr_session_calendar(ticker):
                 expected = kr_expected
+                # 확정 전에 저장된 마지막 행 — 동시호가 전 값일 수 있다 → 다시 받는다. 그 세션이
+                # 아직 확정 전이면(last_date > expected) 지금 받아도 가드가 거부하니 16:00 뒤로 미룬다.
+                if (last_date is not None and last_date <= expected
+                        and _written_before_kr_settle(last_date, last_row_updated)
+                        and _kr_repair_due(ticker, last_date)):
+                    continue
             else:
                 expected = other_expected
             if last_date is not None and last_date < expected:
@@ -571,7 +677,7 @@ def get_volume_stale_tickers(
                 )
                 rows = cur.fetchall()
         from backend.services.market_calendar import (
-            last_completed_session, last_completed_kr_session,
+            last_completed_session,
             uses_kr_session_calendar, uses_us_session_calendar,
         )
         have: dict[str, tuple] = {r[0]: (r[1], r[2]) for r in rows}
@@ -594,7 +700,7 @@ def get_volume_stale_tickers(
             if cal == "US":
                 last_ok[cal] = last_completed_session()
             elif cal == "KR":
-                last_ok[cal] = last_completed_kr_session()
+                last_ok[cal] = _kr_settled_session()   # 16:00 — 저장 가드와 같은 기준
             else:
                 last_ok[cal] = today - timedelta(days=1)
 
@@ -717,16 +823,9 @@ def save_common(cache_type: str, data: Any, ttl_seconds: int = 3600):
 
 
 def _decode_common(val: Any) -> Any:
-    # psycopg2가 JSONB를 이미 Python 객체로 파싱한 경우 그대로 반환
-    if isinstance(val, (dict, list, bool, int, float)):
-        return val
-    # str인 경우: 이미 파싱된 Python 문자열이거나 raw JSON 문자열일 수 있음
-    if isinstance(val, str):
-        try:
-            return json.loads(val)
-        except (json.JSONDecodeError, ValueError):
-            return val  # JSON 파싱 실패 → raw 문자열 그대로
-    return val
+    # jsonb 디코드는 한 곳이다 (db/jsonb.py — 풀린 값·원문 둘 다, 실패하면 원문 그대로).
+    from backend.db.jsonb import decode_jsonb
+    return decode_jsonb(val)
 
 
 def get_common(cache_type: str) -> Optional[Any]:
@@ -777,6 +876,40 @@ def get_common_entries(cache_types: list[str]) -> Optional[dict[str, tuple[Any, 
                 for r in rows if r[1] is not None}
     except Exception as e:
         logger.warning(f"DB get_common_entries({cache_types[:3]}) 실패: {e}")
+        return None
+
+
+def purge_expired_common(prefixes: list[str], grace_hours: float = 24) -> Optional[int]:
+    """만료된 지 grace_hours 넘은 common_cache 행 중 이 접두사들만 지운다. 지운 수, 실패면 None.
+
+    services/shared_cache 의 종목별 행(5년 종가·일봉 프레임 수십 KB)은 upsert 라 같은 키는
+    덮이지만, 한 번 보고 다시 안 보는 종목의 행은 만료된 채 남는다. 접두사는 호출자가 정한
+    목록뿐이다 (shared_cache.SHARED_PREFIXES + OTHER_CACHE_PREFIXES — 넣는 조건은 거기에).
+    만료 없는 행(expires_at IS NULL)은 `<` 비교가 거짓이라 지우지 않는다.
+
+    잠금: 지울 행을 키 순서로 잠그고, **남이 쥔 행은 건너뛴다**(SKIP LOCKED) — 같은 키를 지금
+    다시 쓰는 요청(묶음 upsert 는 키 순서로 잠근다, 아래 주석)과 교착하거나 그것을 기다리지 않는다.
+    건너뛴 행은 다음 정리 때 지운다.
+    """
+    if not is_available() or not prefixes:
+        return None
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """WITH t AS (
+                           SELECT cache_type FROM common_cache
+                            WHERE expires_at < NOW() - make_interval(secs => %s)
+                              AND left(cache_type, strpos(cache_type, ':')) = ANY(%s)
+                            ORDER BY cache_type
+                              FOR UPDATE SKIP LOCKED)
+                       DELETE FROM common_cache AS c USING t WHERE c.cache_type = t.cache_type""",
+                    (float(grace_hours) * 3600,
+                     sorted({p if p.endswith(":") else p + ":" for p in prefixes})),
+                )
+                return cur.rowcount
+    except Exception as e:
+        logger.warning(f"DB purge_expired_common 실패: {e}")
         return None
 
 
@@ -831,6 +964,177 @@ def release_lease(name: str, token: str) -> None:
                 )
     except Exception as e:
         logger.warning(f"DB release_lease({name}) 실패 — ttl 이 지나면 풀린다: {e}")
+
+
+# ── 여러 키를 문장 하나로 (뉴스·실적처럼 종목 수만큼 펼쳐지는 경로) ──────────────────
+#
+# 키마다 get_conn() 을 따로 열면 펼친 폭(12·8)만큼 커넥션이 동시에 열리고, 풀이 minconn(2)
+# 넘게 돌려받은 커넥션은 닫으므로 거의 매번 Neon pooler 에 새 TLS 연결을 맺었다 (실측: 종목
+# 20개 뉴스 한 번에 DB 92회·새 연결 65개). 읽기·표식·쓰기·해제를 각각 한 문장으로 묶는다.
+#
+# **여러 행을 잠그는 문장은 전부 키 순서로 잠근다.** `ON CONFLICT DO UPDATE` 는 충돌한 행을
+# (WHERE 가 거짓이어도) 입력 순서대로 잠그고, UPDATE·DELETE 는 스캔 순서대로 잠근다. 키 순서는
+# 호출자(보유 종목 순서 = 사용자마다 다르다)가 정하므로, 겹치는 키를 반대 순서로 가진 두 인스턴스가
+# 서로를 기다렸다 (실측 2026-11-27: 20키 묶음 두 개를 정·역순으로 동시에 40번 → `deadlock detected`
+# 2건, 그 묶음의 값이 통째로 저장되지 않았다). 입력은 파이썬에서 정렬하고 SQL 은 ORDER BY 로 한 번 더
+# 못박는다 — unnest 순서를 플래너가 지킨다는 보장에 기대지 않으려고. UPDATE·DELETE 는 ORDER BY 가
+# 없으므로 `SELECT … ORDER BY … FOR UPDATE` 로 먼저 잠근다. (db/ai_view_cache.save_ai_views 와 같은 규칙.)
+
+def try_lease_many(names: list[str], ttl_seconds: float, token: str) -> Optional[set[str]]:
+    """try_lease 의 여러 키 판. 잡은 키 집합 · None=DB 를 못 써서 모른다."""
+    names = sorted(set(names))      # 같은 키가 두 번이면 ON CONFLICT 가 문장째 실패한다 · 잠금 순서
+    if not names:
+        return set()
+    if not is_available():
+        return None
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO common_cache(cache_type, data, updated_at, expires_at)
+                       SELECT k, %s::jsonb, NOW(), NOW() + make_interval(secs => %s)
+                       FROM unnest(%s::text[]) AS k
+                       ORDER BY k
+                       ON CONFLICT(cache_type) DO UPDATE
+                       SET data=EXCLUDED.data, updated_at=NOW(), expires_at=EXCLUDED.expires_at
+                       WHERE common_cache.expires_at IS NOT NULL
+                         AND common_cache.expires_at <= NOW()
+                       RETURNING cache_type""",
+                    (json.dumps(token), float(ttl_seconds), [_LEASE_PREFIX + n for n in names]),
+                )
+                return {r[0][len(_LEASE_PREFIX):] for r in cur.fetchall()}
+    except Exception as e:
+        logger.warning(f"DB try_lease_many({names[:3]}…{len(names)}개) 실패: {e}")
+        return None
+
+
+def renew_leases(pairs: list[tuple[str, str]], ttl_seconds: float) -> Optional[int]:
+    """[(키, 토큰)] 중 아직 자기 것인 표식의 만료를 지금+ttl 로 민다 (받는 동안의 심장박동).
+    늘린 수, 실패면 None. 남이 다시 잡은 표식(토큰이 다르다)은 건드리지 않는다."""
+    pairs = sorted(set(pairs))      # 잠금 순서 (위 주석)
+    if not pairs:
+        return 0
+    if not is_available():
+        return None
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """WITH t AS (
+                           SELECT c.cache_type
+                             FROM common_cache AS c
+                             JOIN unnest(%s::text[], %s::text[]) AS v(k, tok)
+                               ON c.cache_type = v.k AND c.data = v.tok::jsonb
+                            ORDER BY c.cache_type
+                              FOR UPDATE OF c)
+                       UPDATE common_cache AS c
+                       SET expires_at = NOW() + make_interval(secs => %s), updated_at = NOW()
+                       FROM t
+                       WHERE c.cache_type = t.cache_type""",
+                    ([_LEASE_PREFIX + k for k, _ in pairs], [json.dumps(t) for _, t in pairs],
+                     float(ttl_seconds)),
+                )
+                return cur.rowcount
+    except Exception as e:
+        logger.warning(f"DB renew_leases({len(pairs)}개) 실패 — 받는 동안 표식이 만료될 수 있다: {e}")
+        return None
+
+
+def _delete_leases(cur, names: list[str], token: str) -> None:
+    """자기 토큰의 표식만 — 키 순서로 잠근 뒤 지운다 (위 주석)."""
+    cur.execute(
+        """WITH t AS (
+               SELECT cache_type FROM common_cache
+                WHERE cache_type = ANY(%s) AND data = %s::jsonb
+                ORDER BY cache_type
+                  FOR UPDATE)
+           DELETE FROM common_cache AS c USING t WHERE c.cache_type = t.cache_type""",
+        ([_LEASE_PREFIX + n for n in names], json.dumps(token)),
+    )
+
+
+def release_leases(names: list[str], token: str) -> None:
+    """release_lease 의 여러 키 판 (자기 토큰의 표식만)."""
+    names = sorted(set(names))
+    if not names or not is_available():
+        return
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                _delete_leases(cur, names, token)
+    except Exception as e:
+        logger.warning(f"DB release_leases({len(names)}개) 실패 — ttl 이 지나면 풀린다: {e}")
+
+
+def _last_rows(rows: list[tuple[str, Any, float]]) -> dict[str, tuple[Any, float]]:
+    """같은 키는 마지막 것 (같은 키가 두 번이면 ON CONFLICT 가 문장째 실패한다). 키 순서로."""
+    last: dict[str, tuple[Any, float]] = {}
+    for key, data, ttl in rows:
+        last[key] = (data, ttl)
+    return {k: last[k] for k in sorted(last)}
+
+
+def _upsert_rows(cur, last: dict[str, tuple[Any, float]]) -> None:
+    keys = list(last)
+    cur.execute(
+        """INSERT INTO common_cache(cache_type, data, updated_at, expires_at)
+           SELECT v.k, v.d::jsonb, NOW(), NOW() + make_interval(secs => v.t)
+           FROM unnest(%s::text[], %s::text[], %s::float8[]) AS v(k, d, t)
+           ORDER BY v.k
+           ON CONFLICT(cache_type) DO UPDATE
+           SET data=EXCLUDED.data,
+               updated_at=NOW(),
+               expires_at=EXCLUDED.expires_at""",
+        (keys, [json.dumps(last[k][0]) for k in keys], [float(last[k][1]) for k in keys]),
+    )
+
+
+def save_common_many(rows: list[tuple[str, Any, float]]) -> bool:
+    """save_common 의 여러 키 판: [(키, JSON 값, ttl 초)]. 같은 키는 마지막 것. 썼으면 True."""
+    last = _last_rows(rows)
+    if not last:
+        return True
+    if not is_available():
+        return False
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                _upsert_rows(cur, last)
+        return True
+    except Exception as e:
+        logger.warning(f"DB save_common_many({list(last)[:3]}…{len(last)}개) 실패: {e}")
+        return False
+
+
+def save_and_release(rows: list[tuple[str, Any, float]], names: list[str], token: str) -> bool:
+    """값 쓰기 + 자기 표식 해제를 **한 트랜잭션**(커넥션 한 번)으로. 값을 썼으면 True.
+
+    services/shared_cache 의 묶음이 키 하나를 끝낼 때마다 부른다. 한 트랜잭션이라 기다리는 쪽은
+    '표식은 사라졌는데 값은 아직' 인 순간을 보지 않는다 (보면 값이 없는 줄 알고 직접 받는다).
+    잠금은 값 행들(키 순서) → 표식 행들(키 순서) 순이다. 표식을 먼저 잠그고 값을 잠그는 문장은
+    없다 (try_lease_many 는 표식만, save_common_many 는 값만).
+    값 쓰기가 실패하면 표식은 따로 푼다 — 같이 되돌리면 기다리는 쪽이 표식 수명만큼 더 기다린다.
+    """
+    last = _last_rows(rows)
+    names = sorted(set(names))
+    if not last and not names:
+        return True
+    if not is_available():
+        return not last
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                if last:
+                    _upsert_rows(cur, last)
+                if names:
+                    _delete_leases(cur, names, token)
+        return True
+    except Exception as e:
+        logger.warning(f"DB save_and_release(값 {list(last)[:3]}…{len(last)}개, 표식 {len(names)}개) "
+                       f"실패 — 표식만 따로 푼다: {e}")
+        if names:
+            release_leases(names, token)
+        return False
 
 
 # ── 스타트업 프리패치 ──────────────────────────────────────────────────────────

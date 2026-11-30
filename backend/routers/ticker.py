@@ -120,7 +120,24 @@ def _split_adjusted(raw: "pd.DataFrame | None") -> "tuple[pd.DataFrame, pd.DataF
     return adj, candles, False
 
 
-def _chart_history(sym: str, period: str) -> "tuple[pd.DataFrame, pd.DataFrame, bool]":
+def _until_settle(sym: str, ttl: float) -> float:
+    """캐시 수명을 **오늘 세션이 확정되는 순간**까지로 자른다 (한국 16:00 KST, 미국 마감).
+
+    확정 전에 받은 일봉의 마지막 봉은 부분 봉(한국 15:30~16:00 은 동시호가 전 값)이다. 그 사본이
+    5분 더 살면 16:00 직후 다시 만드는 상세 본문이 그 봉을 확정 봉으로 읽고 `provisional_day`
+    없이 24시간 저장됐다 (2026-11-30 검토). 판단을 못 하면 자르지 않는다 — 본문 쪽 표지가 남는다.
+    """
+    try:
+        from backend.services.market_calendar import seconds_until_settle
+        left = seconds_until_settle(sym)
+    except Exception:
+        logger.warning("일봉 캐시 수명 판단 실패 (%s) — 자르지 않는다", sym, exc_info=True)
+        return ttl
+    return max(1.0, min(float(ttl), left)) if left else ttl
+
+
+def _chart_history(sym: str, period: str,
+                   refresh: bool = False) -> "tuple[pd.DataFrame, pd.DataFrame, bool]":
     """차트 기간의 일봉 — (계산용, 차트 캔들용, 캔들이 배당 반영 수정주가인가). 실패는 예외.
 
     **계산과 캔들의 가격이 다르다** (ISSUES D-2, 운영자 결정 '차트 OHLC 미조정').
@@ -172,8 +189,11 @@ def _chart_history(sym: str, period: str) -> "tuple[pd.DataFrame, pd.DataFrame, 
     # 오늘 부분 봉이 섞일 수 있어 장중엔 5분, 장외엔 30분만 둔다 (본문은 ticker_analytics 24h).
     key = f"chart_hist:v1:{shared_cache.ticker_market(sym)}:{sym}:{period}"
     got = shared_cache.get_or_fetch(
-        key, _fetch, ttl=300 if price_can_move(sym) else 1800, neg_ttl=60,
-        ttl_of=lambda v: 120 if v.get("empty") else (300 if price_can_move(sym) else 1800),
+        # refresh — 확정 뒤 본문을 다시 만들 때. 확정 전에 받은 사본을 읽지 않고 출처로 간다.
+        key, _fetch, ttl=0 if refresh else _until_settle(sym, 300 if price_can_move(sym) else 1800),
+        neg_ttl=60,
+        ttl_of=lambda v: 120 if v.get("empty") else _until_settle(
+            sym, 300 if price_can_move(sym) else 1800),
         encode=_encode, decode=_decode, label=f"종목 상세 일봉 {sym} {period}")
     if got is None:
         raise RuntimeError(f"종목 상세 일봉을 받지 못했다 ({sym}, {period})")
@@ -521,6 +541,204 @@ def _performance(period_closes: "pd.Series", long: "pd.Series | None") -> dict:
     }
 
 
+# ── 체결가 기준: 52주 고저 · 하루 등락 ────────────────────────────────────────
+#
+# 52주 고저와 헤더의 하루 등락은 **거래소에 실제로 찍힌 가격**(배당 미반영, 분할만 반영)이다 —
+# 거래소·금융 사이트가 적는 값이고 같은 창의 캔들과 같은 값이다. 수익률·변동성·VaR 는 여전히
+# 수정 종가다 (D-2). 예전에는 둘 다 수정 종가로 재서
+#   · 52주 고가가 캔들 최고가와 달랐다 — 삼성전자 355,930(수정 종가 최고) vs 캔들 고가 362,500
+#   · 배당락일 하루 등락이 배당만큼 더 올랐다 — SK하이닉스 11-27 헤더 +7.45% · 범례 +5.41%
+#
+# 캔들이 이미 체결가이고 1년을 덮으면(한국·지수 등의 1y 이상) 그 봉을 그대로 쓴다 — 요청 없음.
+# 그 밖(1m~6m 기간, 미국 주식·ETF 의 수정주가 캔들)은 지난 1년의 미조정 일봉을 한 번 받아
+# (`market_data.unadjusted_ohlcv` — 기술 차트 캔들과 같은 출처) 거래소 날짜 단위로 공용 캐시에
+# 둔다. 5년이 아니라 1년이다 — 52주만 잰다.
+
+_RAW_YEAR_TTL = 6 * 3600
+_S52W_BASIS_TRADED = "traded_high_low"     # 체결가 일봉의 고가·저가
+_S52W_BASIS_CLOSE = "adjusted_close"       # 체결가 봉을 못 받아 수정 종가로 잰 값 (화면이 밝힌다)
+
+
+def _raw_year_bars(sym: str) -> "pd.DataFrame | None":
+    """지난 약 1년의 미조정 일봉 (High·Low·Close, tz 없는 날짜, **오늘 행 제외**). 실패하면 None.
+
+    오늘 행은 장중 부분 봉일 수 있어 6시간 캐시에 넣지 않는다 — 오늘 봉은 호출자의 최근 봉이 붙인다.
+    키에 거래소 날짜를 넣어 하루가 바뀌면 다시 받는다 (어제 봉이 확정돼 들어오게).
+    """
+    from backend.services import shared_cache
+    from backend.services.market_data import unadjusted_ohlcv
+
+    today = _exchange_today(sym)
+
+    def _fetch():
+        start = date.fromisoformat(today) - timedelta(days=366 + 2 * _EDGE_SLACK_DAYS)
+        try:
+            df = unadjusted_ohlcv(sym, start)
+        except Exception:
+            logger.warning("52주 고저용 미조정 일봉 조회 실패 (%s) — 수정 종가로 잰다", sym, exc_info=True)
+            return None
+        if df is None or df.empty or not {"High", "Low", "Close"} <= set(df.columns):
+            logger.warning("52주 고저용 미조정 일봉이 비었거나 고가·저가가 없다 (%s) — 수정 종가로 잰다", sym)
+            return None
+        df = df[["High", "Low", "Close"]].apply(pd.to_numeric, errors="coerce").dropna()
+        idx = pd.DatetimeIndex(df.index)
+        if idx.tz is not None:
+            idx = idx.tz_localize(None)
+        df.index = idx.normalize()
+        df = df[(df.index < pd.Timestamp(today)) & (df[["High", "Low", "Close"]] > 0).all(axis=1)]
+        df = df[~df.index.duplicated(keep="last")].sort_index()
+        return df if not df.empty else None
+
+    key = f"ticker_raw_year:v1:{shared_cache.ticker_market(sym)}:{sym}:{today}"
+    return shared_cache.get_or_fetch(key, _fetch, ttl=_RAW_YEAR_TTL, neg_ttl=120,
+                                     encode=shared_cache.encode_frame,
+                                     decode=shared_cache.decode_frame,
+                                     label=f"52주 미조정 일봉 {sym}")
+
+
+# 분할 반영 어긋남 판정 (`_split_mismatch`). 수정주가 ÷ 미조정 종가는 배당만 담는다 — 1 이하이고,
+# 배당락일에 그 배당률만큼만 한 번에 바뀐다. 분할(가장 작은 흔한 비율 5:4 = 1.25)은 그보다 크게 뛴다.
+_SPLIT_JUMP = 1.2          # 이웃한 두 날의 비율이 이보다 크게 갈리면 분할이 한쪽에만 반영됐다
+_SPLIT_LEVEL_TOL = 0.01    # 수정주가가 미조정보다 이만큼 넘게 높으면 (역분할이 한쪽에만)
+_RAW_MATCH_TOL = 0.02      # 체결가 캔들과 미조정 1년치는 같은 날 같은 값이어야 한다
+
+_warn_last: dict[str, tuple[float, int]] = {}   # key → (마지막으로 남긴 시각, 그 뒤 덮은 수)
+_WARN_EVERY_SEC = 3600
+
+
+def _warn_throttled(key: str, msg: str, *args) -> None:
+    """같은 key 의 경고는 `_WARN_EVERY_SEC` 에 한 번만 — 요청마다 같은 줄이 쌓이지 않게.
+
+    덮어 둔 동안 몇 번 더 났는지는 다음 경고에 붙인다 (§2.3 — 세지 않고 버리지 않는다).
+    """
+    import time as _t
+    now = _t.time()
+    last = _warn_last.get(key)
+    if last is not None and now - last[0] < _WARN_EVERY_SEC:
+        _warn_last[key] = (last[0], last[1] + 1)
+        return
+    skipped = last[1] if last is not None else 0
+    if len(_warn_last) > 2000:
+        _warn_last.clear()
+    _warn_last[key] = (now, 0)
+    if skipped:
+        logger.warning(msg + " (지난 %d초 동안 %d번 더)", *args, _WARN_EVERY_SEC, skipped)
+    else:
+        logger.warning(msg, *args)
+
+
+def _split_mismatch(frame: "pd.DataFrame", rows: list, ohlc_adjusted: bool) -> bool:
+    """미조정 1년치(frame)와 캔들(rows)이 겹치는 날에 **분할 반영이 다른가**.
+
+    1년치는 6시간 공용 캐시이고 캔들은 따로 받는다. 분할 당일 출처가 과거 봉에 분할을 늦게 반영하면
+    한쪽만 분할 전 값이다 — 섞으면 하루 등락이 −90%, 52주 고저가 두 기준(1010/100)으로 나간다
+    (10:1 분할 재현, 2026-11 검토). 겹치는 날이 없으면 판정할 수 없어 False.
+      · 수정주가 캔들: 비율(수정 ÷ 미조정)이 1 을 넘거나, 이웃한 날 사이에서 `_SPLIT_JUMP` 배 넘게 갈리면.
+      · 체결가 캔들: 같은 날 값이 `_RAW_MATCH_TOL` 넘게 다르면.
+    """
+    by_day = {}
+    for r in rows:
+        c = _safe(r.get("close"))
+        if c is not None and c > 0:
+            by_day[r["date"]] = c
+    ratios = []
+    for ix, raw in frame["Close"].items():
+        d = ix.strftime("%Y-%m-%d")
+        if d in by_day and raw == raw and raw > 0:
+            ratios.append(by_day[d] / float(raw))
+    if not ratios:
+        return False
+    if not ohlc_adjusted:
+        return any(abs(r - 1.0) > _RAW_MATCH_TOL for r in ratios)
+    if any(r > 1.0 + _SPLIT_LEVEL_TOL for r in ratios):
+        return True
+    # 맨 끝에 1 을 붙인다 — 캔들의 마지막 봉(오늘·최근)은 수정 비율이 1 이고 잇기는 그 봉을 이어 붙인다.
+    # 겹치는 날 전부가 분할 전 값이면(비율이 고르게 0.1) 이웃끼리는 안 뛰지만 그 이음매에서 뛴다.
+    seq = ratios + [1.0]
+    return any(max(a / b, b / a) > _SPLIT_JUMP for a, b in zip(seq, seq[1:]))
+
+
+def _covers_year(rows: list) -> bool:
+    """rows(오름차순 봉)가 마지막 봉부터 1년을 덮는가 (여유 7일 — `_performance` 와 같은 기준)."""
+    if not rows:
+        return False
+    last = pd.Timestamp(rows[-1]["date"])
+    return pd.Timestamp(rows[0]["date"]) <= last - pd.DateOffset(years=1) + pd.Timedelta(days=_EDGE_SLACK_DAYS)
+
+
+def _traded_bars(sym: str, rows: list, ohlc_adjusted: bool, *, need_year: bool = True) -> "list[dict] | None":
+    """체결가 봉 [{date, high, low, close}] (오름차순, 마지막은 rows 의 마지막 봉). 못 구하면 None.
+
+    rows = 응답의 ohlcv (캔들). 캔들이 체결가(`ohlc_adjusted` False)이고 1년을 덮으면 rows 그대로.
+    아니면 `_raw_year_bars` 로 잇는다 —
+      · 캔들이 체결가: 그 1년치는 **캔들 첫 봉 앞**만 쓴다. 화면에 그린 봉이 언제나 이긴다 — 하루
+        등락은 캔들 그대로라 범례와 같고, 공용 캐시의 1년치가 어긋나도 등락이 흔들리지 않는다.
+      · 캔들이 수정주가(미국 주식·ETF): 그 1년치(체결가)가 겹치는 날을 덮고, 그 뒤의 rows(오늘·최근
+        봉)를 붙인다. 최근 봉은 수정 비율이 1 이다 — 그 뒤로 배당락이 없다.
+    받지 못하면 수정주가 캔들은 None (호출자가 수정 종가로 재고 그 사실을 적는다), 체결가 캔들은
+    rows 그대로 (1년을 못 덮어 52주는 못 재도 하루 등락은 잰다).
+    need_year=False 면(52주 고저를 다시 재지 않는다 — 하루 등락만) 체결가 캔들은 받지 않고 그대로다.
+
+    두 출처의 분할 반영이 어긋나면(`_split_mismatch`) 잇지 않는다 — 받지 못한 것과 같게 다룬다.
+    """
+    if not rows:
+        return None
+    if not ohlc_adjusted and (not need_year or _covers_year(rows)):
+        return rows
+    frame = _raw_year_bars(sym)
+    if frame is None or frame.empty:
+        return None if ohlc_adjusted else rows
+    if _split_mismatch(frame, rows, ohlc_adjusted):
+        _warn_throttled(f"split:{sym}", "52주·하루 등락용 미조정 일봉이 캔들과 분할 반영이 어긋난다 (%s) — "
+                        "잇지 않고 %s", sym, "수정 종가로 잰다" if ohlc_adjusted else "캔들만 쓴다")
+        return None if ohlc_adjusted else rows
+    base = [{"date": ix.strftime("%Y-%m-%d"), "high": float(r["High"]), "low": float(r["Low"]),
+             "close": float(r["Close"])} for ix, r in frame.iterrows()]
+    if not ohlc_adjusted:
+        return [b for b in base if b["date"] < rows[0]["date"]] + list(rows)
+    base = [b for b in base if b["date"] <= rows[-1]["date"]]
+    tail_from = base[-1]["date"] if base else ""
+    return base + [r for r in rows if r["date"] > tail_from]
+
+
+def _s52w_traded(bars: "list | None") -> "dict | None":
+    """체결가 봉의 52주 최고 고가·최저 저가 {s52w_high, s52w_low}. 1년을 못 덮거나 값이 없으면 None."""
+    if not bars or not _covers_year(bars):
+        return None
+    start = pd.Timestamp(bars[-1]["date"]) - pd.DateOffset(years=1)
+    win = [b for b in bars if pd.Timestamp(b["date"]) > start]
+    highs = [h for h in (_safe(b.get("high")) for b in win) if h is not None and h > 0]
+    lows = [lo for lo in (_safe(b.get("low")) for b in win) if lo is not None and lo > 0]
+    if not highs or not lows:
+        return None
+    return {"s52w_high": round(max(highs), 2), "s52w_low": round(min(lows), 2)}
+
+
+def _with_traded_s52w(perf: dict, bars: "list | None", sym: str = "") -> dict:
+    """성과표의 52주 고저를 체결가 고가·저가로 바꾼 **새** dict. 못 재면 수정 종가 값을 두고 밝힌다.
+
+    `s52w_basis`: 'traded_high_low' | 'adjusted_close'(체결가 봉을 못 받았다 — 화면이 '종가 기준' 이라
+    적는다) | None(값이 없다).
+    """
+    hl = _s52w_traded(bars)
+    if hl is not None:
+        return {**perf, **hl, "s52w_basis": _S52W_BASIS_TRADED}
+    has = perf.get("s52w_high") is not None or perf.get("s52w_low") is not None
+    if has:
+        # 덧씌우기 경로는 요청마다 여기 온다 — 미조정 봉이 없는 동안 같은 줄이 요청 수만큼 쌓였다.
+        # 받기 실패 자체는 `_raw_year_bars` 가 남긴다. 여기서는 종목마다 한 시간에 한 번.
+        _warn_throttled(f"s52w:{sym}", "52주 고저를 체결가 봉으로 재지 못했다 (%s) — 수정 종가 값으로 "
+                        "나간다 (basis=%s)", sym or "?", _S52W_BASIS_CLOSE)
+    return {**perf, "s52w_basis": _S52W_BASIS_CLOSE if has else None}
+
+
+def _traded_tail(bars: "list | None", fallback: "list[tuple[str, float]]") -> "list[tuple[str, float]]":
+    """하루 등락용 마지막 두 체결 종가 [(날짜, 종가)]. 체결가 봉이 없으면 fallback (수정 종가)."""
+    if not bars:
+        return fallback
+    return [(b["date"], float(b["close"])) for b in bars[-2:] if _safe(b.get("close")) is not None]
+
+
 # ── 최근 일봉 덧씌우기 ────────────────────────────────────────────────────────
 #
 # 상세 본문은 ticker_analytics 에 24시간 캐시되고 장중에 다시 계산하는 경로가
@@ -545,7 +763,8 @@ def _session_open_now(sym: str) -> bool:
     """정규장이 지금 열려 있는가 — 마지막 봉이 '장중 부분 봉' 인지 가르는 기준.
 
     price_can_move 가 아니다. 그건 시간외(한국 18:00 까지)를 포함해 '재조회할
-    가치가 있는가' 를 묻는다. 15:30 이후의 한국 봉은 확정이므로 '장중' 이 아니다.
+    가치가 있는가' 를 묻는다. 15:30~16:00 의 한국 봉은 장중은 아니지만 아직 확정도
+    아니다 — 마지막 봉의 '장중' 표지는 `_bar_is_provisional` 이 정한다.
     """
     from backend.services.market_calendar import (
         uses_kr_session_calendar, uses_us_session_calendar,
@@ -561,6 +780,42 @@ def _session_open_now(sym: str) -> bool:
 def _exchange_today(sym: str) -> str:
     from backend.services.market_calendar import uses_kr_session_calendar, now_kst, now_et
     return (now_kst() if uses_kr_session_calendar(sym) else now_et()).strftime("%Y-%m-%d")
+
+
+def _bar_is_provisional(sym: str, day: "str | None") -> bool:
+    """그 날짜의 봉이 아직 확정되지 않은 부분 봉인가 (`bars_refresh.live`).
+
+    정규장 중이면 그렇다. 한국은 정규장이 15:30 에 닫혀도 16:00 KST(`live_quotes._kr_day_is_settled`)
+    까지는 야후 일봉이 동시호가 전 값이다 — 그 사이 같은 날 봉을 확정 봉처럼(표지 없이) 내보내면
+    15:45 의 동시호가 전 값이 그날 종가로 읽혔다 (2026-11-27 시세 검토 #3).
+    """
+    if day is None or day != _exchange_today(sym):
+        return False
+    if _session_open_now(sym):
+        return True
+    from backend.services.market_calendar import uses_kr_session_calendar
+    if uses_kr_session_calendar(sym):
+        from backend.services.live_quotes import _kr_day_is_settled
+        return not _kr_day_is_settled(date.fromisoformat(day))
+    return False
+
+
+def _body_settled_since(body: dict, sym: str) -> bool:
+    """캐시된 상세 본문이 확정 전 봉으로 만들어졌고 그 날이 **이제는** 확정됐는가.
+
+    본문은 24시간(DB)·15분(메모리) 산다. 장중이나 한국 15:30~16:00 에 만든 본문의 마지막 봉은
+    부분 봉(동시호가 전 값)이라, 확정 뒤에도 그대로 쓰면 덧씌우기가 장기 종가를 못 받는 순간
+    성과표가 확정 전 종가로 잰 값으로 남는다 (2026-11-27 검토). 장중에는 그대로 쓴다 — 덧씌우기가
+    최근 봉을 다시 받는다. 판단을 못 하면 다시 만든다 (옛 값을 확정값처럼 내보내지 않는다).
+    """
+    day = body.get("provisional_day")
+    if not day:
+        return False
+    try:
+        return not _bar_is_provisional(sym, str(day))
+    except Exception:
+        logger.warning("상세 본문의 확정 여부 판단 실패 (%s, %s) — 다시 만든다", sym, day, exc_info=True)
+        return True
 
 
 def _bar_from_meta(sym: str, t: "yf.Ticker", meta: dict,
@@ -891,8 +1146,11 @@ def _overlay_recent_bars(body: dict, sym: str) -> dict:
 
     body_last = rows[-1]["date"]
     long = _long_closes(sym)
+    # 체결가 봉 — 하루 등락·52주 고저 (위 '체결가 기준' 절). 52주 고저는 성과표와 함께만 다시
+    # 잰다 (장기 종가가 없으면 아래에서 표를 그대로 둔다) — 그때는 1년치를 받지 않는다.
+    traded = _traded_bars(sym, merged, bool(body.get("ohlc_adjusted")), need_year=long is not None)
     if long is not None:
-        perf = {**(body.get("performance") or {}), **_performance(adj, long)}
+        perf = _with_traded_s52w({**(body.get("performance") or {}), **_performance(adj, long)}, traded, sym)
         perf_as_of = merged[-1]["date"]
     else:
         # 장기 종가를 못 받았으면 캐시된 성과표를 그대로 둔다. 짧은 기간으로 다시 계산해
@@ -912,8 +1170,10 @@ def _overlay_recent_bars(body: dict, sym: str) -> dict:
             # 바로 앞 **세션** 대비 (`_day_change`) — 바로 앞 행 대비가 아니다. 야후 일봉에 11-24
             # 가 빠지고 오늘 장중 행만 있으면 바로 앞 행은 11-23 이라, 두 세션 변동(+1.97%)이
             # 하루 등락(공식 11-24 종가 대비 −4.4%)으로 나갔다 (2026-11-25 검토 correctness:1).
-            "change_pct": _day_change(sym, [(m["date"], float(v)) for m, v in zip(merged[-2:], adj.iloc[-2:])],
-                                      raw_last=current)}
+            # 체결 종가로 잰다 — 수정 종가는 배당락일에 배당만큼 더 오른 것으로 나간다 (`_day_change`).
+            "change_pct": _day_change(
+                sym, _traded_tail(traded, [(m["date"], float(v)) for m, v in zip(merged[-2:], adj.iloc[-2:])]),
+                raw_last=current)}
     var = {**(body.get("var") or {}), "var95": stats["var95"], "return_dist": stats["return_dist"]}
 
     last = out_rows[-1]["date"]
@@ -929,7 +1189,7 @@ def _overlay_recent_bars(body: dict, sym: str) -> dict:
         # 한국 배당수익률 = 최근 12개월 실지급 ÷ 현재가(체결가) — 현재가가 바뀌었다 (D-1).
         info = {**info, "div_yield": _kr_dividend_yield(sym, current)}
 
-    live = last == _exchange_today(sym) and _session_open_now(sym)
+    live = _bar_is_provisional(sym, last)
     out = {**body, "ohlcv": out_rows, "performance": perf, "risk": risk, "var": var,
            "quant": quant, "info": info}
     return _with_freshness(out, sym, {
@@ -1041,7 +1301,10 @@ def _official_close(sym: str, day: str) -> Optional[float]:
 def _day_change(sym: str, tail: "list[tuple[str, float]]", raw_last: "float | None" = None) -> Optional[float]:
     """마지막 값의 등락률(%) — **바로 앞 세션**의 종가 대비. 모르면 None.
 
-    tail = 마지막 두 행 [(날짜, 수정 종가)] (오름차순). 바로 앞 행이 바로 앞 세션이면(또는
+    tail = 마지막 두 행 [(날짜, **체결 종가**)] (오름차순) — 거래소·금융 사이트가 적는 등락이고
+    차트 범례(LightweightDailyChart)와 같은 값이다. 수정 종가를 넘기면 배당락일에 배당만큼 더 오른
+    것으로 나간다 (2026-11-27 SK하이닉스 배당락: 헤더 +7.45% · 범례 +5.41%). 공식 종가 대체 경로도
+    체결가÷체결가라 두 경로의 뜻이 같다 (`_traded_bars`). 바로 앞 행이 바로 앞 세션이면(또는
     캘린더가 없는 티커면) 그 행 대비다. 그 세션 봉이 빠졌으면 그 세션의 공식 종가(아는 경우,
     체결가 `raw_last` 대비), 그것도 모르면 None — 두 세션 변동을 하루 등락으로 내보내지 않는다
     (§2.3, `_official_header` 와 같은 규칙). 행이 하나뿐이면 None (0% 가 아니다 — 0 은 보합이다).
@@ -1049,9 +1312,12 @@ def _day_change(sym: str, tail: "list[tuple[str, float]]", raw_last: "float | No
     if not tail:
         return None
     last_day, last_v = tail[-1]
+    last_v = _safe(last_v)
+    if last_v is None:
+        return None              # NaN 종가 — NaN 을 응답에 싣지 않는다 (JSON 에 NaN 이 없다)
     prev = _prev_session(sym, last_day)
     if len(tail) >= 2 and (prev is None or tail[-2][0] >= prev):
-        p = tail[-2][1]
+        p = _safe(tail[-2][1])
         return round((last_v / p - 1) * 100, 2) if p and p > 0 else None
     if prev is None:
         return None
@@ -1333,7 +1599,8 @@ def _fundamentals(sym: str) -> "tuple[dict, bool]":
 # 올려서 옛 본문을 읽지 않게 한다. v2: 캔들 미조정 + adj_close · ohlc_adjusted (D-2),
 # 한국 배당수익률 12개월 실지급 (D-1), Wilder RSI·공포 패널 원값 (Q-11).
 # v3: 한국 P/E·Forward P/E 네이버, 야후 pegRatio 버림 (services/kr_valuation).
-_BODY_VERSION = 3
+# v4: 하루 등락은 체결 종가, 52주 고저는 체결가 고가·저가 + s52w_basis (`_traded_bars`).
+_BODY_VERSION = 4
 
 
 @router.get("/{ticker}/detail")
@@ -1366,12 +1633,19 @@ def get_ticker_detail(
 
     mem_key = f"ticker_detail:v{_BODY_VERSION}:{sym}_{period}"
     shared = _cache_get(mem_key, 900)
+    from_db = False
     if shared is None:
         shared = ta_repo.get_cached(sym, period)
         if shared is not None and shared.get("body_version") != _BODY_VERSION:
             shared = None          # 옛 모양의 본문 — 다시 계산한다 (위 _BODY_VERSION)
-        if shared is not None:
-            _cache_put(mem_key, shared)
+        from_db = shared is not None
+    # 확정 전(장중·한국 15:30~16:00)에 만든 본문은 그 날이 확정되면 낡는다 — 한 번 다시 만든다.
+    # 다시 만들지 못하면(시세 실패) 그 본문을 덧씌우기로 낸다 (`_body_settled_since`).
+    stale_body = None
+    if shared is not None and _body_settled_since(shared, sym):
+        stale_body, shared = shared, None
+    elif from_db:
+        _cache_put(mem_key, shared)
 
     if shared is not None:
         out = _overlay_recent_bars(shared, sym)
@@ -1386,8 +1660,19 @@ def get_ticker_detail(
         raise HTTPException(status_code=404, detail=f"{sym} 데이터 없음")
 
     try:
-        hist, candles, ohlc_adjusted = _chart_history(sym, period)
+        # 확정 뒤 재계산이면 공용 일봉 사본(확정 전에 받았을 수 있다)을 건너뛴다 (`_until_settle`)
+        hist, candles, ohlc_adjusted = (_chart_history(sym, period, refresh=True)
+                                        if stale_body is not None else _chart_history(sym, period))
     except Exception as e:
+        if stale_body is not None:
+            # 확정 전에 만든 본문이라도 덧씌우기가 최근 봉·지표를 다시 잰다 — 503 보다 낫다.
+            # 덧씌우기도 실패하면 bars_refresh 가 뒤처짐(ok=false)을 말한다.
+            logger.warning("종목 상세 본문 재계산 실패 (%s, %s) — 확정 전(%s)에 만든 본문을 덧씌워 낸다: %s",
+                           sym, period, stale_body.get("provisional_day"), e)
+            out = _overlay_recent_bars(stale_body, sym)
+            out["quant"] = {**out.get("quant", {}),
+                            "optimizer": _build_optimizer_block(sym, uid, None, market)}
+            return out
         # 종목 상세 모달이 detail 을 그대로 보여 준다. 라이브러리 예외 문구(접속
         # 주소·HTTP 오류 원문)는 로그로만 남긴다.
         raise hidden_http_error(logger, f"종목 상세 시세 조회 ({sym}, {period})", e, status_code=503,
@@ -1407,12 +1692,6 @@ def get_ticker_detail(
     closes = hist["Close"]
     current = float(closes.iloc[-1])
     c_close = candles["Close"].astype(float)
-    # 등락률은 바로 앞 **세션** 대비 (`_day_change`) — 바로 앞 행이 아니다. 그 세션이 빠진
-    # 이력이면(야후 구멍) 두 세션 변동이 하루 등락으로 나갔다 (2026-11-25 검토 correctness:1).
-    day_change = _day_change(
-        sym, [(dt.strftime("%Y-%m-%d"), float(v)) for dt, v in closes.iloc[-2:].items()],
-        raw_last=float(c_close.iloc[-1]) if len(c_close) else None)
-
     # ── 이평선 ──────────────────────────────────────────────────────────────
     ma20  = c_close.rolling(20).mean()
     ma50  = c_close.rolling(50).mean()
@@ -1454,6 +1733,15 @@ def get_ticker_detail(
             "stoch_d":  _fv(stoch["stoch_d"], i),
         })
 
+    # ── 하루 등락 · 52주 고저 — 체결가 (위 '체결가 기준' 절) ──────────────────
+    # 등락률은 바로 앞 **세션** 대비 (`_day_change`) — 바로 앞 행이 아니다. 그 세션이 빠진
+    # 이력이면(야후 구멍) 두 세션 변동이 하루 등락으로 나갔다 (2026-11-25 검토 correctness:1).
+    # 값은 체결 종가다 — 수정 종가는 배당락일에 배당만큼 더 오른 것으로 나간다 (`_day_change`).
+    traded = _traded_bars(sym, ohlcv, bool(ohlc_adjusted))
+    day_change = _day_change(
+        sym, _traded_tail(traded, [(dt.strftime("%Y-%m-%d"), float(v)) for dt, v in closes.iloc[-2:].items()]),
+        raw_last=float(c_close.iloc[-1]) if len(c_close) else None)
+
     # ── 펀더멘털 ────────────────────────────────────────────────────────────
     # 조회가 실패하면 섹터·시총·P/E·배당이 전부 N/A 로 나간다. 화면은 None 을
     # 이미 N/A 로 그리므로 응답 모양은 그대로 두되, 실패를 삼키지 않는다 —
@@ -1490,7 +1778,7 @@ def get_ticker_detail(
         return _fmt_amount(v, currency)
 
     # ── 수익률 — 차트 기간과 따로 장기 종가로 (_performance 주석) ─────────────
-    performance = _performance(closes, _long_closes(sym))
+    performance = _with_traded_s52w(_performance(closes, _long_closes(sym)), traded, sym)
 
     # ── 리스크 지표 · VaR — 덧씌우기와 같은 함수 (_risk_stats) ─────────────────
     stats = _risk_stats(closes, hist)
@@ -1556,6 +1844,11 @@ def get_ticker_detail(
         "quant": _build_quant_block(sym, uid, closes, hist, {**info, **quant_inputs}),
         # 덧씌우기가 퀀트 점수를 최근 봉으로 다시 잴 때 쓰는 펀더멘털 네 값.
         "quant_inputs": quant_inputs,
+        # 마지막 봉이 아직 확정 전(장중·한국 16:00 KST 전)이면 그 날짜. 그 날이 확정된 뒤에
+        # 읽히면 본문을 다시 만든다 (`_body_settled_since`) — 24시간 그대로 두면 덧씌우기가 장기
+        # 종가를 못 받을 때 성과표가 확정 전 종가로 잰 값인데 perf_as_of 는 같은 날짜라 표시가 없었다.
+        "provisional_day": (ohlcv[-1]["date"]
+                            if ohlcv and _bar_is_provisional(sym, ohlcv[-1]["date"]) else None),
     }
 
     # 공용 본문을 메모리 + DB 양쪽에 저장 (다음 호출자는 즉시 사용)
@@ -1578,7 +1871,7 @@ def get_ticker_detail(
         # 세션이 빠진 이력(야후 구멍)이 ok:true 로 나갔다 (2026-11-25 검토 correctness:1).
         out = _with_freshness(result, sym, {
             "ok": True, "last_date": last_date,
-            "live": last_date == _exchange_today(sym) and _session_open_now(sym),
+            "live": _bar_is_provisional(sym, last_date),
             "stats_as_of": last_date, "quant_as_of": last_date, "perf_as_of": last_date})
     out["quant"] = {**out.get("quant", {}),
                     "optimizer": _build_optimizer_block(sym, uid, closes, market)}

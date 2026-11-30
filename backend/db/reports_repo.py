@@ -11,6 +11,7 @@ import logging
 from typing import Optional
 
 from backend.db import get_conn, is_available, require_uid
+from backend.db.jsonb import as_dict
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +126,7 @@ def find_fresh_shared_report(
         return {
             "filename":   r[0],
             "content":    r[1],
-            "metadata":   r[2] if isinstance(r[2], dict) else json.loads(r[2] or "{}"),
+            "metadata":   as_dict(r[2], what="reports.metadata") or {},
             "created_at": r[3].isoformat() if r[3] else None,
             "author":     r[4],
             "age_hours":  round(float(r[5]), 2),
@@ -183,7 +184,7 @@ def list_reports(
             {
                 "name":       r[0],
                 "type":       r[1],
-                "metadata":   r[2] if isinstance(r[2], dict) else json.loads(r[2] or "{}"),
+                "metadata":   as_dict(r[2], what="reports.metadata") or {},
                 "created_at": r[3].isoformat() if r[3] else None,
                 "size":       r[6],
                 "scope":      r[4] or "private",
@@ -286,7 +287,7 @@ def get_analysis(
                 )
                 row = cur.fetchone()
         if row:
-            return row[0] if isinstance(row[0], dict) else json.loads(row[0])
+            return as_dict(row[0], what="analysis_cache.result")
     except Exception as e:
         logger.error(f"DB get_analysis 실패: {e}")
     return None

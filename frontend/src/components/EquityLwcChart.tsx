@@ -20,6 +20,7 @@ import {
   type IChartApi, type MouseEventParams, type Time, type SeriesMarker,
 } from 'lightweight-charts'
 import { formatMoney, formatPrice } from '@/lib/market'
+import { afterHoursLabel } from '@/lib/portfolioView'
 
 export const EQUITY_LWC_ENABLED = import.meta.env.VITE_EQUITY_CHART !== 'legacy'
 
@@ -32,6 +33,8 @@ export type EquityPoint = {
   cash_flow?: number
   trades: { ticker: string; type: string; q: number; price: number }[]
   holdings: { ticker: string; return_pct: number | null; price: number | null }[]
+  /** 마지막 점에만 — 'pre'·'post' 면 시간외 체결가라 '시간외 가격' 표시를 단다 (운영자 결정 O-3). */
+  session?: 'pre' | 'regular' | 'post' | 'closed'
 }
 
 type Props = {
@@ -110,6 +113,16 @@ export default function EquityLwcChart({
                        color: b && s ? '#f59e0b' : b ? '#10b981' : '#ef4444' })
       }
     }
+    // 마지막 점이 시간외 **체결가**면 그 점에 '시간외 가격' (O-3). 서버가 값의 출처로 정한다 —
+    // 장 마감 뒤라도 정규장 종가면 없다 (`afterHoursLabel`).
+    const last = data[data.length - 1]
+    const lastExt = afterHoursLabel(last?.session)
+    if (last && lastExt) {
+      markers.push({ time: last.date as Time, position: 'aboveBar', shape: 'circle', size: 0.5,
+                     color: '#f59e0b', text: lastExt.text })
+      // 마지막 점이 오른쪽 끝에 붙어 있으면 글자가 반쯤 잘린다 — 그만큼 여백을 둔다.
+      chart.timeScale().applyOptions({ fixRightEdge: false, rightOffset: 8 })
+    }
     createSeriesMarkers(port, markers)
     chart.timeScale().fitContent()
 
@@ -129,6 +142,10 @@ export default function EquityLwcChart({
         (d.total_equity != null && d.total_equity > 0
           ? `<span style="font-family:monospace;font-size:11px;font-weight:700;color:#e2e8f0">${esc(formatMoney(d.total_equity))}</span>` : '') +
         `</div>`
+      const ext = afterHoursLabel(d.session)
+      if (ext) {
+        h += `<div style="color:#f59e0b;font-size:10px;margin-bottom:4px">${esc(ext.text)} · ${d.session === 'pre' ? '장 시작 전' : '장 마감 뒤'} 체결 (정규장 종가 아님)</div>`
+      }
       h += row(C_PORT, '포트폴리오', d.port)
       if (showBenchmark && d.benchmark_pct != null) h += row(C_BENCH, benchLabel, d.benchmark_pct, C_BENCH)
       if (showNasdaq && d.nasdaq != null) h += row(C_NQ, secondaryLabel, d.nasdaq)

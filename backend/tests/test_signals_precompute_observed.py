@@ -20,12 +20,15 @@ from backend.db import market_cache as mc
 from backend.db import scheduler as sch
 from backend.routers import signals as sig
 from backend.services import market_data as md
+from backend.services import sector_lookup as sl
 from backend.services.korean_text import josa, final_consonant
+from backend.services.trading_signals import pairs_precomputed_key
 from backend.services.trading_signals import score_ticker_both_sides
 
 SYM = "005930.KS"
 UNIVERSE = [SYM, "000660.KS", "035420.KS"]
 LAST = pd.Timestamp("2026-11-24")
+SECTORS = {SYM: "Technology", "000660.KS": "Technology", "035420.KS": "Communication Services"}
 
 
 def _sparse() -> pd.DataFrame:
@@ -74,6 +77,10 @@ def db(monkeypatch):
     monkeypatch.setattr(mc, "save_common", lambda k, v, ttl_seconds=None: store.__setitem__(k, v))
     monkeypatch.setattr(sch, "_universe_for", lambda m: list(UNIVERSE))
     monkeypatch.setattr(sch, "_pairs_targets", lambda m, u: [SYM, "000660.KS"])
+    # 섹터(같은 섹터 우선 — Q-13)는 대역으로. 한국 단건 조회는 yfinance `.info` 다.
+    monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: SECTORS.get(t))
+    monkeypatch.setattr(sl, "_seed_bulk", lambda m: None)        # 한국 일괄 출처(네이버 업종)
+    monkeypatch.setattr(mc, "get_common_entries", lambda keys: {})
     return {"sparse": sparse, "store": store, "seen": seen}
 
 
@@ -85,18 +92,18 @@ def test_precomputed_pairs_pass_the_routers_observed_tail_check(db):
     sch._precompute_pairs("KR")
     assert ("close_df", False) in db["seen"] and ("close_df", True) not in db["seen"], \
         "사전 계산이 ffill 프레임을 읽었다"
-    pre = db["store"][f"pairs_precomputed::{SYM}::5.0::5"]
+    pre = db["store"][pairs_precomputed_key(SYM)]
     assert pre["chart"][-1]["date"] == "2026-11-23", "삼성전자 11-23 종가를 복사한 11-24 점으로 끝났다"
     assert sig._pairs_tail_observed(SYM, pre) is True
     # 두 종목 모두 11-24 가 있는 페어는 11-24 에서 끝난다 (관측치로 계산해도 최신은 최신)
-    other = db["store"]["pairs_precomputed::000660.KS::5.0::5"]
+    other = db["store"][pairs_precomputed_key("000660.KS")]
     assert other["charts"]["035420.KS"][-1]["date"] == "2026-11-24"
     assert sig._pairs_tail_observed("000660.KS", other) is True
 
 
 def test_precompute_refreshes_a_cached_result_once_the_session_arrives(db):
     sch._precompute_pairs("KR")
-    key = f"pairs_precomputed::{SYM}::5.0::5"
+    key = pairs_precomputed_key(SYM)
     assert db["store"][key]["chart"][-1]["date"] == "2026-11-23"
     db["sparse"].loc[LAST, SYM] = 181_500.0                       # 삼성전자 11-24 가 들어왔다
     sch._precompute_pairs("KR")
@@ -116,7 +123,7 @@ def test_precompute_keeps_a_result_whose_tail_is_still_current(db, monkeypatch):
 def test_precompute_replaces_an_old_forward_filled_result(db):
     """고치기 전에 저장된 결과(ffill 프레임 · 지어낸 11-24 끝)는 다시 계산한다."""
     from backend.services.trading_signals import pairs_auto_detail
-    key = f"pairs_precomputed::{SYM}::5.0::5"
+    key = pairs_precomputed_key(SYM)
     db["store"][key] = pairs_auto_detail(SYM, db["sparse"].ffill(), UNIVERSE[1:], threshold_pct=5.0, top_n=5)
     assert db["store"][key]["chart"][-1]["date"] == "2026-11-24"
     sch._precompute_pairs("KR")

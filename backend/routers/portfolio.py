@@ -26,7 +26,7 @@ from backend.db import transaction
 from backend.db.portfolio_repo import (
     get_holdings, delete_holding, update_holding_sector, user_write_lock,
     get_trade_log, add_trade, wipe_portfolio,
-    update_trade_by_id, delete_trade_by_id,
+    update_trade_by_id, delete_trade_by_id, ORIGIN_SEED, ORIGIN_USER,
 )
 from backend.models.portfolio import (
     HoldingItem, AddTradeRequest, UpdateHoldingRequest, PortfolioSetupRequest,
@@ -42,7 +42,7 @@ from backend.services.portfolio_calculator import (
 
 # ─── 시세·현금·섹터 로직은 services 로 분리 ──────────────────────────────────
 from backend.services.live_prices import (
-    _get_live_prices, _ensure_prev_close, _inject_live,
+    _get_live_prices, _ensure_prev_close, _inject_live, _live_extended,
 )
 # 보유·현금은 원장 재생으로만 만든다 (ISSUES P-1~P-15). 규칙은 cash_ledger 한 곳.
 from backend.services.cash_ledger import (
@@ -50,6 +50,9 @@ from backend.services.cash_ledger import (
     new_violations, reconciliation_records, replay_ledger, round_cash, sync_holdings,
 )
 from backend.services.sector_lookup import _fetch_sector
+# 조사는 한 곳의 규칙으로 (한글 받침 · 숫자는 읽는 소리 · 라틴은 '은(는)'). 예전에는 이 파일에
+# 따로 조사 함수가 있어 라틴·숫자 끝에 '는' 을 붙였고, 호출부가 그걸 피하려고 '은(는)' 을 손으로 붙였다.
+from backend.services.korean_text import josa
 
 
 import logging
@@ -67,6 +70,7 @@ def _portfolio_close_df(
     ttl: int = 3600,
     extra_tickers: list | None = None,
     market: str = "US",
+    extended_out: dict | None = None,
 ):
     """
     포트폴리오 전용 close_df.
@@ -97,7 +101,10 @@ def _portfolio_close_df(
         + [benchmark_for(market)] + vol_sym
     ))
     df = get_close_df(tickers, period=period, ttl=ttl, include_market=False)
-    df = _inject_live(df, market=market)
+    # extended_out: 시간외 체결을 넣은 칸 {종목: 날짜} — 자산곡선 마지막 점의 '시간외 가격' 판정 (O-3).
+    # 묻는 호출자(자산곡선)만 넘긴다 — 나머지 호출은 예전 호출 모양 그대로.
+    df = (_inject_live(df, market=market) if extended_out is None
+          else _inject_live(df, market=market, extended_out=extended_out))
     # 이 프레임은 에쿼티 곡선·베타·알파 전용이다 (곡선 밀도를 위해 ffill 유지).
     # 일변동률은 더 이상 여기서 계산하지 않고 services/price_series.py 의
     # '마지막 두 실제 관측치' primitive 가 담당한다. 예전의 유령행 제거 휴리스틱은
@@ -202,7 +209,7 @@ def _parse_date(raw, market: str, label: str = "") -> str:
     try:
         d = _date.fromisoformat(s)
     except ValueError:
-        raise _bad(f"{label}{s} 은(는) 없는 날짜입니다. 날짜를 확인해 주세요.")
+        raise _bad(f"{label}{josa(s, '은는')} 없는 날짜입니다. 날짜를 확인해 주세요.")
     if d < _date(1900, 1, 1):
         raise _bad(f"{label}날짜({s})가 너무 이릅니다. 날짜를 확인해 주세요.")
     if d > today:
@@ -212,12 +219,9 @@ def _parse_date(raw, market: str, label: str = "") -> str:
     return s
 
 
-def _josa(word: str, pair: str) -> str:
-    """받침에 맞는 조사. pair 는 "은는" · "을를" · "이가" (받침 있음, 없음)."""
-    last = (word or " ")[-1]
-    code = ord(last) - 0xAC00
-    has_final = 0 <= code < 11172 and code % 28 != 0
-    return word + (pair[0] if has_final else pair[1])
+def _quoted(word) -> str:
+    """문장 안의 사용자 입력 — 작은따옴표로 감싼다 (조사는 `josa` 가 따옴표 안의 말에 맞춘다)."""
+    return f"'{word}'"
 
 
 def _finite(raw, what: str, label: str = "") -> float:
@@ -245,7 +249,7 @@ def _whole_won(f: float, what: str, label: str = "") -> None:
     """원화는 1원 단위다. 245,000.5 원 평단·500,000.5 원 입금이 저장되고 화면은
     반올림해 보여 줬다 (ISSUES P-15)."""
     if abs(f - round(f)) > 1e-9:
-        raise _bad(f"{label}원화 {_josa(what, '은는')} 1원 단위로 입력해 주세요 (소수점 없이).")
+        raise _bad(f"{label}원화 {josa(what, '은는')} 1원 단위로 입력해 주세요 (소수점 없이).")
 
 
 def _parse_price(raw, market: str, *, required: bool, label: str = "",
@@ -253,11 +257,11 @@ def _parse_price(raw, market: str, *, required: bool, label: str = "",
     """단가 — 유한, 0 이상 (`required` 면 0 보다 커야). 원화는 1원 단위."""
     if raw is None:
         if required:
-            raise _bad(f"{label}{_josa(what, '을를')} 입력해 주세요.")
+            raise _bad(f"{label}{josa(what, '을를')} 입력해 주세요.")
         return None
     f = _finite(raw, what, label)
     if f < 0 or (required and f <= 0):
-        raise _bad(f"{label}{_josa(what, '은는')} 0보다 커야 합니다.")
+        raise _bad(f"{label}{josa(what, '은는')} 0보다 커야 합니다.")
     if market == "KR":
         _whole_won(f, what, label)
         f = float(round(f))
@@ -341,7 +345,7 @@ def _resolve_sell_ticker(raw: str, market: str, known: set) -> str:
         return held[0]
     if len(held) > 1:
         # 같은 이름의 원장 종목이 여럿 — 하나를 고르면 다른 종목이 팔린다.
-        raise _bad(f"'{raw}' 와(과) 같은 이름의 보유 종목이 {len(held)}개 있습니다. "
+        raise _bad(f"{josa(_quoted(raw), '과와')} 같은 이름의 보유 종목이 {len(held)}개 있습니다. "
                    f"종목 코드 6자리로 입력해 주세요.")
     # 원장에 없는 종목의 이름이면 그 티커로 — 거부 문장이 이름으로 나간다 (`_ticker_label`).
     return named[0] if len(named) == 1 else raw
@@ -535,6 +539,44 @@ def _kr_listing_or_503(raw: str) -> None:
     if not ok:
         logger.error("한국 상장목록이 비어 '%s' 를 확인하지 못했다 — 503 으로 답한다", raw)
         raise HTTPException(status_code=503, detail=KR_LISTING_UNAVAILABLE)
+
+
+US_LISTING_UNAVAILABLE = ("미국 종목 목록을 지금 불러올 수 없어 종목을 확인하지 못했습니다. "
+                          "잠시 뒤 다시 시도해 주세요.")
+
+
+def _us_listing_recheck(sym: str) -> "dict | None":
+    """미국 상장 목록에서 못 찾았을 때 다시 본다 — `_kr_listing_or_503` 의 미국판.
+
+    `ticker_universe.lookup` 은 DB 가 없거나 조회가 실패해도 None 을 준다 ('없음' 과 같은 값).
+    그 None 을 404 로 돌려주면 화면은 있는 종목을 '없는 종목' 으로 놓는다 (2026-11-30 검토).
+    여기서는 실패를 실패로 본다:
+      · 그 심볼 행이 있으면 그 행 (앞 조회가 순간 실패였다)
+      · 목록이 채워져 있는데 그 심볼이 없으면 None — **이때만** 호출자가 404 다
+      · DB 없음 · 조회 실패 · 목록이 비었음 → 503
+    """
+    from backend.db import get_conn, is_available
+    if not is_available():
+        logger.error("미국 상장 목록 확인 불가 (DB 미연결) — '%s' 에 503 으로 답한다", sym)
+        raise HTTPException(status_code=503, detail=US_LISTING_UNAVAILABLE)
+    try:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT ticker, name, is_etf FROM ticker_universe "
+                        "WHERE ticker = %s AND active = TRUE", (sym,))
+            r = cur.fetchone()
+            loaded = True
+            if r is None:
+                cur.execute("SELECT EXISTS (SELECT 1 FROM ticker_universe WHERE active = TRUE)")
+                loaded = bool(cur.fetchone()[0])
+    except Exception as e:
+        raise hidden_http_error(logger, f"미국 상장 목록 확인 ({sym})", e, status_code=503,
+                                message=US_LISTING_UNAVAILABLE)
+    if r is not None:
+        return {"ticker": r[0], "name": r[1] or "", "is_etf": bool(r[2])}
+    if not loaded:
+        logger.error("미국 상장 목록이 비어 '%s' 를 확인하지 못했다 — 503 으로 답한다", sym)
+        raise HTTPException(status_code=503, detail=US_LISTING_UNAVAILABLE)
+    return None
 
 
 def _qty_text(x: float) -> str:
@@ -806,9 +848,8 @@ def add_holding(
         if any(str(k).upper() == resolved for k in ctx.holdings):
             # 사용자 문장 — 한국은 이름, 할 일은 화면의 말로 (예전: "… 이미 존재. PUT으로 수정하세요.")
             _lbl = _ticker_label(resolved)
-            _subj = _josa(_lbl, "은는") if "가" <= _lbl[-1:] <= "힣" else f"{_lbl}은(는)"
             raise HTTPException(status_code=409, detail=(
-                f"{_subj} 이미 보유 중입니다. "
+                f"{josa(_lbl, '은는')} 이미 보유 중입니다. "
                 f"보유 목록의 ✎ 로 수량·평단을 고치거나 매수로 기록해 주세요."))
         if resolved == "CASH":
             if amount > 0:
@@ -997,6 +1038,14 @@ def add_trade_endpoint(
 #
 # 대상은 등록 시드 입금뿐이다. 실제 입금(add_holding CASH)이나 '○○ 보유 등록' 입금을
 # 고치면 그 돈이 실제로 들어온 날이 장부에서 사라진다.
+#
+# **무엇이 시드인지는 출처 표식이 정한다** (`trade_log.origin = 'seed'`, portfolio_repo.ORIGIN_SEED).
+# 시드 입금과 그 입금이 함께 치른 이른 매수가 이 표식을 단다. 메모는 사용자가 고칠 수 있고
+# 같은 글자를 직접 쓸 수도 있다 — 예전에는 '포트폴리오 등록' 메모의 입금이 전부 시드였고,
+# 시드 입금의 메모를 고치면 시드가 사라졌다. 메모로 판정하는 것은 표식이 생기기 전의 행
+# (origin NULL)뿐이다. 이른 매수의 _EARLY_TAG 는 표식과 **함께** 본다 — 표식은 바꿀 수 없고
+# (update_trade_by_id 는 origin 을 그대로 둔다), 날짜를 고쳐 더는 이르지 않은 매수는 꼬리표를
+# 떼어 빠진다 (PUT /trades). 그래서 표식만으로도, 꼬리표만으로도 이른 매수가 아니다.
 _SEED_MEMO = "포트폴리오 등록"
 _EARLY_TAG = "최초 입금에 포함"
 # 금액은 지수 표기도 받는다 — 예전 메모가 `{:g}` 로 적혀 '1.23457e+06' 이 있을 수 있다.
@@ -1012,12 +1061,29 @@ def _num_text(x: float) -> str:
     return s.rstrip("0").rstrip(".") if "." in s else s
 
 
+def _is_seed_row(t: dict) -> bool:
+    """/setup 이 만든 시드 행인가 — 출처 표식으로, 표식 없는 옛 행만 메모로."""
+    origin = t.get("origin")
+    if origin is not None:
+        return origin == ORIGIN_SEED
+    return str(t.get("memo") or "").startswith(_SEED_MEMO)
+
+
 def _seed_deposit(trades: list) -> "dict | None":
+    """등록 시드 입금. 표식(origin='seed') 행이면 **가장 먼저 기록된**(id 가 가장 작은) 것 —
+    /setup 이 처음 쓴 그 입금이다. 날짜로 고르면 시드 표식이 남은 다른 행을 더 이른 날짜의
+    입금으로 바꿨을 때 그 행이 시드를 가로챘다 (2026-11-30 검토: 이른 매수를 09-01 입금 $100 으로
+    고치자 시드가 그 행으로 바뀌어 현금 +$200). 표식 없는 옛 행은 예전처럼 가장 이른 날짜."""
     seeds = [t for t in trades
              if str(t.get("ticker", "")).upper() == "CASH"
              and str(t.get("type", "")).upper() == "DEPOSIT"
-             and str(t.get("memo") or "").startswith(_SEED_MEMO)]
-    return min(seeds, key=lambda t: (str(t["date"])[:10], t.get("id") or 0)) if seeds else None
+             and _is_seed_row(t)]
+    if not seeds:
+        return None
+    marked = [t for t in seeds if t.get("origin") == ORIGIN_SEED and t.get("id") is not None]
+    if marked:
+        return min(marked, key=lambda t: t["id"])
+    return min(seeds, key=lambda t: (str(t["date"])[:10], t.get("id") or 0))
 
 
 def _seed_origin(seed: dict) -> "tuple[str, float, str]":
@@ -1030,9 +1096,14 @@ def _seed_origin(seed: dict) -> "tuple[str, float, str]":
 
 
 def _is_early_buy(t: dict) -> bool:
-    return (str(t.get("type", "")).upper() == "ADD"
+    """최초 입금이 함께 치른 이른 매수인가. 표식(origin='seed')과 꼬리표(_EARLY_TAG)를 같이 본다 —
+    사용자가 메모에 꼬리표 글자를 써도(origin='user') 이른 매수가 아니다. 옛 행(NULL)은 꼬리표만."""
+    if not (str(t.get("type", "")).upper() == "ADD"
             and str(t.get("ticker", "")).upper() != "CASH"
-            and _EARLY_TAG in str(t.get("memo") or ""))
+            and _EARLY_TAG in str(t.get("memo") or "")):
+        return False
+    origin = t.get("origin")
+    return origin is None or origin == ORIGIN_SEED
 
 
 def _seed_resync_plan(trades: list) -> "dict | None":
@@ -1194,6 +1265,8 @@ def _add_trade_locked(body: AddTradeRequest, uid: str, market: str, *,
             "price":  price,
             "memo":   memo,
         }
+        if initial_deposit is not None:
+            record["origin"] = ORIGIN_SEED          # 최초 입금이 치른 매수 (`_is_early_buy`)
         record["id"] = add_trade(record, uid, market=market)
         adjusted = _resync_seed_deposit(uid, market) if initial_deposit is not None else None
         if adjusted is not None:
@@ -1309,12 +1382,19 @@ def _update_trade_locked(trade_id: int, body: "UpdateTradeRequest", uid: str, ma
             price = _parse_price(body.price, market, required=True)
         payload = {"date": _parse_date(body.date, market), "ticker": new_ticker,
                    "type": new_type, "q": q, "price": price, "memo": body.memo}
+        # 유형·종목을 바꾼 행은 **사용자의 새 거래**다 — 서버가 만든 행의 표식(시드·등록 짝 등)을
+        # 이어받지 않는다. 예전에는 표식이 남아, 이른 매수(origin='seed')를 더 이른 날짜의 입금으로
+        # 고치면 그 행이 시드 입금으로 읽혔다 (2026-11-30 검토, 현금 +$200).
+        if (old_trade.get("origin") != ORIGIN_USER
+                and (new_type != old_type
+                     or new_ticker != str(old_trade.get("ticker", "")).upper())):
+            payload["origin"] = ORIGIN_USER
 
         # 시드 입금 자체를 고쳤으면 그 금액이 '포함 매수까지 더한 총액' 이라고 보고 원래
         # 금액을 다시 적는다 — 안 그러면 아래 재계산이 사용자가 고친 금액을 옛 기준으로
         # 덮어쓴다.
         if (str(old_trade.get("ticker", "")).upper() == "CASH"
-                and str(old_trade.get("memo") or "").startswith(_SEED_MEMO)
+                and _is_seed_row(old_trade)
                 and _ORIG_RE.search(str(old_trade.get("memo") or ""))):
             early_sum = sum(float(t["q"] or 0) * float(t.get("price") or 0)
                             for t in all_trades if _is_early_buy(t))
@@ -1620,6 +1700,22 @@ def ticker_search(q: str = "", limit: int = 5, market: str = Depends(market_para
 
 from backend.services.anon_quota import anon_quote_limit as _anon_quote_limit   # ticker_exists 전용 (D-3)
 
+_EXISTS_FAIL_TTL = 60     # 종목 확인 조회가 실패한 심볼을 다시 묻지 않는 초 (그동안 503)
+
+
+def _yf_says_missing(ticker_obj) -> bool:
+    """yfinance 의 빈 `history()` 가 **야후 자신의 '데이터 없음' 답**이었는가.
+
+    yfinance 1.x 는 실패를 삼키고 빈 프레임을 준다. 둘을 가르는 것은 마지막 오류 문구다
+    (`PriceHistory._last_error`): 야후가 응답했으면 그 응답의 오류(`Yahoo error = "No data found,
+    symbol may be delisted"`)가 들어 있고, 요청 자체가 실패했으면(연결·프록시·타임아웃) 응답이
+    없어 그 표시가 없다. 표시가 있을 때만 '없음' 으로 읽는다 — 모르면 '없음' 이 아니다 (§2.3).
+    yfinance 내부 모양이 바뀌어 읽지 못해도 False(→ 확인 불가)다.
+    """
+    ph = getattr(ticker_obj, "_price_history", None)
+    err = str(getattr(ph, "_last_error", None) or "")
+    return "Yahoo error" in err or "Yahoo status_code = 404" in err
+
 
 @router.get("/ticker-exists")
 def ticker_exists(ticker: str = "", market: str = Depends(market_param),
@@ -1672,7 +1768,7 @@ def ticker_exists(ticker: str = "", market: str = Depends(market_param),
         """FMP quote 로 확인. 없는 심볼이면 빈 응답 → False.
 
         조회 자체가 실패하면 None — 캐시에 남지 않고(_cached 는 None 을 다시
-        계산한다) 이번 응답은 '없음' 으로 닫힌다 (§2.3: 확인 불가는 통과가 아니다).
+        계산한다) 이번 응답은 503 으로 닫힌다 (§2.3: 확인 불가는 통과도 '없음' 도 아니다).
         """
         from backend.services import fmp
         try:
@@ -1681,19 +1777,43 @@ def ticker_exists(ticker: str = "", market: str = Depends(market_param),
             logger.warning(f"[ticker-exists] {sym} FMP 확인 실패: {e}")
             return None
 
-    def _check_yfinance() -> bool:
+    def _check_yfinance():
+        """yfinance 로 확인. 행이 있으면 True. 빈 응답은 **야후가 '그런 심볼 없음' 이라고 답했을
+        때만** False (`_yf_says_missing`), 그 밖의 빈 응답·예외는 None(확인 불가) — FMP 와 같다.
+
+        yfinance 1.x 는 네트워크가 끊겨도 예외 대신 빈 프레임을 준다 (2026-11-30 검토 실측:
+        프록시를 막으면 AAPL 이 빈 프레임). 예전에는 그 빈 프레임을 '없는 종목' 으로 1시간
+        캐시했다 — 장애 한 번에 있는 종목이 한 시간 동안 없는 종목이었다."""
         try:
             import yfinance as yf
             from backend.db.market_cache import _yf_sem
+            t = yf.Ticker(sym)
             with _yf_sem:
-                hist = yf.Ticker(sym).history(period="5d")
-            return not hist.empty
+                hist = t.history(period="5d")
         except Exception as e:
-            logger.warning(f"[ticker-exists] {sym} yfinance 확인 실패: {e}")
+            logger.warning(f"[ticker-exists] {sym} yfinance 확인 실패: {type(e).__name__}: {e}")
+            return None
+        if hist is not None and not hist.empty:
+            return True
+        if _yf_says_missing(t):
             return False
+        logger.warning("[ticker-exists] %s yfinance 가 빈 응답인데 야후의 '없음' 답이 아니다 "
+                       "(네트워크·레이트리밋일 수 있다) — 확인 불가로 둔다", sym)
+        return None
 
+    # 확인 불가는 '없음' 이 아니다 (§2.3) — 503 으로 닫고, 같은 심볼을 짧게 쉰다(공급원을 두드리지
+    # 않게). 그 실패는 1시간 캐시에 남지 않는다 (`_cached` 는 None 을 저장값으로 쓰지 않는다).
+    from backend.services.market_data import _cache_get, _cache_put
+    fail_key = f"ticker_exists_fail::{sym}"
+    unavailable = HTTPException(status_code=503,
+                                detail=f"{sym} 종목을 지금 확인하지 못했습니다 — 잠시 뒤 다시 시도해 주세요")
+    if _cache_get(fail_key, _EXISTS_FAIL_TTL) is not None:
+        raise unavailable
     exists = _cached(f"ticker_exists::{sym}", 3600,
                      _check_fmp if fsym is not None else _check_yfinance)
+    if exists is None:
+        _cache_put(fail_key, True)
+        raise unavailable
     return {"ticker": sym, "exists": bool(exists), "name": None}
 
 
@@ -1713,9 +1833,15 @@ def get_ticker_price(ticker: str, _auth: dict = Depends(current_user), market: s
          일별 종가는 스케줄러가 채운다.
       ③ 마지막 수단인 단일 조회도 fast_info 를 부르지 않는다 — 이름은 이미
          상장 목록에 있다.
+
+    **404 와 503 을 가른다.** 404 는 '상장 목록에 없는 종목'(또는 같은 이름이 여럿)뿐이다.
+    목록에 **있는데** 시세만 못 받았으면 503 이다 — 화면(거래 바)은 404 에 종목을 놓고
+    503 에는 종목을 그대로 둔다 (`lib/portfolioInput.priceLookupFailure`). 예전에는 둘 다
+    404 라 출처가 잠깐 흔들리면 있는 종목이 '없는 종목' 이 됐다.
+    문장의 종목은 한국이면 이름이다 (`_ticker_label`, 없으면 상장 목록의 이름).
     """
     from backend.services.live_quotes import get_quote, DEFAULT_MAX_AGE
-    from backend.services.markets import universe_lookup, get_market
+    from backend.services.markets import universe_lookup, get_market, market_of_ticker
 
     sym = ticker.upper().strip()
     if not sym:
@@ -1733,12 +1859,15 @@ def get_ticker_price(ticker: str, _auth: dict = Depends(current_user), market: s
         named = _kr_tickers_by_exact_name(ticker)
         if len(named) > 1:
             raise HTTPException(status_code=404, detail=(
-                f"'{ticker.strip()}' 와(과) 같은 이름의 종목이 {len(named)}개 있습니다. "
+                f"{josa(_quoted(ticker.strip()), '과와')} 같은 이름의 종목이 {len(named)}개 있습니다. "
                 f"목록에서 골라 주세요."))
         if named:
             known = universe_lookup(named[0], market)
         if known is None:
             _kr_listing_or_503(ticker)
+    elif known is None:
+        # 목록 조회 실패·빈 목록은 503 — '목록이 있고 그 심볼이 없다' 일 때만 404 (_us_listing_recheck)
+        known = _us_listing_recheck(sym)
     if known is None:
         raise HTTPException(status_code=404, detail=f"'{ticker.strip()}' 종목을 찾을 수 없습니다")
     # 사용자가 '005930' 만 입력했어도 시세 조회에는 정식 심볼('005930.KS')이 필요하다.
@@ -1763,7 +1892,12 @@ def get_ticker_price(ticker: str, _auth: dict = Depends(current_user), market: s
             "age_sec":       round(float(q.get("age_sec") or 0), 1),
         }
 
-    # 상장은 돼 있는데 시세만 못 받은 경우 — 마지막으로 직접 조회한다.
+    # 상장은 돼 있는데 시세만 못 받은 경우 — 마지막으로 직접 조회한다. 여기서부터의 실패는
+    # 전부 '있는 종목인데 지금 시세를 못 받음' 이라 503 이다 (위 docstring).
+    _lbl = _ticker_label(sym)
+    if _lbl == sym and market_of_ticker(sym) == "KR" and str(known.get("name") or "").strip():
+        _lbl = str(known["name"]).strip()          # 이름 사전이 비었으면 상장 목록의 이름
+    no_quote = f"{_lbl} 시세를 지금 받아오지 못했습니다 — 잠시 뒤 다시 시도해 주세요"
     from backend.services.price_source import fmp_symbol
     fsym = fmp_symbol(sym)
     if fsym is not None:
@@ -1771,14 +1905,15 @@ def get_ticker_price(ticker: str, _auth: dict = Depends(current_user), market: s
         try:
             fq = fmp.quote(fsym)
         except fmp.FMPError as e:
-            raise hidden_http_error(logger, f"현재가 직접 조회 ({sym}, {market}, FMP)", e, status_code=404,
-                                    message=f"{sym} 시세를 받아오지 못했습니다. 잠시 후 다시 시도해 주세요.")
+            raise hidden_http_error(logger, f"현재가 직접 조회 ({sym}, {market}, FMP)", e, status_code=503,
+                                    message=no_quote)
         try:
             px = float((fq or {}).get("price"))
         except (TypeError, ValueError):
             px = None
         if px is None or not (px > 0):
-            raise HTTPException(status_code=404, detail=f"티커 {sym}의 시세가 없습니다")
+            logger.warning("[ticker-price] %s 상장 종목인데 FMP 시세가 비었다 — 503", sym)
+            raise HTTPException(status_code=503, detail=no_quote)
         return {
             "ticker":   sym,
             "price":    round(px, 4),
@@ -1789,7 +1924,8 @@ def get_ticker_price(ticker: str, _auth: dict = Depends(current_user), market: s
         import yfinance as yf
         hist = yf.Ticker(sym).history(period="5d")
         if hist.empty:
-            raise HTTPException(status_code=404, detail=f"티커 {sym}의 시세가 없습니다")
+            logger.warning("[ticker-price] %s 상장 종목인데 yfinance 5일 시세가 비었다 — 503", sym)
+            raise HTTPException(status_code=503, detail=no_quote)
         return {
             "ticker":   sym,
             "price":    round(float(hist["Close"].iloc[-1]), 4),
@@ -1799,10 +1935,9 @@ def get_ticker_price(ticker: str, _auth: dict = Depends(current_user), market: s
     except HTTPException:
         raise
     except Exception as e:
-        # 라이브러리 예외 문구는 로그로만 (routers/_errors.py). 상태 코드는 기존 404 를
-        # 유지한다 — 화면(종목 추가 칸)은 실패를 코드와 무관하게 같은 안내로 처리한다.
-        raise hidden_http_error(logger, f"현재가 직접 조회 ({sym}, {market})", e, status_code=404,
-                                message=f"{sym} 시세를 받아오지 못했습니다. 잠시 후 다시 시도해 주세요.")
+        # 라이브러리 예외 문구는 로그로만 (routers/_errors.py). 있는 종목의 시세 실패라 503.
+        raise hidden_http_error(logger, f"현재가 직접 조회 ({sym}, {market})", e, status_code=503,
+                                message=no_quote)
 
 
 @router.post("/auto-sector")
@@ -1904,7 +2039,7 @@ def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(marke
     # 의미가 다르고, calculate_metrics 가 그 둘을 갈라 판정한다.
     metrics = calculate_metrics(holdings, close_df, equity_curve, raw_df=raw_df,
                                 live=live, market=market, trade_log=trade_log,
-                                twrr_curve=(_rp, equity_curve))
+                                twrr_curve=(_rp, equity_curve), curve_frame=True)
 
     # total_return_pct 를 곡선 마지막 점으로 덮어쓰던 블록을 지웠다.
     #
@@ -1967,8 +2102,10 @@ def get_equity_curve(
         if str(tr.get("ticker", "")).upper() not in ("CASH", "")
     })
     _period = _period_covering_first_trade(trade_log)
+    extended: dict = {}
     close_df = _portfolio_close_df(holdings, period=_period, ttl=300,
-                                   extra_tickers=traded_tickers, market=market)
+                                   extra_tickers=traded_tickers, market=market,
+                                   extended_out=extended)
 
     return_pct, holdings_by_date, initial_equity, cash_events, equity = build_return_pct_curve(
         holdings, trade_log, close_df, market=market)
@@ -1983,8 +2120,10 @@ def get_equity_curve(
 
     # market 을 넘겨야 비교선이 그 시장의 기준 지수가 된다 (US ^GSPC · KR ^KS11).
     # 안 넘기면 기본값 "US" 로 한국 차트에도 S&P 500 이 그려진다.
+    # extended: 마지막 점의 '시간외 가격' 은 시계가 아니라 시간외 체결이 실제로 들어간 칸으로 (O-3)
     return return_pct_to_records(return_pct, holdings_by_date, close_df, trade_markers,
-                                 initial_equity, cash_events, equity, market=market)
+                                 initial_equity, cash_events, equity, market=market,
+                                 extended=extended)
 
 
 @router.get("/holdings-detail")
@@ -2004,6 +2143,7 @@ def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: st
             "pnl_pct": 0.0, "pnl": 0.0,
             "market_value": round(cash_q, 2), "weight": 1.0,
             "price_source": None, "session": None,
+            "ex_dividend": None, "ex_dividend_amount": None,
         }]
     # fill=False: 실제 관측치만 담은 희소 프레임.
     # ffill 된 프레임을 쓰면 유령 행이 '마지막 종가'로 잡혀 변동률이 0%가 된다.
@@ -2017,6 +2157,7 @@ def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: st
     # 표시됐다 — 실측으로 삼성전자가 269,000(전일 종가) 대 259,250(실시간)
     # 으로 3.6% 과대 표시됐다. _get_live_prices 가 티커별로 거른다.
     live = _get_live_prices(tickers)
+    ext_hours = _live_extended(live)
 
     # 희소 프레임(raw_df)에 관측치가 없는 종목을 채울 **ffill 된 종가 프레임**.
     # 안 넘기면 그 종목이 가격 ₩0 행으로 표시되고, 표 합계가 총자산과
@@ -2036,17 +2177,52 @@ def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: st
         t = r.get("ticker")
         if t and t != "CASH":
             r["name"] = names.get(t, t)
-            # 그 종목 거래소의 **지금** 세션 (pre/open/post/closed) — 화면이 시간외
-            # 가격에 표시를 붙인다 (ISSUES O-3). 티커별이다: 한 포트폴리오에 두 시장이
-            # 섞일 수 있고 두 장은 겹치지 않는다 (CLAUDE.md §2.7).
+            # 그 종목 거래소의 **지금** 세션 (pre/open/post/closed). 티커별이다: 한 포트폴리오에
+            # 두 시장이 섞일 수 있고 두 장은 겹치지 않는다 (CLAUDE.md §2.7).
             try:
                 r["session"] = market_session(t)
             except Exception:
                 logger.warning("세션 판정 실패 (%s) — session 을 비운다", t, exc_info=True)
                 r["session"] = None
+            # '시간외 가격' 표시는 시계가 아니라 **값의 출처**로 (ISSUES O-3, 2026-11 검토) —
+            # 실시간가가 시간외 체결일 때만 (`live_prices._is_extended_trade`). 장 마감 뒤의
+            # 실시간가는 대개 그날 정규장 종가다.
+            r["extended_hours"] = bool(r.get("is_live")) and t in ext_hours
         elif t == "CASH":
             r["session"] = None
+            r["extended_hours"] = False
+    _attach_ex_dividend(rows)
     return rows
+
+
+def _attach_ex_dividend(rows: list[dict]) -> None:
+    """행마다 `ex_dividend`(그 행 `as_of` 세션이 배당락일인가 — True/False/None)와
+    `ex_dividend_amount`(주당 배당, 모르면 None)를 붙인다 (운영자 결정 2026-11-30).
+
+    행의 일변동은 수정 종가(배당 포함 총수익)라 배당락일에는 종목 상세의 체결가 등락과
+    배당만큼 다르다 — 값은 그대로 두고 화면이 '배당락' 표시를 단다. 날짜는 그 종목
+    거래소의 날짜(`as_of`: 미국 ET · 한국 KST)다. 등락이 없는 행(시세 없음·지난 종가 채움·
+    CASH)은 설명할 등락이 없어 None. 모르면 None 이다 — 표시가 없을 뿐 지어내지 않는다.
+    """
+    from backend.services.ex_dividend import ex_dividend_entries, ex_dividend_on
+    for r in rows:
+        r["ex_dividend"] = None
+        r["ex_dividend_amount"] = None
+    targets = [r for r in rows
+               if r.get("ticker") not in (None, "CASH")
+               and r.get("chg_pct") is not None and r.get("as_of")]
+    if not targets:
+        return
+    try:
+        entries = ex_dividend_entries([r["ticker"] for r in targets])
+    except Exception:
+        # 표시용 정보다 — 못 구하면 표시를 빼고(None) 표는 그대로 낸다. 실패는 로그로.
+        logger.warning("배당락일 조회 실패 — 보유 표의 배당락 표시를 비운다", exc_info=True)
+        return
+    for r in targets:
+        flag, amt = ex_dividend_on(entries.get(r["ticker"]), r["ticker"], r["as_of"])
+        r["ex_dividend"] = flag
+        r["ex_dividend_amount"] = amt
 
 
 @router.get("/sector-weights")
@@ -2166,11 +2342,11 @@ def setup_portfolio(body: PortfolioSetupRequest, _auth: dict = Depends(current_u
         if body.replace:
             wipe_portfolio(uid, market=market)
 
-        # ① 시드 입금 — 매수금 전액 + 남은 현금
+        # ① 시드 입금 — 매수금 전액 + 남은 현금. 시드는 출처 표식으로 알아본다 (`_is_seed_row`).
         if seed > 0:
             add_trade({"date": first_date, "ticker": "CASH", "type": "DEPOSIT",
                        "q": float(seed), "price": 1.0,
-                       "memo": _SEED_MEMO}, uid, market=market)
+                       "memo": _SEED_MEMO, "origin": ORIGIN_SEED}, uid, market=market)
         # ② 종목 매수 — 매수일 순서대로 기록해 이력이 시간순으로 읽히게 한다
         for r in sorted(rows, key=lambda x: x["date"]):
             add_trade({"date": r["date"], "ticker": r["ticker"], "type": "ADD",

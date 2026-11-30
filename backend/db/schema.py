@@ -227,9 +227,12 @@ END $$;
 
 -- 거래 행의 출처 표식 (2026-11-27). 서버가 만든 행을 **메모 문자열이 아니라** 이 값으로
 -- 알아본다 — 메모는 사용자가 고칠 수 있고, 사용자가 같은 글자를 직접 쓸 수도 있다.
---   'user'          사용자 입력으로 생긴 행 (매수·매도·입출금·✎ 정정·/setup)
+--   'user'          사용자 입력으로 생긴 행 (매수·매도·입출금·✎ 정정·/setup 의 매수)
 --   'registration'  보유 등록의 현금 중립 짝 (POST /holdings/{티커} 의 입금 + 매수)
 --   'reconcile'     옛 계정 정합화 (`cash_ledger.reconciliation_records`)
+--   'seed'          /setup 의 최초 입금 + 그 입금이 함께 치른 이른 매수 (routers/portfolio `_is_seed_row`
+--                   · `_is_early_buy`). 이 값이 생기기 전 'user' 로 남은 개발 DB 행은
+--                   scripts/mark_seed_origin.py 가 고친다
 --   NULL            표식이 생기기 전의 행 — 읽는 쪽이 메모로 판정한다 (price_series)
 ALTER TABLE trade_log ADD COLUMN IF NOT EXISTS origin TEXT;
 

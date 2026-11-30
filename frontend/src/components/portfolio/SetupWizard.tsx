@@ -33,7 +33,7 @@ import {
 import { useTickerNames } from '@/lib/useTickerNames'
 import {
   marketToday, amountInputProps, moneyTotal, isBlankRow,
-  setupBlockers, duplicateTickers, mergeDuplicateRows, serverChecksTyped, typedTickerMiss,
+  setupBlockers, duplicateTickers, mergeDuplicateRows, serverChecksTyped, priceLookupOutcome,
 } from '@/lib/portfolioInput'
 import { setupConflictCode, conflictDetail } from '@/lib/portfolioView'
 
@@ -152,12 +152,14 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
         ...(label == null ? { label: selectionLabel(market, resolved, r.name) } : {}),
       })
     } catch (e) {
-      // 티커 모양으로 친 회사명 한 단어(APPLE)를 서버가 못 찾았고 검색 후보가 있었으면 —
-      // 칸은 그대로, 행 아래에 후보를 보인다 (덜 친 이름과 같은 처리, `typedTickerMiss`).
-      const miss = typedTickerMiss(t, candidates)
-      if (miss) { settle({ loading: false, error: '정확히 일치하는 종목이 없습니다', choices: miss.choices }); return }
-      // 서버가 이유를 말하면 그대로 (없는 종목 / 잠시 후 다시). 없으면 기본 문구.
-      settle({ loading: false, error: stringDetail(e) ?? '확인할 수 없는 종목입니다' })
+      // 거래 바와 같은 처리 (`priceLookupOutcome`). 후보(APPLE → AAPL …)를 보이는 것은 서버가
+      // '그런 종목 없음'(404 류)이라고 답했을 때뿐이다. 503(상장은 돼 있는데 시세를 못 받음 ·
+      // 목록을 못 불러옴)·네트워크 오류는 종목이 없다는 뜻이 아니다 — 예전에는 그때도 후보가
+      // 있으면 "정확히 일치하는 종목이 없습니다" 라고 했다 (2026-11 검토). 칸의 글자는 그대로 두고
+      // 서버의 사유를 보인다. 확인되지 않은 행이라 등록은 막힌다 — 칸을 다시 떠나면 다시 묻는다.
+      const status = (e as { response?: { status?: number } } | null)?.response?.status
+      const out = priceLookupOutcome(label ?? t, status, stringDetail(e), t, candidates)
+      settle({ loading: false, error: out.message, ...(out.choices ? { choices: out.choices } : {}) })
     }
   }
 

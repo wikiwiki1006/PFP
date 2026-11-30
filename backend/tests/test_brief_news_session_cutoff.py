@@ -4,7 +4,8 @@
 1) 'Why It Moved' 가 그 세션 **뒤에** 나온 기사(장 마감 후 실적 발표, 다음 날 아침 기사)를
    원인으로 인용할 수 있었다. `_collect_news` 가 종목별 헤드라인을 받은 그대로 프롬프트에
    실었기 때문이다. 이제 그 종목 시장의 정규 마감(미국 16:00 ET · 한국 15:30 KST)
-   + `_NEWS_CLOSE_GRACE_MIN` 뒤 기사는 버리고, 유예 안 기사는 '장 마감 직후 보도' 로 표시하고,
+   + `_NEWS_CLOSE_GRACE_MIN` 뒤 기사는 버리고, 유예 안 기사는 원인 목록과 다른 '장 마감 뒤
+   보도' 블록에 싣고(조기 폐장일 마감은 13:00 ET — test_brief_after_close_and_early_close.py),
    게시 시각을 못 읽은 기사는 믿지 않고 버린다.
 2) 브리핑 뉴스 시각이 UTC 로 바뀐 채 시간대 없이 `11/26 21:10` 처럼 나갔다 — 미국 장중
    기사가 다음 날 밤 기사로 읽혔다. 이제 `11/26 16:10 ET` · `11/26 15:10 KST`.
@@ -89,6 +90,9 @@ def _items(tz, close_h, close_m):
 def test_collect_news_drops_items_after_the_session_close(monkeypatch, market, ticker, tz, hm):
     raw = _items(tz, *hm)
     monkeypatch.setattr(dr, "_fetch_yf_news", lambda t, max_items=5, until=None: [dict(n) for n in raw])
+    # 한국 종목은 네이버를 먼저 묻는다 — 이 검사는 야후 경로의 컷을 잰다 (네이버는
+    # test_brief_after_close_and_early_close.py).
+    monkeypatch.setattr(dr, "_fetch_naver_stock_news", lambda *a, **k: None, raising=False)
     price_data = {ticker: {"chg_pct": -4.0, "as_of": SESSION.isoformat()},
                   "__session": SESSION.isoformat()}
 
@@ -220,7 +224,10 @@ def test_prompt_marks_post_close_items_and_names_the_zone(market, zone, close):
         {"title": "장중 기사", "publisher": "P", "time": f"11/25 13:00 {zone}", "_after_close": False},
     ]}
     p = dr._build_prompt(holdings, prices, news, market)
-    assert f'"마감 정리 기사" (P, 11/25 16:10 {zone}, 장 마감 직후 보도)' in p
+    # 마감 뒤 기사는 원인 재료(종목 목록)가 아니라 따로 이름 붙은 블록에 간다.
+    cause_block, after_block = p.split(f"[{dr._AFTER_CLOSE_HEADER}]", 1)
+    assert '"마감 정리 기사" (P, 11/25 16:10 ' + zone + ')' in after_block
+    assert '"마감 정리 기사"' not in cause_block
     assert f'"장중 기사" (P, 11/25 13:00 {zone})' in p
     assert f"(출처 / MM/DD HH:MM {zone})" in p
     assert f"마감({close})" in p and "섹션 2의 원인으로 쓰지 말고" in p

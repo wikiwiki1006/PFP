@@ -307,6 +307,7 @@ def test_fresh_detail_with_a_hole_is_not_hardcoded_ok(clock, monkeypatch):
     monkeypatch.setattr(tr, "_chart_history", lambda sym, period: (hist, hist.copy(), False))
     monkeypatch.setattr(tr, "_fundamentals", lambda sym: ({"longName": "삼성전자", "currency": "KRW"}, True))
     monkeypatch.setattr(tr, "_long_closes", lambda sym: None)
+    monkeypatch.setattr(tr, "_raw_year_bars", lambda sym: None)    # 52주 미조정 일봉 — 바깥으로 나가지 않게
     monkeypatch.setattr(tr, "_kr_dividend_yield", lambda sym, price: None)
     monkeypatch.setattr(tr, "_build_optimizer_block", lambda *a, **k: {})
     monkeypatch.setattr(ta, "get_cached", lambda *a, **k: None)

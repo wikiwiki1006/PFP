@@ -74,7 +74,8 @@ def _num_out(x):
 ORIGIN_USER = "user"
 ORIGIN_REGISTRATION = "registration"     # 보유 등록의 현금 중립 짝 (입금 + 매수)
 ORIGIN_RECONCILE = "reconcile"           # 옛 계정 정합화 (`cash_ledger.reconciliation_records`)
-TRADE_ORIGINS = (ORIGIN_USER, ORIGIN_REGISTRATION, ORIGIN_RECONCILE)
+ORIGIN_SEED = "seed"                     # /setup 최초 입금 + 그 입금이 함께 치른 이른 매수 (routers/portfolio)
+TRADE_ORIGINS = (ORIGIN_USER, ORIGIN_REGISTRATION, ORIGIN_RECONCILE, ORIGIN_SEED)
 
 
 # ── Holdings ───────────────────────────────────────────────────────────────────
@@ -201,7 +202,13 @@ def user_write_lock(user_id: "str | None" = None):
 
     conn = None
     try:
-        conn = pool.getconn()
+        # get_conn 과 같은 검증된 꺼내기 (ping · 죽은 유휴 커넥션은 버리고 다음 것). 예전에는
+        # pool.getconn() 을 바로 써서, 쉬는 동안 끊긴 유휴 커넥션을 받으면 아래 락 문장이 실패해
+        # 503 이었다 — 남겨 두는 유휴가 8개라 쉬고 난 뒤 쓰기가 연속 8번 503 (검증 2026-11-30).
+        # ping 이 연 트랜잭션 안에서 바로 락을 건다 — 트랜잭션 락 그대로다.
+        conn = _db.checkout(pool)
+        if conn is None:
+            raise RuntimeError("살아 있는 커넥션을 얻지 못했다")
         if conn.autocommit:
             conn.autocommit = False
         with conn.cursor() as cur:
@@ -375,16 +382,23 @@ def update_trade_by_id(trade_id: int, record: dict, user_id: "str | None" = None
     False 의 뜻을 하나로 좁혔다. 예전에는 DB 미연결·쿼리 실패도 False 였는데,
     호출자(`routers/portfolio.py`)가 그걸 404 "거래 내역 없음" 으로 바꾼다.
     DB 가 흔들리는 동안 사용자는 자기 거래가 사라졌다는 말을 듣고, 새로고침하면
-    그대로 있다. 실패는 실패로 올린다 (§1.3)."""
+    그대로 있다. 실패는 실패로 올린다 (§1.3).
+
+    `origin` 은 record 에 있을 때만 바꾼다 (없으면 그대로). 유형·종목을 바꾼 수정은 호출자가
+    'user' 로 내린다 — 서버가 만든 행의 표식이 사용자의 새 거래에 남지 않게 (2026-11-30)."""
     user_id = require_uid(user_id)
     if not is_available():
         raise RuntimeError("DB 미연결 — 거래 이력을 수정할 수 없다")
+    origin = record.get("origin")
+    if origin is not None and origin not in TRADE_ORIGINS:
+        raise ValueError(f"알 수 없는 거래 출처: {origin!r}")
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """UPDATE trade_log
-                       SET trade_date=%s, ticker=%s, trade_type=%s, qty=%s, price=%s, memo=%s
+                       SET trade_date=%s, ticker=%s, trade_type=%s, qty=%s, price=%s, memo=%s,
+                           origin=COALESCE(%s, origin)
                        WHERE id=%s AND user_id=%s AND market=%s""",
                     (
                         record.get("date"),
@@ -393,6 +407,7 @@ def update_trade_by_id(trade_id: int, record: dict, user_id: "str | None" = None
                         _num_in(record.get("q", 0), "수량"),
                         _num_in(record.get("price"), "단가"),
                         record.get("memo"),
+                        origin,
                         trade_id,
                         user_id,
                         market,

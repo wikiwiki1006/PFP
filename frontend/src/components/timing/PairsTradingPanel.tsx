@@ -17,6 +17,7 @@ import {
   axisTickFormatter, formatUnitPrice, priceDomain, priceUnitOf, roundTicks, sharedAxisStyles,
 } from '@/lib/priceAxis'
 import { toKoSector } from '@/lib/sectors'
+import { matchSectorBadges, pairsSectorNote } from './pairsSector'
 import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
 import { useTickerSearch } from '@/lib/useTickerSearch'
 import { retryUnlessClientError } from '@/lib/queryRetry'
@@ -239,15 +240,22 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
             <span className="font-bold text-[#3b82f6]">{displayTicker(activePair, names)}</span>
             {(() => {
               const m = q.data.matches.find(x => x.ticker === activePair)
-              return m ? (
+              const badge = m ? matchSectorBadges(m, q.data.base_sector) : null
+              return m && badge ? (
                 <>
-                  {m.sector && m.sector !== 'Unknown' && (
+                  {badge.sector && (
                     <span className={`text-[10px] px-1.5 py-0.5 rounded border ${
-                      m.sector === q.data.base_sector
+                      !badge.other
                         ? 'bg-[#10b981]/10 text-[#10b981] border-[#10b981]/20'
                         : 'bg-[#3b82f6]/10 text-[#3b82f6] border-[#3b82f6]/20'
                     }`}>
-                      {toKoSector(m.sector)}
+                      {badge.sector}
+                    </span>
+                  )}
+                  {/* 같은 섹터 후보가 모자라 채운 종목 (Q-13) */}
+                  {badge.other && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded border bg-[#f59e0b]/10 text-[#f59e0b] border-[#f59e0b]/25">
+                      {badge.other}
                     </span>
                   )}
                   <span className="text-[11px] text-[#64748b]">
@@ -274,9 +282,15 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
 
           {/* 상위 5개 유사 종목 클릭 버튼 */}
           <div>
-            <div className="text-[10px] text-[#374151] font-bold tracking-widest uppercase mb-1.5">유사 종목 Top 5</div>
+            <div className="text-[10px] text-[#374151] font-bold tracking-widest uppercase mb-1.5">유사 종목 Top 5 · 같은 섹터 우선</div>
+            {(() => {
+              const note = pairsSectorNote(q.data)
+              return note ? <div className="text-[10px] text-[#f59e0b] mb-1.5">{note}</div> : null
+            })()}
             <div className="flex flex-wrap gap-1.5">
-              {q.data.matches.map(m => (
+              {q.data.matches.map(m => {
+                const badge = matchSectorBadges(m, q.data.base_sector)
+                return (
                 <button
                   key={m.ticker}
                   onClick={() => setSelectedPair(m.ticker)}
@@ -288,15 +302,19 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
                 >
                   <span>{displayTicker(m.ticker, names)}</span>
                   <span className="ml-1 text-[10px] opacity-60">{m.correlation.toFixed(2)}</span>
-                  {m.sector && m.sector !== 'Unknown' && (
+                  {badge.sector && (
                     <span className={`ml-1 text-[9px] opacity-70 ${
-                      m.sector === q.data.base_sector ? 'text-[#10b981]' : ''
+                      !badge.other ? 'text-[#10b981]' : ''
                     }`}>
-                      {toKoSector(m.sector)}
+                      {badge.sector}
                     </span>
                   )}
+                  {badge.other && (
+                    <span className="ml-1 text-[9px] font-sans text-[#f59e0b]">{badge.other}</span>
+                  )}
                 </button>
-              ))}
+                )
+              })}
             </div>
           </div>
 

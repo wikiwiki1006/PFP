@@ -11,6 +11,7 @@ import { retryUnlessClientError } from '@/lib/queryRetry'
 import { stringDetail } from '@/components/serverError'
 import TechLwcChart, { type TechOverlays } from './TechLwcChart'
 import AsOfBadge from './AsOfBadge'
+import { addMonths, paddingDates, weekMonday } from './calendarDays'
 
 // ── debounce hook ─────────────────────────────────────────────────────────────
 function useDebounced<T>(value: T, ms = 700): T {
@@ -23,19 +24,13 @@ function useDebounced<T>(value: T, ms = 700): T {
 }
 
 // ── weekly aggregation ────────────────────────────────────────────────────────
-function weekMonday(d: Date): string {
-  const dow  = d.getDay()
-  const diff = dow === 0 ? -6 : 1 - dow
-  const m    = new Date(d)
-  m.setDate(d.getDate() + diff)
-  return m.toISOString().split('T')[0]
-}
-
+// 날짜 계산은 달력 날짜로 (calendarDays) — UTC 로 읽고 브라우저 시간대로 요일을 세면 미국
+// 시간대에서 월요일이 일요일로 읽혀 주 경계가 하루 밀렸다.
 function aggregateWeekly(data: TechnicalChartPoint[]): TechnicalChartPoint[] {
   if (!data.length) return []
   const weeks = new Map<string, TechnicalChartPoint[]>()
   for (const d of data) {
-    const k = weekMonday(new Date(d.date))
+    const k = weekMonday(d.date)
     if (!weeks.has(k)) weeks.set(k, [])
     weeks.get(k)!.push(d)
   }
@@ -69,13 +64,9 @@ function addPadding(data: TechnicalChartPoint[], n: number, weekly: boolean): Te
   if (!data.length || n <= 0) return data
   const last   = data[data.length - 1]
   const result = [...data]
-  const cur    = new Date(last.date)
-  let added    = 0
-  while (added < n) {
-    cur.setDate(cur.getDate() + (weekly ? 7 : 1))
-    if (!weekly && (cur.getDay() === 0 || cur.getDay() === 6)) continue
+  for (const date of paddingDates(last.date, n, weekly)) {
     result.push({
-      date:       cur.toISOString().split('T')[0],
+      date,
       open:       null,
       high:       null,
       low:        null,
@@ -90,7 +81,6 @@ function addPadding(data: TechnicalChartPoint[], n: number, weekly: boolean): Te
       ma120:      null,
       resistance: null,
     })
-    added++
   }
   return result
 }
@@ -215,9 +205,7 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
   const names = useTickerNames()
   const visible  = useMemo(() => {
     if (!isMobile || series.length === 0) return series
-    const cutoff = new Date(series[series.length - 1].date)
-    cutoff.setMonth(cutoff.getMonth() - 6)
-    const from = cutoff.toISOString().slice(0, 10)
+    const from = addMonths(series[series.length - 1].date, -6)
     const sliced = series.filter(p => p.date >= from)
     // 잘라 낸 결과가 너무 짧으면(데이터가 6개월치도 없을 때) 원본을 쓴다.
     return sliced.length >= 2 ? sliced : series

@@ -299,7 +299,17 @@ def test_minute_volume_sum_of_zero_is_not_a_volume(monkeypatch):
     data = pd.DataFrame([[1470.0 + i, 50_000.0 + i, 0.0, 10.0] for i in range(5)],
                         index=idx, columns=cols)
     import yfinance
-    monkeypatch.setattr(yfinance, "download", lambda *a, **k: data)
+
+    # _poll_yf 는 티커마다 차트 요청 하나다 (yf.Ticker.history + history_metadata).
+    class _T:
+        history_metadata = None
+
+        def __init__(self, sym):
+            self.sym = sym
+
+        def history(self, **kw):
+            return data.xs(self.sym, axis=1, level=1)
+    monkeypatch.setattr(yfinance, "Ticker", _T)
     q = lq._poll_yf(["USDKRW=X", "^N225"])
     assert "volume" not in q["USDKRW=X"], "거래량 0 을 값으로 저장했다"
     assert q["^N225"]["volume"] == 50.0

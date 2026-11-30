@@ -69,6 +69,21 @@ def uses_us_session_calendar(ticker: str) -> bool:
 _HOLIDAY_ERROR_LOGGED: set[int] = set()
 
 
+# 규칙 밖의 NYSE 임시 휴장 (국가 애도일·재해). 규칙으로는 구할 수 없어 표로 둔다 — 보관 5년
+# 안의 날짜가 빠지면 저장 가드가 그날 ffill 가짜 종가를 받고, 기대 세션이 존재하지 않는 날을
+# 가리켜 그 다음 날까지 모든 미국 종목이 '뒤처짐' 이 된다 (2026-11-30 검토: 2025-01-09 카터 애도일).
+# **새 임시 휴장이 발표되면 여기에 날짜를 더한다** (출처: NYSE 공지 · nyse.com/markets/hours-calendars).
+# 임시 조기 폐장은 `_early_closes_for_year` 가 규칙만 안다 — 필요하면 그쪽에 같은 방식의 표를 둔다.
+_US_ADHOC_CLOSURES: frozenset[date] = frozenset({
+    date(2001, 9, 11), date(2001, 9, 12), date(2001, 9, 13), date(2001, 9, 14),  # 9·11
+    date(2004, 6, 11),                       # 레이건 애도일
+    date(2007, 1, 2),                        # 포드 애도일
+    date(2012, 10, 29), date(2012, 10, 30),  # 허리케인 샌디
+    date(2018, 12, 5),                       # 부시(41대) 애도일
+    date(2025, 1, 9),                        # 카터 애도일
+})
+
+
 @lru_cache(maxsize=256)
 def _holidays_for_year(year: int) -> frozenset[date]:
     """해당 연도의 NYSE 정기 휴장일 집합 (연도별 메모이제이션)."""
@@ -107,7 +122,8 @@ def _holidays_for_year(year: int) -> frozenset[date]:
     # 장 상태 판정은 오류가 그대로 드러난다.
     try:
         days = _NYSECalendar().holidays(f"{year}-01-01", f"{year}-12-31")
-        return frozenset(d.date() for d in days)
+        return frozenset(d.date() for d in days) | frozenset(
+            d for d in _US_ADHOC_CLOSURES if d.year == year)
     except Exception:
         if year not in _HOLIDAY_ERROR_LOGGED:        # 호출마다 쏟아지지 않게 연도당 한 번
             _HOLIDAY_ERROR_LOGGED.add(year)
@@ -172,21 +188,87 @@ def is_us_trading_day(d: date) -> bool:
     return d not in _holidays_for_year(d.year)
 
 
+# ── 조기 폐장 (13:00 ET) ─────────────────────────────────────────────────────
+#
+# NYSE 는 1년에 2~3번 13:00 ET 에 정규장을 닫는다 (시간외 late trading 도 20:00 이
+# 아니라 17:00 에 끝난다 — nyse.com/markets/hours-calendars 각주). 예전에는 16:00
+# 하나만 알아서, 2026-11-27(추수감사절 다음 날) 13:00~16:00 ET 에 이미 끝난 세션을
+# '장중' 으로 표시하고 last_completed_session 이 직전 세션(11-25)에 머물렀다.
+#
+# 규칙 (2026~2028 공식 달력과 대조):
+#   · 추수감사절 다음 날(금) — 매년
+#   · 7월 3일 — 그날이 거래일일 때만. 7/4 가 토요일이면 7/3(금)이 대체 휴장이라
+#     조기 폐장이 없고(2026), 7/4 가 일·월요일이면 7/3 은 주말이다(2027 은 7/2 금요일
+#     정상 마감). 2028-07-03(월)은 조기 폐장.
+#   · 12월 24일 — 그날이 거래일일 때만. 12/25 가 토요일이면 12/24(금)이 대체 휴장
+#     (2027), 12/25 가 일·월요일이면 12/24 는 주말이다.
+# 임시 결정(국가 애도일 휴장·특별 조기 폐장)은 규칙이 아니라 이 표에 없다.
+_EARLY_CLOSE     = _dtime(13, 0)
+_EARLY_EXT_CLOSE = _dtime(17, 0)
+
+
+@lru_cache(maxsize=256)
+def _early_closes_for_year(year: int) -> frozenset[date]:
+    """해당 연도의 NYSE 조기 폐장일 (13:00 ET)."""
+    nov1 = date(year, 11, 1)
+    thanksgiving = nov1 + timedelta(days=(3 - nov1.weekday()) % 7 + 21)   # 넷째 목요일
+    days = {thanksgiving + timedelta(days=1)}
+    for d in (date(year, 7, 3), date(year, 12, 24)):
+        if is_us_trading_day(d):
+            days.add(d)
+    return frozenset(days)
+
+
+def is_us_early_close(d: date) -> bool:
+    """그 날이 NYSE 조기 폐장일(13:00 ET)인지."""
+    if hasattr(d, "date") and not isinstance(d, date):
+        d = d.date()  # type: ignore[assignment]
+    if isinstance(d, datetime):
+        d = d.date()
+    return d in _early_closes_for_year(d.year)
+
+
+def us_close_time(d: date) -> _dtime:
+    """그 날 NYSE 정규장 마감 시각 (ET) — 보통 16:00, 조기 폐장일 13:00.
+
+    마감을 기준으로 자르는 곳(종가 확정·뉴스 마감 컷·캐시 초기화)은 16:00 을 직접
+    쓰지 말고 이것을 부른다.
+    """
+    return _EARLY_CLOSE if is_us_early_close(d) else _MARKET_CLOSE
+
+
+def us_close_datetime(d: date) -> datetime:
+    """그 날 정규장 마감 시각 (ET 시간대가 붙은 datetime)."""
+    if isinstance(d, datetime):
+        d = d.date()
+    return datetime.combine(d, us_close_time(d), tzinfo=ET)
+
+
+def _as_et(n: datetime) -> datetime:
+    """시간대가 붙은 시각은 ET 로 바꾼다. 없는 시각은 이미 ET 현지 시각으로 본다.
+
+    예전에는 붙은 시간대를 그대로 읽어 20:30Z(= 15:30 ET)를 '20:30 → 오늘 마감 뒤' 로 봤다.
+    """
+    if n.tzinfo is not None and ET is not None:
+        return n.astimezone(ET)
+    return n
+
+
 def us_market_status(now: Optional[datetime] = None) -> Literal["pre", "open", "post", "closed"]:
     """현재 미국 증시 상태.
 
     closed — 오늘이 거래일이 아님 (주말·공휴일)
     pre    — 거래일이지만 09:30 ET 이전
-    open   — 09:30 ~ 16:00 ET
-    post   — 16:00 ET 이후
+    open   — 09:30 ~ 마감(16:00 ET, 조기 폐장일 13:00 ET)
+    post   — 마감 이후
     """
-    n = now or now_et()
+    n = _as_et(now) if now is not None else now_et()
     if not is_us_trading_day(n.date()):
         return "closed"
     t = n.time()
     if t < _MARKET_OPEN:
         return "pre"
-    if t < _MARKET_CLOSE:
+    if t < us_close_time(n.date()):
         return "open"
     return "post"
 
@@ -205,22 +287,24 @@ def is_us_extended_hours(now: Optional[datetime] = None) -> bool:
 
     정규장 마감 후에도 20:00 ET 까지는 시간외 거래로 가격이 실제로 움직인다.
     이 시간대 밖(심야·주말·공휴일)에는 가격이 고정이므로 캐시를 재수집할 필요가 없다.
+    조기 폐장일에는 시간외(late trading)도 17:00 ET 에 끝난다.
     """
-    n = now or now_et()
+    n = _as_et(now) if now is not None else now_et()
     if not is_us_trading_day(n.date()):
         return False
-    return _EXT_OPEN <= n.time() < _EXT_CLOSE
+    ext_close = _EARLY_EXT_CLOSE if is_us_early_close(n.date()) else _EXT_CLOSE
+    return _EXT_OPEN <= n.time() < ext_close
 
 
 def last_completed_session(now: Optional[datetime] = None) -> date:
     """마지막으로 **종가가 확정된** 거래일.
 
-    오늘이 거래일이고 16:00 ET 를 지났으면 오늘, 아니면 직전 거래일.
-    장전·장중·주말·공휴일에는 모두 '직전에 끝난 거래일'을 가리킨다.
+    오늘이 거래일이고 마감(16:00 ET, 조기 폐장일 13:00 ET)을 지났으면 오늘,
+    아니면 직전 거래일. 장전·장중·주말·공휴일에는 모두 '직전에 끝난 거래일'을 가리킨다.
     """
-    n = now or now_et()
+    n = _as_et(now) if now is not None else now_et()
     d = n.date()
-    if is_us_trading_day(d) and n.time() >= _MARKET_CLOSE:
+    if is_us_trading_day(d) and n.time() >= us_close_time(d):
         return d
     d -= timedelta(days=1)
     for _ in range(15):  # 연휴가 아무리 길어도 15일 내에 거래일 존재
@@ -238,7 +322,7 @@ def us_price_cutoff(now: Optional[datetime] = None) -> date:
     아직 거래가 없었다는 뜻이므로 → 마지막 확정 거래일까지만 인정한다.
     이 규칙이 "장전 유령행"을 값 비교가 아닌 **캘린더 기준**으로 잘라낸다.
     """
-    n = now or now_et()
+    n = _as_et(now) if now is not None else now_et()
     d = n.date()
     if is_us_trading_day(d) and n.time() >= _MARKET_OPEN:
         return d
@@ -256,6 +340,11 @@ def us_price_cutoff(now: Optional[datetime] = None) -> date:
 
 _KRX_OPEN  = _dtime(9, 0)
 _KRX_CLOSE = _dtime(15, 30)
+# 같은 날 한국 일봉을 **확정 종가**로 믿는 시각. 정규장은 15:30 동시호가로 끝나지만 야후
+# 한국 시세는 약 20분 늦어, 그 전의 같은 날 일봉은 동시호가 전 값일 수 있다 (운영 11-27
+# 삼성전자 15:45 저장 178,800 · 공식 179,100). 캘린더(`last_completed_kr_session`)는 15:30,
+# 확정 판정(`last_settled_kr_session` · `is_kr_day_settled`)은 이 시각이다.
+KR_SETTLE_AT = _dtime(16, 0)
 
 
 # 캘린더를 지수 하나로 만들지 않는다.
@@ -532,6 +621,69 @@ def last_completed_kr_session(now: Optional[datetime] = None) -> date:
     return d
 
 
+def is_kr_day_settled(day: date, now: Optional[datetime] = None) -> bool:
+    """그 날의 한국 일봉 종가를 공식 종가로 믿어도 되는가 — 지난날이거나, 오늘 16:00 KST 뒤.
+
+    시각만 본다 (거래일 여부는 묻지 않는다 — 그건 캘린더의 몫이다).
+    """
+    n = now or now_kst()
+    if n.tzinfo is not None:
+        n = n.astimezone(KST)
+    if isinstance(day, datetime):
+        day = day.date()
+    return day < n.date() or (day == n.date() and n.time() >= KR_SETTLE_AT)
+
+
+def kr_settle_datetime(day: date) -> datetime:
+    """그 날의 한국 확정 시각 (16:00 KST, 시간대가 붙은 datetime)."""
+    if isinstance(day, datetime):
+        day = day.date()
+    return datetime.combine(day, KR_SETTLE_AT, tzinfo=KST)
+
+
+def last_settled_kr_session(now: Optional[datetime] = None) -> date:
+    """한국의 마지막 **확정** 세션 — 오늘은 16:00 KST(`KR_SETTLE_AT`)를 지나야 든다.
+
+    `last_completed_kr_session` 은 15:30(정규장 마감)에 오늘로 넘어간다. 그 사이의 같은 날
+    일봉은 동시호가 전 값이라, 저장 가드·신선도·기준일 판정은 이 함수를 쓴다
+    (`market_cache.save_prices_to_db` · `get_stale_tickers` · `market_data.last_session_for` ·
+    `price_series._is_behind_own_market` · `routers/signals` 의 신호 점수 기준일).
+    """
+    n = now or now_kst()
+    if n.tzinfo is not None:
+        n = n.astimezone(KST)
+    d = last_completed_kr_session(n)
+    if d == n.date() and not is_kr_day_settled(d, n):
+        # 그날 09:00 에 물으면 '직전에 끝난 세션' 이다
+        d = last_completed_kr_session(datetime.combine(d, _KRX_OPEN, tzinfo=n.tzinfo))
+    return d
+
+
+def seconds_until_settle(ticker: str, now: Optional[datetime] = None) -> Optional[float]:
+    """이 티커의 **오늘 세션이 확정되기까지** 남은 초. 이미 확정됐거나 오늘 세션이 없거나
+    캘린더가 없는 티커(24시간 자산·해외)면 None.
+
+    확정 시각: 한국 16:00 KST(`KR_SETTLE_AT`), 미국 그날 마감(`us_close_datetime`, 조기 폐장 13:00 ET).
+    확정 전에 받은 일봉·거래량을 담는 캐시가 그 시각을 넘어 살지 않게 수명을 자르는 데 쓴다 —
+    5분·15분짜리 사본이 16:00 직후 '확정 값' 으로 읽혔다 (2026-11-30 검토).
+    """
+    if uses_kr_session_calendar(ticker):
+        n = now or now_kst()
+        n = n.astimezone(KST) if n.tzinfo is not None else n.replace(tzinfo=KST)
+        settle = kr_settle_datetime(n.date())
+    elif uses_us_session_calendar(ticker):
+        n = _as_et(now) if now is not None else now_et()
+        if n.tzinfo is None:
+            n = n.replace(tzinfo=ET)
+        if not is_us_trading_day(n.date()):
+            return None
+        settle = us_close_datetime(n.date())
+    else:
+        return None
+    left = (settle - n).total_seconds()
+    return left if left > 0 else None
+
+
 # 도쿄증권거래소. 2024-11 에 종가가 15:00 → 15:30 으로 연장됐다.
 # 11:30~12:30 점심 휴장이 있지만 세션 안으로 둔다 — 그 한 시간을 'closed' 로
 # 부르면 장중인데 마감으로 표시된다.
@@ -587,7 +739,7 @@ def next_close_reset(market: str, now: Optional[datetime] = None,
     끝나고 종가가 들어올 여유를 둔 뒤에 다음 날 분을 새로 만든다. 첫 사용처는
     포트폴리오 최적화의 종목별 AI 뷰 재사용이다.
 
-      미국  거래일 16:00 ET + delay. NYSE 캘린더는 규칙이라 미래 날짜도 맞다.
+      미국  거래일 16:00 ET(조기 폐장일 13:00 ET) + delay. NYSE 캘린더는 규칙이라 미래 날짜도 맞다.
       한국  평일 15:30 KST + delay. 관측 캘린더(_krx_trading_days)는 **미래를
             모르므로** 평일만 본다. 공휴일에는 거래가 없는 날 한 번 더
             초기화될 뿐이라 해가 없다 — 반대로 관측 캘린더를 쓰면 오늘이
@@ -600,11 +752,11 @@ def next_close_reset(market: str, now: Optional[datetime] = None,
     """
     m = str(market).upper()
     if m == "KR":
-        tz, close = KST, _KRX_CLOSE
+        tz, close_of = KST, (lambda d: _KRX_CLOSE)       # noqa: E731
         is_session_day = lambda d: d.weekday() < 5          # noqa: E731
         default_now = now_kst
     elif m == "US":
-        tz, close = ET, _MARKET_CLOSE
+        tz, close_of = ET, us_close_time
         is_session_day = is_us_trading_day
         default_now = now_et
     else:
@@ -616,7 +768,7 @@ def next_close_reset(market: str, now: Optional[datetime] = None,
     d = n.date()
     for _ in range(20):          # 연휴가 아무리 길어도 20일 안에 거래일이 있다
         if is_session_day(d):
-            candidate = datetime.combine(d, close, tzinfo=tz) + timedelta(minutes=delay_minutes)
+            candidate = datetime.combine(d, close_of(d), tzinfo=tz) + timedelta(minutes=delay_minutes)
             if candidate > n:
                 return candidate
         d += timedelta(days=1)

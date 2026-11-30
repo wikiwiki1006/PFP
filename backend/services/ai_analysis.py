@@ -245,9 +245,10 @@ def _closed_and_current(ticker: str, quote: dict) -> bool:
 def _live_market_quotes(tickers: list[str]) -> dict[str, dict]:
     """시나리오 입력용 실시간 시세 — 상단 시세 띠와 같은 출처 (`live_quotes`, 60초 캐시).
 
-    반환 {ticker: {"price", "prev", "pct", "at"(UTC datetime)}}. `pct` 는 띠가 그리는
+    반환 {ticker: {"price", "prev", "pct", "at"(UTC datetime), "as_of"}}. `pct` 는 띠가 그리는
     `change_1d_pct` 그대로다 (직전 거래일 종가 대비). 못 받았거나 묵은 티커는 빠진다 —
-    호출자가 일봉 종가로 메우고 **그렇게 적는다**.
+    호출자가 일봉 종가로 메우고 **그렇게 적는다**. `as_of` 는 일별 관측값(국채 금리)의
+    관측일('YYYY-MM-DD'), 실시간 틱이면 None — 그 줄은 시각이 아니라 날짜로 적는다.
 
     예전 시나리오 입력은 일봉 DB 의 마지막 두 관측치였다. 장중이면 어제 종가이고, 24시간
     자산은 주말 행을 지운 탓에 기준일까지 어긋나, 같은 시각 상단 띠와 BTC 가 $58,883
@@ -313,11 +314,34 @@ def _live_market_quotes(tickers: list[str]) -> dict[str, dict]:
             pct = (px / prev - 1) * 100
         if prev is None and pct is not None and pct > -100:
             prev = px / (1 + pct / 100)
+        # 일별 관측값(국채 금리 — FMP treasury-rates)은 받은 시각이 아니라 **관측일**이 기준이다.
+        # age_sec 0 만 보고 '오늘 HH:MM 실시간' 으로 적었다 (live_quotes._poll_treasury).
+        as_of = str(q.get("as_of") or "")[:10] or None
         out[t] = {"price": px, "prev": prev, "pct": pct,
-                  "at": now - timedelta(seconds=max(age, 0.0))}
+                  "at": now - timedelta(seconds=max(age, 0.0)), "as_of": as_of}
     if stale:
         logger.warning("실시간 시세가 묵어 일봉 종가로 대체: %s", stale[:10])
     return out
+
+
+def _weekday_rows_only(ticker: str, s):
+    """일봉 시리즈에서 주말 행을 뺀다 — **주말에 거래가 없는 티커만.**
+
+    평일 세션 캘린더(`market_data.session_calendar_of` 가 'US'·'KR'·None)인 티커와 환율·
+    선물(주말 휴장)은 주말 행이 ffill·NaN 행이라 빼야 '0% 변동' 이 안 생긴다. 암호화폐는
+    주말에도 거래한다 — 예전에는 모든 티커의 주말 행을 지워 일요일에 BTC 가 목→금
+    등락으로 'd/d' 에 실렸다.
+    """
+    try:
+        from backend.services.market_data import session_calendar_of
+        cal = session_calendar_of(ticker)
+    except Exception:
+        logger.warning("세션 캘린더 판정 실패 (%s) — 주말 행을 뺀다", ticker, exc_info=True)
+        cal = None
+    t = str(ticker).upper().strip()
+    if cal == "24H" and not t.endswith(("=X", "=F")):
+        return s                     # 암호화폐 — 매일 거래한다
+    return s[s.index.dayofweek < 5]
 
 
 def _fmt_live_as_of(at, market: str) -> str:
@@ -442,16 +466,13 @@ def gather_yfinance_market_data(market: str = "US") -> str:
                 # 안 됐다. DB 에 없는 티커는 그냥 빠지므로 더 물어서 손해는 없다.
                 df_cache = get_prices_from_db(all_tickers, "5d", fill=False)
                 if df_cache is not None and not df_cache.empty:
-                    # 주말 행 제거: 장이 열리지 않는 날은 ffill 값과 동일해 0% 변동률 오류 발생
-                    df_cache = df_cache[df_cache.index.dayofweek < 5]
-                if df_cache is not None and not df_cache.empty:
                     # 티커마다 **실제 관측치** 마지막 둘을 고른다. 프레임의 행
                     # 위치로 고르면 24/7 자산 하나가 인덱스를 오늘까지 끌어와
                     # 주식 티커의 '마지막 행' 이 빈 칸이 된다.
                     for t in all_tickers:
                         if t in live or t not in df_cache.columns:
                             continue
-                        s = df_cache[t].dropna()
+                        s = _weekday_rows_only(t, df_cache[t]).dropna()
                         if len(s) >= 1:
                             cur_price[t] = float(s.iloc[-1])
                             close_day[t] = str(s.index[-1])[:10]
@@ -476,8 +497,6 @@ def gather_yfinance_market_data(market: str = "US") -> str:
                 from backend.services.price_source import download_close
                 closes = download_close(all_tickers, "5d")
                 if closes is not None and not closes.empty:
-                    # 주말(토·일) 행 제거 — NaN 행이나 ffill 값이 0% 변동률로 읽히지 않게
-                    closes = closes[closes.index.dayofweek < 5]
                     if not closes.empty:
                         # ①과 같은 이유로 티커별 실제 관측치에서 고른다. 행
                         # 위치로 고르면 한 자산이 오늘 행을 만들었을 때 나머지
@@ -485,7 +504,7 @@ def gather_yfinance_market_data(market: str = "US") -> str:
                         for t in all_tickers:
                             if t in live or t not in closes.columns:
                                 continue
-                            s = closes[t].dropna()
+                            s = _weekday_rows_only(t, closes[t]).dropna()
                             if len(s) >= 1:
                                 cur_price[t] = float(s.iloc[-1])
                                 close_day[t] = str(s.index[-1])[:10]
@@ -511,7 +530,11 @@ def gather_yfinance_market_data(market: str = "US") -> str:
             # 출처를 적는다. 실시간과 일봉 종가가 섞이면 줄마다 어느 쪽인지 적는다 —
             # 장중에 한 줄은 지금 값, 옆 줄은 어제 종가인데 표시가 없으면 모델은 둘을
             # 같은 시각의 값으로 읽는다 (§2.3).
-            live_used = [t for t in all_tickers if t in live]
+            # 일별 관측값(국채 금리)은 시세 캐시에서 왔어도 틱이 아니다 — 기준 시각 계산에서
+            # 빼고 그 줄에 관측일을 적는다. 예전에는 받은 시각(age 0)이 그대로 'HH:MM 기준' 이
+            # 돼, 전 거래일 관측치가 지금 값처럼 실렸다.
+            live_used = [t for t in all_tickers if t in live and not live[t].get("as_of")]
+            obs_used = [t for t in all_tickers if t in live and live[t].get("as_of")]
             daily_used = [t for t in all_tickers if t in close_day]
             mixed = bool(live_used) and bool(daily_used)
             if live_used:
@@ -521,6 +544,14 @@ def gather_yfinance_market_data(market: str = "US") -> str:
                 if daily_used:
                     src += (f"; 실시간 시세를 못 받은 {len(daily_used)}종목은 일봉 종가({data_source})"
                             " — 그 줄에 [일봉 종가 날짜] 표시")
+                if obs_used:
+                    src += (f"; 일별로만 나오는 {len(obs_used)}종목(금리 등)은 그 관측일 값"
+                            " — 그 줄에 [일별 관측 날짜] 표시, 실시간 아님")
+            elif obs_used and not daily_used:
+                days = sorted({live[t]["as_of"] for t in obs_used})
+                rng = days[0] if len(days) == 1 else f"{days[0]}~{days[-1]}"
+                src = (f"일별 관측값 — 관측일 {rng}. 실시간 시세를 받지 못해 장중이면 오늘 움직임이"
+                       " 빠져 있음. 등락은 그 관측일의 직전 관측일 대비")
             else:
                 days = sorted(set(close_day.values()))
                 rng = "" if not days else (days[0] if len(days) == 1 else f"{days[0]}~{days[-1]}")
@@ -542,6 +573,8 @@ def gather_yfinance_market_data(market: str = "US") -> str:
                     continue
                 lq = live.get(t)
                 tag = f" [일봉 종가 {close_day[t]} — 실시간 없음]" if mixed and t in close_day else ""
+                if lq is not None and lq.get("as_of"):
+                    tag = f" [일별 관측 {lq['as_of']} — 실시간 아님]"
                 # 전일가가 없으면 등락을 쓰지 않는다. '+0.00% d/d' 는 모델에게
                 # '보합' 이지 '모름' 이 아니다 — 그 지수가 안 움직였다는 근거로
                 # 답을 쓰게 된다 (§1.3a).
@@ -1702,15 +1735,22 @@ def generate_daily_brief(
         tag = n.get("ticker", "?")
         ts = _news_epoch(n.get("datetime"))
         sess = (price_data.get(tag) or {}).get("as_of") or (brief_date if len(sessions) == 1 else None)
+        after = ""
         if ts is not None and sess:
             try:
                 sess_d = _date.fromisoformat(str(sess)[:10])
             except ValueError:
                 sess_d = None
-            if sess_d is not None and ts > _session_close_cutoff(tag, sess_d, market)[1]:
-                late += 1
-                continue
-        news_lines.append(f"  - [{tag}] {headline} ({_news_time_label(ts, tag, market)})")
+            if sess_d is not None:
+                close_ts, cutoff_ts = _session_close_cutoff(tag, sess_d, market)
+                if ts > cutoff_ts:
+                    late += 1
+                    continue
+                # 마감 뒤(유예 안) — 장 마감 후 실적·공시. 그 세션 등락의 원인이 아니라고
+                # 그 줄에 적는다 (daily_report 는 따로 블록을 둔다 — `_AFTER_CLOSE_HEADER`).
+                if ts > close_ts:
+                    after = " · 장 마감 뒤 보도 — 오늘 등락의 원인으로 쓰지 말 것"
+        news_lines.append(f"  - [{tag}] {headline} ({_news_time_label(ts, tag, market)}{after})")
     if dropped:
         logger.warning("뉴스 %d건에 제목이 없어 제외했다 (키 목록이 바뀌었을 수 있다)",
                        dropped)

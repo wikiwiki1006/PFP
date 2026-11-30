@@ -202,9 +202,8 @@ class JobStore:
         if not self._visible(user_id, owner):
             return None
 
-        payload = result if isinstance(result, dict) else (
-            json.loads(result) if isinstance(result, str) else {}
-        )
+        from backend.db.jsonb import as_dict
+        payload = as_dict(result, what="jobs.result") or {}
         out: dict[str, Any] = {**(payload or {}),
                                "status": "cancelled" if cancelled else status}
         if message is not None:

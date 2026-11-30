@@ -566,17 +566,29 @@ def test_ticker_exists_falls_back_to_fmp_quote(fmp_on):
 
 
 def test_ticker_exists_does_not_cache_a_failed_check(fmp_on, caplog):
-    """조회가 실패하면 이번엔 '없음' 으로 닫되, 1시간 캐시에 '없음' 을 남기지 않는다."""
+    """조회가 실패하면 '없음' 이 아니라 503 으로 닫고, 1시간 캐시에 '없음' 을 남기지 않는다.
+
+    (2026-11 감사 후속) 예전에는 '없음'(exists False)으로 닫았다 — 매수 확인(`_resolve_ticker`)이
+    그 답을 "미국 상장 종목에서 찾을 수 없습니다" 로 읽었다. 같은 심볼은 짧게(_EXISTS_FAIL_TTL) 쉰다."""
+    from fastapi import HTTPException
     from backend.routers import portfolio as pr
     _universe(fmp_on, None)
     sym = "ZZFAIL1"
     md._cache.pop(f"ticker_exists::{sym}", None)
+    md._cache.pop(f"ticker_exists_fail::{sym}", None)
     q = mock.Mock(side_effect=fmp.FMPError("down"))
     fmp_on.setattr(fmp, "quote", q)
     with caplog.at_level(logging.WARNING):
-        assert pr.ticker_exists(sym, market="US")["exists"] is False
-        assert pr.ticker_exists(sym, market="US")["exists"] is False
-    assert q.call_count == 2, "실패한 확인이 캐시에 남았다"
+        for _ in range(2):
+            with pytest.raises(HTTPException) as ei:
+                pr.ticker_exists(sym, market="US")
+            assert ei.value.status_code == 503
+    assert q.call_count == 1, "짧은 실패 대기 동안 같은 심볼을 다시 물었다"
+    assert md._cache_get(f"ticker_exists::{sym}", 3600) is None, "실패한 확인이 1시간 캐시에 남았다"
+    md._cache.pop(f"ticker_exists_fail::{sym}", None)
+    q.side_effect = None
+    q.return_value = {"price": 1.0}
+    assert pr.ticker_exists(sym, market="US")["exists"] is True     # 대기가 끝나면 다시 묻는다
     md._cache.pop(f"ticker_exists::{sym}", None)
 
 
@@ -591,7 +603,8 @@ def test_ticker_price_falls_back_to_fmp_quote(fmp_on):
 
 
 @pytest.mark.parametrize("behaviour", ["none", "error"])
-def test_ticker_price_fallback_failure_is_404(fmp_on, behaviour):
+def test_ticker_price_listed_but_no_quote_is_503(fmp_on, behaviour):
+    """상장 목록에 **있는** 종목의 시세 실패는 503 — 404 는 '없는 종목' 이다 (화면이 종목을 놓는다)."""
     from fastapi import HTTPException
     from backend.routers import portfolio as pr
     _universe(fmp_on, {"ticker": "AAPL", "name": "Apple Inc."})
@@ -600,5 +613,6 @@ def test_ticker_price_fallback_failure_is_404(fmp_on, behaviour):
                    else mock.Mock(side_effect=fmp.FMPError("internal detail xyz")))
     with pytest.raises(HTTPException) as ei:
         pr.get_ticker_price("AAPL", _auth={"uid": "u1"}, market="US")
-    assert ei.value.status_code == 404
+    assert ei.value.status_code == 503
+    assert "시세를 지금 받아오지 못했습니다" in str(ei.value.detail)
     assert "xyz" not in str(ei.value.detail), "내부 예외 문자열이 응답에 실렸다"

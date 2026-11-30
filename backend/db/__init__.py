@@ -197,8 +197,39 @@ def _dsn_label() -> str:
     return f"{os.getenv('DB_HOST', 'localhost')}:{os.getenv('DB_PORT', '5432')}/{os.getenv('DB_NAME', 'postgres')}"
 
 
+def _pool_keep_idle(minconn: int, maxconn: int) -> int:
+    """반납된 커넥션을 닫지 않고 남겨 둘 수. `DB_POOL_KEEP_IDLE`(기본 8), [minconn, maxconn] 로 자른다."""
+    raw = os.getenv("DB_POOL_KEEP_IDLE", "").strip()
+    try:
+        keep = int(raw) if raw else _DEFAULT_KEEP_IDLE
+    except ValueError:
+        logger.warning("DB_POOL_KEEP_IDLE=%r 는 정수가 아니다 — 기본 %d 을 쓴다", raw, _DEFAULT_KEEP_IDLE)
+        keep = _DEFAULT_KEEP_IDLE
+    return max(int(minconn), min(int(maxconn), keep))
+
+
+# 반납된 커넥션을 몇 개까지 열어 둘까 (2026-11-30).
+#
+# psycopg2 의 풀은 `minconn` 을 두 가지로 쓴다 — 기동 때 미리 여는 수, 그리고 **반납 때 열어 두는
+# 상한**(`_putconn`: 유휴가 minconn 이상이면 돌려받은 커넥션을 닫는다). minconn=2 였으므로 동시에
+# 3개 이상을 쓰는 순간마다 그 넘는 만큼을 닫고, 다음 요청이 Neon pooler 에 TLS 연결을 새로 맺었다
+# (리뷰 2026-11-27 실측: 뉴스 한 번 새 연결 65개 · DB 적중만으로 5.1초 → minconn 16 에서 8개 · 0.9초).
+#
+# 8 의 근거: 요청 하나가 동시에 여는 폭이 가장 넓은 곳이 8 이다 (portfolio_optimizer 의 종목별 조회
+# max_workers=8, 실적 펼침 8 — 뉴스 12 폭은 이제 묶음 문장이라 커넥션을 키마다 열지 않는다).
+# Cloud Run 은 cpu=2 라 파이썬 스레드가 실제로 동시에 DB 를 기다리는 수는 그 정도에서 막힌다.
+# 상한(maxconn 80)은 그대로다 — 열어 두는 수만 바꾼다. 유휴 커넥션은 Neon pooler(PgBouncer 트랜잭션
+# 모드) 쪽 클라이언트 연결이라 서버 연결을 붙잡지 않는다. 인스턴스 5 × 8 = 40 은 pooler 한도에 비해 작다.
+# 기동 때는 여전히 minconn(2)만 연다 — 나머지는 쓰일 때 열리고, 반납 뒤에 남는다 (기동 지연 없음).
+# 바꾸려면 Secret/환경변수 `DB_POOL_KEEP_IDLE`. 오래 쉰 유휴 커넥션이 죽어 있으면 get_conn 이 그것만
+# 버리고 다음 것을 쓴다 (아래 '죽은 유휴 커넥션').
+_DEFAULT_KEEP_IDLE = 8
+
+
 def init_pool(minconn: int = 2, maxconn: Optional[int] = None) -> bool:
     """연결 풀 초기화. 성공 시 True, 실패 시 False(파일 폴백).
+
+    minconn 은 기동 때 여는 수다. 반납 뒤 열어 두는 수는 `_pool_keep_idle` (위 주석).
 
     maxconn 기본값은 Cloud Run 의 인스턴스당 동시 요청 수(40)의 **두 배**다.
     이보다 작으면 요청은 스레드풀에 올라갔는데 커넥션이 없어 대기하게 되고,
@@ -224,9 +255,14 @@ def init_pool(minconn: int = 2, maxconn: Optional[int] = None) -> bool:
         logger.warning("psycopg2 미설치 → 파일 폴백 모드")
         return False
     try:
-        _pool = ThreadedConnectionPool(minconn, maxconn, dsn=_dsn(), **_CONNECT_KW)
+        pool = ThreadedConnectionPool(minconn, maxconn, dsn=_dsn(), **_CONNECT_KW)
+        # 생성자는 minconn 개를 연 뒤로 minconn 을 '반납 때 남겨 둘 상한' 으로만 쓴다.
+        keep = _pool_keep_idle(minconn, maxconn)
+        pool.minconn = keep
+        _pool = pool
         logger.info(
-            f"PostgreSQL 연결 풀 초기화 완료 ({_dsn_label()}, 최대 {maxconn} 커넥션)"
+            f"PostgreSQL 연결 풀 초기화 완료 ({_dsn_label()}, 최대 {maxconn} 커넥션, "
+            f"유휴 {keep}개까지 유지)"
         )
         return True
     except Exception as e:
@@ -419,14 +455,8 @@ def db_role(conn) -> Optional[str]:
         row = cur.fetchone()
     if row is None:
         return None
-    value = row[0]
-    if isinstance(value, (bytes, bytearray)):
-        value = value.decode("utf-8", "replace")
-    if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except ValueError:
-            pass
+    from backend.db.jsonb import decode_jsonb
+    value = decode_jsonb(row[0])
     return value if isinstance(value, str) else json.dumps(value)
 
 
@@ -524,40 +554,48 @@ def _is_exhaustion(e: BaseException) -> bool:
         return False
 
 
-@contextmanager
-def get_conn():
-    """풀에서 커넥션을 꺼내 컨텍스트 매니저로 제공. 완료 시 commit, 예외 시 rollback.
+def _idle_count(pool) -> int:
+    """풀에 지금 남아 있는 유휴 커넥션 수 (psycopg2 풀의 `_pool` 목록). 모르면 0."""
+    try:
+        return len(pool._pool)
+    except Exception:
+        return 0
 
-    커넥션 장애는 재시도하고, 마지막엔 풀을 새로 만든다. **고갈은 그 경로로
-    보내지 않고 PoolExhausted 로 올린다** — 이유는 그 예외의 설명에 있다.
 
-    이 스레드에 열린 트랜잭션이 있으면(`transaction()`·`user_write_lock`) 새
-    커넥션을 꺼내지 않고 **그 커넥션을 세이브포인트로** 돌려준다. 커밋은 그
-    트랜잭션을 연 쪽이 한다 (위 "요청 단위 트랜잭션").
+def checkout(pool):
+    """풀에서 **살아 있는** 커넥션 하나 (트랜잭션 모드, ping 통과). get_conn 과 user_write_lock 이 같이 쓴다.
+
+    커넥션 장애는 재시도하고, 마지막엔 풀을 새로 만든다. 고갈은 PoolExhausted 로 올린다.
+    돌려받은 쪽이 반납(`pool.putconn`)한다. user_write_lock 이 예전처럼 `pool.getconn()` 을 바로
+    쓰면 죽은 유휴 커넥션을 그대로 받아 락 문장에서 실패했다 — 유휴 8개면 쉬고 난 뒤 쓰기가
+    연속 8번 503 이었다 (검증 2026-11-30).
     """
-    amb = ambient_connection()
-    if amb is not None:
-        with _joined(amb) as joined:
-            yield joined
-        return
-
     import time
-    pool = _pool          # 이 요청이 쓸 풀을 고정한다. 도중에 다른 스레드가
-                          # 재초기화하면 전역 _pool 이 바뀌는데, 그때 새 풀에
-                          # 옛 커넥션을 반납하면 "unkeyed connection" 이 난다.
-    if pool is None and _maybe_reconnect():
-        pool = _pool
-    if pool is None:
-        raise DBUnavailable("데이터베이스에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.")
     conn = None
-    for attempt in range(3):
+    # 죽은 유휴 커넥션: 풀은 반납된 커넥션을 최대 _pool_keep_idle 개 남겨 둔다. 오래 쉬는
+    # 동안 pooler·네트워크가 그것들을 끊었으면 꺼내는 것마다 ping 이 실패한다 — 그건 DB 장애가
+    # 아니라 유휴 커넥션이 낡은 것이다. 남겨 둔 수만큼은 시도 횟수를 쓰지 않고 버린 뒤 다음 것을
+    # 꺼낸다 (유휴가 2개이던 때는 3번 시도 안에 새 커넥션에 닿았지만, 8개면 죽은 유휴 3개만으로
+    # 풀 재초기화 + 그 요청 실패가 됐다).
+    # 건너뛰는 것은 **유휴에서 꺼낸** 커넥션뿐이고, 들어올 때 유휴 수만큼이다. 새로 연 커넥션의
+    # ping 실패는 진짜 장애로 센다 — minconn 으로 셌을 때는 '연결은 되는데 문장이 다 실패하는'
+    # 장애에서 요청 하나가 새 연결을 9개씩 열었다 (검증 2026-11-30, 예전 3개).
+    stale_left = _idle_count(pool)
+    attempt = 0
+    while attempt < 3:
+        from_idle = False
         try:
+            from_idle = _idle_count(pool) > 0
             conn = pool.getconn()
             # 끊긴 커넥션 감지 후 교체
             if conn.closed:
                 pool.putconn(conn, close=True)
                 conn = None
+                if from_idle and stale_left > 0:
+                    stale_left -= 1
+                    continue
                 time.sleep(0.2)
+                attempt += 1
                 continue
             # 풀은 커넥션 상태를 되돌려주지 않는다. 빌려 간 쪽이 autocommit 을
             # 켜고 반납하면 그대로 다음 사람에게 간다 (`user_write_lock` 이
@@ -571,12 +609,17 @@ def get_conn():
                 _cur.execute("SELECT 1")
             break
         except Exception as e:
+            dead_idle = from_idle and conn is not None and _PSYCOPG2_OK and isinstance(
+                e, (psycopg2.OperationalError, psycopg2.InterfaceError))
             if conn is not None:
                 try:
                     pool.putconn(conn, close=True)
                 except Exception:
                     pass
                 conn = None
+            if dead_idle and stale_left > 0:
+                stale_left -= 1
+                continue
             exhausted = _is_exhaustion(e)
             if attempt < 2:
                 # 고갈이어도 잠깐은 기다려 본다 — 다른 요청이 끝나면 자리가 난다.
@@ -596,6 +639,35 @@ def get_conn():
                 if _try_reinit_pool():
                     raise RuntimeError("풀 재초기화 완료, 다음 요청에서 재시도") from e
                 raise
+            attempt += 1
+    return conn
+
+
+@contextmanager
+def get_conn():
+    """풀에서 커넥션을 꺼내 컨텍스트 매니저로 제공. 완료 시 commit, 예외 시 rollback.
+
+    커넥션 장애는 재시도하고, 마지막엔 풀을 새로 만든다. **고갈은 그 경로로
+    보내지 않고 PoolExhausted 로 올린다** — 이유는 그 예외의 설명에 있다.
+
+    이 스레드에 열린 트랜잭션이 있으면(`transaction()`·`user_write_lock`) 새
+    커넥션을 꺼내지 않고 **그 커넥션을 세이브포인트로** 돌려준다. 커밋은 그
+    트랜잭션을 연 쪽이 한다 (위 "요청 단위 트랜잭션").
+    """
+    amb = ambient_connection()
+    if amb is not None:
+        with _joined(amb) as joined:
+            yield joined
+        return
+
+    pool = _pool          # 이 요청이 쓸 풀을 고정한다. 도중에 다른 스레드가
+                          # 재초기화하면 전역 _pool 이 바뀌는데, 그때 새 풀에
+                          # 옛 커넥션을 반납하면 "unkeyed connection" 이 난다.
+    if pool is None and _maybe_reconnect():
+        pool = _pool
+    if pool is None:
+        raise DBUnavailable("데이터베이스에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.")
+    conn = checkout(pool)
     try:
         yield conn
         conn.commit()

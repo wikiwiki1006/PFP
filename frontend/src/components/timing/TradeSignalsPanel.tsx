@@ -6,7 +6,7 @@ import { getSignalScan, getSignalScore } from '@/api'
 import { getMarket } from '@/lib/market'
 import BollingerChart from './BollingerChart'
 import { COLOR_UP, COLOR_DOWN } from './colors'
-import { shortDay } from './asOf'
+import { scoreStaleness, shortDay } from './asOf'
 import type { SignalScanPick, SignalScanResult } from '@/types'
 import TickerLabel from '@/components/TickerLabel'
 import SuggestionList from '@/components/SuggestionList'
@@ -103,8 +103,8 @@ function SideList({ title, color, picks, level, note, kind, selected, onSelect }
 /** 종목 하나의 매수/매도 참고 점수 — Signal Scan 상위 10개 리스트에 없어도(순위 밖,
     검색한 임의 티커 등) 볼 수 있게 한다. 상세 차트(BollingerChart) 위에 표시.
 
-    `listAsOf` 는 왼쪽 목록의 기준일이다. 상세가 스캔 스냅샷(basis=scan)인데 날짜가
-    목록과 다르면 — 목록을 받은 뒤 스캔이 새로 돌았다 — `onStale` 로 목록을 다시
+    `listAsOf` 는 왼쪽 목록의 기준일(스캔 날짜)이다. 상세가 스캔 스냅샷(basis=scan)인데 그 점수가
+    나온 스캔의 날짜(`scan_as_of`)가 목록과 다르면 — 목록을 받은 뒤 스캔이 새로 돌았다 — `onStale` 로 목록을 다시
     받는다. 그러지 않으면 같은 종목이 목록과 상세에서 다른 날의 점수로 나온다. */
 function TickerScoreCard({ ticker, listAsOf, onStale }: {
   ticker: string; listAsOf?: string | null; onStale?: () => void
@@ -116,15 +116,14 @@ function TickerScoreCard({ ticker, listAsOf, onStale }: {
     staleTime: 300_000,
     retry: false,
   })
-  const scoreAsOf = q.data?.as_of ?? null
-  const fromScan  = q.data?.basis === 'scan'
+  // 목록과 같은 스캔에서 왔는지는 스캔 날짜끼리 본다 — 점수의 as_of 는 그 종목의 마지막 관측일이라
+  // 스캔 날짜보다 앞설 수 있다 (asOf.scoreStaleness). 낡은 쪽을 다시 받는다.
+  const stale = scoreStaleness(q.data, listAsOf)
   const { refetch: refetchScore } = q
   useEffect(() => {
-    if (!fromScan || !listAsOf || !scoreAsOf || scoreAsOf === listAsOf) return
-    // YYYY-MM-DD 라 문자열 비교가 곧 날짜 비교다. 낡은 쪽을 다시 받는다.
-    if (scoreAsOf > listAsOf) onStale?.()
-    else void refetchScore()
-  }, [fromScan, listAsOf, scoreAsOf, onStale, refetchScore])
+    if (stale === 'list') onStale?.()
+    else if (stale === 'score') void refetchScore()
+  }, [stale, onStale, refetchScore])
 
   if (q.isLoading) return <div className="text-xs text-[#64748b] mb-3">매매신호 점수 계산 중…</div>
   if (q.isError || !q.data) return null

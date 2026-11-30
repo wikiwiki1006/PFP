@@ -454,6 +454,30 @@ export function priceLookupFailure(
   }
 }
 
+/**
+ * 거래 바 현재가 조회 실패의 처리 전부 — `priceLookupFailure` 와 'APPLE' 후보(`typedTickerMiss`).
+ *
+ * 후보에서 고르게 하는 것은 서버가 **'그런 종목 없음'(404 류)** 이라고 답했을 때뿐이다. 서버가
+ * 503(상장 목록엔 있는데 시세를 못 받음 · 목록을 못 불러옴)이나 네트워크 오류면 종목을 그대로
+ * 두고 사유를 보인다. 예전 거래 바는 실패 이유와 무관하게 후보가 있으면 칸을 비우고 "정확히
+ * 같은 종목이 없습니다" 라고 했다 — 있는 AAPL 의 시세가 잠깐 안 와도 AAPL 이 사라졌다.
+ * `typed` 가 없으면(목록에서 고른 경우) 후보 처리는 하지 않는다.
+ */
+export function priceLookupOutcome<T>(
+  label: string,
+  status: number | null | undefined,
+  detail: string | null | undefined,
+  typed?: string | null,
+  candidates?: readonly T[] | null,
+): { message: string; keepTicker: boolean; choices: T[] | null } {
+  const fail = priceLookupFailure(label, status, detail)
+  if (!fail.keepTicker && typed != null) {
+    const miss = typedTickerMiss(typed, candidates)
+    if (miss) return { message: miss.message, keepTicker: false, choices: miss.choices }
+  }
+  return { ...fail, choices: null }
+}
+
 // ── 현금 입출금 ──────────────────────────────────────────────────────────────
 
 /** 현금 입금·출금 거래 — `POST /api/portfolio/trades` 의 몸체. */

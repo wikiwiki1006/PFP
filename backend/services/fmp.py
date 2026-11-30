@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 from collections import deque
@@ -51,8 +52,36 @@ _TIMEOUT = float(os.getenv("FMP_TIMEOUT_SECONDS", "20"))
 _MAX_RETRIES_429 = 4
 
 
+# ── 키 가리기 ─────────────────────────────────────────────────────────────────
+#
+# 키는 요청 URL 의 쿼리(`apikey=`)로 간다. requests/urllib3 의 연결 예외 문구에는 그 URL 이
+# 통째로 들어 있다 ("Max retries exceeded with url: /stable/quote?symbol=AAPL&apikey=…").
+# 예전에는 그 문구를 FMPError 에 그대로 넣었고, 호출부 십여 곳이 `logger.warning(f"…{e}")` 로
+# 찍어 **키가 로그에 남을 수 있었다** (2026-11-22 이 모듈이 생길 때부터, 2026-11-30 검토).
+# 그래서 FMPError 의 문구는 만들 때 한 번 가린다 — 쿼리 문자열을 통째로 떼고, `apikey=` 류
+# 값과 지금 키 문자열 자체를 지운다. 원래 예외는 사슬(__cause__/__context__)에도 남기지 않는다.
+
+_QUERY_RE = re.compile(r"(?P<path>(?:https?://|/)[^\s?'\"<>]*)\?[^\s'\"<>)]*")
+_SECRET_PARAM_RE = re.compile(r"(?i)\b(api[_-]?key|apikey|key|token|access_token|secret)=([^&\s'\"<>)]+)")
+
+
+def redact(text: Any) -> str:
+    """로그·예외에 실어도 되는 문구 — 쿼리 문자열 · 키 값 · 지금 키를 지운다."""
+    s = str(text)
+    s = _QUERY_RE.sub(lambda m: m.group("path") + "?…", s)
+    s = _SECRET_PARAM_RE.sub(lambda m: m.group(1) + "=***", s)
+    k = api_key()
+    if k and len(k) >= 4:
+        s = s.replace(k, "***")
+    return s
+
+
 class FMPError(RuntimeError):
-    """FMP 호출 실패의 공통 부모."""
+    """FMP 호출 실패의 공통 부모. 문구는 만들 때 가린다 (`redact`) — 어느 호출부가 어떻게 찍어도
+    키가 나가지 않게."""
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
 
 
 class FMPPlanError(FMPError):
@@ -146,10 +175,15 @@ def get(path: str, **params: Any) -> Any:
     delay = 1.0
     for attempt in range(_MAX_RETRIES_429 + 1):
         _limiter.acquire()
+        failed = None
         try:
             r = _session().get(BASE_URL + path, params=clean, timeout=_TIMEOUT)
         except Exception as e:
-            raise FMPError(f"FMP {path} 요청 실패: {type(e).__name__}: {e}") from None
+            # 예외 문구에 키가 든 URL 이 있다 — 가린 문구만 남기고, 원래 예외는 사슬로도 잇지
+            # 않는다 (except 밖에서 올려 __context__ 도 비운다 — 트레이스백에 URL 이 안 찍히게).
+            failed = f"FMP {path} 요청 실패: {type(e).__name__}: {redact(e)}"
+        if failed is not None:
+            raise FMPError(failed)
         if r.status_code == 200:
             try:
                 return r.json()

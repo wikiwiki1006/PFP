@@ -90,7 +90,9 @@ def _load_from_db() -> dict[str, Any] | None:
                 cur.execute("SELECT key, value::text FROM site_settings")
                 rows = cur.fetchall()
         # 이 모듈이 아는 키만 남긴다 — 같은 테이블에 다른 용도의 행(db_role)이 있다.
-        out: dict[str, Any] = {key: json.loads(text) for key, text in rows if key in DEFAULTS}
+        # 디코드는 db/jsonb.py 하나다 — 텍스트 원문이라 정확히 한 번 풀린다.
+        from backend.db.jsonb import decode_jsonb
+        out: dict[str, Any] = {key: decode_jsonb(text) for key, text in rows if key in DEFAULTS}
         return out
     except Exception as e:
         logger.error(f"site_settings 조회 실패: {e}")

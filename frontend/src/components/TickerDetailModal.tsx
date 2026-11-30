@@ -30,7 +30,7 @@ import { tradingViewSymbol,
 import { formatUnitPrice, priceUnitOf } from '@/lib/priceAxis'
 import { toKoSector } from '@/lib/sectors'
 import { indexDisplayName } from '@/lib/indexNames'
-import { panicRows, PANIC_SCALE_NOTE, ohlcAdjustedBadge } from '@/lib/tickerDetailLabels'
+import { panicRows, PANIC_SCALE_NOTE, ohlcAdjustedBadge, s52wLabels } from '@/lib/tickerDetailLabels'
 import LightweightDailyChart, { type DailyChartPalette } from './LightweightDailyChart'
 import { detailLag, headerStaleness, lagText } from './timing/asOf'
 
@@ -802,15 +802,18 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                     </div>
                   ))}
                   <div style={{ borderTop: `1px solid ${C.border}`, marginTop: 4, paddingTop: 4 }}>
-                    {[
-                      ['52W 고가', priceFor(data.ticker, data.performance.s52w_high)],
-                      ['52W 저가', priceFor(data.ticker, data.performance.s52w_low)],
-                    ].map(([k, v]) => (
-                      <div key={k} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 2, fontSize: 11 }}>
+                    {(() => {
+                      const s52 = s52wLabels(data.performance.s52w_basis)
+                      return [
+                        [s52.high, priceFor(data.ticker, data.performance.s52w_high)],
+                        [s52.low, priceFor(data.ticker, data.performance.s52w_low)],
+                      ].map(([k, v]) => (
+                      <div key={k} title={s52.title ?? undefined} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 2, fontSize: 11 }}>
                         <span style={{ color: C.muted }}>{k}</span>
                         <span style={{ color: C.text }}>{v}</span>
                       </div>
-                    ))}
+                      ))
+                    })()}
                   </div>
                 </div>
 

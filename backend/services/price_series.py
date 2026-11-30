@@ -273,14 +273,19 @@ def _is_behind_own_market(
     **앞설** 수 있고 그건 정상이다.
 
     24시간 자산(암호화폐·환율·선물)은 세션 개념이 없어 판정하지 않는다.
+
+    한국의 기대 세션은 15:30 캘린더가 아니라 16:00 KST 확정 세션이다
+    (`market_calendar.last_settled_kr_session`) — 저장 가드가 16:00 전 같은 날 행을 받지
+    않으므로, 15:30 으로 기대하면 15:30~16:00(과 그 뒤 첫 수집 전까지) 실시간가가 빠진 한국
+    보유가 전부 '뒤처짐' 으로 걸렸다.
     """
     from backend.services.market_calendar import (
-        last_completed_kr_session, last_completed_session,
+        last_completed_session, last_settled_kr_session,
         uses_kr_session_calendar, uses_us_session_calendar,
     )
     try:
         if uses_kr_session_calendar(ticker):
-            expected = last_completed_kr_session(_market_now(ticker, now))
+            expected = last_settled_kr_session(_market_now(ticker, now))
         elif uses_us_session_calendar(ticker):
             expected = last_completed_session(_market_now(ticker, now))
         else:

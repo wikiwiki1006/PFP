@@ -38,7 +38,6 @@ upsert, 포트폴리오는 **이 계정의** 해당 시장 보유·거래만 지
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -165,14 +164,8 @@ def _db_role_is_dev(value: Any) -> bool:
     오는 드라이버·경로가 있어도 같은 뜻으로 읽는다. 그 밖의 값·None 은 전부
     '표식 없음' 이다 — 모르는 값을 통과시키지 않는다.
     """
-    if value == "dev":
-        return True
-    if isinstance(value, str):
-        try:
-            return json.loads(value) == "dev"
-        except ValueError:
-            return False
-    return False
+    from backend.db.jsonb import decode_jsonb
+    return decode_jsonb(value) == "dev"
 
 
 def _refuse(msg: str) -> int:
@@ -202,9 +195,10 @@ def _seed_portfolio(uid: str, market: str, spec: dict[str, Any]) -> dict:
         wiped = wipe_portfolio(uid, market=market)
 
         # ① 시드 입금 — 매수금 전액 + 남은 현금. 이게 없으면 매수마다 잔고가 음수다.
+        # 출처 표식은 /setup 과 같다 — 시드 입금은 메모가 아니라 origin='seed' 로 알아본다.
         add_trade({"date": FIRST_DATE, "ticker": "CASH", "type": "DEPOSIT",
                    "q": round(invested + cash, 2), "price": 1.0,
-                   "memo": "포트폴리오 등록"}, uid, market=market)
+                   "memo": "포트폴리오 등록", "origin": "seed"}, uid, market=market)
         save_holding("CASH", round(invested + cash, 2), 1.0, "Cash", uid, market=market)
 
         # ② 종목 매수

@@ -59,8 +59,10 @@ expires_at)` 가 필요한 열을 전부 갖고 있고, 새 DDL 은 창마다 �
 - `get_common` 은 `expires_at IS NULL` 을 영구 유효로 읽는다. 여기서는 만료 없는
   행을 내보내지 않는다 — 여기 쓰는 행은 전부 만료가 있고, 없는 행은 영원히 퍼진다.
 
-만료된 행은 지우지 않는다. 읽기에서 보이지 않고, 다음 주기의 저장이 같은 키를
-덮는다. 그래서 행 수의 상한은 한 번이라도 분석된 (시장, 개월, 티커) 조합 수다.
+만료된 행은 읽기에서 보이지 않고, 다음 주기의 저장이 같은 키를 덮는다. 다시 분석되지
+않는 조합의 행은 만료 24시간 뒤 공용 캐시 정리(services/shared_cache._maybe_purge 의
+OTHER_CACHE_PREFIXES, 첫 마디 `ai_view:`)가 지운다 — 이 모듈의 읽기는 만료를 지키므로
+지워도 보이는 것은 바뀌지 않는다.
 
 ## 실패 (§1.3)
 
@@ -94,6 +96,7 @@ from numbers import Real
 from typing import Any, Optional
 
 from backend.db import get_conn, is_available
+from backend.db.jsonb import decode_jsonb
 
 logger = logging.getLogger(__name__)
 
@@ -277,7 +280,9 @@ def get_ai_views(market: str, horizon_years: float, tickers: list[str]) -> dict[
         ticker = wanted.get(cache_type)
         if ticker is None:
             continue
-        view, why = _clean_view(data)
+        # jsonb 디코드는 한 곳(db/jsonb.py)이다 — 드라이버가 원문 문자열로 줘도 dict 로 읽는다.
+        # 예전에는 psycopg2 가 풀어 준 dict 만 받아, 원문으로 오면 멀쩡한 뷰를 '깨진 행' 으로 버렸다.
+        view, why = _clean_view(decode_jsonb(data))
         if view is None or updated_at is None:
             unusable.append(f"{ticker}: {why or 'updated_at 없음'}")
             continue

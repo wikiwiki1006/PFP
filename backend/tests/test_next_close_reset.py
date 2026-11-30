@@ -10,6 +10,7 @@ DB·최적화·테스트 세 창이 같은 경계를 써야 해서 통합 소유
 계약 (docstring 과 dd4421d):
 
     미국  NYSE 거래일 16:00 ET + delay   규칙 캘린더라 미래 날짜도 안다
+          (조기 폐장일은 13:00 ET + delay — 추수감사절 다음 날·성탄 전날·7/3)
     한국  **평일** 15:30 KST + delay      관측 캘린더는 미래를 모른다
     반환은 `now` 보다 **엄격히 뒤**       초기화 시각 정각에 부르면 다음 것
     aware `now` 는 시장 시간대로 옮기고, naive 는 그 시장의 현지 시각으로 읽는다
@@ -58,6 +59,9 @@ _US_HOLIDAYS = frozenset({
     date(2027, 1, 1), date(2027, 1, 18),
 })
 _FACTS_COVER = (date(2026, 1, 1), date(2027, 1, 31))
+# NYSE 조기 폐장일(13:00 ET) — 같은 범위. nyse.com/markets/hours-calendars 2026:
+# 11-27(추수감사절 다음 날) · 12-24. 7-03 은 대체 휴장이라 조기 폐장이 아니다.
+_US_EARLY_CLOSE = frozenset({date(2026, 11, 27), date(2026, 12, 24)})
 
 
 def _et(y, mo, d, h, mi=0):
@@ -74,8 +78,14 @@ def _is_session(market: str, d: date) -> bool:
     return d not in _US_HOLIDAYS if market == "US" else True
 
 
+def _close_on(market: str, d: date) -> time:
+    if market == "US" and d in _US_EARLY_CLOSE:
+        return time(13, 0)
+    return _CLOSE[market]
+
+
 def _reset_on(market: str, d: date, delay: int) -> datetime:
-    return datetime.combine(d, _CLOSE[market], tzinfo=_TZ[market]) + timedelta(minutes=delay)
+    return datetime.combine(d, _close_on(market, d), tzinfo=_TZ[market]) + timedelta(minutes=delay)
 
 
 # ── 사례 — 통합이 잰 경계 ─────────────────────────────────────────────────────
@@ -87,8 +97,13 @@ _CASES = [
                  id="US-초기화-정각은-다음-거래일"),
     pytest.param("US", _et(2026, 9, 18, 17, 0), _et(2026, 9, 21, 16, 30),
                  id="US-금-밤-월"),
-    pytest.param("US", _et(2026, 11, 25, 17, 0), _et(2026, 11, 27, 16, 30),
+    # 11-27 은 조기 폐장(13:00 ET)이라 초기화도 13:30 이다.
+    pytest.param("US", _et(2026, 11, 25, 17, 0), _et(2026, 11, 27, 13, 30),
                  id="US-추수감사절-전날-휴장-건너뜀"),
+    pytest.param("US", _et(2026, 11, 27, 13, 29), _et(2026, 11, 27, 13, 30),
+                 id="US-조기폐장일-13시30분"),
+    pytest.param("US", _et(2026, 11, 27, 13, 30), _et(2026, 11, 30, 16, 30),
+                 id="US-조기폐장일-초기화-정각은-다음-거래일"),
     pytest.param("US", _et(2026, 3, 6, 17, 0), _et(2026, 3, 9, 16, 30),
                  id="US-서머타임-시작-주말-EST에서-EDT"),
     pytest.param("US", _et(2026, 12, 24, 17, 0), _et(2026, 12, 28, 16, 30),
@@ -217,7 +232,6 @@ def test_properties_over_a_window(market, start, end, delay):
     minutes = 30 if delay is None else delay
     kwargs = {} if delay is None else {"delay_minutes": delay}
     tz = _TZ[market]
-    wall = (datetime.combine(date(2000, 1, 3), _CLOSE[market]) + timedelta(minutes=minutes)).time()
 
     problems: list[str] = []
     instants = _instants(market, start, end, minutes)
@@ -238,6 +252,7 @@ def test_properties_over_a_window(market, start, end, delay):
             problems.append(f"② {t.isoformat()}: result {r.isoformat()} is not after now")
 
         local = r.astimezone(tz)
+        wall = _reset_on(market, local.date(), minutes).time()
         if local.time() != wall:
             problems.append(f"③ {t.isoformat()}: {local.isoformat()} is not {wall} local")
 
@@ -325,5 +340,5 @@ def test_without_now_it_reads_the_clock(monkeypatch):
     frozen = _et(2026, 11, 25, 17, 0)          # = KST 11-26(목) 07:00
     monkeypatch.setattr(mc, "now_et", lambda: frozen)
 
-    assert mc.next_close_reset("US") == _et(2026, 11, 27, 16, 30)
+    assert mc.next_close_reset("US") == _et(2026, 11, 27, 13, 30)       # 조기 폐장일
     assert mc.next_close_reset("KR") == _kst(2026, 11, 26, 16, 0)

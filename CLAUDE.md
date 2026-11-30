@@ -30,6 +30,9 @@ backend/
     live_quotes.py     온디맨드 실시간 시세 (60초 캐시, market_snapshot 에만 기록)
     live_prices.py     포트폴리오 프레임에 실시간가 주입
     price_series.py    일변동률 primitive ("마지막 두 실제 관측치")
+    shared_cache.py    공용 데이터 한 번만 받기 (메모리 → DB common_cache → 출처, 인스턴스 간 lease) — §3
+    ex_dividend.py     보유 행 '배당락' 표시 (수정주가와 같은 출처, 모르면 null)
+    kr_valuation.py    한국 P/E·PBR (네이버 우선, 실패 시 야후 시총÷순이익)
     market_data.py     지수·섹터·FRED·뉴스·실적 + 프로세스 TTL 캐시
     korea_macro.py     한국은행 ECOS      korea_universe.py  KOSPI200+KOSDAQ150 · 종목명
     ticker_universe.py NASDAQ/NYSE 상장 목록 (NASDAQ Trader SymDir)
@@ -127,15 +130,15 @@ GET `/…/job/{id}` 폴링 → DELETE 로 취소. Firebase Hosting→Cloud Run �
 
 ### 2.5 시장 캘린더 (`services/market_calendar.py`)
 
-- 미국 휴장일은 NYSE 규칙으로 계산한다. **한국은 설·추석이 음력이라 규칙으로 못 구한다** — 실제 거래가 있었던 날을 시세에서 읽어 만든다 (`_krx_trading_days`).
+- 미국 휴장일은 NYSE 규칙으로 계산하고, 규칙 밖 임시 휴장(2025-01-09 카터 애도일 등)은 `_US_ADHOC_CLOSURES` 표에 둔다 — 새 임시 휴장이 발표되면 그 표에 추가한다. 시간대가 붙은 시각은 ET 로 바꿔 판정한다(`_as_et`). 확정 전에 받은 일봉·거래량 캐시는 `seconds_until_settle(ticker)` 로 확정 시각에 만료된다. **한국은 설·추석이 음력이라 규칙으로 못 구한다** — 실제 거래가 있었던 날을 시세에서 읽어 만든다 (`_krx_trading_days`).
 - 한국 소스는 `_KRX_CALENDAR_SOURCES` 의 **합집합**이다. 지수 하나만 보면 야후 피드 구멍이 휴장일이 되고, 그날 종가가 **영구히** 거부된다 (2026-09-10 사고). 소스끼리 어긋나면 경고를 남긴다.
-- 오늘도 캘린더에 들어 있다. 종가 확정 여부는 `last_completed_kr_session()` 이 15:30 KST 로 판단한다. 장중 게이트는 `is_kr_extended_hours()`.
+- 오늘도 캘린더에 들어 있다. 캘린더(`last_completed_kr_session()`)는 15:30 KST 에 오늘로 넘어가지만, **종가 확정은 `market_calendar.last_settled_kr_session()` / `is_kr_day_settled()` 가 16:00 KST(`KR_SETTLE_AT`)로 판단한다** — 야후 한국 일봉은 동시호가 결과가 약 20분 늦어 16:00 전 같은 날 봉은 동시호가 전 값이다. 저장 가드·신선도·거래량 신선도·기준일·하루 등락 뒤처짐·신호 점수·상세 '장중' 표지가 모두 이 함수를 쓴다. 미국 확정 시각은 `us_close_datetime()`(조기 폐장일 13:00 ET — 추수감사절 다음 날·7/3·12/24). 장중 게이트는 `is_kr_extended_hours()`.
 - 캐시 3단: 프로세스 10분 → DB 2시간 → 소스. DB 캐시 키에는 소스 구성이 들어간다.
 - 외부 계약이 바뀌면 그걸 전제로 한 가드도 같이 바뀐다 (야후가 장중 Close 를 주기 시작한 것, `dividendYield` 가 이미 퍼센트인 것).
 
 ### 2.6 시세 저장은 한 곳으로만 — DB 는 5년, 증분으로 채운다
 
-`market_cache.save_prices_to_db()` 가 `market_prices` 의 **유일한 SQL 기록 지점**이다. 여기서 비거래일 행과 종가 미확정 당일 행(미국 16:00 ET / 한국 15:30 KST)을 거른다. 호출자가 `ffill` 된 프레임을 넘겨도 위조 종가가 저장되지 않게 하려는 구조다. 다른 곳에 `INSERT INTO market_prices` 를 추가하지 않는다.
+`market_cache.save_prices_to_db()` 가 `market_prices` 의 **유일한 SQL 기록 지점**이다. 여기서 비거래일 행과 종가 미확정 당일 행(미국 마감 16:00 ET·조기 폐장일 13:00 ET / 한국 16:00 KST)을 거른다. `get_stale_tickers` 는 한국 마지막 행이 그 세션 16:00 KST 전에 기록됐으면(`updated_at`) 다시 받는다 — 간격을 두 배씩 늘려 최대 4회(`_KR_REPAIR_MAX`) 뒤 경고하고 멈춘다. 그런 행을 거래량 없이 덮으면 upsert 가 거래량을 NULL 로 비워 거래량 재수집이 잡는다. 호출자가 `ffill` 된 프레임을 넘겨도 위조 종가가 저장되지 않게 하려는 구조다. 다른 곳에 `INSERT INTO market_prices` 를 추가하지 않는다.
 실시간가(`live_quotes`)는 `market_snapshot` 에만 쓴다. 한국 시세의 전일종가·마감 후 가격은 **미조정 일봉**에서 온다 — Yahoo 한국 1분봉은 14:59 에서 끝나 동시호가가 빠진다 (`_settle_kr_with_daily`, 같은 날 일봉은 16:00 KST 이후에만 공식 종가로 믿는다).
 DB 를 채우는 쪽은 `services/price_source.refresh_prices` 다 (수집기·`get_close_df` 가 부른다). 미국은 마지막 저장일 7일 전부터만 받고, 겹친 날짜 값이 바뀌었으면(배당·분할) · 이력이 얕거나 중간이 비었으면 · 거래량이 듬성하면 5년치를 받아 **통째로 교체**한다(`save_prices_to_db(replace_tickers=)`). 보관은 5년 — 그 앞은 요청도 저장도 하지 않고 수집기가 하루 한 번 지운다. FMP treasury-rates 는 한 요청에 90일만 주므로 나눠 받는다 (모르고 받으면 조용히 잘린다).
 일괄 정렬은 `python -m backend.scripts.backfill_prices --target dev|prod` (운영은 `--yes-production`, dev 표식을 보고 대상을 두 번 확인한다).
@@ -173,7 +176,8 @@ DB 를 채우는 쪽은 `services/price_source.refresh_prices` 다 (수집기·`
 | 한국 시세·재무 | yfinance | IP 단위 레이트리밋 — 창 여럿이 같이 두드리면 전부 막힌다 |
 | 미국 매크로 | FRED (키 불필요) | |
 | 한국 매크로 | 한국은행 ECOS | `KOREA_BANK_API_KEY` |
-| 한국 종목 목록·시총·종목명 | 네이버 금융 시가총액 | 시총 내림차순이라 7요청 2초 |
+| 한국 종목 목록·시총·종목명 | 네이버 금융 시가총액 | 시총 내림차순이라 7요청 2초. 상장 전체 목록도 KIND 가 막히면(해외 IP 403) 네이버 전 페이지로 받는다 (`korea_universe.fetch_listed_from_naver`, 30일) |
+| 한국 섹터 | 네이버 업종 (`m.stock.naver.com/api/stocks/industry`) | 업종 79개를 GICS 섹터로 접는다 (`sector_lookup`). 업종 안 목록이 **등락률 순**이고 정렬 인자를 무시해 장중엔 쪽을 넘기는 사이 순위가 바뀐다 — `totalCount` 에 닿을 때까지 다시 훑는다. 수집기 경로만 출처를 부른다 |
 | 미국 상장 목록 | NASDAQ Trader SymDir | |
 | 뉴스 | 미국 FMP · 한국 **NAVER API HUB** 뉴스 검색 · 리포트 근거는 Perplexity | 네이버 검색 API 신규 신청은 2026-07-31 부터 개발자센터가 아니라 네이버 클라우드 API HUB (`NAVER_API_HUB_CLIENT_ID/SECRET`, 헤더 `X-NCP-APIGW-API-KEY-ID/KEY`, 응답 Content-Type 이 text/plain). 실패하면 Yahoo 로 내려간다 |
 | AI | Anthropic | 스트리밍, 잡 취소 지원 |
@@ -190,6 +194,16 @@ DB 를 채우는 쪽은 `services/price_source.refresh_prices` 다 (수집기·`
 수집 경로를 시험할 때만 `./dev.sh --scheduler` 로, 한 번에 한 창만.
 
 장중 실시간은 요청 시점에 처리된다(`live_quotes`, 60초 캐시). 일봉은 캘린더 가드 때문에 장 마감 후에 들어온다 — 의도된 동작.
+
+**공용 데이터는 한 번만 받는다 (`services/shared_cache.get_or_fetch`, 2026-11-27).** Cloud Run 은 인스턴스가 여럿이라
+프로세스 메모리 캐시는 인스턴스 수만큼 외부 호출을 곱한다. 사용자와 무관한 공용 데이터(종목 일봉·재무·뉴스·실적·매크로·섹터)는
+메모리 → DB `common_cache` → 출처 순으로 읽고, 동시에 몰린 요청은 키별 락(프로세스 안)과 `lease:<키>` 행(인스턴스 사이)으로 한 번만 받는다.
+- 키에는 **시장을 넣는다**(§2.1). **개인 데이터는 공용 키에 넣지 않는다**(§2.2 — `opt_ctx_{sym}_{uid}` 같은 사용자 키는 이 경로 밖).
+- 실패는 값으로 저장하지 않는다 — `<키>::neg` 로 짧게(`neg_ttl`)만 기억한다. 일부만 실패한 값은 `ttl_of` 로 짧게(§2.3). 빈 결과(뉴스 0건)는 실패가 아니다.
+- 확정 전 봉은 짧은 TTL 로만, `market_prices` 와 24h 본문 캐시에는 쓰지 않는다(§2.6).
+- 만료 24시간이 지난 행은 `SHARED_PREFIXES + OTHER_CACHE_PREFIXES` 접두사만 지운다 — 새 공용 캐시 접두사를 만들면 거기에 넣는다.
+- 다중 행 문장(`try_lease_many` 등)은 키를 정렬해 잠근다 — 인스턴스끼리 교착하지 않게.
+- DB 풀은 기동 때 2개만 열고, 반납된 연결을 `DB_POOL_KEEP_IDLE`(기본 8)개까지 남긴다 — psycopg2 풀은 `minconn` 을 넘는 반납 연결을 닫아 병렬 경로마다 TLS 연결을 새로 열었다.
 
 ---
 

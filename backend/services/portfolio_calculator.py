@@ -740,6 +740,119 @@ def _market_open_flag(market: str = "US") -> bool:
         return False
 
 
+def last_point_session(last_date: str, market: str = "US", now=None,
+                       extended: bool = False) -> str:
+    """곡선 마지막 점의 가격이 어느 세션의 값인가 — 'pre' · 'regular' · 'post' · 'closed'.
+
+    운영자 결정 O-3: 마지막 점이 시간외 **체결가**면 화면이 '시간외 가격' 으로 표시한다.
+    판정은 **포트폴리오 시장**의 시계로 한다 (US=ET · KR=KST):
+
+      · 마지막 날짜가 그 시장의 오늘이 아니면 'closed' — 확정 종가다.
+      · 오늘 칸이고 정규장이면 'regular'.
+      · 장전·장후이고 가격이 움직일 수 있는 시간대(US 04:00–20:00 ET · KR 08:30–18:00 KST)이며
+        그 칸에 **시간외 체결이 실제로 들어갔을 때만**(`extended` — 호출자가
+        `live_prices._inject_live(extended_out=)` 로 안다) 'pre'/'post'.
+      · 그 밖은 'closed' — 정규장 종가(또는 확정 종가)가 든 칸이다.
+
+    예전에는 시계만 봤다 (2026-11 검토). 시세 경로는 정규장 값만 주므로(`live_prices.
+    _is_extended_trade`) 한국 16:00–18:00 KST · 미국 16:00–20:00 ET 의 마지막 점은 대개 그날
+    정규장 종가인데 '시간외 · 확정 종가 아님' 이 붙었다.
+
+    `now` 는 시험용 — 그 시장의 현지 시각(tz 있는 datetime)이다.
+    """
+    from backend.services import market_calendar as mc
+    if market == "KR":
+        n = now or mc.now_kst()
+        status, moving = mc.kr_market_status(n), mc.is_kr_extended_hours(n)
+    else:
+        n = now or mc.now_et()
+        status, moving = mc.us_market_status(n), mc.is_us_extended_hours(n)
+    if str(last_date)[:10] != n.date().isoformat():
+        return "closed"
+    if status == "open":
+        return "regular"
+    if status in ("pre", "post") and moving and extended:
+        return status
+    return "closed"
+
+
+def _is_session_day(d, market: str) -> bool:
+    """그 시장의 거래일인가 (§2.1 — 미국 NYSE 규칙 · 한국 관측 캘린더). 판정이 실패하면 거래일로
+    본다 — 곡선이 잘렸다는 안내가 한 번 더 뜰 뿐, 잘린 곡선을 말없이 두지는 않는다."""
+    from backend.services import market_calendar as mc
+    try:
+        return mc.is_kr_trading_day(d) if market == "KR" else mc.is_us_trading_day(d)
+    except Exception:
+        logger.warning("거래일 판정 실패 (%s, %s) — 거래일로 본다", d, market, exc_info=True)
+        return True
+
+
+def history_window(trade_log: "list | None", close_df: "pd.DataFrame | None",
+                   today=None, market: str = "US", curve_frame: bool = False) -> dict:
+    """누적 수익률 곡선이 어디서 시작하는가 — 첫 거래가 일봉 보관 범위(최근 5년)보다 이를 때.
+
+    운영자 결정 O-1: 일봉은 최근 `RETENTION_YEARS` 년만 둔다 (price_source). 그보다 먼저 시작한
+    계좌의 곡선은 보관 범위 첫날에서 0% 로 시작한다 (`_period_covering_first_trade` 주석) — 그
+    사실을 응답에 싣는다. 화면은 '누적 수익률은 최근 5년(YYYY-MM-DD~) 기준입니다' 를 붙인다.
+
+      history_truncated  곡선이 첫 거래보다 **늦게** 시작한다 — 첫 거래일(포함)과 곡선 첫 날
+                         (프레임의 첫 평일) 사이에 그 시장의 거래일이 있다
+      history_start      잘렸을 때 곡선의 첫 날. 아니면 None
+      history_reason     잘린 이유 — 'retention'(첫 거래가 보관 범위 첫날보다 이르다) ·
+                         'no_prices'(보관 범위 안인데 그 앞 일봉이 없다). 안 잘렸으면 None
+      history_years      보관 연수
+      first_trade_date   원장의 첫 거래일 (입출금 포함). 거래가 없으면 None
+
+    판정은 **곡선이 실제로 어디서 시작하는가**로 한다 (2026-11 검토). 예전에는 첫 거래일을
+    보관 범위 첫날과만 비교하고 시작일은 프레임에서 따로 읽어, 프레임이 그 첫날보다 앞에서
+    시작하면 '잘림' 인데 시작일이 첫 거래보다 앞이었고, 프레임이 늦게 시작하면(그 앞 일봉 없음)
+    잘렸는데 말하지 않았다. 토요일 입금 → 월요일 시작, 휴장일 입금 → 다음 거래일 시작처럼 사이에 거래일이 없으면
+    잘린 것이 아니다 (거래일은 `market` 의 캘린더 — §2.1).
+    프레임이 없으면 곡선 시작을 모르므로 보관 범위 첫날과 비교한다.
+    """
+    from datetime import date as _d, timedelta as _td
+    from backend.services.price_source import RETENTION_YEARS, retention_cutoff
+    first = None
+    for tr in (trade_log or []):
+        try:
+            d = _d.fromisoformat(str(tr.get("date", ""))[:10])
+        except ValueError:
+            continue
+        if first is None or d < first:
+            first = d
+    cutoff = retention_cutoff(today)
+    curve_start = None
+    # 프레임의 첫 날이 곡선의 첫 날인 것은 **곡선용 프레임**(첫 거래까지 덮도록 기간을 고른 것,
+    # `/metrics`)일 때뿐이다. 다른 호출자(AI 피드백의 5일 프레임 등)의 프레임으로 재면 '5일 전부터
+    # 계산합니다' 라는 거짓 잘림이 나온다 (2026-11-30 검토) — 그때는 보관 범위 첫날과만 비교한다.
+    if (curve_frame and close_df is not None and len(close_df)
+            and isinstance(close_df.index, pd.DatetimeIndex)):
+        idx = close_df.index[close_df.index.dayofweek < 5]
+        if len(idx):
+            curve_start = idx[0].date()
+    if first is None:
+        truncated = False
+    elif curve_start is None:
+        truncated = first < cutoff
+    else:
+        # 첫 거래일부터 곡선 첫 날 전날까지 **그 시장의 거래일**이 하나라도 있으면 그날들의 성과가
+        # 빠졌다. 평일만 보면 휴장일(미국 추수감사절 · 한국 추석)에 한 첫 거래가 '잘림' 이 됐다.
+        truncated = curve_start > first and any(
+            _is_session_day(d.date(), market)
+            for d in pd.bdate_range(first, curve_start - _td(days=1)))
+    start = reason = None
+    if truncated:
+        start = (curve_start or cutoff).isoformat()
+        reason = "retention" if first < cutoff else "no_prices"
+    return {
+        "history_truncated": bool(truncated),
+        "history_start": start,
+        "history_reason": reason,
+        "history_years": RETENTION_YEARS,
+        "first_trade_date": first.isoformat() if first is not None else None,
+    }
+
+
 def calculate_metrics(
     holdings: dict,
     close_df: pd.DataFrame,
@@ -750,6 +863,7 @@ def calculate_metrics(
     market: str = "US",
     trade_log: list | None = None,
     twrr_curve: "tuple[pd.Series, pd.Series] | None" = None,
+    curve_frame: bool = False,     # close_df 가 자산곡선 프레임인가 (`history_window`) — /metrics 만 True
 ) -> dict:
     """포트폴리오 지표.
 
@@ -1288,6 +1402,9 @@ def calculate_metrics(
         # 키 이름에 벤치마크를 박지 않는다 — `alpha_vs_sp500` 은 계산을 고쳐도
         # 이름이 거짓말을 계속했다. 무엇 대비인지는 `benchmark` 가 말한다.
         "alpha_vs_benchmark": _round_keep_none(alpha, 4),
+        # 곡선이 보관 범위(최근 5년)에서 잘렸는가 — history_truncated · history_start ·
+        # history_years · first_trade_date (`history_window`, 운영자 결정 O-1).
+        **history_window(trade_log, close_df, market=market, curve_frame=curve_frame),
     }
 
 
@@ -1666,6 +1783,8 @@ def return_pct_to_records(
     # 마지막에 둔다 — 이 함수는 위치 인자로 불린다. 중간에 끼우면 그 뒤 인자가
     # 한 칸씩 밀려 `trade_markers` 가 `market` 자리에 들어간다 (실제로 그랬다).
     market: str = "US",
+    now=None,                     # 시험용 — `last_point_session` 의 현지 시각
+    extended: "dict[str, str] | None" = None,   # 시간외 체결을 넣은 칸 {종목: 날짜} (`_inject_live(extended_out=)`)
 ) -> list[dict]:
     """
     수익률(%) 시계열을 API 응답용 레코드 리스트로 변환.
@@ -1788,4 +1907,13 @@ def return_pct_to_records(
             "trades":       trade_by_date.get(date_str, []),
             "holdings":     holdings_by_date.get(date_str, []),
         })
+    if records:
+        # 마지막 점만 — 그 앞은 전부 확정 종가다. 'pre'/'post' 면 화면이 '시간외 가격' 으로 표시한다
+        # (운영자 결정 O-3, `last_point_session`). 시간외는 **그 날 보유 중인 종목**의 칸에 시간외
+        # 체결이 실제로 들어갔을 때만이다 — 시계만 보면 정규장 종가에 표시가 붙는다.
+        last = records[-1]
+        ext = extended or {}
+        held_ext = any(ext.get(r.get("ticker")) == last["date"] and r.get("price") is not None
+                       for r in (last.get("holdings") or []))
+        last["session"] = last_point_session(last["date"], market, now, extended=held_ext)
     return records

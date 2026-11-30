@@ -326,7 +326,7 @@ def _fetch_and_store_listing() -> list[dict]:
             return _common(_ALL_KEY) or _stale(_ALL_KEY) or []
 
     if rows:
-        save_common(_ALL_KEY, rows, ttl_seconds=86400 * 30)
+        save_common(_ALL_KEY, rows, ttl_seconds=_LISTING_TTL_SEC)
         _remember(_ALL_KEY, rows)
         logger.info(f"한국 상장목록 {len(rows)}종목 저장 ({source})")
     return rows
@@ -335,6 +335,56 @@ def _fetch_and_store_listing() -> list[dict]:
 def listing_available() -> bool:
     """전체 상장목록을 갖고 있는가 (원천을 부를 수 있다). False 면 '목록에 없다' 는 '없는 종목' 이 아니다."""
     return bool(get_listed_all())
+
+
+# 상장목록의 DB 수명(30일)과, 수집기가 미리 새로 받는 나이(7일 — 신규 상장이 일주일 안에 들어온다).
+_LISTING_TTL_SEC = 86400 * 30
+_LISTING_REFRESH_AGE_SEC = 86400 * 7
+
+
+def warm_listing() -> dict:
+    """수집기(`/api/internal/collect-prices` · KR)가 부른다 — 상장목록이 없거나 오래됐으면 받아 둔다.
+
+    목록은 요청이 처음 필요로 할 때 받았다(`get_listed_all`). 운영(Cloud Run 싱가포르)은 KIND 가
+    403 이라 네이버 전 페이지로 받는데, 그게 **첫 한국 요청 안에서** 돌아 그 요청이 ~11초를 기다렸다.
+    만료(30일) 직후의 첫 요청도 같다. 그래서 바깥(수집기)이 미리 채운다:
+
+      · DB 에 있고 7일보다 젊으면 아무것도 안 한다 (DB 조회 한 번).
+      · 없으면 받는다. 있지만 7일이 지났으면 새로 받는다 — 실패해도 옛 목록이 남은 수명 동안 쓰인다.
+      · 원천이 둘 다 막혀 쉬는 중(`_kind_down_until`)이면 부르지 않는다 (20분마다 두드리지 않게).
+
+    예외를 올리지 않는다 — 가격 수집을 막으면 안 된다. 결과는 dict 로 돌려주고 실패는 로그로 남긴다.
+    """
+    from backend.db.market_cache import get_common_entries
+    entries = get_common_entries([_ALL_KEY])
+    if entries is None:
+        logger.warning("한국 상장목록 예열: DB 캐시를 읽지 못해 이번에는 건너뛴다")
+        return {"action": "skipped", "reason": "db_unavailable"}
+    hit = entries.get(_ALL_KEY)
+    rows_now = hit[0] if hit else None
+    age = None
+    if rows_now:
+        remaining = hit[1]
+        age = None if remaining is None else max(0.0, _LISTING_TTL_SEC - float(remaining))
+        if age is None or age < _LISTING_REFRESH_AGE_SEC:
+            return {"action": "fresh", "rows": len(rows_now), "age_sec": age}
+    if time.monotonic() < _kind_down_until:
+        logger.warning("한국 상장목록 예열: 원천이 막혀 쉬는 중이라 건너뛴다 (목록 %s)",
+                       "있음" if rows_now else "없음")
+        return {"action": "skipped", "reason": "source_backoff"}
+    action = "refreshed" if rows_now else "fetched"
+    try:
+        rows = get_listed_all(refresh=bool(rows_now))
+    except Exception as e:
+        logger.warning("한국 상장목록 예열 실패 (%s): %s", action, e, exc_info=True)
+        return {"action": "failed", "reason": type(e).__name__}
+    if not rows:
+        # 원인(KIND·네이버 실패)은 _fetch_and_store_listing 이 이미 남겼다 — 여기서는 결과만.
+        logger.warning("한국 상장목록 예열: 목록을 받지 못했다 — 첫 한국 요청이 다시 원천을 기다린다")
+        return {"action": "failed", "reason": "empty"}
+    logger.info("한국 상장목록 예열 %s — %d종목 (이전 나이 %s초)", action, len(rows),
+                "없음" if age is None else int(age))
+    return {"action": action, "rows": len(rows)}
 
 
 # 네이버 시총 순위 — **JSON API 를 쓴다. HTML 을 긁지 않는다.**

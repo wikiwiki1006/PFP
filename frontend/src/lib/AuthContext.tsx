@@ -100,7 +100,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [authModal, setAuthModal] = useState<'login' | 'signup' | null>(null)
   const qc = useQueryClient()
   // AuthProvider 는 TourProvider 안쪽이다 (App.tsx) — 계정이 바뀌면 투어를 버린다.
-  const { abandon: abandonTour } = useTour()
+  const { abandon: abandonTour, resume: resumeTour } = useTour()
 
   const syncProfile = useCallback(async (): Promise<'ok' | 'unregistered' | 'error'> => {
     try {
@@ -157,6 +157,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // 투어를 버린다 — 예전에는 앞 계정의 투어가 비로그인 화면과 다음 가입자 앞에
       // 그대로 떠 화면을 막았다 (ISSUES Q-30 점검). 같은 계정의 새로고침은 이어 간다.
       if (!u || prevUid !== u.uid) abandonTour()
+      // 같은 계정이면 저장된 단계에서 이어 간다. TourProvider 는 이 확인 전까지 저장된
+      // 단계로 navigate 하지 않는다 — 예전에는 세션을 알기 전에 옮겨, 로그아웃 이벤트 없이
+      // 세션이 끝난 브라우저의 비로그인 방문자가 앞사람의 투어 화면으로 끌려갔다.
+      else resumeTour()
       if (prevUid !== (u?.uid ?? null)) {
         // 앞 계정의 프로필도 지운다. 아래 확인이 '확인 못 함' 이면 프로필을 남겨
         // 두므로, 지우지 않으면 새 세션에 앞 사람의 이름·권한이 붙는다 (§2.2).
@@ -181,7 +185,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setLoading(false)
     })
-  }, [syncProfile, qc, abandonTour])
+  }, [syncProfile, qc, abandonTour, resumeTour])
 
   const logout = useCallback(async () => {
     await fbLogout()

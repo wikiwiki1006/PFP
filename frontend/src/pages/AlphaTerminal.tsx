@@ -20,7 +20,7 @@ import {
   autoDetectSectors,
 } from '@/api'
 import { cn } from '@/lib/utils'
-import { periodReturn } from '@/lib/periodReturn'
+import { periodReturn, firstFinite, rebasePct } from '@/lib/periodReturn'
 import TickerDetailModal from '@/components/TickerDetailModal'
 import { FinancialTips } from '@/components/FinancialTips'
 import LockedPreview, { AuthOverlay } from '@/components/auth/LockedPreview'
@@ -60,9 +60,9 @@ import { marketSession } from '@/lib/marketStorage'
 import { useTickerSearch } from '@/lib/useTickerSearch'
 import { toKoSector } from '@/lib/sectors'
 import {
-  marketToday, amountInputProps, serverChecksTyped, typedTickerMiss,
+  marketToday, amountInputProps, serverChecksTyped,
   cashFlowTrade, blurShouldAskPrice, isCurrentPriceAnswer, isLatestPriceAsk, type PriceAsk,
-  priceLookupFailure,
+  priceLookupOutcome,
 } from '@/lib/portfolioInput'
 import { historyRowTitle, reportStamp, reportStampRaw, pdfFileName, localDateStamp } from '@/lib/reportHistory'
 import { isMacroNews, newsTagLabel } from '@/lib/newsLabel'
@@ -70,7 +70,8 @@ import { cancelOutcome, cancelErrorOutcome } from '@/lib/jobCancel'
 import {
   tradeTypeLabel, tradeTypeColor, isBuyType, isSellType, adjustSummary, fmtQty,
   moneyMarketOf, hasMarketPrice, shownPnlPct, shownChgPct, sortHoldings,
-  deletePreviewMessage, depositNoticeText, type HoldingSortKey, type SortDir,
+  deletePreviewMessage, depositNoticeText, historyNoteText, afterHoursLabel, exDividendLabel,
+  type HoldingSortKey, type SortDir,
 } from '@/lib/portfolioView'
 import type { EquityCurvePoint, HoldingDeletePreview, PortfolioMetrics } from '@/types'
 
@@ -430,7 +431,10 @@ type CurvePoint = {
   // 걸리지 않는다. 0 은 '보합'이라는 오해지만 -100% 는 '전액 손실'이라는
   // 확신이라 더 나쁘다.
   holdings: { ticker: string; return_pct: number | null; price: number | null }[]
+  /** 마지막 점에만 — 그 값이 어느 세션 시점의 것인가 (서버 `last_point_session`, 운영자 결정 O-3). */
+  session?: EquityCurvePoint['session']
 }
+
 
 /**
  * "보유 종목 없음" 안내.
@@ -558,26 +562,12 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
     // 눌러도 그 값을 그대로 그리면 선이 +45% 같은 자리에서 시작해, 정작 보고
     // 싶은 '최근 한 달 성과'를 읽을 수 없고 NASDAQ(0% 시작)과도 축이 맞지 않는다.
     //
-    // 누적 수익률을 다시 기준 잡는 식은 (1+r_t)/(1+r_0) - 1 이다. 단순 뺄셈
-    // (r_t - r_0)은 복리를 무시해 구간이 길수록 오차가 커진다.
-    const firstOf = (key: 'port' | 'benchmark_pct'): number | null => {
-      for (const d of sliced) {
-        const v = d[key]
-        if (v != null && isFinite(v)) return v as number
-      }
-      return null
-    }
-    const basePort = firstOf('port')
-    const baseBench = firstOf('benchmark_pct')
-
-    const rebase = (v: any, base: number | null): number | undefined => {
-      if (v == null || !isFinite(v)) return undefined
-      if (base == null) return +Number(v).toFixed(2)
-      const denom = 100 + base
-      // 기준일 수익률이 -100%(전액 손실)면 나눌 수 없다. 그대로 둔다.
-      if (Math.abs(denom) < 1e-9) return +Number(v).toFixed(2)
-      return +(((100 + Number(v)) / denom - 1) * 100).toFixed(2)
-    }
+    // 누적 수익률을 다시 기준 잡는 식은 (1+r_t)/(1+r_0) - 1 이다 — 헤더의 구간 수익률과
+    // **같은 식 하나**다 (lib/periodReturn: rebasePct · compoundBetween). 예전에는 여기와
+    // periodReturn 이 같은 식을 따로 들고 있었다.
+    const basePort = firstFinite(sliced, 'port')
+    const baseBench = firstFinite(sliced, 'benchmark_pct')
+    const rebase = rebasePct
 
     return sliced.map((d: any) => {
       const nc = nasdaqMap.get(d.date) as number | undefined
@@ -597,10 +587,18 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
         cash_flow:    d.cash_flow ?? undefined,
         trades:       d.trades ?? [],
         holdings:     d.holdings ?? [],
+        ...(d.session ? { session: d.session } : {}),
       }
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [curveQ.data, range, nasdaqQ.data])
+
+  // 마지막 점이 시간외 **체결가**면 헤더에 표시한다 (운영자 결정 O-3). 판정은 서버가 값의 출처로
+  // 한다 — 장 마감 뒤라도 정규장 종가면 표시가 없다. 보이는 구간의 끝이 곡선의 끝일 때만.
+  const lastPoint = data.length ? data[data.length - 1] : null
+  const lastAfterHours = afterHoursLabel(lastPoint?.session)
+  // 곡선이 첫 거래보다 늦게 시작하면(보관 범위 · 그 앞 일봉 없음) 차트 위에 그 사실을 적는다 (O-1).
+  const historyNote = historyNoteText(benchLabelQ.data)
 
   const displayData = useMemo(() => {
     if (!zoomDomain) return data
@@ -883,6 +881,13 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
               style={{ color: portPct == null ? '#64748b' : portPct >= 0 ? '#10b981' : '#ef4444' }}>
               {fp(portPct, 2)}
             </span>
+            {lastAfterHours && (!zoomDomain || zoomDomain.right >= (lastPoint?.date ?? '')) && (
+              <span data-testid="equity-after-hours"
+                title={`${lastPoint?.date} — ${lastAfterHours.title}`}
+                className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-[#f59e0b]/50 text-[#f59e0b]">
+                {lastAfterHours.text}
+              </span>
+            )}
           </div>
           {(bm === 'benchmark' || bm === 'both') && (
             <div className="flex items-center gap-2">
@@ -975,6 +980,11 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
         </div>
       )}
 
+      {historyNote && range === 'ALL' && !curveQ.isLoading && data.length > 0 && (
+        <div data-testid="equity-history-note" className="mx-3 mb-1 text-[11px] text-[#94a3b8]">
+          {historyNote}
+        </div>
+      )}
       {/* lightweight-charts 판 (components/EquityLwcChart.tsx) — 같은 정보를 그린다.
           VITE_EQUITY_CHART=legacy 면 아래 예전 recharts 그래프. */}
       {!curveQ.isLoading && data.length > 0 && EQUITY_LWC_ENABLED && (
@@ -1545,21 +1555,18 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
       // 그 사이 다시 친 글자를 옛 실패가 지우지 않게.
       if (!isCurrentPriceAnswer(seq, tickerSeq.current)) return
       setCurrentPrice(null)
-      const choose = miss ? typedTickerMiss(miss.typed, miss.items) : null
-      if (choose && miss) {
-        // 회사명 한 단어(APPLE) — 칸은 그대로, 검색 후보에서 고르게 한다 (한국 '삼성' 과 같다).
-        setForm(f => ({ ...f, ticker: '' }))
-        setSuggestions(choose.choices)
-        setShowSug(miss.fromEnter)
-        setTickerError(choose.message)
-        return
-      }
-      // 404(없는 종목·같은 이름 여럿)만 종목을 놓는다. 503·네트워크는 '확인 못 함' 이라 종목을
-      // 그대로 둔다 — 등록할 때 서버가 다시 확인한다. 칸의 글자는 지우지 않는다 (priceLookupFailure).
+      // 404(없는 종목·같은 이름 여럿)만 종목을 놓는다. 503(상장은 돼 있는데 시세를 못 받음·
+      // 목록을 못 불러옴)·네트워크는 '확인 못 함' 이라 종목을 그대로 둔다 — 등록할 때 서버가
+      // 다시 확인한다. 칸의 글자는 지우지 않는다. 회사명 한 단어(APPLE)의 후보 고르기도 404 일
+      // 때만이다 (lib/portfolioInput.priceLookupOutcome).
       const status = (e as { response?: { status?: number } } | null)?.response?.status
-      const fail = priceLookupFailure(label, status, stringDetail(e))
-      if (!fail.keepTicker) setForm(f => ({ ...f, ticker: '' }))
-      setTickerError(fail.message)
+      const out = priceLookupOutcome(label, status, stringDetail(e), miss?.typed, miss?.items)
+      if (!out.keepTicker) setForm(f => ({ ...f, ticker: '' }))
+      if (out.choices && miss) {
+        setSuggestions(out.choices)
+        setShowSug(miss.fromEnter)
+      }
+      setTickerError(out.message)
     } finally {
       // 마지막으로 시작한 조회만 '…' 표시를 끈다 — 옛 응답이 끄면 새 조회가 오는 중인데
       // 현재가 칸이 '—' 로 보인다. 순번이 아니라 **조회 자체**로 가른다: 다시 치기만 하고
@@ -1905,6 +1912,8 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                   const priced = hasMarketPrice(h)
                   const pnlShown = shownPnlPct(h)
                   const chgShown = shownChgPct(h)
+                  // 배당락일 표시 — 일변동은 수정 종가(배당 포함)라 종목 상세의 체결가 등락과 다를 수 있다.
+                  const exDiv = chgShown != null ? exDividendLabel(h) : null
                   return (
                   <React.Fragment key={h.ticker}>
                   <tr className="border-b border-[#0f172a] hover:bg-[#0a1525] group transition-colors">
@@ -1982,10 +1991,10 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                               시세 없음
                             </span>
                           )}
-                          {priced && h.is_live && (h.session === 'pre' || h.session === 'post') && (
-                            <span title="정규장 밖 체결 가격입니다 (프리·애프터마켓 / 시간외). 확정 종가가 아닙니다."
+                          {priced && h.is_live && h.extended_hours === true && (
+                            <span title="정규장 밖 체결 가격입니다 (프리·애프터마켓 / 시간외). 정규장 종가가 아닙니다."
                               className="ml-1.5 rounded border border-[#a78bfa]/40 px-1 py-px font-sans text-[9px] text-[#a78bfa]">
-                              시간외
+                              시간외 가격
                             </span>
                           )}
                           {priced && h.price_source === 'last_close' && (
@@ -2003,6 +2012,12 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           title={!priced ? '시세가 없어 계산할 수 없습니다'
                             : h.as_of ? `${h.as_of} 기준${h.is_live ? ' (실시간)' : ' 종가'}` : '데이터 부족'}>
                           {fp(chgShown, 2)}
+                          {exDiv && (
+                            <span title={exDiv.title}
+                              className="ml-1.5 rounded border border-[#60a5fa]/40 px-1 py-px font-sans text-[9px] font-normal text-[#60a5fa] whitespace-nowrap">
+                              {exDiv.text}
+                            </span>
+                          )}
                         </td>
                         <td className="py-2 px-2.5 font-mono text-[13px] font-bold" style={{ color: chgColor(pnlShown) }}
                           title={!priced ? '시세가 없어 수익률을 계산할 수 없습니다' : undefined}>
