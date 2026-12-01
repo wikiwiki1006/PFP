@@ -220,7 +220,7 @@ export default function TourOverlay() {
         )}
 
         <div className="mb-1 flex items-start justify-between gap-2">
-          <div className="text-[11px] font-bold tracking-wider text-[#94a3b8]">
+          <div className="text-[11px] font-bold tracking-wider text-[#10b981]">
             {step + 1} / {total}
           </div>
           <button onClick={skip} aria-label="안내 건너뛰기"

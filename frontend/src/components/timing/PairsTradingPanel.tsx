@@ -241,7 +241,7 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
       {holdingTickers.length > 0 && (
         <div>
           <div className="flex items-center gap-1.5 mb-1.5">
-            <Star className="w-3 h-3 text-[#94a3b8]" />
+            <Star className="w-3 h-3 text-[#f59e0b]" />
             <span className="text-[10px] text-[#64748b] font-bold tracking-widest uppercase">보유 종목</span>
           </div>
           <div className="flex flex-wrap gap-2 md:gap-1.5">
@@ -272,7 +272,7 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
               </span>
             )}
             <span className="text-[#64748b]">↔</span>
-            <span className="font-bold text-[#e2e8f0]">{displayTicker(activePair, names)}</span>
+            <span className="font-bold text-[#3b82f6]">{displayTicker(activePair, names)}</span>
             {(() => {
               const m = q.data.matches.find(x => x.ticker === activePair)
               const badge = m ? matchSectorBadges(m, q.data.base_sector) : null
@@ -353,7 +353,7 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
               동일 시점의 주가와 스프레드를 함께 읽을 수 있다. */}
           {/* 모바일에서는 테두리를 없애고(item 5) 축 폭/여백도 줄여서(item 6) 좌우 최대폭을 확보한다.
               두 차트가 syncId 로 x좌표를 맞추려면 margin.right·YAxis width 를 반드시 서로 같게 유지해야 한다. */}
-          <div
+          <div data-reveal="wipe"
             onPointerDown={onPointerDown}
             onPointerUp={onPointerUp}
             className={cn(

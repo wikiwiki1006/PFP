@@ -8,7 +8,8 @@ import MarketSwitch from './MarketSwitch'
 import logo from '@/assets/image_logo.png'
 import { useAuth } from '@/lib/AuthContext'
 import RouteErrorBoundary from './RouteErrorBoundary'
-import { useEffect } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
+import { startMotionObserver } from '@/lib/revealObserver'
 import { titleForPath } from '@/lib/seoRoutes'
 
 const DEFAULT_TITLE = '줍줍(ZOOPZOOP) | 주식 포트폴리오 관리·수익률 분석'
@@ -28,6 +29,10 @@ export default function Layout() {
   const { pathname } = useLocation()
   // 탭 제목을 경로마다 — 빌드 때 만든 경로별 HTML(scripts/postbuild.mjs)과 같은 문장이다.
   useEffect(() => { document.title = titleForPath(pathname) ?? DEFAULT_TITLE }, [pathname])
+  // 등장 동작(data-reveal·data-grow) 관찰자 하나 — 본문 아래 요소를 지금·나중(경로 이동·데이터 도착) 모두 지켜본다.
+  // 그리기 전에 켠다(layout effect): 첫 화면의 카드가 한 번 보였다가 숨는 깜빡임이 없게.
+  const mainRef = useRef<HTMLElement>(null)
+  useLayoutEffect(() => (mainRef.current ? startMotionObserver(mainRef.current) : undefined), [])
   return (
     // 모바일 브라우저는 주소창이 접히고 펴지면서 100vh 가 실제 보이는 높이와
     // 어긋난다. dvh 는 그 변화를 따라가므로 하단 탭이 화면 밖으로 밀리지 않는다.
@@ -59,18 +64,18 @@ export default function Layout() {
               className={({ isActive }) =>
                 cn(
                   'flex items-center gap-2.5 px-2 py-2 rounded-md text-xs transition-all duration-150 group border-l-2',
-                  // 활성 항목은 연한 초록 바탕 대신 왼쪽 2px 선 + 밝은 굵은 글씨
+                  // 활성 항목은 연한 초록 바탕 대신 왼쪽 2px 선 + 에메랄드 글씨
                   isActive
-                    ? 'bg-[#111827] text-[#f1f5f9] border-[#10b981]'
+                    ? 'bg-[#111827] text-[#10b981] border-[#10b981]'
                     : 'text-[#4a5568] border-transparent hover:text-[#94a3b8] hover:bg-[#111827]/60'
                 )
               }
             >
               {({ isActive }) => (
                 <>
-                  <Icon className={cn('w-4 h-4 flex-shrink-0', isActive ? 'text-[#f1f5f9]' : '')} />
+                  <Icon className={cn('w-4 h-4 flex-shrink-0', isActive ? 'text-[#10b981]' : '')} />
                   <div className="hidden lg:block min-w-0 flex-1">
-                    <div className={cn('font-bold tracking-wider text-[10px]', isActive ? 'text-[#f1f5f9]' : 'text-[#94a3b8]')}>
+                    <div className={cn('font-bold tracking-wider text-[10px]', isActive ? 'text-[#10b981]' : 'text-[#94a3b8]')}>
                       {label}
                     </div>
                   </div>
@@ -132,7 +137,7 @@ export default function Layout() {
         {/* 아래쪽 safe-area 는 휴대폰에서는 하단 탭 바가 띄운다(본문은 그 위에서 끝난다 — 여기서도
             띄우면 두 겹이 된다). 탭 바가 없는 넓은 화면(가로로 돌린 휴대폰은 md 이상)에서는 본문이
             화면 아래 끝에 닿으므로 본문이 띄운다. */}
-        <main className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden md:pb-[env(safe-area-inset-bottom)]">
+        <main ref={mainRef} className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden md:pb-[env(safe-area-inset-bottom)]">
           {/* 화면 하나가 렌더 중에 죽어도 상단 바·하단 탭·고지는 남는다. 경계가 없으면
               앱 전체가 빈 화면이 되어 탭도 시장도 못 바꿨다 (shell-12). 주소가 바뀌면 새로 시작한다. */}
           <RouteErrorBoundary key={pathname}>
@@ -165,13 +170,13 @@ export default function Layout() {
                 cn(
                   // 탭 하나가 최소 48px 높이 — 손가락으로 정확히 누를 수 있는 크기다.
                   'flex-1 min-w-0 flex flex-col items-center justify-center gap-0.5 py-2 min-h-[52px] transition-colors',
-                  isActive ? 'text-[#f1f5f9]' : 'text-[#64748b]'
+                  isActive ? 'text-[#10b981]' : 'text-[#64748b]'
                 )
               }
             >
               {({ isActive }) => (
                 <>
-                  <Icon className={cn('w-5 h-5 flex-shrink-0', isActive ? 'text-[#f1f5f9]' : '')} />
+                  <Icon className={cn('w-5 h-5 flex-shrink-0', isActive ? 'text-[#10b981]' : '')} />
                   <span className="text-[10px] font-bold leading-none truncate max-w-full px-0.5">
                     {short}
                   </span>

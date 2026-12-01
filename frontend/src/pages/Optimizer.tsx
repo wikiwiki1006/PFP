@@ -27,6 +27,7 @@ import { RISK_ROWS, riskValue, realizedWindowLabel, type RealizedWindow } from '
 import { placePopover, fitLabel, frontierLayout, circledIndex } from '@/lib/optimizerLayout'
 import { useIsMobile } from '@/lib/useIsMobile'
 import { orderedWeights, sameWeightPeers } from '@/lib/optimizerWeights'
+import CountUp from '@/components/motion/CountUp'
 
 // 서버 응답의 사전분포(ISSUES Q-24)·사후수익 출처. 공용 타입(types/index.ts)에는 아직
 // 없어 이 화면에서만 넓힌다. 이 필드 전에 세션에 저장된 결과에는 없을 수 있다.
@@ -88,6 +89,7 @@ const OPT_CARDS = [
     title: 'AI 뷰 반영 비중',
     subtitle: 'Black-Litterman + AI 뷰',
     color: '#8b5cf6',
+    text: 'text-[#8b5cf6]',
     basis: 'BL 사후',
     // 출발점은 기준 지수 대비 CAPM 균형수익률이다 — 과거 수익률이 아니다 (ISSUES Q-24).
     desc: '기준 지수 대비 베타로 계산한 균형수익률에서 출발해, AI 전망을 신뢰도만큼 베이즈 방식으로 반영해 계산한 비중',
@@ -97,6 +99,7 @@ const OPT_CARDS = [
     title: '위험대비 수익 최대',
     subtitle: '과거 데이터 기반 Max Sharpe',
     color: '#3b82f6',
+    text: 'text-[#3b82f6]',
     // 비중은 과거 기하평균(mu_hist)으로 정하지만 기대수익은 다른 카드와 같은 BL 사후로 잰다.
     // 과거 평균으로 잰 값은 `expected_return_hist` 로 와서 카드 안에 따로 적는다.
     basis: 'BL 사후',
@@ -107,6 +110,7 @@ const OPT_CARDS = [
     title: '헤지 방어',
     subtitle: 'HRP · 계층적 리스크 패리티',
     color: '#10b981',
+    text: 'text-[#10b981]',
     basis: 'BL 사후',
     desc: '상관관계로 자산을 군집화한 뒤 클러스터 간·내부로 리스크를 나눠 배분합니다. 비슷한 성격의 종목에 비중이 쏠리지 않아 자연스러운 헤지가 됩니다.',
   },
@@ -115,10 +119,20 @@ const OPT_CARDS = [
     title: '목표 수익률 달성',
     subtitle: 'Efficient Return (최소 위험)',
     color: '#f59e0b',
+    text: 'text-[#f59e0b]',
     basis: 'BL 사후',
     desc: '목표 수익률에 대응하는 최소 위험 비중. 해당 비중일 때의 예상 변동성·샤프비율입니다.',
   },
 ]
+
+// 방식 색 → 글자 클래스. 인라인 color 는 라이트 테마 재정의(light-theme.css)가 닿지 않아 흰 바탕에서
+// 호박색 글자가 흐려진다 — 생성기가 진하게 바꿔 주는 임의값 클래스로 쓴다.
+const METHOD_TEXT: Record<string, string> = {
+  '#8b5cf6': 'text-[#8b5cf6]', '#3b82f6': 'text-[#3b82f6]', '#10b981': 'text-[#10b981]', '#f59e0b': 'text-[#f59e0b]',
+}
+function methodText(color: string): string {
+  return METHOD_TEXT[color.toLowerCase()] ?? 'text-[#e2e8f0]'
+}
 
 // 입력 예시는 시장을 따라간다. RegimePanel 이 같은 형태를 이미 쓴다
 // (MARKET_DEFAULTS 의 hint) — 한국 화면에서 미국 티커를 예시로 보여 주면
@@ -337,19 +351,21 @@ function OptCard({
     && Math.abs(effectiveTarget - targetReturn) > 0.002
 
   return (
-    <div className="bg-[#111827] border border-[#1e2d40] rounded-lg overflow-hidden">
-      {/* 카드 머리는 중립색이다 — 방식 색(card.color)은 차트·범례·비중 막대에만 쓴다 (2026-12 디자인 정리). */}
-      <div className="px-4 pt-4 pb-3 border-b border-[#1e2d40]">
+    <div data-reveal className="bg-[#111827] border border-[#1e2d40] rounded-lg overflow-hidden">
+      {/* 카드 머리 위 2px 선과 제목 글자는 방식 색 — 차트·범례·비중 막대와 같은 색으로 카드를 잇는다.
+          바탕칠은 쓰지 않는다 (2026-12 디자인 정리 → 운영자: 필요한 글자는 색을 넣어도 된다). */}
+      <div className="px-4 pt-4 pb-3 border-b border-[#1e2d40]"
+        style={{ borderTop: `2px solid ${card.color}` }}>
         <div className="flex items-start justify-between gap-2">
           <div className="flex-1">
             <p className="text-[10px] text-[#64748b]">
               {card.key === 'hrp' ? <><GlossaryTip term="HRP" /> · 계층적 리스크 패리티</> : card.subtitle}
             </p>
-            <h3 className="text-sm font-bold text-[#e2e8f0] mt-0.5">{card.title}</h3>
+            <h3 className={cn('text-sm font-bold mt-0.5', card.text)}>{card.title}</h3>
           </div>
           {card.key === 'target_return' && (
             <div className="text-right shrink-0">
-              <span className="badge font-mono text-xs">
+              <span className="badge badge-warn font-mono text-xs">
                 목표 {(targetReturn * 100).toFixed(0)}%
               </span>
               {showAdjusted && effectiveTarget != null && (
@@ -370,20 +386,21 @@ function OptCard({
               숫자 세 개는 90px 칸에 충분히 들어가고 1열이면 카드 높이가 세 배가 된다 (OPT-10). */}
           <div className="grid grid-cols-[repeat(3,minmax(0,1fr))] gap-2">
             {[
-              { label: `기대수익 · ${card.basis}`, value: `${(mode.expected_return * 100).toFixed(1)}%`, missing: false },
-              { label: '변동성',   value: `${(mode.volatility * 100).toFixed(1)}%`,      missing: false },
+              { label: `기대수익 · ${card.basis}`, value: `${(mode.expected_return * 100).toFixed(1)}%`,
+                tone: mode.expected_return >= 0 ? 'text-[#10b981]' : 'text-[#ef4444]' },
+              { label: '변동성',   value: `${(mode.volatility * 100).toFixed(1)}%`,      tone: 'text-[#ef4444]' },
               // 변동성이 0 이면 샤프는 정의되지 않는다. `?? 0` 으로 메우면
               // "위험조정수익 0" 이라는 판정이 되고 근거 있는 결론처럼 보인다. 값이 없으면 '—' 다.
               // 기대수익·변동성과 같은 사전 추정이다 — 리스크 표의 '실현 샤프' 와 구별한다.
-              // 값 색은 전부 중립 — 기대수익·변동성은 상승/하락이 아니라 수준이다 (2026-12 디자인 정리).
+              // 값 색: 기대수익 초록(음수 빨강) · 변동성(위험) 빨강 · 샤프는 카드(방식) 색. 값이 없으면 회색.
               { label: '기대 샤프',
                 value: mode.sharpe_ratio != null ? mode.sharpe_ratio.toFixed(2) : '—',
-                missing: mode.sharpe_ratio == null },
-            ].map(({ label, value, missing }) => (
+                tone: mode.sharpe_ratio != null ? card.text : 'text-[#64748b]' },
+            ].map(({ label, value, tone }) => (
               <div key={label} className="bg-[#0b0f1a] rounded p-2 text-center flex flex-col justify-between">
                 {/* 줄바꿈 허용(낱말 단위) — nowrap 이면 '기대수익 · BL 사후' 가 칸 밖으로 넘쳤다. */}
                 <p className="metric-label text-[9px] mb-0.5 break-keep leading-tight">{label}</p>
-                <p className={cn('text-sm font-mono font-bold', missing ? 'text-[#64748b]' : 'text-[#f1f5f9]')}>{value}</p>
+                <p className={cn('text-sm font-mono font-bold', tone)}><CountUp text={value} /></p>
               </div>
             ))}
           </div>
@@ -420,7 +437,7 @@ function OptCard({
                 <div key={ticker} className="flex flex-nowrap items-center gap-2">
                   <span className="text-xs text-[#e2e8f0] w-28 md:w-20 truncate" title={ticker}>{displayTicker(ticker, names)}</span>
                   <div className="flex-1 h-1.5 bg-[#1e2d40] rounded-full overflow-hidden">
-                    <div className="h-full rounded-full" style={{ width: `${(w * 100).toFixed(1)}%`, backgroundColor: card.color }} />
+                    <div data-grow="x" className="h-full rounded-full" style={{ width: `${(w * 100).toFixed(1)}%`, backgroundColor: card.color }} />
                   </div>
                   <span className="text-xs font-mono text-[#94a3b8] w-10 text-right">{(w * 100).toFixed(1)}%</span>
                 </div>
@@ -472,9 +489,9 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
         return (
           <td key={c.key} className="py-2 px-3">
             <div className="flex flex-col items-center gap-1">
-              <span className="font-mono font-bold" style={{ color }}>{m.fmt(val)}</span>
+              <span className="font-mono font-bold" style={{ color }}><CountUp text={m.fmt(val)} /></span>
               <div className="w-full h-1 bg-[#1e2d40] rounded-full overflow-hidden">
-                <div className="h-full rounded-full" style={{ width: `${n * 100}%`, backgroundColor: color }} />
+                <div data-grow="x" className="h-full rounded-full" style={{ width: `${n * 100}%`, backgroundColor: color }} />
               </div>
               {sub && <span className="text-[9px] text-[#4a5568]">{sub}</span>}
             </div>
@@ -506,14 +523,14 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
           const color = val == null ? '#4a5568' : barColor(m.good, n)
           return (
             <div key={c.key} className="min-w-0">
-              <p className="text-[10px] font-semibold break-keep leading-tight text-[#cbd5e1]">{c.title}</p>
+              <p className={cn('text-[10px] font-semibold break-keep leading-tight', c.text)}>{c.title}</p>
               <p className="text-sm font-mono font-bold mt-0.5" style={{ color }}>
-                {val == null ? '—' : m.fmt(val)}
+                {val == null ? '—' : <CountUp text={m.fmt(val)} />}
                 {sub && <span className="ml-1 text-[10px] font-sans font-normal text-[#4a5568]">{sub}</span>}
               </p>
               {val != null && (
                 <div className="w-full h-1 bg-[#1e2d40] rounded-full overflow-hidden mt-1">
-                  <div className="h-full rounded-full" style={{ width: `${n * 100}%`, backgroundColor: color }} />
+                  <div data-grow="x" className="h-full rounded-full" style={{ width: `${n * 100}%`, backgroundColor: color }} />
                 </div>
               )}
             </div>
@@ -541,7 +558,7 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
           <tr className="border-b border-[#1e2d40]">
             <th className="py-2 px-3 text-left text-[#64748b] w-28">지표</th>
             {cols.map(c => (
-              <th key={c.key} className="py-2 px-3 text-center font-semibold break-keep text-[#e2e8f0]">
+              <th key={c.key} className={cn('py-2 px-3 text-center font-semibold break-keep', c.text)}>
                 {c.title}
               </th>
             ))}
@@ -756,7 +773,7 @@ function FrontierChart({
             <div key={s.label} className="flex flex-nowrap items-start gap-1.5 min-w-0">
               <span className="w-2.5 h-2.5 rounded-full shrink-0 mt-1" style={{ backgroundColor: s.color }} />
               <span className="min-w-0 leading-tight">
-                <span className="block text-xs font-semibold break-keep text-[#e2e8f0]">{s.label}</span>
+                <span className={cn('block text-xs font-semibold break-keep', methodText(s.color))}>{s.label}</span>
                 <span className="block text-[10px] text-[#64748b] font-mono">
                   Sharpe {s.sharpe != null ? s.sharpe.toFixed(2) : '—'}
                 </span>
@@ -967,7 +984,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                 {kv('신뢰도', view ? (
                   <span className="flex flex-nowrap items-center gap-1.5">
                     <span className="w-14 h-1.5 bg-[#1e2d40] rounded-full overflow-hidden">
-                      <span className="block h-full bg-[#10b981] rounded-full" style={{ width: `${confPct}%` }} />
+                      <span data-grow="x" className="block h-full bg-[#10b981] rounded-full" style={{ width: `${confPct}%` }} />
                     </span>
                     <span className="font-mono text-[#94a3b8]">{confPct}%</span>
                   </span>
@@ -1059,7 +1076,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                     {view ? (
                       <div className="flex items-center gap-1.5">
                         <div className="w-14 h-1.5 bg-[#1e2d40] rounded-full overflow-hidden">
-                          <div className="h-full bg-[#10b981] rounded-full" style={{ width: `${confPct}%` }} />
+                          <div data-grow="x" className="h-full bg-[#10b981] rounded-full" style={{ width: `${confPct}%` }} />
                         </div>
                         <span className="font-mono text-[#64748b]">{confPct}%</span>
                       </div>
@@ -1354,7 +1371,7 @@ export default function Optimizer() {
       </div>
 
       {/* Input Panel */}
-      <div className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5 space-y-5">
+      <div data-reveal className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5 space-y-5">
 
         {/* Ticker input */}
         <div>
@@ -1417,7 +1434,7 @@ export default function Optimizer() {
             />
             {tickerInput && (
               <button onClick={() => addTicker(tickerInput)} aria-label="종목 추가"
-                className="text-[#cbd5e1] hover:text-[#f1f5f9] inline-flex items-center justify-center w-10 h-10 -my-1 md:w-auto md:h-auto md:my-0">
+                className="text-[#10b981] hover:text-[#34d399] inline-flex items-center justify-center w-10 h-10 -my-1 md:w-auto md:h-auto md:my-0">
                 <Plus className="w-3.5 h-3.5" />
               </button>
             )}
@@ -1459,7 +1476,7 @@ export default function Optimizer() {
           {/* Target return */}
           <div>
             <label className="text-xs text-[#64748b] uppercase tracking-wider block mb-2">
-              목표 수익률: <span className="text-[#f1f5f9] font-mono font-bold">{targetReturn}%</span>
+              목표 수익률: <span className="text-[#10b981] font-mono font-bold">{targetReturn}%</span>
             </label>
             <input type="range" min={1} max={50} step={1} value={targetReturn}
               disabled={isRunning}
@@ -1474,7 +1491,7 @@ export default function Optimizer() {
           <div>
             <label className="text-xs text-[#64748b] uppercase tracking-wider block mb-2">
               투자 기간:{' '}
-              <span className="text-[#f1f5f9] font-mono font-bold">
+              <span className="text-[#10b981] font-mono font-bold">
                 {holdingYears === 0.25 ? '3개월' : holdingYears === 0.5 ? '6개월' : holdingYears === 1 ? '1년' : '2년'}
               </span>
             </label>
@@ -1558,7 +1575,7 @@ export default function Optimizer() {
           <PriorBanner prior={result.prior} posteriorSource={result.posterior_source} />
 
           {/* AI Views */}
-          <div className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5">
+          <div data-reveal className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5">
             <AIViewsTable result={result} />
           </div>
 
@@ -1583,7 +1600,7 @@ export default function Optimizer() {
           </div>
 
           {/* 리스크 지표 비교 */}
-          <div className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5">
+          <div data-reveal className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5">
             <h3 className="text-xs font-semibold text-[#64748b] uppercase tracking-wider mb-2">
               최적화 방식별 리스크 지표 비교
             </h3>
@@ -1602,7 +1619,7 @@ export default function Optimizer() {
 
           {/* Frontier + Correlation */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5">
+            <div data-reveal className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5">
               <FrontierChart
                 frontier={result.frontier}
                 modes={result.optimizations}
@@ -1610,13 +1627,13 @@ export default function Optimizer() {
                 riskFree={resultRf}
               />
             </div>
-            <div className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5">
+            <div data-reveal className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5">
               <CorrelationHeatmap corr={result.correlation} />
             </div>
           </div>
 
           {/* Weights comparison table */}
-          <div className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5">
+          <div data-reveal className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5">
             <h3 className="text-xs font-semibold text-[#64748b] uppercase tracking-wider mb-4">
               최적화 방식별 비중 비교
             </h3>
@@ -1651,7 +1668,7 @@ export default function Optimizer() {
                     const m = result.optimizations[c.key]
                     return (
                       <div key={c.key} className="flex flex-nowrap items-center justify-between gap-2">
-                        <span className="flex flex-nowrap items-center gap-1 text-xs text-[#94a3b8] break-keep">
+                        <span className={cn('flex flex-nowrap items-center gap-1 text-xs font-semibold break-keep', c.text)}>
                           <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: c.color }} />
                           {c.title}
                         </span>
@@ -1670,7 +1687,7 @@ export default function Optimizer() {
                   <tr className="border-b border-[#1e2d40]">
                     <th className="py-2 px-3 text-left text-[#64748b]">종목</th>
                     {OPT_CARDS.map(c => (
-                      <th key={c.key} className="py-2 px-3 text-center font-semibold break-keep text-[#e2e8f0]">
+                      <th key={c.key} className={cn('py-2 px-3 text-center font-semibold break-keep', c.text)}>
                         {c.title}
                       </th>
                     ))}

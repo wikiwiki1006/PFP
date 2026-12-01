@@ -12,6 +12,7 @@ import TickerLabel from '@/components/TickerLabel'
 import SuggestionList from '@/components/SuggestionList'
 import { useTickerNames, displayTicker, tickerName } from '@/lib/useTickerNames'
 import { useTickerSearch } from '@/lib/useTickerSearch'
+import CountUp from '@/components/motion/CountUp'
 
 /** 서버가 준 실패 사유. 없으면 null (호출부가 기본 문구를 쓴다).
  *
@@ -30,7 +31,7 @@ function ScoreBar({ label, value, max, color }: { label: string; value: number; 
     <div className="flex items-center gap-1.5">
       <span className="text-[9px] text-[#64748b] w-11 md:w-8 shrink-0">{label}</span>
       <div className="flex-1 h-1 rounded bg-[#1e2d40] overflow-hidden">
-        <div className="h-full rounded" style={{ width: `${pct}%`, background: color }} />
+        <div data-grow="x" className="h-full rounded" style={{ width: `${pct}%`, background: color }} />
       </div>
     </div>
   )
@@ -42,7 +43,7 @@ function PickRow({
   const color = kind === 'long' ? COLOR_UP : COLOR_DOWN
   const macdUp = p.macd_hist >= p.macd_hist_prev
   return (
-    <button
+    <button data-reveal
       onClick={onClick}
       className={`w-full text-left px-3 py-2.5 md:py-2 rounded-md border transition-colors ${selected ? 'border-[#10b981] bg-[#111827]' : 'border-[#1e2d40] hover:bg-[#0a1525]'}`}
     >
@@ -54,7 +55,7 @@ function PickRow({
             예전에는 상세가 다른 날짜의 데이터로 다시 계산해 숫자가 자주 달랐다. */}
         <span className="font-mono font-bold tabular-nums" style={{ color }}>
           <span className="text-[9px] font-sans font-normal text-[#64748b] mr-1">{kind === 'long' ? '매수' : '매도'}</span>
-          <span className="text-[15px]">{p.score}</span><span className="text-[10px] text-[#64748b]">/100</span>
+          <span className="text-[15px]"><CountUp text={String(p.score)} /></span><span className="text-[10px] text-[#64748b]">/100</span>
         </span>
       </div>
       <div className="text-[10px] text-[#64748b] mt-0.5 flex items-center gap-2">
@@ -179,7 +180,7 @@ function TickerScoreCard({ ticker, listAsOf, onStale, compact = false }: {
                 // '신뢰도 낮음' 은 점수 **아래 줄**에 — 옆에 두면 360px 에서 알약 폭(약 140px)을 넘어 앞 글자가 잘렸다.
                 <span className="flex flex-col items-center leading-none">
                   <span className="font-mono font-bold" style={{ color }}>
-                    <span className="text-[17px]">{side.score}</span><span className="text-[11px] text-[#64748b]">/100</span>
+                    <span className="text-[17px]"><CountUp text={String(side.score)} /></span><span className="text-[11px] text-[#64748b]">/100</span>
                   </span>
                   {!pass && <span className="mt-0.5 text-[10px] text-[#64748b]" title="신뢰도 낮음">신뢰도 낮음</span>}
                 </span>
@@ -215,13 +216,13 @@ function TickerScoreCard({ ticker, listAsOf, onStale, compact = false }: {
         }
         const macdUp = side.macd_hist >= side.macd_hist_prev
         return (
-          <div key={key} className="border border-[#1e2d40] rounded p-2.5">
+          <div key={key} data-reveal className="border border-[#1e2d40] rounded p-2.5">
             <div className="flex items-center justify-between mb-1">
               <span className="text-[11px] font-bold" style={{ color }}>{label} 점수</span>
               {!pass && <span className="text-[9px] text-[#64748b]">신뢰도 낮음</span>}
             </div>
             <div className="font-mono font-bold" style={{ color }}>
-              <span className="text-[18px]">{side.score}</span><span className="text-[10px] text-[#64748b]">/100</span>
+              <span className="text-[18px]"><CountUp text={String(side.score)} /></span><span className="text-[10px] text-[#64748b]">/100</span>
             </div>
             <div className="text-[10px] text-[#64748b] mt-0.5 mb-1.5">
               RSI {side.rsi.toFixed(0)} · Vol×{side.volume_ratio.toFixed(1)} · MACD {macdUp ? '▲' : '▼'}

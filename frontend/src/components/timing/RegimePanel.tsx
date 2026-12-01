@@ -21,6 +21,7 @@ import { useTickerSearch } from '@/lib/useTickerSearch'
 import { retryUnlessClientError } from '@/lib/queryRetry'
 import { stringDetail } from '@/components/serverError'
 import SuggestionList from '@/components/SuggestionList'
+import CountUp from '@/components/motion/CountUp'
 
 const YEAR_OPTIONS = [1, 2, 3, 5] as const
 
@@ -144,18 +145,18 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
     const d = q.data
     if (!d || d.current_er == null) return null
     return (
-      <div className={`bg-[#060b14] border border-[#1e2d40] rounded px-3 py-2.5 ${className}`}>
+      <div data-reveal className={`bg-[#060b14] border border-[#1e2d40] rounded px-3 py-2.5 ${className}`}>
         <div className="flex items-center justify-between mb-1.5">
           <span className="metric-label text-[10px] uppercase">
             효율성 비율 (ER · {d.window ?? 20}일)
           </span>
           <span className="font-mono text-sm font-bold" style={{ color: currentColor }}>
-            {d.current_er.toFixed(3)}
+            <CountUp text={d.current_er.toFixed(3)} />
           </span>
         </div>
         {/* 0~1 게이지 + 임계값 마커 */}
         <div className="relative h-1.5 bg-[#1e2d40] rounded-full overflow-hidden">
-          <div className="h-full rounded-full transition-all"
+          <div data-grow="x" className="h-full rounded-full transition-all"
             style={{ width: `${Math.min(100, d.current_er * 100)}%`, backgroundColor: currentColor }} />
           {/* 임계값을 모르면 선을 긋지 않는다. 0.3 을 가정해 그리면
               실제로 쓰인 기준과 다른 위치를 보여주게 된다. */}
@@ -203,7 +204,7 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
       {holdingTickers.length > 0 && (
         <div>
           <div className="flex items-center gap-1.5 mb-1.5">
-            <Star className="w-3 h-3 text-[#94a3b8]" />
+            <Star className="w-3 h-3 text-[#f59e0b]" />
             <span className="text-[10px] text-[#64748b] font-bold tracking-widest uppercase">보유 종목</span>
           </div>
           {/* 휴대폰은 40px 높이·넓은 간격 (손가락). 고정폭 글꼴은 코드일 때만 — 한글 이름에
@@ -270,11 +271,11 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
             {(['Bull', 'Sideways', 'Bear'] as const).map(r => {
               const pct = q.data!.regime_pct[r] ?? 0
               return (
-                <div key={r} className="bg-[#060b14] border border-[#1e2d40] rounded p-2 md:p-2.5 text-center">
+                <div key={r} data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded p-2 md:p-2.5 text-center">
                   <div className="text-[10px] font-bold tracking-wider uppercase" style={{ color: regimeColor(r) }}>
                     {regimeLabel(r)}
                   </div>
-                  <div className="text-base md:text-lg font-mono font-bold text-[#e2e8f0]">{pct.toFixed(0)}%</div>
+                  <div className="text-base md:text-lg font-mono font-bold text-[#e2e8f0]"><CountUp text={`${pct.toFixed(0)}%`} /></div>
                 </div>
               )
             })}
@@ -286,7 +287,7 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
           {/* 휴대폰: 가로 끌기·두 손가락은 차트(값 읽기)로, 세로만 페이지 스크롤로 (max-md:touch-pan-y).
               지정하지 않으면 가로로 끄는 손가락을 브라우저가 '뒤로 가기' 스와이프로 읽어 화면을 떠났다
               (모바일 검수 2026-11-30, 페어 차트에서 실측). */}
-          <div onPointerDown={onPointerDown} onPointerUp={onPointerUp} className="max-md:touch-pan-y">
+          <div data-reveal="wipe" onPointerDown={onPointerDown} onPointerUp={onPointerUp} className="max-md:touch-pan-y">
           <ResponsiveContainer width="100%" height={320}>
             <ComposedChart data={chartData} margin={{ top: 5, right: 10, left: 0, bottom: 0 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#1e2d40" vertical={false} />

@@ -23,6 +23,8 @@ import { cn } from '@/lib/utils'
 import { periodReturn, periodBasisText, firstFinite, rebasePct } from '@/lib/periodReturn'
 import TickerDetailModal from '@/components/TickerDetailModal'
 import InfoTip from '@/components/InfoTip'
+import CountUp from '@/components/motion/CountUp'
+import { motionEnabled, whenVisible } from '@/lib/revealObserver'
 import { FinancialTips } from '@/components/FinancialTips'
 import LockedPreview, { AuthOverlay } from '@/components/auth/LockedPreview'
 import SetupWizard from '@/components/portfolio/SetupWizard'
@@ -390,7 +392,7 @@ function Pill({ label, value, color, title, info, className, phone = false }: {
   label: string; value: string; color?: string; title?: string; info?: React.ReactNode; className?: string; phone?: boolean
 }) {
   return (
-    <div className={cn(
+    <div data-reveal className={cn(
       'min-w-0 rounded-md border border-[#1e2d40] bg-[#0b1220] px-2.5 py-1.5 text-left',
       !phone && 'md:rounded-none md:border-0 md:border-r md:bg-transparent md:text-center md:px-3 min-[1800px]:px-6 md:py-3 md:last:border-r-0 md:flex-shrink-0',
       phone ? phoneCls(className) : className,
@@ -408,7 +410,7 @@ function Pill({ label, value, color, title, info, className, phone = false }: {
       <div
         className={`text-[15px]${phone ? '' : ' md:text-[22px]'} font-mono font-bold mt-0.5 tabular-nums whitespace-nowrap${color ? '' : ' text-[#e2e8f0]'}`}
         style={color ? { color } : undefined}
-      >{value}</div>
+      ><CountUp text={value} /></div>
     </div>
   )
 }
@@ -982,7 +984,7 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0"
             title="현금을 포함한 계좌 전체의 선택 기간 수익률 (시간가중, 입출금 제외). 위 '보유 종목 수익'(보유 주식의 평단가 대비)과 기준이 다르다.">
             <span className="inline-flex items-center gap-1">
-              <span className="text-[11px] text-[#cbd5e1] font-bold tracking-normal md:tracking-[3px] uppercase whitespace-nowrap">총자산 수익률</span>
+              <span className="text-[11px] text-[#10b981] font-bold tracking-normal md:tracking-[3px] uppercase whitespace-nowrap">총자산 수익률</span>
               <InfoTip label="총자산 수익률 설명" title="총자산 수익률" testId="info-total-return">{TOTAL_RETURN_HELP}</InfoTip>
             </span>
             <span data-testid="equity-period-basis" className="text-[10px] md:text-[11px] text-[#64748b] whitespace-nowrap">{periodBasis}</span>
@@ -1103,7 +1105,7 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
           VITE_EQUITY_CHART=legacy 면 아래 예전 recharts 그래프. */}
       {!curveQ.isLoading && data.length > 0 && EQUITY_LWC_ENABLED && (
         // 휴대폰은 좌우 12px 여백을 그림 칸으로 돌린다 (그래프 상자가 위 버튼 줄과 같은 폭).
-        <div style={{ margin: isMobile ? '0 0 8px' : '0 12px 8px', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 4 }}>
+        <div data-reveal="wipe" style={{ margin: isMobile ? '0 0 8px' : '0 12px 8px', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 4 }}>
           <EquityLwcChart
             data={data}
             showBenchmark={bm === 'benchmark' || bm === 'both'}
@@ -1119,7 +1121,7 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
         </div>
       )}
       {!curveQ.isLoading && data.length > 0 && !EQUITY_LWC_ENABLED && (
-      <div style={{ margin: '0 12px 8px', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 4 }}>
+      <div data-reveal="wipe" style={{ margin: '0 12px 8px', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 4 }}>
       <div
         ref={chartContainerRef}
         // 세로 스크롤은 브라우저에 맡긴다 — 모바일에서 확대 드래그를 꺼도
@@ -2300,7 +2302,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           )}
                           {priced && h.is_live && h.extended_hours === true && (
                             <dd title="정규장 밖 체결 가격입니다 (프리·애프터마켓 / 시간외). 정규장 종가가 아닙니다."
-                              className="badge badge-muted mt-0.5 px-1 text-[12px]">시간외 가격</dd>
+                              className="badge badge-accent mt-0.5 px-1 text-[12px]">시간외 가격</dd>
                           )}
                           {priced && h.price_source === 'last_close' && (
                             <dd title={`${h.as_of ? `${h.as_of} ` : ''}마지막 종가 — 최근 시세를 받지 못했습니다`}
@@ -2312,7 +2314,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           <dd className="font-mono text-[14px] font-bold whitespace-nowrap" style={{ color: chgColor(chgShown) }}>{fp(chgShown, 2)}</dd>
                           {exDiv && (
                             <dd title={exDiv.title}
-                              className="badge badge-muted mt-0.5 px-1 text-[12px]">{exDiv.text}</dd>
+                              className="badge badge-info mt-0.5 px-1 text-[12px]">{exDiv.text}</dd>
                           )}
                         </div>
                         <div className="min-w-0">
@@ -2401,7 +2403,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           )}
                           {priced && h.is_live && h.extended_hours === true && (
                             <span title="정규장 밖 체결 가격입니다 (프리·애프터마켓 / 시간외). 정규장 종가가 아닙니다."
-                              className="badge badge-muted ml-1.5 px-1 py-px font-sans text-[9px]">
+                              className="badge badge-accent ml-1.5 px-1 py-px font-sans text-[9px]">
                               시간외 가격
                             </span>
                           )}
@@ -2422,7 +2424,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           {fp(chgShown, 2)}
                           {exDiv && (
                             <span title={exDiv.title}
-                              className="badge badge-muted ml-1.5 px-1 py-px font-sans text-[9px]">
+                              className="badge badge-info ml-1.5 px-1 py-px font-sans text-[9px]">
                               {exDiv.text}
                             </span>
                           )}
@@ -2465,7 +2467,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                     <tr className="hidden md:table-row border-b border-[#1e2d40] bg-[#0a0e18]">
                       <td colSpan={9} className="px-3 py-2">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-[#e2e8f0] font-bold text-[12px] flex-shrink-0">매도 {holdingLabel(h)}</span>
+                          <span className="text-[#f59e0b] font-bold text-[12px] flex-shrink-0">매도 {holdingLabel(h)}</span>
                           {/* 현재가 — 참고용 표시 전용. 매도가 입력에 자동으로 들어가지 않는다. */}
                           <span className="text-[11px] text-[#64748b] font-mono flex-shrink-0"
                             title="현재 시장가 — 참고용입니다. 자동으로 입력되지 않습니다.">
@@ -2537,7 +2539,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
         <MobileSheet label={`${labelOf(sellTicker)} 매도`}
           // 이름(한글)에는 고정폭을 쓰지 않는다 — 글자 사이가 벌어진다.
           title={`매도 · ${labelOf(sellTicker)}`}
-          titleClass={cn('text-[#e2e8f0]', tradeMarket !== 'KR' && 'font-mono')}
+          titleClass={cn('text-[#f59e0b]', tradeMarket !== 'KR' && 'font-mono')}
           onClose={() => setSellTicker(null)}>
           {/* 현재가 — 참고용 표시 전용. 매도가 입력에 자동으로 들어가지 않는다. */}
           <div className="text-[13px] text-[#94a3b8]"
@@ -2596,7 +2598,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
             칸들이 줄바꿈으로 들쭉날쭉했다). 휴대폰은 입력 화면이 열려 있는 동안에도 잔고 줄을 둔다. */}
         {(!cashOpen || isMobile) && (
           <div className={cn('flex flex-nowrap items-center justify-between gap-2', cashOpen && 'md:hidden')}>
-            <span className="text-[11px] text-[#94a3b8] font-bold tracking-wider uppercase whitespace-nowrap">현금 잔고</span>
+            <span className="text-[11px] text-[#10b981] font-bold tracking-wider uppercase whitespace-nowrap">현금 잔고</span>
             <div className="flex flex-nowrap items-center gap-2 min-w-0">
               <span className="font-mono text-[13px] text-[#cbd5e1] whitespace-nowrap">
                 {cashKnown && hasCash ? formatPrice(cashBalance) : '—'}
@@ -2961,6 +2963,21 @@ function SectorsPanel({
   const [active, setActive] = useState(0)
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 })
   const [hoveredSector, setHoveredSector] = useState<string | null>(null)
+  // 도넛은 처음 보일 때 한 바퀴 그려진다 (recharts 기본 애니메이션). 보이기 전에는 조각을 비워 두고,
+  // 한 번 그린 뒤에는 애니메이션을 꺼 실시간 갱신마다 다시 돌지 않게 한다. 움직임을 못 쓰면 처음부터 다 그린다.
+  const donutRef = useRef<HTMLDivElement>(null)
+  const [sweep, setSweep] = useState<'wait' | 'run' | 'done'>(() => (motionEnabled() ? 'wait' : 'done'))
+  useEffect(() => {
+    if (sweep !== 'wait' || !donutRef.current) return
+    return whenVisible(donutRef.current, () => setSweep('run'))
+  }, [sweep])
+  const hasSectors = Object.keys(sectorData).length > 0
+  useEffect(() => {
+    // onAnimationEnd 를 놓쳐도(조각 0개 등) 다음 갱신에서 다시 돌지 않게 시간으로도 끝낸다.
+    if (sweep !== 'run' || !hasSectors) return
+    const t = window.setTimeout(() => setSweep('done'), 1300)
+    return () => window.clearTimeout(t)
+  }, [sweep, hasSectors])
 
   const data = Object.entries(sectorData)
     .sort(([, a], [, b]) => b - a)
@@ -3002,14 +3019,14 @@ function SectorsPanel({
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      <div className="text-[11px] text-[#cbd5e1] font-bold tracking-normal md:tracking-[3px] uppercase px-3 py-2.5 border-b border-[#1e2d40] flex-shrink-0 bg-[#070d18]">
+      <div className="text-[11px] text-[#10b981] font-bold tracking-normal md:tracking-[3px] uppercase px-3 py-2.5 border-b border-[#1e2d40] flex-shrink-0 bg-[#070d18]">
         섹터 비중
       </div>
       {/* 휴대폰: 도넛 위 · 범례 아래 2열. 나란히 두면 210px 도넛이 반쪽 칸(180px)을 넘어 잘렸고
           범례의 비율이 오른쪽 끝에서 잘렸다 (모바일 감사 T-02 관찰). */}
       <div className="flex flex-col md:flex-row flex-1 min-h-0 md:overflow-hidden">
         {/* 원형 그래프 — 40% 증가: 150→210 */}
-        <div
+        <div ref={donutRef}
           className="flex items-center justify-center relative w-full md:w-1/2 flex-shrink-0"
           onMouseMove={e => setMousePos({ x: e.clientX, y: e.clientY })}
         >
@@ -3017,7 +3034,7 @@ function SectorsPanel({
             <Pie
               activeIndex={active}
               activeShape={renderActiveShape}
-              data={data}
+              data={sweep === 'wait' ? [] : data}
               cx={105} cy={105}
               innerRadius={50} outerRadius={78}
               dataKey="value"
@@ -3027,7 +3044,11 @@ function SectorsPanel({
               }}
               onMouseLeave={() => setHoveredSector(null)}
               strokeWidth={0}
-              isAnimationActive={false}
+              isAnimationActive={sweep === 'run'}
+              animationBegin={120}
+              animationDuration={900}
+              animationEasing="ease-out"
+              onAnimationEnd={() => setSweep('done')}
             >
               {data.map((e, i) => (
                 <Cell key={i} fill={e.fill} opacity={active === i ? 1 : 0.6} />
@@ -3073,7 +3094,7 @@ function SectorsPanel({
                 {sectorLabel(s.name)}
               </span>
               <div className="sector-legend-bar w-12 h-2 bg-[#1e2d40] rounded-full overflow-hidden flex-shrink-0">
-                <div className="h-full rounded-full transition-all duration-300"
+                <div data-grow="x" className="h-full rounded-full transition-all duration-300"
                   style={{
                     width: `${Math.min(100, (s.value / (data[0]?.value || 1)) * 100)}%`,
                     backgroundColor: s.fill,
@@ -3133,7 +3154,7 @@ function SectorPerfPanel({ sectorTableQ }: { sectorTableQ: any }) {
       {/* Header */}
       {/* 휴대폰: 제목 한 줄 · 기간 버튼은 화면 폭을 나눠 갖는 한 줄 (누르기 40px). */}
       <div className="flex flex-col gap-1.5 md:flex-row md:items-center md:justify-between px-3 py-2 md:py-2.5 border-b border-[#1e2d40] flex-shrink-0 bg-[#070d18]">
-        <span className="text-[11px] text-[#cbd5e1] font-bold tracking-normal md:tracking-[3px] uppercase">섹터 변동율</span>
+        <span className="text-[11px] text-[#10b981] font-bold tracking-normal md:tracking-[3px] uppercase">섹터 변동율</span>
         <div className="flex flex-nowrap gap-0.5">
           {PERF_PERIODS.map(p => (
             <button key={p.key} onClick={() => setPeriod(p.key)}
@@ -3169,7 +3190,7 @@ function SectorPerfPanel({ sectorTableQ }: { sectorTableQ: any }) {
                     {s.name}
                   </span>
                   <div className="flex-1 h-[14px] bg-[#0a1422] rounded-sm overflow-hidden">
-                    <div
+                    <div data-grow="x"
                       className="h-full rounded-sm transition-all duration-300"
                       style={{
                         width: `${barW}%`,
@@ -3649,7 +3670,7 @@ function DailyBriefPanel() {
               }}
               title={f.name}
               className={cn('w-full text-left px-3 py-2 text-[12px] border-b border-[#0f172a] truncate transition-colors',
-                file === f.name ? 'text-[#f1f5f9] font-bold bg-[#0f172a]' : 'text-[#94a3b8] hover:text-[#cbd5e1] hover:bg-[#0a1020]'
+                file === f.name ? 'text-[#10b981] font-bold bg-[#0f172a]' : 'text-[#94a3b8] hover:text-[#cbd5e1] hover:bg-[#0a1020]'
               )}>
               {/* 서버 제목 → 없으면 파일명 해석 ("전날 브리핑 · 2026.11.22 23:52"). 예전에는
                   daily_brief_….md 원시 파일명이 그대로 보였다 (ISSUES Q-26). 원래 이름은 툴팁에. */}
@@ -3662,7 +3683,7 @@ function DailyBriefPanel() {
       {isActivelyGenerating && (
         <div className="flex-shrink-0 border-b border-[#1e2d40] px-3 py-2.5 space-y-1.5 bg-[#060b14]">
           {displayLogs.map((l, i) => (
-            <div key={i} className="text-[12px] text-[#cbd5e1] font-mono flex items-center gap-2">
+            <div key={i} className="text-[12px] text-[#10b981] font-mono flex items-center gap-2">
               <ChevronRight className="w-3.5 h-3.5 flex-shrink-0" />{l}
             </div>
           ))}
@@ -4044,14 +4065,14 @@ export default function AlphaTerminal() {
         <div className={cn('mobile-flatten border-b border-[#1e2d40] flex-1 min-w-0', !shortWide && 'md:overflow-y-auto md:border-b-0 md:border-r')}>
 
           {/* A: Equity Curve — 개인 자산 추이 (모바일 1번째) */}
-          <div data-tour="equity" className="m-order-1">
+          <div data-tour="equity" data-reveal className="m-order-1">
           <LockedPreview silent>
             <EquityCurve curveQ={curveQ} />
           </LockedPreview>
           </div>
 
           {/* B: Holdings (모바일 2번째) */}
-          <div data-tour="holdings" className={cn('m-order-2 border-b border-[#1e2d40]', !shortWide && 'md:h-[460px]')}>
+          <div data-tour="holdings" data-reveal className={cn('m-order-2 border-b border-[#1e2d40]', !shortWide && 'md:h-[460px]')}>
             <LockedPreview silent>
               <HoldingsPanel holdQ={holdQ} rawHoldings={rawHoldQ.data || {}}
                              rawLoading={rawHoldQ.isLoading} rawFetching={rawHoldQ.isFetching}
@@ -4064,7 +4085,7 @@ export default function AlphaTerminal() {
           {/* 가로 휴대폰은 두 칸을 위아래로 — 반씩(약 390px) 나누면 보유 비중 범례의 섹터 이름이 한 글자만 남았다. */}
           <div className={cn('m-order-4 border-b border-[#1e2d40] flex flex-col', !shortWide && 'md:flex-row md:h-[300px]')}>
             {/* 휴대폰은 높이를 내용에 맡긴다 — 도넛 위·범례 아래로 쌓으면서 고정 260px 로는 범례가 잘린다. */}
-            <div className={cn('border-b border-[#1e2d40] w-full', !shortWide && 'md:border-b-0 md:border-r md:w-1/2 md:h-auto')}>
+            <div data-reveal className={cn('border-b border-[#1e2d40] w-full', !shortWide && 'md:border-b-0 md:border-r md:w-1/2 md:h-auto')}>
               <LockedPreview silent>
                 <SectorsPanel
                   sectorData={sectorQ.data || {}}
@@ -4072,7 +4093,7 @@ export default function AlphaTerminal() {
                 />
               </LockedPreview>
             </div>
-            <div className={cn('w-full', !shortWide && 'md:w-1/2 md:h-auto')}>
+            <div data-reveal className={cn('w-full', !shortWide && 'md:w-1/2 md:h-auto')}>
               {/* 공개 데이터지만, 옆 칸(보유 비중)과 한 행이라 함께 흐리게 처리한다 */}
               <LockedPreview silent>
                 <SectorPerfPanel sectorTableQ={sectorTableQ} />
@@ -4081,7 +4102,7 @@ export default function AlphaTerminal() {
           </div>
 
           {/* C: 실적/배당·시장지표 (모바일 6번째) */}
-          <div className="m-order-6" style={{ minHeight: '300px' }}>
+          <div data-reveal className="m-order-6" style={{ minHeight: '300px' }}>
             <div className="tab-row flex bg-[#060b14] border-b border-[#1e2d40] sticky top-0 z-10">
               {BOT_TABS.map((t, i) => (
                 <button key={t} onClick={() => setBotTab(i)}
@@ -4172,12 +4193,12 @@ export default function AlphaTerminal() {
                     mobile.css 가 380px 이하에서 grid-cols-2·3 을 1열로 내리지 않게. 값은 줄바꿈하지 않는다. */}
                 <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] md:grid-cols-3 gap-2 md:gap-3">
                   {macroRows(macroQ.data, market).map(item => (
-                    <div key={item.key} className="min-w-0 bg-[#060b14] border border-[#1e2d40] rounded p-2.5 md:p-3">
+                    <div key={item.key} data-reveal className="min-w-0 bg-[#060b14] border border-[#1e2d40] rounded p-2.5 md:p-3">
                       <div className="text-[11px] text-[#94a3b8] font-bold tracking-normal md:tracking-wider uppercase mb-1 break-keep">{item.label}</div>
                       <div
                         className={`text-lg md:text-2xl font-mono font-bold whitespace-nowrap tabular-nums${item.color ? '' : ' text-[#e2e8f0]'}`}
                         style={item.color ? { color: item.color } : undefined}
-                      >{item.value}</div>
+                      ><CountUp text={item.value} /></div>
                       {/* 지표마다 발표 주기가 달라 같은 칸에 한 달 묵은 CPI 와 어제 금리가 같이 있다 */}
                       {item.asOf && (
                         <div className="mt-1 text-[10px] text-[#64748b] font-mono whitespace-nowrap">기준 {item.asOf}</div>
@@ -4204,8 +4225,8 @@ export default function AlphaTerminal() {
             데스크탑에서는 패널이 항상 인라인으로 보이므로 없다. */}
         {/* data-tour="brief-mobile": 휴대폰 투어의 '전날 브리핑' 단계가 가리킬 자리. data-tour="brief" 는
             화면 밖(translate-x-full)에 있는 패널이라 휴대폰에서는 아무것도 안 가리켰다. */}
-        <div data-tour="brief-mobile" className={cn('m-order-3 border-b border-[#1e2d40] bg-[#060b14] px-3 py-3', !shortWide && 'md:hidden')}>
-          <div className="mb-2 text-[13px] font-bold text-[#cbd5e1] break-keep">전날 브리핑 · AI 피드백 · 뉴스</div>
+        <div data-tour="brief-mobile" data-reveal className={cn('m-order-3 border-b border-[#1e2d40] bg-[#060b14] px-3 py-3', !shortWide && 'md:hidden')}>
+          <div className="mb-2 text-[13px] font-bold text-[#10b981] break-keep">전날 브리핑 · AI 피드백 · 뉴스</div>
           <div className="grid grid-cols-[repeat(3,minmax(0,1fr))] gap-2">
             {RIGHT_TABS.map((t, i) => {
               const Icon = i === 0 ? FileText : i === 1 ? MessageSquare : Newspaper
@@ -4236,7 +4257,7 @@ export default function AlphaTerminal() {
             // 패널을 화면보다 30~60px 길게 만들어 안쪽 스크롤의 끝(브리핑 마지막 줄)이 화면 밖에 남았다.
             'w-full', !shortWide && 'md:w-[var(--right-panel-w)] md:min-w-[260px] md:min-h-0',
           )}>
-          <div className="flex flex-col min-h-0 flex-1 overflow-hidden">
+          <div data-reveal className="flex flex-col min-h-0 flex-1 overflow-hidden">
             {/* 모바일 전용 닫기 헤더 — 데스크탑엔 없음 */}
             {/* 닫기는 왼쪽에 둔 '오른쪽 화살표'다. 배너를 왼쪽으로 당겨 열었으니
                 오른쪽으로 밀어 닫는 것이 손의 방향과 맞는다. X 는 어느 쪽으로
@@ -4273,8 +4294,8 @@ export default function AlphaTerminal() {
               <div className="h-full flex flex-col overflow-hidden">
                 <div className="flex-shrink-0 flex items-center justify-between px-4 py-2.5 border-b border-[#1e2d40] bg-[#060b14]">
                   <div className="flex items-center gap-2">
-                    <MessageSquare className="w-4 h-4 text-[#94a3b8]" />
-                    <span className="text-[11px] text-[#cbd5e1] font-bold tracking-widest">AI 분석</span>
+                    <MessageSquare className="w-4 h-4 text-[#10b981]" />
+                    <span className="text-[11px] text-[#10b981] font-bold tracking-widest">AI 분석</span>
                   </div>
                   <button
                     onClick={() => {
@@ -4344,7 +4365,8 @@ export default function AlphaTerminal() {
                   <a key={i} href={n.url} target="_blank" rel="noreferrer"
                     className="block p-3.5 hover:bg-[#0a1525] transition-colors">
                     <div className="flex items-center gap-2 mb-2">
-                      <span className="badge badge-muted text-[10px]">
+                      {/* 뉴스 표지: 시장 전반은 보라 글자, 종목은 파랑 글자 (예전 색 — 바탕칠 없이) */}
+                      <span className={cn('badge text-[10px]', isMacroNews(n.ticker) ? 'badge-accent' : 'badge-info')}>
                         {/* 시장 전반 기사: 한국 화면은 '시장상황', 미국은 'MACRO' (lib/newsLabel.ts) */}
                         {newsTagLabel(n.ticker, market, t => displayTicker(t, names))}
                       </span>
