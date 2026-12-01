@@ -358,3 +358,69 @@ def test_no_portfolio_beats_the_risk_free_rate_falls_back_to_min_risk_and_says_s
     ef.min_volatility()
     for t, w in ef.clean_weights().items():
         assert card["weights"].get(t, 0.0) == pytest.approx(w, abs=0.01)
+
+
+# ── 무위험이자율은 시장 금리 (운영자 요청 2026-12-02) ─────────────────────────
+
+def _macro(monkeypatch, **vals):
+    out = {"base_rate": None, "y3": None, "as_of": {"y3": "2026-12-01", "base_rate": "2026-10"}}
+    out.update(vals)
+    monkeypatch.setattr("backend.services.korea_macro.get_korea_macro", lambda *a, **kw: out)
+
+
+def test_korea_uses_the_3y_treasury_yield(monkeypatch):
+    _macro(monkeypatch, y3=3.693, base_rate=3.0)
+    rf, info = po._risk_free_for("KR", 0.04)
+    assert rf == pytest.approx(0.03693)
+    assert info == {"rate": 0.0369, "source": "y3", "label": "국고채 3년", "as_of": "2026-12-01"}
+
+
+def test_korea_falls_back_to_the_base_rate_then_a_flagged_constant(monkeypatch):
+    _macro(monkeypatch, base_rate=3.0)
+    rf, info = po._risk_free_for("KR", 0.04)
+    assert rf == pytest.approx(0.03) and info["source"] == "base_rate"
+
+    _macro(monkeypatch)
+    rf, info = po._risk_free_for("KR", 0.04)
+    assert rf == po._KR_RF_FALLBACK and info["source"] == "fallback"
+
+    def boom(*a, **kw):
+        raise RuntimeError("ecos down")
+    monkeypatch.setattr("backend.services.korea_macro.get_korea_macro", boom)
+    rf, info = po._risk_free_for("KR", 0.04)
+    assert info["source"] == "fallback"
+
+
+def test_us_keeps_the_requested_rate(monkeypatch):
+    def never(*a, **kw):
+        raise AssertionError("US must not ask ECOS")
+    monkeypatch.setattr("backend.services.korea_macro.get_korea_macro", never)
+    rf, info = po._risk_free_for("US", 0.04)
+    assert rf == 0.04 and info["source"] == "request"
+
+
+def test_korean_pipeline_runs_on_the_korean_rate(monkeypatch):
+    frame, bench = _frame()
+    _pipeline(monkeypatch, {}, frame, bench)
+    _macro(monkeypatch, y3=3.0)
+    result = po.run_ai_optimization(list(_T), holding_period_years=0.5, market="KR")
+    assert result["risk_free"]["source"] == "y3"
+    assert result["prior"]["risk_free_rate"] == pytest.approx(0.03)
+    for t, pi in result["prior"]["returns"].items():
+        assert pi == pytest.approx(0.03 + result["prior"]["adjusted_betas"][t] * po._EQUITY_RISK_PREMIUM["KR"], abs=2e-4)
+    card = result["optimizations"]["black_litterman"]
+    assert card["sharpe_ratio"] == pytest.approx((card["expected_return"] - 0.03) / card["volatility"], abs=2e-3)
+
+
+def test_a_silent_sub_risk_free_answer_is_not_called_max_sharpe():
+    """한 종목만 rf 를 넘고 상한 70% 때문에 어떤 조합도 rf 를 못 넘으면, 솔버가 오류 없이
+    최소분산 근처 비중을 돌려줬다 (실측 2026-12-02, 삼성전자·현대차 · 국고채 3년). 그 답은
+    최대 샤프가 아니다 — 최소 위험 비중 + 'no_excess_return' 으로 말한다."""
+    prices, bench = _frame()
+    pair = prices[["HOT", "MID"]]
+    out = _run(pair, bench, _views({"HOT": 0.08, "MID": -0.15}, conf=0.9))
+    post = out["posterior_returns"]
+    assert post["HOT"] > 0.04, post                                   # 한 종목은 rf 위
+    assert 0.7 * post["HOT"] + 0.3 * post["MID"] < 0.04, post         # 상한 아래 어떤 조합도 rf 아래
+    card = out["optimizations"]["black_litterman"]
+    assert card is not None and card["solver_note"] == "no_excess_return", card

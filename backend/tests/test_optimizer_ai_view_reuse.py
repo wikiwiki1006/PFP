@@ -99,6 +99,8 @@ class _Pipeline:
                             lambda tickers, period="1y": self.frame[[t for t in tickers if t in self.frame]])
         monkeypatch.setattr(po, "_gather_fundamentals", lambda tickers: {t: {} for t in tickers})
         monkeypatch.setattr(po, "_fetch_benchmark", lambda ticker, period: bench["Close"])
+        monkeypatch.setattr("backend.services.korea_macro.get_korea_macro",
+                            lambda *a, **kw: {"y3": 3.0, "as_of": {"y3": "2026-12-01"}})
         monkeypatch.setattr("backend.services.markets.name_map_for",
                             lambda tickers, market=None: {t: t for t in tickers})
         monkeypatch.setattr(avc, "save_ai_views", watched_save)

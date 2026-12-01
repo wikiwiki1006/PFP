@@ -97,6 +97,8 @@ def _short_history_pipeline(monkeypatch, frame):
     monkeypatch.setattr("backend.db.ai_view_cache.save_ai_views", lambda m, h, v: None)
     monkeypatch.setattr(po, "_fetch_prices", lambda t, period="1y": frame[[x for x in t if x in frame]])
     monkeypatch.setattr(po, "_fetch_benchmark", lambda t, p: None)
+    monkeypatch.setattr("backend.services.korea_macro.get_korea_macro",
+                        lambda *a, **kw: {"y3": 3.0, "as_of": {"y3": "2026-12-01"}})
     monkeypatch.setattr(po, "_gather_fundamentals", lambda t: {x: {} for x in t})
     monkeypatch.setattr("backend.services.perplexity.search", lambda prompt, **kw: "")
 

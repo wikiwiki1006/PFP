@@ -1179,9 +1179,19 @@ def _run_pypfopt(
                 logger.warning("최대 샤프 솔버 실패 — 효율적 투자선을 훑어 대신 구한다",
                                exc_info=True)
                 w, note = _max_sharpe_by_scan(mu, cov)
-                if note == "no_excess_return":
-                    logger.warning("무위험이자율(%.2f%%)을 넘는 기대수익 조합이 없다 — "
-                                   "최소 위험 비중으로 대신한다", risk_free_rate * 100)
+            if method == "max_sharpe" and note is None:
+                # 솔버가 **오류 없이** 무위험이자율 이하의 답을 줄 때가 있다 — 한 종목만 rf 를
+                # 넘는데 상한(70%) 때문에 어떤 조합도 rf 를 못 넘으면 변수 치환 문제가 사실상
+                # 풀리지 않는데, 최소분산 근처의 비중을 돌려줬다 (실측 2026-12-02, 삼성전자·
+                # 현대차 · 국고채 3년 3.69%). 그 답은 최대 샤프가 아니다 — 훑기로 다시 판정한다.
+                r_chk = float(sum(float(w.get(t, 0.0)) * float(mu[t]) for t in tickers))
+                if r_chk <= risk_free_rate + 1e-6:
+                    logger.warning("최대 샤프 솔버의 답이 무위험이자율 이하다 (%.4f ≤ %.4f) — "
+                                   "효율적 투자선을 훑어 다시 판정한다", r_chk, risk_free_rate)
+                    w, note = _max_sharpe_by_scan(mu, cov)
+            if note == "no_excess_return":
+                logger.warning("무위험이자율(%.2f%%)을 넘는 기대수익 조합이 없다 — "
+                               "최소 위험 비중으로 대신한다", risk_free_rate * 100)
 
             weights = _clean(w)
             if not weights:
@@ -1452,6 +1462,45 @@ def _prior_notes(prior: dict, bench_label: str, market: str) -> list[str]:
     return notes
 
 
+# 한국 무위험이자율을 ECOS 에서 못 받았을 때의 대체값 (연). 쓰면 응답의
+# `risk_free.source` 가 "fallback" 이라고 말하고 화면이 그 사실을 보여 준다.
+_KR_RF_FALLBACK = 0.030
+
+
+def _risk_free_for(market: str, requested: float) -> tuple[float, dict]:
+    """시장의 무위험이자율 (연, 비율) 과 그 출처.
+
+    한국은 **국고채 3년** 금리 (한국은행 ECOS, 매크로 화면과 같은 값 — `korea_macro`).
+    예전에는 화면이 미국 기준 4% 를 고정으로 보내 한국 샤프·CAPM 균형수익률도 미국
+    금리로 계산했다 (운영자 요청 2026-12-02). 국고채 3년을 못 받으면 기준금리,
+    그것도 없으면 `_KR_RF_FALLBACK` — 어느 쪽인지 `source` 가 말한다 (§2.3).
+    미국은 요청 값(화면 고정 4%)을 그대로 쓴다.
+    """
+    if market != "KR":
+        return float(requested), {"rate": round(float(requested), 4), "source": "request",
+                                  "label": "무위험이자율", "as_of": None}
+    macro: dict = {}
+    try:
+        from backend.services.korea_macro import get_korea_macro
+        macro = get_korea_macro() or {}
+    except Exception:
+        logger.warning("한국 금리 조회 실패 — 무위험이자율 대체값을 쓴다", exc_info=True)
+    as_of = macro.get("as_of") or {}
+    for key, label in (("y3", "국고채 3년"), ("base_rate", "한국은행 기준금리")):
+        v = macro.get(key)
+        try:
+            f = float(v) / 100.0 if v is not None else None
+        except (TypeError, ValueError):
+            f = None
+        if f is not None and math.isfinite(f) and 0.0 <= f < 0.2:
+            return f, {"rate": round(f, 4), "source": key, "label": label,
+                       "as_of": as_of.get(key)}
+    logger.warning("한국 국고채 3년·기준금리를 모두 못 받았다 — 무위험이자율 %.2f%% 대체값",
+                   _KR_RF_FALLBACK * 100)
+    return _KR_RF_FALLBACK, {"rate": _KR_RF_FALLBACK, "source": "fallback",
+                             "label": "대체값", "as_of": None}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Public entry point
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1491,6 +1540,9 @@ def run_ai_optimization(
     # 같은 종목이 두 번 오면 공분산이 특이행렬이 되고 비중이 두 칸으로 갈린다. 라우터가
     # 이미 걸러 400 을 내지만(ISSUES Q-25), 이 함수만 부르는 경로도 같은 규칙을 지난다.
     tickers = list(dict.fromkeys(t.strip().upper() for t in tickers if t and t.strip()))
+
+    # 무위험이자율 — 한국은 국고채 3년 (요청 값은 미국 기준 고정 4% 다).
+    risk_free_rate, risk_free_info = _risk_free_for(market, risk_free_rate)
 
     # ① 투자기간 기반 데이터 기간 자동 선택 (user 입력 period 무시)
     auto_period = _select_data_period(holding_period_years)
@@ -1691,5 +1743,8 @@ def run_ai_optimization(
         # 사용자는 기준을 모르고, 한국 포트폴리오에 S&P 대비 값이 나가도
         # 알아챌 수 없다. 키 이름에 지수를 박지 않는 것도 같은 이유다.
         "beta_benchmark":         bench_ticker,
+        # 이 결과의 샤프·균형수익률에 쓴 무위험이자율과 출처 — 화면이 그대로 보여 주고
+        # 프론티어 색·안내 문구도 이 값으로 계산한다.
+        "risk_free":              risk_free_info,
         "beta_benchmark_label":   bench_label,
     }
