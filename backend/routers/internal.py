@@ -97,3 +97,70 @@ def collect_prices(
 
     logger.info(f"[{mkt}] 가격 수집 결과: {result}")
     return {**result, "market": mkt}
+
+
+# 한 호출의 전체 시간 한도. Cloud Run 요청 한도(600초)와 스케줄러 attempt-deadline 보다 짧게.
+# 시장마다: Perplexity 2회(각 40초) + 네이버 + Anthropic 최대 2회(각 150초) ≈ 최악 390초.
+_PRESET_BUDGET_SECONDS = 420
+
+
+@router.post("/refresh-scenario-presets")
+def refresh_scenario_presets(
+    market: str = Query(default="ALL", description="ALL · US · KR"),
+    force: int = Query(default=0, ge=0, le=1),
+    authorization: Optional[str] = Header(default=None),
+):
+    """시장 시나리오 프리셋을 이번 주 것으로 만든다 (매주 월요일 00:00 KST, Cloud Scheduler).
+
+    주 단위로 멱등이다 — 이번 주 세트가 이미 있으면 그 시장은 건너뛴다(`force=1` 이면 다시 만든다).
+    두 시장은 병렬로, **이 요청 안에서** 만든다. Hosting 의 60초 한도는 Hosting 을 거치지 않는
+    이 호출(Cloud Run 주소 직접)에는 없고, 응답 뒤의 스레드는 Cloud Run 이 CPU 를 거둬 멈춘다.
+    한도(_PRESET_BUDGET_SECONDS)를 넘으면 남은 시장은 실패로 답한다.
+
+    외부 API 비용이 나가는 경로라 관리자 스위치 `ai_enabled` 를 지난다 (§2.2). 꺼져 있으면
+    아무것도 부르지 않고 200 `ai_disabled` — 재시도해도 결과가 같으므로 5xx 로 재시도를 부르지 않는다.
+    한 시장이라도 실패하면 500 — 스케줄러가 재시도하고, 이미 만든 시장은 멱등으로 건너뛴다.
+    실패한 시장은 옛 세트(또는 화면 기본값)가 그대로 보인다.
+    """
+    _verify_scheduler(authorization)
+
+    import time as _time
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    from backend.services import scenario_presets
+    from backend.services.auth import ai_enabled_for
+    from backend.services.markets import normalize
+
+    m = (market or "ALL").strip().upper()
+    markets = ["US", "KR"] if m == "ALL" else [normalize(m)]
+
+    if not ai_enabled_for(None):
+        logger.info("시나리오 프리셋 갱신 건너뜀 — 관리자 스위치 ai_enabled 꺼짐")
+        return {"status": "ai_disabled", "results": []}
+
+    deadline = _time.monotonic() + _PRESET_BUDGET_SECONDS
+    should_stop = lambda: _time.monotonic() > deadline  # noqa: E731
+
+    pool = ThreadPoolExecutor(max_workers=len(markets), thread_name_prefix="scenario-presets")
+    futs = {mk: pool.submit(scenario_presets.refresh, mk, force=bool(force), should_stop=should_stop)
+            for mk in markets}
+    wait(list(futs.values()), timeout=_PRESET_BUDGET_SECONDS)
+    pool.shutdown(wait=False)
+
+    results = []
+    for mk, f in futs.items():
+        if not f.done():
+            logger.error(f"[{mk}] 시나리오 프리셋 갱신이 {_PRESET_BUDGET_SECONDS}초 안에 끝나지 않았다")
+            results.append({"market": mk, "status": "timeout"})
+            continue
+        try:
+            results.append(f.result())
+        except Exception as e:
+            logger.error(f"[{mk}] 시나리오 프리셋 갱신 실패: {e}", exc_info=True)
+            results.append({"market": mk, "status": "failed"})
+
+    logger.info(f"시나리오 프리셋 갱신 결과: {results}")
+    ok = all(r.get("status") in ("generated", "skipped", "busy") for r in results)
+    if not ok:
+        raise HTTPException(status_code=500, detail="일부 시장의 프리셋을 만들지 못했습니다.")
+    return {"status": "ok", "results": results}

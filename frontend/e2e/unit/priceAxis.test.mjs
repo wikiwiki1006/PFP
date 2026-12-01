@@ -144,3 +144,31 @@ describe('seriesExtent', () => {
     assert.equal(A.seriesExtent([{ low: null }], ['low']), null)
   })
 })
+
+// 휴대폰 가격축 (2026-12 운영자 요청) — 오른쪽 축 글자가 화면 폭의 25%(360px 에서 86px)를 먹었다.
+// 원화 10만 이상은 축 전체를 '만' 으로, 이웃 눈금이 겹치지 않을 만큼만 소수 자리.
+describe('formatCompactTicks / formatCompactPrice — 휴대폰 축', () => {
+  test('SK하이닉스 축 (75만~325만): 한 벌이 전부 만 단위', () => {
+    assert.deepEqual(A.formatCompactTicks([750_000, 1_000_000, 2_500_000, 3_250_000], 'KR'),
+      ['₩75만', '₩100만', '₩250만', '₩325만'])
+  })
+  test('만으로 줄여 겹치면 소수 자리를 늘린다 (같은 글자 두 번 금지)', () => {
+    const l = A.formatCompactTicks([1_105_000, 1_110_000, 1_115_000], 'KR')
+    assert.deepEqual(l, ['₩110.5만', '₩111.0만', '₩111.5만'])
+    assert.equal(new Set(l).size, l.length)
+  })
+  test('10만 미만 원화 축과 달러·지수는 formatAxisTicks 그대로', () => {
+    assert.deepEqual(A.formatCompactTicks([60_000, 70_000, 80_000], 'KR'), A.formatAxisTicks([60_000, 70_000, 80_000], 'KR'))
+    assert.deepEqual(A.formatCompactTicks([100, 120, 140], 'US'), ['$100', '$120', '$140'])
+    assert.deepEqual(A.formatCompactTicks([4800, 4850], 'INDEX'), ['4,800', '4,850'])
+  })
+  test('값 하나: 원화 10만 이상은 만, 그 밖은 정확한 값', () => {
+    assert.equal(A.formatCompactPrice(1_237_000, 'KR'), '₩124만')      // 100만 이상은 정수 만
+    assert.equal(A.formatCompactPrice(603_000, 'KR'), '₩60.3만')       // 10만~100만은 소수 한 자리
+    assert.equal(A.formatCompactPrice(600_000, 'KR'), '₩60만')
+    assert.equal(A.formatCompactPrice(71_900, 'KR'), '₩71,900')
+    assert.equal(A.formatCompactPrice(413.73, 'US'), '$413.73')
+    assert.equal(A.formatCompactPrice(null, 'KR'), '—')
+    assert.equal(A.formatCompactPrice(-1_500_000, 'KR'), '-₩150만')
+  })
+})

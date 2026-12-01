@@ -146,6 +146,21 @@ export function formatAxisPrice(value: number | null | undefined, market?: Marke
   return sign + spec.symbol + Math.round(v).toLocaleString(spec.locale)
 }
 
+/**
+ * 휴대폰 차트 축처럼 더 좁은 곳의 원화: '만' 단위 (`₩123.7만`). 몇 자리를 쓸지는 호출자가
+ * 정한다 — 축 한 벌은 이웃 눈금이 겹치지 않을 만큼 **고정** 자리(`fixed`), 값 하나는 끝의 0 을 뗀다.
+ * 언제 이 표기를 쓸지(10만 이상 등)도 호출자(lib/priceAxis)의 몫이다.
+ */
+export function formatManwon(value: number, digits: number, fixed: boolean): string {
+  const spec = MARKETS.KR
+  const sign = value < 0 ? '-' : ''
+  const man = (Math.abs(value) / 10_000).toLocaleString(spec.locale, {
+    minimumFractionDigits: fixed ? digits : 0,
+    maximumFractionDigits: digits,
+  })
+  return `${sign}${spec.symbol}${man}만`
+}
+
 /** 숫자 문자열에 세 자리 쉼표 ("1192.33" → "1,192.33"). 정수부만 묶는다 —
  *  반올림은 호출자가 이미 끝냈다 (toFixed 와 파이썬 `_quantize` 가 같은 규칙). */
 function groupDigits(s: string): string {

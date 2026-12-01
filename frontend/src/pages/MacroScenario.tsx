@@ -1,12 +1,13 @@
-import { useState, useEffect, useRef, useMemo } from 'react'
+import { useState, useEffect, useRef, useMemo, type KeyboardEvent } from 'react'
 import { useQuery, useMutation } from '@tanstack/react-query'
-import { Globe, Play, ChevronDown, ChevronRight, Download, History, X, Square, Lock } from 'lucide-react'
+import { Play, ChevronDown, ChevronRight, Download, History, X, Square, Lock } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import { MARKDOWN_PLUGINS } from '@/lib/markdown'
 import { REPORT_MD_COMPONENTS } from '@/lib/MarkdownTable'
-import { ErrorMessage } from '@/components/LoadingSpinner'
+import LoadingSpinner, { ErrorMessage } from '@/components/LoadingSpinner'
+import SuggestionList from '@/components/SuggestionList'
 import { FinancialTips } from '@/components/FinancialTips'
-import { getMacroModes, startMacroAnalysis, getMacroJob, cancelMacroJob, getMacroReportHistory, getMacroReportFile } from '@/api'
+import { api, getMacroModes, startMacroAnalysis, getMacroJob, cancelMacroJob, getMacroReportHistory, getMacroReportFile, getHoldings, searchTickers } from '@/api'
 import { useFeatures } from '@/lib/useFeatures'
 import type { MacroAnalysisResult, MacroAgent } from '@/types'
 import { cn } from '@/lib/utils'
@@ -17,7 +18,11 @@ import { useTickerNames, displayTicker } from '@/lib/useTickerNames'
 import { stringDetail } from '@/components/serverError'
 import { DISCLAIMER_TEXT, AI_LABEL_SCENARIO, AiGeneratedNote } from '@/components/Disclaimer'
 import { MARKETS, type Market } from '@/lib/market'
-import { scenarioPresets, parseScenarioTickers } from '@/lib/macroScenario'
+import {
+  parseScenarioTickers, resolvePresets, currentToken, replaceCurrentToken, holdingsToInput,
+  type WeeklyPresetsResponse,
+} from '@/lib/macroScenario'
+import { moveHighlight, pickOnEnter, selectionLabel, type Suggestion } from '@/lib/suggestions'
 import { MACRO_MODE_LABELS, macroModeLabel, prettyReportName, pdfFileName, localDateStamp } from '@/lib/reportHistory'
 import { cancelOutcome, cancelErrorOutcome, cancelNote, type CancelOutcome } from '@/lib/jobCancel'
 
@@ -60,8 +65,12 @@ const MODE_DESCRIPTIONS: Record<string, string> = {
   full:     '표준 + 과거 유사사례 분석·리스크 분석',
 }
 
-// 프리셋은 시장마다 다르다 (lib/macroScenario.ts). 한국 화면에 "Fed 긴축 충격"
-// "부채 한도 위기" 가 그대로 나왔다 (ISSUES Q-26, CLAUDE.md §2.1).
+// 프리셋은 시장마다 다르다. 매주 월요일 00:00 KST 에 서버가 그 주 사건으로 8개씩 만들고
+// (backend/services/scenario_presets.py), 화면은 GET /api/macro/presets 로 읽는다. 만든 세트가
+// 없으면 lib/macroScenario.ts 의 기본 8개다. 한국 화면에 "Fed 긴축 충격" "부채 한도 위기" 가
+// 그대로 나왔던 적이 있다 (ISSUES Q-26, CLAUDE.md §2.1) — 조회 키에 시장을 넣는다.
+const getScenarioPresets = async (): Promise<WeeklyPresetsResponse> =>
+  (await api.get('/api/macro/presets')).data
 
 // Agent 8 은 JSON 원문 대신 ImpactTable 표로 렌더링
 const IMPACT_AGENT_ID  = 8
@@ -510,8 +519,16 @@ export default function MacroScenario() {
   const [cancelState, setCancelState] = useState<CancelOutcome | null>(null)
 
   const modesQ    = useQuery({ queryKey: ['macro-modes', pageMarket], queryFn: getMacroModes })
-  // 보유 종목 조회를 없앴다. 이 화면은 개인 데이터를 읽지 않는다 —
-  // 분석 대상은 아래 `tickersRaw` 에 사용자가 직접 적은 것뿐이다.
+  // 이번 주 프리셋. 못 받으면(오류·로딩 중) 기본 8개를 그린다 — 프리셋은 입력 도우미라
+  // 화면을 막지 않는다. 오류는 작은 문구로 알린다 (조용히 기본값으로 바꾸지 않는다, §2.3).
+  const presetsQ  = useQuery({
+    queryKey: ['macro-presets', pageMarket],
+    queryFn:  getScenarioPresets,
+    staleTime: 10 * 60_000,
+    retry: 1,
+  })
+  // 분석 대상은 아래 `tickersRaw` 에 적은 종목이다. '포트폴리오에서 불러오기' 로 보유 종목을
+  // 채울 수 있다 (운영자 결정 2026-11-30 — 보유 종목을 입력으로 쓰는 분석 허용).
   const histQ     = useQuery({
     queryKey: ['macro-report-history', pageMarket],
     queryFn:  getMacroReportHistory,
@@ -532,12 +549,107 @@ export default function MacroScenario() {
   // 한국은 예시가 이름(`삼성전자, SK하이닉스`)이라 이름·6자리 코드를 여기서 티커로
   // 바꾼다 — 서버는 받은 문자열을 그대로 티커로 쓴다. 못 찾은 이름은 그대로 보내고
   // 입력칸 아래에 알린다 (ISSUES Q-15·Q-26: 예시가 코드 `005930.KS` 였다).
+  // 목록에서 고르거나 보유 종목에서 불러온 이름 → 티커. 종목명 사전(pageNames)에 아직 없는
+  // 이름도 고른 그대로 티커로 풀리게 사전에 덧붙인다. 시장마다 따로 (§2.1).
+  const [extraNames, setExtraNames] = useState<Record<string, string>>({})
+  useEffect(() => { setExtraNames({}) }, [pageMarket])
+  const parseNames = useMemo(
+    () => (Object.keys(extraNames).length ? { ...pageNames, ...extraNames } : pageNames),
+    [pageNames, extraNames],
+  )
   const parsedTickers = useMemo(
-    () => parseScenarioTickers(tickersRaw, pageMarket, pageNames),
-    [tickersRaw, pageMarket, pageNames],
+    () => parseScenarioTickers(tickersRaw, pageMarket, parseNames),
+    [tickersRaw, pageMarket, parseNames],
   )
   const tickerList = parsedTickers.tickers
-  const presets = scenarioPresets(pageMarket)
+  const presetView = resolvePresets(presetsQ.data, pageMarket)
+  const presets = presetView.presets
+  const chosenPreset = presets.find(p => p.event === event) ?? null
+
+  // ── 분석 대상 칸의 자동완성 ──
+  // 칸은 쉼표 목록 한 줄이고, 목록은 **마지막 조각**만 찾는다 (lib/macroScenario.currentToken).
+  // 요청·판정은 다른 종목 칸과 같다 — `/api/portfolio/ticker-search`(시장별), 위아래·Enter 는
+  // lib/suggestions.ts, 그리기는 SuggestionList (useTickerSearch 는 칸 하나에 종목 하나라
+  // 목록 칸에는 그대로 못 쓴다).
+  const tickerInputRef = useRef<HTMLInputElement>(null)
+  const [sugItems, setSugItems] = useState<Suggestion[]>([])
+  const [sugOpen, setSugOpen] = useState(false)
+  const [sugHi, setSugHi] = useState(-1)
+  const sugTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const sugSeq = useRef(0)
+  useEffect(() => () => { if (sugTimer.current) clearTimeout(sugTimer.current) }, [])
+  useEffect(() => {
+    sugSeq.current++
+    setSugItems([]); setSugOpen(false); setSugHi(-1)
+  }, [pageMarket])
+
+  // ── 포트폴리오에서 불러오기 (최적화 화면과 같은 동작) ──
+  // 로그인하지 않았으면 로그인 창을 띄운다. 보유가 없으면 적어 둔 종목을 지우지 않고 알린다.
+  const [loadingPortfolio, setLoadingPortfolio] = useState(false)
+  const [portfolioNote, setPortfolioNote] = useState<{ kind: 'info' | 'error'; text: string } | null>(null)
+
+  const onTickersChange = (v: string) => {
+    setTickersRaw(v)
+    setPortfolioNote(null)
+    setSugOpen(true); setSugHi(-1)
+    if (sugTimer.current) clearTimeout(sugTimer.current)
+    const my = ++sugSeq.current
+    const q = currentToken(v, pageMarket)
+    if (!q) { setSugItems([]); return }
+    sugTimer.current = setTimeout(() => {
+      searchTickers(q)
+        .then(r => { if (my === sugSeq.current) setSugItems(r) })
+        .catch(() => { if (my === sugSeq.current) setSugItems([]) })
+    }, 250)
+  }
+  const pickSuggestion = (s: Suggestion) => {
+    sugSeq.current++
+    if (sugTimer.current) clearTimeout(sugTimer.current)
+    const label = selectionLabel(pageMarket, s.ticker, s.name)
+    if (label !== s.ticker) setExtraNames(m => ({ ...m, [s.ticker]: label }))
+    setTickersRaw(raw => replaceCurrentToken(raw, label, pageMarket))
+    setSugItems([]); setSugOpen(false); setSugHi(-1)
+    tickerInputRef.current?.focus()
+  }
+  const onTickersKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    // 한글 조합 중의 키는 IME 몫이다.
+    if (e.nativeEvent.isComposing) return
+    const listOpen = sugOpen && sugItems.length > 0
+    if (listOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault()
+      setSugHi(i => moveHighlight(i, e.key === 'ArrowDown' ? 1 : -1, sugItems.length))
+    } else if (listOpen && e.key === 'Escape') {
+      setSugOpen(false); setSugHi(-1)
+    } else if (listOpen && e.key === 'Enter') {
+      const pick = pickOnEnter(currentToken(tickersRaw, pageMarket), sugItems, sugHi)
+      if (pick) { e.preventDefault(); pickSuggestion(pick) }
+    }
+  }
+
+  const loadFromPortfolio = () => {
+    if (!requireLogin()) return
+    void (async () => {
+      setLoadingPortfolio(true)
+      setPortfolioNote(null)
+      try {
+        const holdings = await getHoldings()
+        const r = holdingsToInput(holdings, pageMarket, pageNames)
+        if (r.count > 0) {
+          setExtraNames(m => ({ ...m, ...r.names }))
+          setTickersRaw(r.text)
+          setSugItems([]); setSugOpen(false)
+          setPortfolioNote({ kind: 'info', text: `보유 종목 ${r.count}개를 불러왔습니다.` })
+        } else {
+          setPortfolioNote({ kind: 'info', text: '불러올 보유 종목이 없습니다.' })
+        }
+      } catch (e) {
+        // 실패를 삼키면 '보유 없음' 과 구별되지 않는다 (§2.3).
+        setPortfolioNote({ kind: 'error', text: stringDetail(e) || '보유 종목을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.' })
+      } finally {
+        setLoadingPortfolio(false)
+      }
+    })()
+  }
 
   // POST가 응답 오기 전에 사용자가 중단을 눌렀는지 추적
   const wantCancelRef = useRef(false)
@@ -818,12 +930,9 @@ export default function MacroScenario() {
 
       {/* 헤더 */}
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Globe className="w-4 h-4 text-[#10b981]" />
-          <div>
-            <h1 className="text-base font-bold text-[#e2e8f0]">매크로 시나리오 분석</h1>
-            <p className="text-[11px] text-[#4a5568]">발생하지 않았거나 발생할 시나리오를 입력하면 시뮬레이션 결과를 제공합니다.</p>
-          </div>
+        <div>
+          <h1 className="text-base font-bold text-[#e2e8f0]">매크로 시나리오 분석</h1>
+          <p className="text-[11px] text-[#4a5568]">발생하지 않았거나 발생할 시나리오를 입력하면 시뮬레이션 결과를 제공합니다.</p>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -857,18 +966,35 @@ export default function MacroScenario() {
       </div>
 
       {/* 프리셋 시나리오 */}
-      <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3">
-        <div className="text-[10px] text-[#4a5568] font-bold tracking-wider mb-2">프리셋 시나리오</div>
+      <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3" data-testid="scenario-presets"
+        data-preset-source={presetView.source}>
+        <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 mb-2">
+          <div className="text-[10px] text-[#4a5568] font-bold tracking-wider">프리셋 시나리오</div>
+          {presetView.weekNote && (
+            <div data-testid="preset-week" className="text-[10px] text-[#475569]"
+              title={presetsQ.data?.generated_at ? `생성 ${presetsQ.data.generated_at}` : undefined}>
+              {presetView.weekNote}
+            </div>
+          )}
+          {presetsQ.isError && (
+            <div className="text-[10px] text-[#64748b]">이번 주 프리셋을 불러오지 못해 기본 프리셋을 보여 줍니다.</div>
+          )}
+        </div>
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
           {presets.map(p => (
             <button key={p.label} onClick={() => setEvent(p.event)} disabled={isRunning}
+              title={p.description}
               className={cn(
                 'text-left p-2 rounded border transition-all text-xs disabled:opacity-40 disabled:cursor-not-allowed',
                 event === p.event
                   ? 'border-[#10b981]/50 bg-[#10b981]/10 text-[#34d399]'
                   : 'border-[#1e2d40] text-[#64748b] hover:border-[#10b981]/30 hover:text-[#94a3b8] hover:bg-[#0a1628]'
               )}>
-              <span className="font-medium">{p.label}</span>
+              <span className="font-medium block">{p.label}</span>
+              {p.description && (
+                // line-clamp 는 display:-webkit-box 라 `block` 을 같이 쓰면 잘리지 않는다.
+                <span className="mt-0.5 text-[10px] leading-snug text-[#475569] line-clamp-2">{p.description}</span>
+              )}
             </button>
           ))}
         </div>
@@ -885,22 +1011,62 @@ export default function MacroScenario() {
             isRunning && 'opacity-50 cursor-not-allowed',
           )}
         />
-        {/* 분석 대상 종목 — 직접 입력만 받는다.
-            예전에는 이 입력이 없었고 화면이 사용자의 보유 종목을 그대로 보냈다. */}
+        {/* 고른 프리셋이 매주 만든 것이면 그 근거 사건을 적는다 — 무엇에 기대 만든 가정인지. */}
+        {chosenPreset?.basis && (
+          <div data-testid="preset-basis" className="-mt-1.5 text-[10px] text-[#64748b] leading-relaxed">
+            근거: {chosenPreset.basis}
+          </div>
+        )}
+        {/* 분석 대상 종목 — 직접 입력(자동완성) 또는 '포트폴리오에서 불러오기'. */}
         <div>
-          <div className="text-[10px] text-[#4a5568] font-bold tracking-wider mb-1.5">
-            분석 대상 종목 <span className="font-normal text-[#374151]">(선택 · 쉼표로 구분)</span>
+          <div className="flex items-center justify-between gap-2 mb-1.5">
+            <div className="text-[10px] text-[#4a5568] font-bold tracking-wider">
+              분석 대상 종목 <span className="font-normal text-[#374151]">(선택 · 쉼표로 구분)</span>
+            </div>
+            <button onClick={loadFromPortfolio} disabled={loadingPortfolio || isRunning}
+              data-testid="load-portfolio"
+              title={isAuthed ? '내 보유 종목을 불러옵니다' : '로그인 후 사용 가능합니다'}
+              className="text-[11px] text-[#10b981] hover:text-[#34d399] flex flex-nowrap items-center gap-1 whitespace-nowrap disabled:opacity-50 min-h-[40px] -my-2 px-2 -mr-2 md:min-h-0 md:my-0 md:px-0 md:mr-0">
+              {loadingPortfolio
+                ? <LoadingSpinner size="sm" />
+                : isAuthed ? <Download className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
+              포트폴리오에서 불러오기
+              {!isAuthed && <span className="text-[10px] text-[#4a5568]">· 로그인 필요</span>}
+            </button>
           </div>
           <input
+            ref={tickerInputRef}
             value={tickersRaw}
-            onChange={e => setTickersRaw(e.target.value)}
+            onChange={e => onTickersChange(e.target.value)}
+            onKeyDown={onTickersKeyDown}
+            onFocus={() => setSugOpen(true)}
+            // 목록 클릭(mouseup)이 먼저 처리되도록 닫기를 조금 늦춘다 (SuggestionList 주석).
+            onBlur={() => setTimeout(() => { setSugOpen(false); setSugHi(-1) }, 150)}
             readOnly={isRunning}
+            autoComplete="off"
+            autoCorrect="off"
+            spellCheck={false}
+            autoCapitalize={pageMarket === 'US' ? 'characters' : 'off'}
+            data-testid="scenario-tickers"
             placeholder={pageMarket === 'KR' ? '예: 삼성전자, SK하이닉스' : '예: AAPL, MSFT, NVDA'}
             className={cn(
               'w-full bg-[#0b0f1a] border border-[#1e2d40] rounded px-3 py-2 text-sm text-[#e2e8f0] focus:outline-none focus:border-[#10b981] placeholder-[#374151]',
               isRunning && 'opacity-50 cursor-not-allowed',
             )}
           />
+          <SuggestionList
+            anchorRef={tickerInputRef}
+            open={sugOpen && !isRunning}
+            items={sugItems}
+            highlighted={sugHi}
+            onPick={pickSuggestion}
+          />
+          {portfolioNote && (
+            <div data-testid="portfolio-note"
+              className={cn('text-[10px] mt-1', portfolioNote.kind === 'error' ? 'text-[#ef4444]' : 'text-[#94a3b8]')}>
+              {portfolioNote.text}
+            </div>
+          )}
           {parsedTickers.unresolved.length > 0 && (
             <div data-testid="unresolved-tickers" className="text-[10px] text-[#fbbf24] mt-1">
               {Object.keys(pageNames).length === 0
@@ -909,7 +1075,7 @@ export default function MacroScenario() {
             </div>
           )}
           <div className="text-[10px] text-[#374151] mt-1">
-            입력한 종목에 이 이벤트가 어떤 영향을 주는지 분석합니다. 보유 종목은 사용하지 않습니다.
+            입력한 종목에 이 이벤트가 어떤 영향을 주는지 분석합니다. 입력한 종목만 분석에 보냅니다.
           </div>
         </div>
 

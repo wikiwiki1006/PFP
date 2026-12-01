@@ -19,7 +19,7 @@
  * React·경로 별칭을 import 하지 않는다 — node 가 그대로 읽어 단위 검사한다
  * (e2e/unit/priceAxis.test.mjs).
  */
-import { formatAxisPrice, formatPrice, marketSymbol, type Market } from './market'
+import { formatAxisPrice, formatManwon, formatPrice, marketSymbol, type Market } from './market'
 import { isIndexTicker, priceMarketOf } from './chartProvider'
 
 /** 가격의 단위. 지수는 통화가 아니라 포인트라 `'INDEX'` (기호 없이 적는다). */
@@ -127,6 +127,38 @@ export function axisTickFormatter(values: readonly number[], unit: PriceUnit, st
   const labels = formatAxisTicks(values, unit, use)
   const byValue = new Map(values.map((v, i) => [v, labels[i]]))
   return (v: number) => byValue.get(v) ?? formatAxisTicks([v], unit, use)[0]
+}
+
+/** 휴대폰 축에서 원화를 '만' 으로 줄이기 시작하는 값. */
+const KR_MAN_FROM = 100_000
+
+/**
+ * 휴대폰 가격축 눈금 (2026-12 운영자 요청). lightweight-charts 는 가장 긴 글자에 맞춰 축 폭을
+ * 잡아, 360px 화면에서 SK하이닉스 축(`₩3,250,000`)이 차트 폭의 25%(86px)를 먹었다.
+ *
+ * 원화 축에 10만 이상 값이 있으면 **한 벌 전체**를 '만' 으로 적는다 (`₩75만 … ₩325만`) —
+ * 한 축에 만과 원 단위가 섞이지 않는다 (Q-15 와 같은 규칙). 줄여서 이웃 눈금이 같은 글자가 되면
+ * 소수 자리를 늘린다(최대 둘째 자리). 그래도 겹치면 formatAxisTicks 로 돌아간다.
+ * 그 밖(10만 미만 원화·달러·지수)은 formatAxisTicks 그대로.
+ */
+export function formatCompactTicks(values: readonly number[], unit: PriceUnit): string[] {
+  if (unit === 'KR' && values.some(v => Number.isFinite(v) && Math.abs(v) >= KR_MAN_FROM)) {
+    for (const digits of [0, 1, 2]) {
+      const labels = values.map(v => (Number.isFinite(v) ? formatManwon(v, digits, true) : ''))
+      if (new Set(labels).size === labels.length) return labels
+    }
+  }
+  return formatAxisTicks(values, unit)
+}
+
+/** 휴대폰 가격축의 값 하나 (현재가 표지·십자선·TP/SL). 원화 10만 이상은 만 단위 — 100만 미만은
+ *  소수 한 자리까지(`₩60.3만`), 100만 이상은 정수(`₩124만`, 유효 숫자 셋 이상). 그 밖은 formatUnitPrice.
+ *  축 폭은 이 글자로도 정해진다(라이브러리가 십자선 자리를 이 함수로 재 둔다) — 정확한 값은 차트 위
+ *  읽기 칸(범례)이 따로 보여 준다. */
+export function formatCompactPrice(v: number | null | undefined, unit: PriceUnit): string {
+  if (v == null || !Number.isFinite(v)) return '—'
+  if (unit === 'KR' && Math.abs(v) >= KR_MAN_FROM) return formatManwon(v, Math.abs(v) >= 1_000_000 ? 0 : 1, false)
+  return formatUnitPrice(v, unit)
 }
 
 /**

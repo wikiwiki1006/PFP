@@ -176,13 +176,17 @@ function TickerScoreCard({ ticker, listAsOf, onStale, compact = false }: {
               style={side ? { borderColor: `${color}55`, background: `${color}12` } : undefined}>
               <span className="text-[12px]" style={{ color: side ? color : '#64748b' }}>{label}</span>
               {side ? (
-                <span className="font-mono font-bold" style={{ color }}>
-                  <span className="text-[17px]">{side.score}</span><span className="text-[11px] text-[#64748b]">/100</span>
+                // 1차 필터(추세·가격)를 통과하지 못한 쪽 — 점수는 계산되지만 믿을 근거가 약하다 (운영자 문구 2026-12).
+                // '신뢰도 낮음' 은 점수 **아래 줄**에 — 옆에 두면 360px 에서 알약 폭(약 140px)을 넘어 앞 글자가 잘렸다.
+                <span className="flex flex-col items-center leading-none">
+                  <span className="font-mono font-bold" style={{ color }}>
+                    <span className="text-[17px]">{side.score}</span><span className="text-[11px] text-[#64748b]">/100</span>
+                  </span>
+                  {!pass && <span className="mt-0.5 text-[10px] text-[#64748b]" title="신뢰도 낮음">신뢰도 낮음</span>}
                 </span>
               ) : (
                 <span className="text-[12px] text-[#64748b]">계산 불가</span>
               )}
-              {side && !pass && <span className="text-[11px] text-[#64748b]" title="1차 필터 미통과 · 참고용">참고</span>}
             </span>
           ))}
           <span className="shrink-0 text-[12px] text-[#94a3b8] flex flex-nowrap items-center gap-0.5">
@@ -215,7 +219,7 @@ function TickerScoreCard({ ticker, listAsOf, onStale, compact = false }: {
           <div key={key} className="border border-[#1e2d40] rounded p-2.5">
             <div className="flex items-center justify-between mb-1">
               <span className="text-[11px] font-bold" style={{ color }}>{label} 점수</span>
-              {!pass && <span className="text-[9px] text-[#64748b]">1차 필터 미통과 · 참고용</span>}
+              {!pass && <span className="text-[9px] text-[#64748b]">신뢰도 낮음</span>}
             </div>
             <div className="font-mono font-bold" style={{ color }}>
               <span className="text-[18px]">{side.score}</span><span className="text-[10px] text-[#64748b]">/100</span>

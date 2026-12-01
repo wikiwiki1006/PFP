@@ -52,7 +52,7 @@ import { collectLinkRects, pdfLinkBoxes, snapLinkRectsToInk, PDF_LINK_COLOR } fr
 import { useMarket } from '@/lib/useMarket'
 import { useTickerNames, displayTicker, tickerName } from '@/lib/useTickerNames'
 import TickerLabel from '@/components/TickerLabel'
-import EquityLwcChart, { EQUITY_LWC_ENABLED } from '@/components/EquityLwcChart'
+import EquityLwcChart, { EQUITY_LWC_ENABLED, marketLineColors } from '@/components/EquityLwcChart'
 import { useTheme } from '@/lib/ThemeContext'
 import SuggestionList from '@/components/SuggestionList'
 import { errorText, stringDetail } from '@/components/serverError'
@@ -536,6 +536,8 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
   const [range, setRange] = useState<'1M' | '3M' | '1Y' | 'ALL'>('ALL')
   const [bm,    setBm]    = useState<BenchmarkMode>('benchmark')
   const { theme: themeName } = useTheme()
+  // 시장(비교 지수) 선 색 — 무채색, 테마마다 (EquityLwcChart.marketLineColors). 범례·버튼이 같은 값.
+  const mk = marketLineColors(themeName)
   // 그래프 툴팁의 종목 이름 — 이름 사전이 바뀔 때만 새 함수 (그래프가 매 렌더 다시 만들어지지 않게)
   const equityLabel = useCallback((t: string) => displayTicker(t, names), [names])
   // 벤치마크 표시 이름. 서버가 시장별로 정해 준다(US 'S&P 500' / KR '코스피').
@@ -726,8 +728,8 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
   const nqPct    = periodReturn(displayData, 'nasdaq')
 
   const BM_BTNS: { key: BenchmarkMode; label: string; color: string }[] = [
-    { key: 'benchmark', label: benchLabel, color: '#dc143c' },
-    { key: 'nasdaq', label: secondary.label, color: '#a78bfa' },
+    { key: 'benchmark', label: benchLabel, color: mk.bench },
+    { key: 'nasdaq', label: secondary.label, color: mk.nq },
     { key: 'both',   label: '전체', color: '#f59e0b' },
   ]
 
@@ -804,6 +806,7 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
     if (!active || !payload?.length) return null
     const d: CurvePoint = payload[0]?.payload
     if (!d) return null
+    const tip = marketLineColors('dark')   // 툴팁 바탕은 늘 어둡다
     return (
       <div style={{ backgroundColor: '#0b1220', border: '1px solid #1e2d40', borderRadius: 4, padding: '8px 12px', fontSize: 12, minWidth: 200 }}>
         <div className="flex items-center justify-between mb-2">
@@ -824,19 +827,19 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
         {d.benchmark_pct != null && (bm === 'benchmark' || bm === 'both') && (
           <div className="flex items-center justify-between gap-3 mb-0.5">
             <span className="flex items-center gap-1.5">
-              <span style={{ color: '#dc143c' }}>●</span>
-              <span style={{ color: '#dc143c' }} className="text-[10px]">{benchLabel}</span>
+              <span style={{ color: tip.bench }}>●</span>
+              <span style={{ color: tip.bench }} className="text-[10px]">{benchLabel}</span>
             </span>
-            <span className="font-mono" style={{ color: '#dc143c' }}>{fp(d.benchmark_pct, 2)}</span>
+            <span className="font-mono" style={{ color: tip.bench }}>{fp(d.benchmark_pct, 2)}</span>
           </div>
         )}
         {d.nasdaq != null && (bm === 'nasdaq' || bm === 'both') && (
           <div className="flex items-center justify-between gap-3 mb-0.5">
             <span className="flex items-center gap-1.5">
-              <span style={{ color: '#a78bfa' }}>●</span>
+              <span style={{ color: tip.nq }}>●</span>
               <span className="text-[#94a3b8] text-[10px]">{secondary.label}</span>
             </span>
-            <span className="font-mono text-[#a78bfa]">{fp(d.nasdaq, 2)}</span>
+            <span className="font-mono" style={{ color: tip.nq }}>{fp(d.nasdaq, 2)}</span>
           </div>
         )}
         {d.cash_flow != null && (
@@ -967,24 +970,21 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
           </div>
           {(bm === 'benchmark' || bm === 'both') && (
             <div className="flex flex-nowrap items-center gap-2 whitespace-nowrap min-w-0">
-              <svg width="20" height="5" className="flex-shrink-0 self-center">
-                <line x1="0" y1="2.5" x2="5" y2="2.5" stroke="#dc143c" strokeWidth="1.5" />
-                <line x1="7" y1="2.5" x2="12" y2="2.5" stroke="#dc143c" strokeWidth="1.5" />
-                <line x1="14" y1="2.5" x2="20" y2="2.5" stroke="#dc143c" strokeWidth="1.5" />
+              {/* 범례 표본 = 그래프 선 (대표 지수 파선 · 두 번째 지수 점선, EquityLwcChart) */}
+              <svg width="20" height="5" className="flex-shrink-0 self-center" data-testid="legend-bench">
+                <line x1="0" y1="2.5" x2="20" y2="2.5" stroke={mk.bench} strokeWidth="1.5" strokeDasharray="5 2" />
               </svg>
-              <span className="text-sm font-mono tabular-nums" style={{ color: '#dc143c' }}>
+              <span className="text-sm font-mono tabular-nums" style={{ color: mk.bench }}>
                 {benchLabel} {fp(benchPct, 2)}
               </span>
             </div>
           )}
           {(bm === 'nasdaq' || bm === 'both') && (
             <div className="flex flex-nowrap items-center gap-2 whitespace-nowrap min-w-0">
-              <svg width="20" height="5" className="flex-shrink-0 self-center">
-                <line x1="0" y1="2.5" x2="5" y2="2.5" stroke="#a78bfa" strokeWidth="1.5" />
-                <line x1="7" y1="2.5" x2="12" y2="2.5" stroke="#a78bfa" strokeWidth="1.5" />
-                <line x1="14" y1="2.5" x2="20" y2="2.5" stroke="#a78bfa" strokeWidth="1.5" />
+              <svg width="20" height="5" className="flex-shrink-0 self-center" data-testid="legend-nq">
+                <line x1="1" y1="2.5" x2="20" y2="2.5" stroke={mk.nq} strokeWidth="1.5" strokeDasharray="1.5 2" strokeLinecap="round" />
               </svg>
-              <span className="text-sm font-mono text-[#a78bfa] tabular-nums">
+              <span className="text-sm font-mono tabular-nums" style={{ color: mk.nq }}>
                 {secondary.label} {fp(nqPct, 2)}
               </span>
             </div>
@@ -1068,7 +1068,8 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
       {/* lightweight-charts 판 (components/EquityLwcChart.tsx) — 같은 정보를 그린다.
           VITE_EQUITY_CHART=legacy 면 아래 예전 recharts 그래프. */}
       {!curveQ.isLoading && data.length > 0 && EQUITY_LWC_ENABLED && (
-        <div style={{ margin: '0 12px 8px', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 4 }}>
+        // 휴대폰은 좌우 12px 여백을 그림 칸으로 돌린다 (그래프 상자가 위 버튼 줄과 같은 폭).
+        <div style={{ margin: isMobile ? '0 0 8px' : '0 12px 8px', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 4 }}>
           <EquityLwcChart
             data={data}
             showBenchmark={bm === 'benchmark' || bm === 'both'}
@@ -1078,6 +1079,8 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
             label={equityLabel}
             bg={themeName === 'light' ? '#f6f8fb' : '#0b0f1a'}
             grid={themeName === 'light' ? '#e3e9f2' : '#111827'}
+            theme={themeName}
+            compact={isMobile}
           />
         </div>
       )}
@@ -1123,12 +1126,12 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
               <stop offset="100%" stopColor="#00e6ff" stopOpacity={0} />
             </linearGradient>
             <linearGradient id="gSP" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%"   stopColor="#dc143c" stopOpacity={0.12} />
-              <stop offset="100%" stopColor="#dc143c" stopOpacity={0} />
+              <stop offset="0%"   stopColor={mk.bench} stopOpacity={0} />
+              <stop offset="100%" stopColor={mk.bench} stopOpacity={0} />
             </linearGradient>
             <linearGradient id="gNQ" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%"   stopColor="#a78bfa" stopOpacity={0.15} />
-              <stop offset="100%" stopColor="#a78bfa" stopOpacity={0} />
+              <stop offset="0%"   stopColor={mk.nq} stopOpacity={0} />
+              <stop offset="100%" stopColor={mk.nq} stopOpacity={0} />
             </linearGradient>
           </defs>
           <CartesianGrid strokeDasharray="1 8" stroke="#111827" vertical={false} />
@@ -1147,13 +1150,13 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
           />
           <Tooltip content={renderTooltip} />
           {(bm === 'benchmark' || bm === 'both') && (
-            <Area key="benchmark_pct" type="monotone" dataKey="benchmark_pct" stroke="#dc143c" strokeWidth={1.5}
+            <Area key="benchmark_pct" type="monotone" dataKey="benchmark_pct" stroke={mk.bench} strokeWidth={1}
               strokeDasharray="4 3" fill="url(#gSP)" dot={false}
               isAnimationActive={false} />
           )}
           {(bm === 'nasdaq' || bm === 'both') && (
-            <Area key="nasdaq" type="monotone" dataKey="nasdaq" stroke="#a78bfa" strokeWidth={1.5}
-              strokeDasharray="4 3" fill="url(#gNQ)" dot={false}
+            <Area key="nasdaq" type="monotone" dataKey="nasdaq" stroke={mk.nq} strokeWidth={1}
+              strokeDasharray="1 3" fill="url(#gNQ)" dot={false}
               isAnimationActive={false} />
           )}
           {/* 포트폴리오 라인 — 매매일에 컬러 포인트 표시 */}

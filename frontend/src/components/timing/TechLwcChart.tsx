@@ -24,7 +24,8 @@ import {
 } from 'lightweight-charts'
 import type { TechnicalChartPoint } from '@/types'
 import {
-  formatAxisTicks, formatUnitPrice, positiveBottomMargin, seriesExtent, type PriceUnit,
+  formatAxisTicks, formatCompactPrice, formatCompactTicks, formatUnitPrice, positiveBottomMargin,
+  seriesExtent, type PriceUnit,
 } from '@/lib/priceAxis'
 
 export type TechOverlays = {
@@ -117,15 +118,20 @@ export default function TechLwcChart({
     if (!host || !data.length) return
     // 축 눈금은 한 벌을 같은 규칙으로 (₩120만 밑에 ₩800,000 이 오지 않게 — Q-15).
     // 십자선·현재가 표지는 값 하나라 정확한 가격으로.
+    // 휴대폰은 축 글자를 줄인다 (원화 10만 이상은 '만', 글자 11px) — 축 폭은 가장 긴 글자(현재가 표지·
+    // 십자선 자리 포함)로 정해져 360px 에서 SK하이닉스 축이 86px(차트의 25%)를 먹었다. 정확한 값은
+    // 차트 위 읽기 칸(legendRef)이 보여 준다. 데스크탑은 예전 그대로.
     const priceFormat = {
       type: 'custom' as const,
-      formatter: (v: number) => formatUnitPrice(v, unit),
-      tickmarksFormatter: (vs: number[]) => formatAxisTicks(vs, unit),
+      formatter: compact ? (v: number) => formatCompactPrice(v, unit) : (v: number) => formatUnitPrice(v, unit),
+      tickmarksFormatter: compact
+        ? (vs: number[]) => formatCompactTicks(vs, unit)
+        : (vs: number[]) => formatAxisTicks(vs, unit),
       minMove: unit === 'KR' ? 1 : 0.01,
     }
     const chart = createChart(host, {
       autoSize: true,
-      layout: { background: { type: ColorType.Solid, color: K.bg }, textColor: K.text, fontSize: compact ? 12 : 10 },
+      layout: { background: { type: ColorType.Solid, color: K.bg }, textColor: K.text, fontSize: compact ? 11 : 10 },
       localization: { locale: 'ko-KR' },
       grid: { vertLines: { visible: false }, horzLines: { color: K.grid } },
       rightPriceScale: { borderColor: K.border },
@@ -346,7 +352,11 @@ export default function TechLwcChart({
           fontSize: 12, lineHeight: '17px', fontVariantNumeric: 'tabular-nums', padding: '0 4px 4px', flexShrink: 0,
           ...(legendOneLine ? { overflowX: 'auto', overflowY: 'hidden', scrollbarWidth: 'none' as const } : null),
         }} />
-        <div style={fill ? { position: 'relative', width: '100%', flex: '1 1 0', minHeight: 0 } : { position: 'relative', width: '100%', height }}>
+        {/* 서랍·전체 화면의 좌우 여백(8px)을 6px 씩 차트 폭으로 돌려준다 — 그림 칸이 곧 읽기 쉬움이다.
+            폭은 auto 로 둔다 (100% 에 음수 여백을 주면 오른쪽이 그만큼 모자란다). */}
+        <div style={fill
+          ? { position: 'relative', marginInline: -6, flex: '1 1 0', minHeight: 0 }
+          : { position: 'relative', marginInline: -6, height }}>
           {/* 손가락 동작을 브라우저와 나눈다: 세로 끌기만 브라우저(서랍 스크롤), 가로 끌기·두 손가락은 차트.
               지정하지 않으면(auto) 두 손가락 벌리기가 차트가 아니라 **페이지 전체**를 확대했고(실측 5배),
               가로 끌기도 브라우저와 경합해 가끔 차트가 안 밀렸다. 전체 화면은 스크롤할 것이 없어 none. */}

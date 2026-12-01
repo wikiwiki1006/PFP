@@ -189,6 +189,12 @@ DB 를 채우는 쪽은 `services/price_source.refresh_prices` 다 (수집기·`
 `max_tickers=120` 씩 나눠 받는다 — 한 번에 다 받다 타임아웃되면 아무것도 안 남는다.
 각 호출: 일봉 종가·거래량 → 매매신호 스캔 → 페어 사전계산.
 
+**시장 시나리오 프리셋은 매주 갱신한다** (`services/scenario_presets.py`, 2026-12-01). Cloud Scheduler 잡 `pfp-refresh-scenario-presets`
+(월 00:00 KST) 가 `/api/internal/refresh-scenario-presets?market=ALL` 을 부른다 — Perplexity·네이버로 그 주 사건을 모아 Anthropic 이
+시장별 8개(제목·설명·프롬프트·근거)를 만들고, 검증(8개·한국어·과장어 금지·근거 21일 이내)을 통과한 것만 `common_cache`
+`scenario_presets:v1:{US|KR}` 에 저장한다(직전 주는 `:prev`). `ai_enabled` 가 꺼져 있으면 부르지 않는다. 실패하면 옛 세트를 유지하고
+500 으로 스케줄러가 재시도한다. 화면은 `GET /api/macro/presets` 를 읽고, 세트가 없으면 `lib/macroScenario.ts` 의 기본 8개를 쓴다.
+
 프로세스 내 스케줄러(`ENABLE_SCHEDULER`)는 **운영·로컬 모두 기본 꺼짐**이다. Cloud Run 은 CPU 스로틀링과
 다중 인스턴스 때문에 못 믿고, 로컬은 창마다 같은 수집이 돌아 yfinance 에 같이 막힌다.
 수집 경로를 시험할 때만 `./dev.sh --scheduler` 로, 한 번에 한 창만.

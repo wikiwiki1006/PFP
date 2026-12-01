@@ -249,6 +249,18 @@ def get_macro_report(filename: str, _auth: dict = Depends(current_user), market:
         raise HTTPException(status_code=500, detail="레포트 파싱 실패")
 
 
+@router.get("/presets")
+def get_scenario_presets(market: str = Depends(market_param)):
+    """이번 주 시나리오 프리셋 (services/scenario_presets — 매주 월요일 00:00 KST 생성).
+
+    로그인 없이 읽는다 — 공용 데이터이고 DB 를 읽을 뿐 외부 호출이 없다.
+    만든 세트가 없거나 오래됐으면 `source: "default"`, `presets: null` — 화면이 기본 8개
+    (lib/macroScenario.ts)를 쓴다. `current` 가 False 면 이번 주 생성이 실패해 지난 세트를 보이는 중이다.
+    """
+    from backend.services import scenario_presets
+    return scenario_presets.current_presets(market)
+
+
 @router.get("/modes")
 def list_modes():
     """사용 가능한 분석 모드 + 모델 목록."""

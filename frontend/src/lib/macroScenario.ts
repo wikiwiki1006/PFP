@@ -18,6 +18,10 @@ import { tickerByExactName } from './suggestions'
 export interface ScenarioPreset {
   label: string
   event: string
+  /** 한 줄 설명 — 매주 만든 프리셋에만 있다 (기본 8개에는 없다). */
+  description?: string
+  /** 근거가 된 실제 사건 (날짜 포함) — 매주 만든 프리셋에만. */
+  basis?: string
 }
 
 /** 미국 시장 프리셋 — 예전 목록 그대로. */
@@ -50,6 +54,49 @@ export const KR_PRESETS: readonly ScenarioPreset[] = [
 
 export function scenarioPresets(market: string): readonly ScenarioPreset[] {
   return market === 'KR' ? KR_PRESETS : US_PRESETS
+}
+
+/** GET /api/macro/presets 응답 (backend/services/scenario_presets.current_presets). */
+export interface WeeklyPresetsResponse {
+  market: string
+  source: 'generated' | 'default'
+  presets: Array<{ title: string; description: string; prompt: string; basis: string; as_of: string }> | null
+  week_of: string | null
+  week_label: string | null
+  generated_at: string | null
+  /** 이번 주에 만든 세트인가 — false 면 이번 주 생성이 실패해 지난 세트를 보이는 중. */
+  current: boolean
+}
+
+export interface ResolvedPresets {
+  presets: readonly ScenarioPreset[]
+  /** 'generated' = 매주 만든 세트 · 'default' = 위 기본 8개 (서버가 기본이라고 했거나 아직/못 받았다) */
+  source: 'generated' | 'default'
+  /** 화면에 작게 적는 기준 주 — '12월 1주차 기준'. 기본 8개면 null. */
+  weekNote: string | null
+}
+
+/**
+ * 서버 응답 → 화면 프리셋. 기본 8개는 **여기 한 벌**뿐이다 — 서버는 `source: 'default'` 로
+ * 알리기만 하고 사본을 두지 않는다. 응답이 시장과 다르면(늦게 온 이전 시장 응답) 쓰지 않는다 (§2.1).
+ */
+export function resolvePresets(
+  resp: WeeklyPresetsResponse | null | undefined,
+  market: string,
+): ResolvedPresets {
+  const fallback: ResolvedPresets = { presets: scenarioPresets(market), source: 'default', weekNote: null }
+  if (!resp || resp.market !== market || resp.source !== 'generated' || !Array.isArray(resp.presets)
+      || resp.presets.length === 0) {
+    return fallback
+  }
+  const presets = resp.presets
+    .filter(p => p && typeof p.title === 'string' && typeof p.prompt === 'string' && p.title.trim() && p.prompt.trim())
+    .map(p => ({ label: p.title, event: p.prompt, description: p.description || undefined, basis: p.basis || undefined }))
+  if (presets.length === 0) return fallback
+  const weekNote = resp.week_label
+    ? `${resp.week_label} 기준${resp.current ? '' : ' · 이번 주 갱신 전'}`
+    : null
+  return { presets, source: 'generated', weekNote }
 }
 
 // ── 매크로 링크 ──────────────────────────────────────────────────────────────
@@ -186,4 +233,58 @@ export function parseScenarioTickers(
     }
   }
   return { tickers, unresolved }
+}
+
+// ── 입력칸의 '지금 치는 조각' ─────────────────────────────────────────────────
+//
+// 분석 대상 칸은 쉼표 목록 한 줄이다 (`삼성전자, SK하이닉스`). 자동완성은 **마지막 쉼표 뒤**
+// 조각만 찾고, 고르면 그 조각만 바꾼다 — 앞에 적어 둔 종목은 건드리지 않는다.
+
+// 구분자는 `parseScenarioTickers` 와 같다 — 미국은 공백도 구분자, 한국은 아니다
+// ('KODEX 200' 처럼 이름에 공백이 있다).
+function isSep(ch: string, market: string): boolean {
+  return market === 'KR' ? /[,，、\n]/.test(ch) : /[,\s]/.test(ch)
+}
+
+/** 마지막 구분자 뒤의 조각 (앞뒤 공백 제외). */
+export function currentToken(raw: string, market: string): string {
+  let cut = -1
+  for (let i = raw.length - 1; i >= 0; i--) {
+    if (isSep(raw[i], market)) { cut = i; break }
+  }
+  return raw.slice(cut + 1).trim()
+}
+
+/** 마지막 조각을 `label` 로 바꾸고 다음 입력을 위해 `, ` 를 붙인다. */
+export function replaceCurrentToken(raw: string, label: string, market: string): string {
+  let cut = -1
+  for (let i = raw.length - 1; i >= 0; i--) {
+    if (isSep(raw[i], market)) { cut = i; break }
+  }
+  const kept = cut < 0 ? '' : raw.slice(0, cut + 1).replace(/[\s,，、]*$/, '')
+  return `${kept ? `${kept}, ` : ''}${label}, `
+}
+
+/**
+ * 보유 종목 → 입력칸 글자. 한국은 이름(입력 예시와 같다), 미국은 티커. 이름을 모르면 티커.
+ * `CASH` 는 종목이 아니다. 함께 돌려주는 `names` 는 그 이름을 다시 티커로 풀 때 쓴다
+ * (종목명 사전에 아직 없는 이름도 정확히 되돌아가게).
+ */
+export function holdingsToInput(
+  holdings: Readonly<Record<string, { name?: string } | undefined>>,
+  market: string,
+  names: Readonly<Record<string, string>>,
+): { text: string; names: Record<string, string>; count: number } {
+  const out: string[] = []
+  const extra: Record<string, string> = {}
+  for (const t of Object.keys(holdings)) {
+    if (t === 'CASH') continue
+    if (market === 'KR') {
+      const n = (holdings[t]?.name || names[t] || '').trim()
+      if (n && n !== t) { out.push(n); extra[t] = n } else out.push(t)
+    } else {
+      out.push(t.toUpperCase())
+    }
+  }
+  return { text: out.join(', '), names: extra, count: out.length }
 }

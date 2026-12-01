@@ -1297,7 +1297,6 @@ export default function Optimizer() {
 
       {/* Header */}
       <div className="flex items-center gap-3">
-        <Brain className="w-5 h-5 flex-shrink-0 text-[#10b981]" />
         <div>
           <h1 className="text-xl font-bold text-[#e2e8f0]">포트폴리오 최적화</h1>
           <p className="text-xs text-[#64748b] mt-0.5">

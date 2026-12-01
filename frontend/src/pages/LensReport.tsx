@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { useQuery, useMutation } from '@tanstack/react-query'
 import {
-  BookOpen, Play, ChevronDown, ChevronRight, Download, History, X, Square, Search, Lock,
+  Play, ChevronDown, ChevronRight, Download, History, X, Square, Search, Lock,
   AlertTriangle,
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
@@ -991,7 +991,6 @@ function EquityTab() {
       {/* 헤더 컨트롤 */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <BookOpen className="w-4 h-4 text-[#10b981]" />
           <div>
             <h1 className="text-base font-bold text-[#e2e8f0]">종목 리서치</h1>
           
@@ -1485,7 +1484,6 @@ function IndustryTab() {
       {/* 헤더 컨트롤 */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <BookOpen className="w-4 h-4 text-[#10b981]" />
           <div>
             <h1 className="text-base font-bold text-[#e2e8f0]">산업 리서치</h1>
           </div>
@@ -1921,7 +1919,6 @@ export default function LensReport() {
     <div className="p-5 space-y-4 max-w-full max-md:break-keep">
       {/* 헤더 */}
       <div className="flex items-center gap-2">
-        <BookOpen className="w-4 h-4 text-[#10b981]" />
         <div>
           <h1 className="text-base font-bold text-[#e2e8f0]">AI 리서치</h1>
         </div>

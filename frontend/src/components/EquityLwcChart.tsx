@@ -48,9 +48,27 @@ type Props = {
   height?: number
   bg: string
   grid: string
+  /** 화면 테마 — 시장 선 색(흑백 계열)을 고른다. 바뀌면 그래프를 다시 그린다. */
+  theme: 'light' | 'dark'
+  /** 좁은 화면(휴대폰): 가격축 글자를 줄여 그림 칸을 넓힌다. */
+  compact?: boolean
 }
 
-const C_PORT = '#00e6ff', C_BENCH = '#dc143c', C_NQ = '#a78bfa'
+const C_PORT = '#00e6ff'
+
+/**
+ * 시장(비교 지수) 선의 색과 모양 — 내 포트폴리오 선(청록 굵은 실선)보다 덜 눈에 띄게 무채색으로
+ * (2026-12 운영자 요청, 예전 빨강 #dc143c · 보라 #a78bfa). 두 지수는 밝기와 모양으로 가른다:
+ * 대표 지수(S&P 500·코스피)는 더 진한 회색 파선, 두 번째 지수(나스닥·코스닥)는 옅은 회색 점선.
+ * 범례·버튼·툴팁이 같은 값을 쓴다 (AlphaTerminal).
+ */
+export function marketLineColors(theme: 'light' | 'dark'): { bench: string; nq: string } {
+  return theme === 'light'
+    ? { bench: '#1f2937', nq: '#6b7280' }   // 검정 계열 · 진회색
+    : { bench: '#e2e8f0', nq: '#94a3b8' }   // 흰색 계열 · 밝은 회색
+}
+/** 툴팁 바탕은 테마와 상관없이 늘 어둡다 — 점 색은 다크 값을 쓴다 (라이트 값이면 안 보인다). */
+const TIP = marketLineColors('dark')
 const isBuy = (t: { type: string }) => t.type === 'ADD' || t.type === 'BUY'
 const isSell = (t: { type: string }) => t.type === 'SOLD' || t.type === 'SELL'
 const esc = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!))
@@ -69,6 +87,7 @@ const line = (rows: EquityPoint[], key: 'port' | 'benchmark_pct' | 'nasdaq') =>
 
 export default function EquityLwcChart({
   data, showBenchmark, showNasdaq, benchLabel, secondaryLabel, label, height = 300, bg, grid,
+  theme, compact = false,
 }: Props) {
   const hostRef = useRef<HTMLDivElement>(null)
   const tipRef = useRef<HTMLDivElement>(null)
@@ -77,10 +96,23 @@ export default function EquityLwcChart({
   useEffect(() => {
     const host = hostRef.current
     if (!host || !data.length) return
-    const fmt = { type: 'custom' as const, formatter: (v: number) => `${v.toFixed(1)}%`, minMove: 0.01 }
+    // 휴대폰: 축 폭은 가장 긴 글자(십자선 자리 포함)로 정해진다. 10% 이상은 소수 없이, 눈금은
+    // 간격이 1%p 이상이면 정수로 (`-12.0%` → `-12%`). 정확한 값은 툴팁에 있다. 데스크탑은 그대로.
+    const fmt = compact
+      ? {
+          type: 'custom' as const, minMove: 0.01,
+          formatter: (v: number) => `${v.toFixed(Math.abs(v) >= 10 ? 0 : 1)}%`,
+          tickmarksFormatter: (vs: number[]) => {
+            const s = [...vs].sort((a, b) => a - b)
+            const step = s.length > 1 ? Math.min(...s.slice(1).map((v, i) => v - s[i])) : 1
+            return vs.map(v => `${v.toFixed(step >= 1 ? 0 : 1)}%`)
+          },
+        }
+      : { type: 'custom' as const, formatter: (v: number) => `${v.toFixed(1)}%`, minMove: 0.01 }
+    const mk = marketLineColors(theme)
     const chart = createChart(host, {
       autoSize: true,
-      layout: { background: { type: ColorType.Solid, color: bg }, textColor: '#64748b', fontSize: 11 },
+      layout: { background: { type: ColorType.Solid, color: bg }, textColor: '#64748b', fontSize: compact ? 10 : 11 },
       localization: { locale: 'ko-KR' },
       grid: { vertLines: { visible: false }, horzLines: { color: grid, style: LineStyle.Dotted } },
       rightPriceScale: { borderVisible: false },
@@ -91,14 +123,15 @@ export default function EquityLwcChart({
     })
     chartRef.current = chart
 
-    const area = (color: string, top: string, dashed: boolean, width: 1 | 2 | 3) => chart.addSeries(AreaSeries, {
+    const area = (color: string, top: string, style: LineStyle, width: 1 | 2 | 3) => chart.addSeries(AreaSeries, {
       lineColor: color, topColor: top, bottomColor: 'rgba(0,0,0,0)', lineWidth: width,
-      lineStyle: dashed ? LineStyle.Dashed : LineStyle.Solid, priceFormat: fmt,
+      lineStyle: style, priceFormat: fmt,
       lastValueVisible: false, priceLineVisible: false,
     })
-    if (showBenchmark) area(C_BENCH, 'rgba(220,20,60,0.12)', true, 1).setData(line(data, 'benchmark_pct'))
-    if (showNasdaq) area(C_NQ, 'rgba(167,139,250,0.15)', true, 1).setData(line(data, 'nasdaq'))
-    const port = area(C_PORT, 'rgba(0,230,255,0.25)', false, 2)
+    // 시장 선은 가는 무채색, 채움 없음 — 내 선보다 앞에 나서지 않게.
+    if (showBenchmark) area(mk.bench, 'rgba(0,0,0,0)', LineStyle.Dashed, 1).setData(line(data, 'benchmark_pct'))
+    if (showNasdaq) area(mk.nq, 'rgba(0,0,0,0)', LineStyle.Dotted, 1).setData(line(data, 'nasdaq'))
+    const port = area(C_PORT, 'rgba(0,230,255,0.25)', LineStyle.Solid, 2)
     port.setData(line(data, 'port'))
 
     // 매매·입출금일 표시 — 포트폴리오 선 위
@@ -147,8 +180,8 @@ export default function EquityLwcChart({
         h += `<div style="color:#f59e0b;font-size:10px;margin-bottom:4px">${esc(ext.text)} · ${d.session === 'pre' ? '장 시작 전' : '장 마감 뒤'} 체결 (정규장 종가 아님)</div>`
       }
       h += row(C_PORT, '포트폴리오', d.port)
-      if (showBenchmark && d.benchmark_pct != null) h += row(C_BENCH, benchLabel, d.benchmark_pct, C_BENCH)
-      if (showNasdaq && d.nasdaq != null) h += row(C_NQ, secondaryLabel, d.nasdaq)
+      if (showBenchmark && d.benchmark_pct != null) h += row(TIP.bench, benchLabel, d.benchmark_pct, TIP.bench)
+      if (showNasdaq && d.nasdaq != null) h += row(TIP.nq, secondaryLabel, d.nasdaq)
       if (d.cash_flow != null) {
         const c = d.cash_flow > 0 ? '#f59e0b' : '#f43f5e'
         h += `<div style="margin-top:6px;padding-top:6px;border-top:1px solid #1e2d40;display:flex;justify-content:space-between;color:${c}">` +
@@ -193,7 +226,7 @@ export default function EquityLwcChart({
       chart.remove()
       chartRef.current = null
     }
-  }, [data, showBenchmark, showNasdaq, benchLabel, secondaryLabel, label, bg, grid])
+  }, [data, showBenchmark, showNasdaq, benchLabel, secondaryLabel, label, bg, grid, theme, compact])
 
   return (
     <div style={{ position: 'relative', width: '100%', height }}>
