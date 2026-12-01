@@ -1352,7 +1352,7 @@ export default function Optimizer() {
         <div>
           <h1 className="text-xl font-bold text-[#e2e8f0]">포트폴리오 최적화</h1>
           <p className="text-xs text-[#64748b] mt-0.5">
-            분석할 종목을 2개 이상 직접 입력하면 시가총액 균형수익률·AI 전망·과거 수익률·변동성으로 모델별 비중을 계산해 보여 줍니다.
+            분석할 종목을 2개 이상 직접 입력하면 지수 대비 균형수익률·AI 전망·과거 수익률·변동성으로 모델별 비중을 계산해 보여 줍니다.
             계산 결과이며 투자 권유가 아닙니다.
           </p>
         </div>

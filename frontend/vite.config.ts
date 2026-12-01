@@ -39,6 +39,12 @@ export default defineConfig({
     outDir: 'dist',
     sourcemap: false,    // 프로덕션 빌드 — 소스맵 비공개
     rollupOptions: {
+      // 두 페이지: 앱(index.html → 빌드 뒤 app.html)과 소개 페이지(landing.html → index.html).
+      // 이름 바꾸기는 scripts/postbuild.mjs 가 한다. 소개 페이지는 앱 번들을 싣지 않는다.
+      input: {
+        app: path.resolve(__dirname, 'index.html'),
+        landing: path.resolve(__dirname, 'landing.html'),
+      },
       output: {
         // 청크 분리로 초기 로드 최적화
         manualChunks: {

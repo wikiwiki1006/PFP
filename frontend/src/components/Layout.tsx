@@ -8,6 +8,10 @@ import MarketSwitch from './MarketSwitch'
 import logo from '@/assets/image_logo.png'
 import { useAuth } from '@/lib/AuthContext'
 import RouteErrorBoundary from './RouteErrorBoundary'
+import { useEffect } from 'react'
+import { titleForPath } from '@/lib/seoRoutes'
+
+const DEFAULT_TITLE = '줍줍(ZOOPZOOP) | 주식 포트폴리오 관리·수익률 분석'
 
 // short 는 모바일 하단 탭에서 쓴다. 긴 이름은 탭 다섯 개가 나란히 놓이면
 // 줄바꿈되거나 잘려서 오히려 못 읽게 된다.
@@ -22,6 +26,8 @@ const navItems = [
 export default function Layout() {
   const { user, serverUnreachable } = useAuth()
   const { pathname } = useLocation()
+  // 탭 제목을 경로마다 — 빌드 때 만든 경로별 HTML(scripts/postbuild.mjs)과 같은 문장이다.
+  useEffect(() => { document.title = titleForPath(pathname) ?? DEFAULT_TITLE }, [pathname])
   return (
     // 모바일 브라우저는 주소창이 접히고 펴지면서 100vh 가 실제 보이는 높이와
     // 어긋난다. dvh 는 그 변화를 따라가므로 하단 탭이 화면 밖으로 밀리지 않는다.
