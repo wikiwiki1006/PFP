@@ -81,14 +81,14 @@ export default function InfoTip({ label, title, children, testId }: {
         onClick={e => { e.stopPropagation(); setOpen(o => !o) }}
         className={cn(
           'relative inline-flex h-[40px] w-[40px] -m-[13px] flex-shrink-0 items-center justify-center rounded-full align-middle',
-          'text-[#64748b] hover:text-[#cbd5e1] focus-visible:outline focus-visible:outline-1 focus-visible:outline-[#00e6ff]',
+          'text-[#64748b] hover:text-[#cbd5e1] focus-visible:outline focus-visible:outline-1 focus-visible:outline-[#94a3b8]',
           open && 'text-[#cbd5e1]',
         )}>
         <Info className="h-[14px] w-[14px]" aria-hidden="true" />
       </button>
       {open && createPortal(
         <div ref={popRef} role="dialog" aria-label={title} data-info-tip=""
-          className="fixed z-[1000] rounded-lg border border-[#334155] bg-[#1e293b] px-3 py-2.5 text-left text-[12px] font-normal normal-case leading-relaxed tracking-normal text-[#cbd5e1] shadow-xl break-keep whitespace-normal"
+          className="fixed z-[1000] rounded-lg border border-[#2d3f56] bg-[#111827] px-3 py-2.5 text-left text-[12px] font-normal normal-case leading-relaxed tracking-normal text-[#cbd5e1] shadow-xl break-keep whitespace-normal"
           style={{
             left: pos?.left ?? 0, top: pos?.top ?? 0,
             width: pos?.width ?? (isMobile ? 'calc(100vw - 32px)' : TIP_WIDTH),

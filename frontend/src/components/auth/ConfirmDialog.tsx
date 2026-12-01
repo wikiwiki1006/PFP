@@ -31,15 +31,17 @@ const ICONS: Record<Tone, typeof AlertTriangle> = {
 }
 
 const ACCENT: Record<Tone, string> = {
-  default: 'text-[#10b981]',
+  default: 'text-[#94a3b8]',
   danger:  'text-[#ef4444]',
   success: 'text-[#10b981]',
 }
 
+// 확인 버튼은 공용 주요 버튼(btn-primary). 위험 동작은 글자만 빨간 테두리 버튼(btn-danger) —
+// 연한 색 바탕 대신 진한 단색·굵은 글씨로 구분한다 (2026-12 디자인 정리).
 const CONFIRM_BG: Record<Tone, string> = {
-  default: 'bg-[#10b981] hover:bg-[#059669]',
-  danger:  'bg-[#dc2626] hover:bg-[#b91c1c]',
-  success: 'bg-[#10b981] hover:bg-[#059669]',
+  default: 'btn-primary',
+  danger:  'btn-danger',
+  success: 'btn-primary',
 }
 
 /** 이보다 긴 버튼 글자는 한 줄을 다 쓰고 안에서 줄바꿈한다 (아래 버튼 줄 주석). 10자 ≈ 360 화면 한 줄. */
@@ -74,7 +76,7 @@ export default function ConfirmDialog({
       aria-label={title}
     >
       <div
-        className="modal-panel w-full max-w-sm rounded-2xl border border-[#1e2d40] bg-[#060b14] p-6 shadow-2xl"
+        className="modal-panel w-full max-w-sm rounded-lg border border-[#1e2d40] bg-[#060b14] p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 한국어는 어절 단위로 줄을 바꾼다(break-keep) — 기본값은 음절마다 끊어 가운데 정렬된
@@ -100,7 +102,7 @@ export default function ConfirmDialog({
           {!alert && (
             <button
               onClick={onCancel}
-              className={`flex-1 ${labelFit(cancelText)} rounded-lg border border-[#2d3f56] px-4 py-2.5 text-sm font-medium text-[#94a3b8] transition hover:border-[#3d5270] hover:bg-[#0d1526]`}
+              className={`btn-secondary flex-1 ${labelFit(cancelText)} px-4 py-2.5 text-sm`}
             >
               {cancelText}
             </button>
@@ -108,7 +110,7 @@ export default function ConfirmDialog({
           <button
             onClick={onConfirm}
             autoFocus
-            className={`flex-1 ${labelFit(confirmText)} rounded-lg px-4 py-2.5 text-sm font-semibold text-white transition ${CONFIRM_BG[tone]}`}
+            className={`${CONFIRM_BG[tone]} flex-1 ${labelFit(confirmText)} px-4 py-2.5 text-sm`}
           >
             {confirmText}
           </button>

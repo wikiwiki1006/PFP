@@ -13,9 +13,7 @@ export default function AsOfBadge({ data, className = '' }: { data: DataFreshnes
   if (!l) return null
   return (
     <span title={l.title}
-      className={`text-[10px] whitespace-nowrap px-1.5 py-0.5 rounded border ${l.behind
-        ? 'text-[#f59e0b] border-[#f59e0b]/40 bg-[#f59e0b]/10 font-bold'
-        : 'text-[#64748b] border-[#1e2d40]'} ${className}`}>
+      className={`badge text-[10px] ${l.behind ? 'badge-warn' : 'badge-muted'} ${className}`}>
       {l.text}
     </span>
   )

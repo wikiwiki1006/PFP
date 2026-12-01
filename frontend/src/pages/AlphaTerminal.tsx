@@ -398,7 +398,7 @@ function Pill({ label, value, color, title, info, className, phone = false }: {
          title={title}>
       {/* (i) 가 붙은 라벨은 휴대폰 칸(약 98px)에 한 줄로 안 들어간다('보유 종목 수익' + 아이콘) — 그 칸만
           낱말 단위로 줄을 넘기고(아이콘은 마지막 낱말에 붙는다), md 이상은 한 줄. */}
-      <div className={cn('text-[0.75rem] text-[#94a3b8] font-bold tracking-normal uppercase',
+      <div className={cn('text-[0.75rem] text-[#cbd5e1] font-bold tracking-normal uppercase',
         info ? 'whitespace-normal break-keep' : 'whitespace-nowrap',
         !phone && 'md:whitespace-nowrap md:text-[17px] md:tracking-wider min-[1800px]:tracking-widest')}>
         {label}{info && <>{' '}{info}</>}
@@ -457,7 +457,7 @@ function SheetField({ label, children, className }: { label: string; children: R
 }
 
 // 휴대폰 입력 화면의 입력칸 — 높이 44px, 폭은 칸을 꽉 채운다. 글씨 16px 은 iOS 확대 방지.
-const SHEET_INPUT = 'block w-full min-w-0 h-11 rounded-lg border border-[#1e2d40] bg-[#0b1220] px-3 text-[16px] text-[#e2e8f0] placeholder-[#334155] focus:outline-none focus:border-[#10b981]'
+const SHEET_INPUT = 'block w-full min-w-0 h-11 rounded-md border border-[#1e2d40] bg-[#0b1220] px-3 text-[16px] text-[#e2e8f0] placeholder-[#334155] focus:outline-none focus:border-[#10b981]'
 
 // ── Clock ─────────────────────────────────────────────────────────────────────
 function Clock() {
@@ -997,7 +997,7 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
             {lastAfterHours && (!zoomDomain || zoomDomain.right >= (lastPoint?.date ?? '')) && (
               <span data-testid="equity-after-hours"
                 title={`${lastPoint?.date} — ${lastAfterHours.title}`}
-                className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-[#f59e0b]/50 text-[#f59e0b]">
+                className="badge badge-warn text-[10px]">
                 {lastAfterHours.text}
               </span>
             )}
@@ -1026,7 +1026,7 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
           </div>
           {zoomDomain && (
             <button onClick={resetZoom}
-              className="self-start md:self-auto text-[10px] font-bold px-2 py-0.5 rounded border border-[#f59e0b]/50 text-[#f59e0b] hover:bg-[#f59e0b]/10 transition-colors">
+              className="btn-secondary self-start md:self-auto text-[10px] px-2 py-0.5">
               줌 초기화
             </button>
           )}
@@ -1036,10 +1036,10 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
           <div className="flex flex-nowrap w-full md:w-auto gap-0.5 bg-[#070d18] border border-[#1e2d40] rounded p-0.5">
             {BM_BTNS.map(b => (
               <button key={b.key} onClick={() => setBm(b.key)}
+                // 선택 = 단색 반전. 어느 선인지는 위 범례의 색 표본이 말한다 — 버튼까지 색칠하지 않는다.
                 className={cn('flex-1 md:flex-none min-h-10 md:min-h-0 whitespace-nowrap text-[11px] px-2.5 py-1 rounded font-bold transition-colors duration-100',
-                  bm === b.key ? '' : 'text-[#94a3b8] hover:text-[#94a3b8]'
-                )}
-                style={bm === b.key ? { backgroundColor: b.color + '28', color: b.color } : {}}>
+                  bm === b.key ? 'bg-[#f1f5f9] text-[#0b0f1a]' : 'text-[#94a3b8] hover:text-[#cbd5e1]'
+                )}>
                 {b.label}
               </button>
             ))}
@@ -1051,7 +1051,7 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
                 // 21거래일이라 값이 다를 수 있다 — 기준을 밝힌다 (QA 2026-11-30).
                 title={r === 'ALL' ? '전체 기간' : `달력 기준 최근 ${r === '1M' ? '1개월' : r === '3M' ? '3개월' : '1년'}`}
                 className={cn('flex-1 md:flex-none min-h-10 md:min-h-0 whitespace-nowrap text-[11px] px-2.5 py-1 rounded font-bold transition-colors duration-100',
-                  range === r ? 'bg-[#00e6ff]/15 text-[#00e6ff]' : 'text-[#94a3b8] hover:text-[#94a3b8]'
+                  range === r ? 'bg-[#f1f5f9] text-[#0b0f1a]' : 'text-[#94a3b8] hover:text-[#cbd5e1]'
                 )}>
                 {r === 'ALL' ? '전체' : r}
               </button>
@@ -2011,8 +2011,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           onMouseDown={e => e.preventDefault()}
           onClick={submitTrade}
           disabled={!canSubmitTrade}
-          className={cn('h-11 w-full rounded-lg text-[15px] font-bold text-white transition-colors disabled:opacity-40',
-            form.type === 'SELL' ? 'bg-[#d97706] hover:bg-[#b45309]' : 'bg-[#10b981] hover:bg-[#059669]')}>
+          className="btn-primary h-11 w-full text-[15px]">
           {tradeMut.isPending ? '기록 중…' : form.type === 'SELL' ? '매도 기록' : '매수 기록'}
         </button>
       </>
@@ -2024,7 +2023,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           onMouseDown={e => e.preventDefault()}
           onClick={submitTrade}
           disabled={!canSubmitTrade}
-          className="bg-[#10b981] hover:bg-[#059669] disabled:opacity-40 text-white rounded px-3 py-1.5 transition-colors text-sm font-bold">
+          className="btn-primary px-3 py-1.5 text-sm">
           <Plus className="w-4 h-4" />
         </button>
       </>
@@ -2035,13 +2034,13 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
     <>
       {/* 매수/매도는 맨 위에 늘 — 단가 라벨(매수가/매도가)과 기록 버튼이 이 값을 따른다. */}
       <div role="radiogroup" aria-label="거래 유형"
-        className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-1 rounded-lg border border-[#1e2d40] bg-[#070d18] p-1">
-        {([['BUY', '매수', '#10b981'], ['SELL', '매도', '#f59e0b']] as const).map(([v, l, c]) => (
+        className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-1 rounded-md border border-[#1e2d40] bg-[#070d18] p-1">
+        {([['BUY', '매수'], ['SELL', '매도']] as const).map(([v, l]) => (
           <button key={v} type="button" role="radio" aria-checked={form.type === v}
             onClick={() => setForm(f => ({ ...f, type: v }))}
-            className={cn('h-10 rounded-md text-[14px] font-bold transition-colors',
-              form.type === v ? '' : 'text-[#94a3b8]')}
-            style={form.type === v ? { backgroundColor: c + '26', color: c } : undefined}>
+            // 고른 쪽은 연한 색 바탕 대신 단색 반전
+            className={cn('h-10 rounded text-[14px] font-bold transition-colors',
+              form.type === v ? 'bg-[#f1f5f9] text-[#0b0f1a]' : 'text-[#94a3b8]')}>
             {l}
           </button>
         ))}
@@ -2085,13 +2084,13 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
       <div className="flex-shrink-0 border-b border-[#1e2d40] bg-[#070d18]">
       <div className="flex flex-nowrap items-center">
         <button onClick={() => setView('holdings')}
-          className={cn('flex-1 md:flex-none min-h-10 md:min-h-0 whitespace-nowrap text-[11px] font-bold tracking-normal md:tracking-[3px] uppercase px-3 py-2.5 transition-colors',
-            view === 'holdings' ? 'text-[#e2e8f0] border-b-2 border-[#10b981]' : 'text-[#94a3b8] hover:text-[#94a3b8]')}>
+          className={cn('tab flex-1 md:flex-none min-h-10 md:min-h-0 text-[11px] tracking-normal md:tracking-[3px] uppercase px-3 py-2.5',
+            view === 'holdings' && 'tab-on')}>
           보유 종목
         </button>
         <button onClick={() => setView('history')}
-          className={cn('flex-1 md:flex-none min-h-10 md:min-h-0 whitespace-nowrap flex [align-items:center] justify-center md:justify-start gap-1.5 text-[11px] font-bold tracking-normal md:tracking-[3px] uppercase px-3 py-2.5 transition-colors',
-            view === 'history' ? 'text-[#e2e8f0] border-b-2 border-[#10b981]' : 'text-[#94a3b8] hover:text-[#94a3b8]')}>
+          className={cn('tab flex-1 md:flex-none min-h-10 md:min-h-0 flex [align-items:center] justify-center md:justify-start gap-1.5 text-[11px] tracking-normal md:tracking-[3px] uppercase px-3 py-2.5',
+            view === 'history' && 'tab-on')}>
           <History className="w-3 h-3 flex-shrink-0" />거래 내역
         </button>
 
@@ -2103,7 +2102,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           <button
             onClick={() => setWizard('new')}
             title="기존 포트폴리오를 지우고 새로 등록합니다"
-            className="flex items-center gap-1 rounded border border-[#1e2d40] px-2 py-1 text-[10px] text-[#4a5568] transition hover:border-[#10b981]/40 hover:text-[#94a3b8]">
+            className="btn-secondary gap-1 px-2 py-1 text-[10px]">
             <Plus className="w-2.5 h-2.5" />포트폴리오 새로 등록
           </button>
           </div>
@@ -2116,7 +2115,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           <div className="md:hidden px-3 pb-2.5 pt-2">
             <button
               onClick={() => setShowTradeModal(true)}
-              className="flex h-10 w-full [align-items:center] justify-center gap-1.5 rounded-lg border border-[#10b981]/50 bg-[#10b981]/15 text-[13px] font-bold text-[#10b981]">
+              className="btn-primary h-10 w-full [align-items:center] text-[13px]">
               <Plus className="w-4 h-4" />추가 매수/매도
             </button>
           </div>
@@ -2171,7 +2170,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
         <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-[#ef4444]">
           <span>보유 종목을 불러오지 못했습니다</span>
           <button onClick={() => holdQ.refetch()}
-            className="px-3 py-1 rounded border border-[#ef4444]/40 hover:bg-[#ef4444]/10">
+            className="btn-secondary px-3 py-1">
             재시도
           </button>
         </div>
@@ -2197,12 +2196,12 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
               <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
                 <button
                   onClick={() => setWizard('new')}
-                  className="flex items-center gap-1.5 rounded-lg bg-[#10b981] px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-[#059669]">
+                  className="btn-primary px-5 py-2.5 text-sm">
                   <Plus className="w-4 h-4" />새로 등록
                 </button>
                 <button
                   onClick={() => setView('history')}
-                  className="rounded-lg border border-[#2d3f56] px-4 py-2.5 text-sm text-[#94a3b8] transition hover:bg-[#0d1526]">
+                  className="btn-secondary px-4 py-2.5 text-sm">
                   거래 내역 보기
                 </button>
               </div>
@@ -2217,7 +2216,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
               </div>
               <button
                 onClick={() => setWizard('first')}
-                className="mt-1 flex items-center gap-1.5 rounded-lg bg-[#10b981] px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-[#059669]">
+                className="btn-primary mt-1 px-5 py-2.5 text-sm">
                 <Plus className="w-4 h-4" />포트폴리오 등록하기
               </button>
             </>
@@ -2280,13 +2279,13 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                         </button>
                         <button type="button"
                           onClick={() => { void openSell(h) }}
-                          className="h-10 flex-shrink-0 rounded-lg border border-[#f59e0b]/50 px-3.5 text-[13px] font-bold text-[#f59e0b] whitespace-nowrap hover:bg-[#f59e0b]/15">
+                          className="btn-secondary h-10 flex-shrink-0 px-3.5 text-[13px] font-bold">
                           매도
                         </button>
                         <button type="button" title="기록에서 지우기" aria-label={`${label} 기록에서 지우기`}
                           disabled={deletePreviewing === h.ticker}
                           onClick={() => { void askDelete(h) }}
-                          className="flex h-10 w-10 flex-shrink-0 [align-items:center] justify-center rounded-lg border border-[#1e2d40] text-[#94a3b8] hover:text-[#ef4444] disabled:opacity-40">
+                          className="btn-danger h-10 w-10 flex-shrink-0 [align-items:center]">
                           <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
@@ -2297,15 +2296,15 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           <dd className="font-mono text-[13px] text-[#e2e8f0] whitespace-nowrap">{priced ? formatPrice(h.current_price, mk) : NA}</dd>
                           {!priced && (
                             <dd title="시세를 받지 못했습니다. 총 자산·비중은 원가로 계산합니다."
-                              className="mt-0.5 inline-block rounded border border-[#f59e0b]/40 px-1 text-[12px] font-bold text-[#f59e0b] whitespace-nowrap">시세 없음</dd>
+                              className="badge badge-warn mt-0.5 px-1 text-[12px]">시세 없음</dd>
                           )}
                           {priced && h.is_live && h.extended_hours === true && (
                             <dd title="정규장 밖 체결 가격입니다 (프리·애프터마켓 / 시간외). 정규장 종가가 아닙니다."
-                              className="mt-0.5 inline-block rounded border border-[#a78bfa]/40 px-1 text-[12px] text-[#a78bfa] whitespace-nowrap">시간외 가격</dd>
+                              className="badge badge-muted mt-0.5 px-1 text-[12px]">시간외 가격</dd>
                           )}
                           {priced && h.price_source === 'last_close' && (
                             <dd title={`${h.as_of ? `${h.as_of} ` : ''}마지막 종가 — 최근 시세를 받지 못했습니다`}
-                              className="mt-0.5 inline-block rounded border border-[#64748b]/40 px-1 text-[12px] text-[#94a3b8] whitespace-nowrap">지난 종가</dd>
+                              className="badge badge-muted mt-0.5 px-1 text-[12px]">지난 종가</dd>
                           )}
                         </div>
                         <div className="min-w-0">
@@ -2313,7 +2312,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           <dd className="font-mono text-[14px] font-bold whitespace-nowrap" style={{ color: chgColor(chgShown) }}>{fp(chgShown, 2)}</dd>
                           {exDiv && (
                             <dd title={exDiv.title}
-                              className="mt-0.5 inline-block rounded border border-[#60a5fa]/40 px-1 text-[12px] text-[#60a5fa] whitespace-nowrap">{exDiv.text}</dd>
+                              className="badge badge-muted mt-0.5 px-1 text-[12px]">{exDiv.text}</dd>
                           )}
                         </div>
                         <div className="min-w-0">
@@ -2396,19 +2395,19 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           {priced ? formatPrice(h.current_price, mk) : NA}
                           {!priced && (
                             <span title="시세를 받지 못했습니다. 총 자산·비중은 원가로 계산합니다."
-                              className="ml-1.5 rounded border border-[#f59e0b]/40 px-1 py-px font-sans text-[9px] font-bold text-[#f59e0b]">
+                              className="badge badge-warn ml-1.5 px-1 py-px font-sans text-[9px]">
                               시세 없음
                             </span>
                           )}
                           {priced && h.is_live && h.extended_hours === true && (
                             <span title="정규장 밖 체결 가격입니다 (프리·애프터마켓 / 시간외). 정규장 종가가 아닙니다."
-                              className="ml-1.5 rounded border border-[#a78bfa]/40 px-1 py-px font-sans text-[9px] text-[#a78bfa]">
+                              className="badge badge-muted ml-1.5 px-1 py-px font-sans text-[9px]">
                               시간외 가격
                             </span>
                           )}
                           {priced && h.price_source === 'last_close' && (
                             <span title={`${h.as_of ? `${h.as_of} ` : ''}마지막 종가 — 최근 시세를 받지 못했습니다`}
-                              className="ml-1.5 rounded border border-[#64748b]/40 px-1 py-px font-sans text-[9px] text-[#94a3b8]">
+                              className="badge badge-muted ml-1.5 px-1 py-px font-sans text-[9px]">
                               지난 종가
                             </span>
                           )}
@@ -2423,7 +2422,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           {fp(chgShown, 2)}
                           {exDiv && (
                             <span title={exDiv.title}
-                              className="ml-1.5 rounded border border-[#60a5fa]/40 px-1 py-px font-sans text-[9px] font-normal text-[#60a5fa] whitespace-nowrap">
+                              className="badge badge-muted ml-1.5 px-1 py-px font-sans text-[9px]">
                               {exDiv.text}
                             </span>
                           )}
@@ -2448,7 +2447,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                                 click 이 곧바로 닫았고, 표를 밀려고 댄 손가락도 시트를 열었다 (T-01·T-06). */}
                             <button type="button"
                               onClick={() => { void openSell(h) }}
-                              className="text-[10px] font-bold text-[#f59e0b] border border-[#f59e0b]/40 rounded px-1.5 py-0.5 hover:bg-[#f59e0b]/15 transition-colors whitespace-nowrap">
+                              className="btn-secondary px-1.5 py-0.5 text-[10px] font-bold whitespace-nowrap">
                               매도
                             </button>
                             <button type="button" title="기록에서 지우기" aria-label="기록에서 지우기"
@@ -2463,10 +2462,10 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                   </tr>
                   {/* 인라인 SELL 폼 — 데스크탑 전용. 모바일은 아래 팝업(모달)으로 대신한다. */}
                   {sellTicker === h.ticker && (
-                    <tr className="hidden md:table-row border-b border-[#f59e0b]/20 bg-[#0a0e18]">
+                    <tr className="hidden md:table-row border-b border-[#1e2d40] bg-[#0a0e18]">
                       <td colSpan={9} className="px-3 py-2">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-[#f59e0b] font-bold text-[12px] flex-shrink-0">매도 {holdingLabel(h)}</span>
+                          <span className="text-[#e2e8f0] font-bold text-[12px] flex-shrink-0">매도 {holdingLabel(h)}</span>
                           {/* 현재가 — 참고용 표시 전용. 매도가 입력에 자동으로 들어가지 않는다. */}
                           <span className="text-[11px] text-[#64748b] font-mono flex-shrink-0"
                             title="현재 시장가 — 참고용입니다. 자동으로 입력되지 않습니다.">
@@ -2480,7 +2479,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           <button type="button"
                             onClick={() => setSellVals(v => ({ ...v, q: heldQty(h) }))}
                             title={`보유 수량 전부 (${fmtQty(heldQty(h))})`}
-                            className="text-[10px] font-bold text-[#f59e0b] border border-[#f59e0b]/40 rounded px-1.5 py-1 hover:bg-[#f59e0b]/15 transition-colors">
+                            className="btn-secondary px-1.5 py-1 text-[10px] font-bold">
                             전량
                           </button>
                           <input {...amountInputProps(sellVals.price || '', price => setSellVals(v => ({ ...v, price })), mk)}
@@ -2496,7 +2495,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                               if (v.q > 0 && v.price > 0 && !sellMut.isPending)
                                 sellMut.mutate({ ticker: h.ticker, q: v.q, price: v.price, date: v.date })
                             }}
-                            className="bg-[#f59e0b]/15 border border-[#f59e0b]/40 text-[#f59e0b] rounded px-3 py-1 text-[12px] font-bold hover:bg-[#f59e0b]/25 transition-colors">
+                            className="btn-primary px-3 py-1 text-[12px]">
                             {sellMut.isPending ? '…' : '확인'}
                           </button>
                           <button type="button" onClick={() => setSellTicker(null)}
@@ -2538,7 +2537,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
         <MobileSheet label={`${labelOf(sellTicker)} 매도`}
           // 이름(한글)에는 고정폭을 쓰지 않는다 — 글자 사이가 벌어진다.
           title={`매도 · ${labelOf(sellTicker)}`}
-          titleClass={cn('text-[#f59e0b]', tradeMarket !== 'KR' && 'font-mono')}
+          titleClass={cn('text-[#e2e8f0]', tradeMarket !== 'KR' && 'font-mono')}
           onClose={() => setSellTicker(null)}>
           {/* 현재가 — 참고용 표시 전용. 매도가 입력에 자동으로 들어가지 않는다. */}
           <div className="text-[13px] text-[#94a3b8]"
@@ -2556,7 +2555,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
               <button type="button"
                 onClick={() => setSellVals(v => ({ ...v, q: heldQty({ ticker: sellTicker }) }))}
                 title={`보유 수량 전부 (${fmtQty(heldQty({ ticker: sellTicker }))})`}
-                className="h-11 flex-shrink-0 rounded-lg border border-[#f59e0b]/50 px-4 text-[14px] font-bold text-[#f59e0b] whitespace-nowrap hover:bg-[#f59e0b]/15">
+                className="btn-secondary h-11 flex-shrink-0 px-4 text-[14px] font-bold">
                 전량
               </button>
             </div>
@@ -2574,7 +2573,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           </SheetField>
           <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2 pt-1">
             <button type="button" onClick={() => setSellTicker(null)}
-              className="h-11 rounded-lg border border-[#2d3f56] text-[14px] text-[#94a3b8] hover:text-[#cbd5e1]">취소</button>
+              className="btn-secondary h-11 text-[14px]">취소</button>
             <button type="button"
               onClick={() => {
                 const v = sellValsRef.current
@@ -2583,7 +2582,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                   sellMut.mutate({ ticker: t, q: v.q, price: v.price, date: v.date })
               }}
               disabled={sellMut.isPending || !(sellVals.q > 0) || !(sellVals.price > 0)}
-              className="h-11 rounded-lg bg-[#d97706] text-[14px] font-bold text-white hover:bg-[#b45309] disabled:opacity-40">
+              className="btn-primary h-11 text-[14px]">
               {sellMut.isPending ? '처리 중…' : '매도 기록'}
             </button>
           </div>
@@ -2605,7 +2604,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
               {cashKnown && (
                 <button
                   onClick={() => { setCashOpen(true); setCashType('deposit'); setCashAmt(0) }}
-                  className="min-h-10 md:min-h-0 whitespace-nowrap text-[11px] text-[#10b981] hover:text-[#34d399] border border-[#1e3a5f] rounded px-3 md:px-2 py-0.5 transition-colors">
+                  className="btn-secondary min-h-10 md:min-h-0 text-[11px] px-3 md:px-2 py-0.5">
                   {hasCash ? '입금/출금' : '+ 초기 투자금 설정'}
                 </button>
               )}
@@ -2641,11 +2640,11 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
             </SheetField>
             <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2 pt-1">
               <button type="button" onClick={() => setCashOpen(false)}
-                className="h-11 rounded-lg border border-[#2d3f56] text-[14px] text-[#94a3b8] hover:text-[#cbd5e1]">취소</button>
+                className="btn-secondary h-11 text-[14px]">취소</button>
               <button type="button"
                 onClick={() => { if (cashAmt > 0 && !cashMut.isPending) cashMut.mutate() }}
                 disabled={!cashAmt || cashMut.isPending}
-                className="h-11 rounded-lg bg-[#10b981] text-[14px] font-bold text-white hover:bg-[#059669] disabled:opacity-40">
+                className="btn-primary h-11 text-[14px]">
                 {cashMut.isPending ? '처리 중…' : cashType === 'withdraw' ? '출금 기록' : '입금 기록'}
               </button>
             </div>
@@ -2676,7 +2675,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
             <button
               onClick={() => { if (cashAmt > 0 && !cashMut.isPending) cashMut.mutate() }}
               disabled={!cashAmt || cashMut.isPending}
-              className="bg-[#10b981]/80 hover:bg-[#059669] disabled:opacity-40 text-white rounded px-3 py-1 text-[12px] font-bold transition-colors">
+              className="btn-primary px-3 py-1 text-[12px]">
               {cashMut.isPending ? '…' : '확인'}
             </button>
             <button onClick={() => setCashOpen(false)} className="text-[#94a3b8] hover:text-[#cbd5e1] text-[12px]">취소</button>
@@ -2731,7 +2730,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                     {/* 정정 거래는 고치지 않는다 — 표의 같은 자리 주석. */}
                     {t.type !== 'ADJUST' && (
                       <button type="button" title="거래 수정" aria-label="거래 수정" onClick={() => startTradeEdit(t)}
-                        className="flex h-10 w-10 [align-items:center] justify-center rounded-lg border border-[#1e2d40] text-[#94a3b8] hover:text-[#10b981]">
+                        className="btn-secondary h-10 w-10 [align-items:center]">
                         <Edit3 className="w-4 h-4" />
                       </button>
                     )}
@@ -2788,11 +2787,11 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                 </p>
                 <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2 pt-1">
                   <button type="button" onClick={() => setEditTradeId(null)}
-                    className="h-11 rounded-lg border border-[#2d3f56] text-[14px] text-[#94a3b8] hover:text-[#cbd5e1]">취소</button>
+                    className="btn-secondary h-11 text-[14px]">취소</button>
                   <button type="button"
                     onClick={() => updateTradeMut.mutate({ id: t.id, ticker: t.ticker, type: t.type, vals: editTradeVals })}
                     disabled={updateTradeMut.isPending}
-                    className="h-11 rounded-lg bg-[#10b981] text-[14px] font-bold text-white hover:bg-[#059669] disabled:opacity-40">
+                    className="btn-primary h-11 text-[14px]">
                     {updateTradeMut.isPending ? '저장 중…' : '저장'}
                   </button>
                 </div>
@@ -3141,7 +3140,7 @@ function SectorPerfPanel({ sectorTableQ }: { sectorTableQ: any }) {
               className={cn(
                 'flex-1 md:flex-none min-h-10 md:min-h-0 px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-colors',
                 period === p.key
-                  ? 'bg-[#1e2d40] text-[#00e6ff]'
+                  ? 'bg-[#f1f5f9] text-[#0b0f1a]'
                   : 'text-[#94a3b8] hover:text-[#cbd5e1]'
               )}>
               {p.label}
@@ -3613,7 +3612,7 @@ function DailyBriefPanel() {
       />
       <div className="flex-shrink-0 flex gap-2 p-3 border-b border-[#1e2d40]">
         <button onClick={() => genMut.mutate()} disabled={isActivelyGenerating}
-          className="flex-1 flex items-center justify-center gap-2 py-2 bg-[#10b981]/12 border border-[#10b981]/30 text-[#10b981] text-[11px] font-bold rounded hover:bg-[#10b981]/20 disabled:opacity-50 transition-colors">
+          className="btn-primary flex-1 gap-2 py-2 text-[11px]">
           <Play className="w-3.5 h-3.5" />
           {isActivelyGenerating ? '생성 중…' : '브리핑 생성'}
         </button>
@@ -3622,25 +3621,19 @@ function DailyBriefPanel() {
         {isActivelyGenerating && (
           <button onClick={() => clearPending('사용자가 중단했습니다.')}
             title="진행 표시 중단"
-            className="px-3 py-2 rounded border border-[#ef4444]/40 bg-[#ef4444]/10 text-[#ef4444] text-[11px] font-bold hover:bg-[#ef4444]/20 transition-colors">
+            className="btn-danger px-3 py-2 text-[11px]">
             중단
           </button>
         )}
         <button onClick={downloadPDF} disabled={!shownContent || pdfBusy} title="PDF로 다운로드"
-          className={cn('px-3 py-2 rounded border text-[11px] font-bold transition-colors flex items-center gap-1.5',
-            shownContent && !pdfBusy
-              ? 'border-[#10b981]/50 bg-[#10b981]/10 text-[#10b981] hover:bg-[#10b981]/20'
-              : 'border-[#1e2d40] text-[#94a3b8] cursor-not-allowed opacity-40'
-          )}>
+          className="btn-secondary px-3 py-2 text-[11px] font-bold">
           {pdfBusy
-            ? <span className="w-3.5 h-3.5 border-2 border-[#10b981] border-t-transparent rounded-full animate-spin" />
+            ? <span className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />
             : <Download className="w-3.5 h-3.5" />}
           <span>PDF</span>
         </button>
         <button onClick={() => setShowHist(h => !h)} aria-label="지난 브리핑 기록" title="지난 브리핑 기록"
-          className={cn('px-3 py-2 rounded border transition-colors',
-            showHist ? 'bg-[#1e2d40] border-[#64748b]/50 text-[#cbd5e1]' : 'border-[#1e2d40] text-[#94a3b8] hover:text-[#cbd5e1]'
-          )}>
+          className={cn('btn-secondary px-3 py-2', showHist && 'bg-[#1e2d40]')}>
           <FileText className="w-4 h-4" />
         </button>
       </div>
@@ -3656,7 +3649,7 @@ function DailyBriefPanel() {
               }}
               title={f.name}
               className={cn('w-full text-left px-3 py-2 text-[12px] border-b border-[#0f172a] truncate transition-colors',
-                file === f.name ? 'text-[#10b981] bg-[#0f172a]' : 'text-[#94a3b8] hover:text-[#cbd5e1] hover:bg-[#0a1020]'
+                file === f.name ? 'text-[#f1f5f9] font-bold bg-[#0f172a]' : 'text-[#94a3b8] hover:text-[#cbd5e1] hover:bg-[#0a1020]'
               )}>
               {/* 서버 제목 → 없으면 파일명 해석 ("전날 브리핑 · 2026.11.22 23:52"). 예전에는
                   daily_brief_….md 원시 파일명이 그대로 보였다 (ISSUES Q-26). 원래 이름은 툴팁에. */}
@@ -3669,7 +3662,7 @@ function DailyBriefPanel() {
       {isActivelyGenerating && (
         <div className="flex-shrink-0 border-b border-[#1e2d40] px-3 py-2.5 space-y-1.5 bg-[#060b14]">
           {displayLogs.map((l, i) => (
-            <div key={i} className="text-[12px] text-[#10b981] font-mono flex items-center gap-2">
+            <div key={i} className="text-[12px] text-[#cbd5e1] font-mono flex items-center gap-2">
               <ChevronRight className="w-3.5 h-3.5 flex-shrink-0" />{l}
             </div>
           ))}
@@ -3685,7 +3678,7 @@ function DailyBriefPanel() {
           <div className="pt-1 space-y-1">
             <div className="h-1.5 bg-[#1e2d40] rounded-full overflow-hidden">
               <div
-                className="h-full bg-gradient-to-r from-[#10b981] to-[#34d399] rounded-full transition-all duration-500"
+                className="h-full bg-[#10b981] rounded-full transition-all duration-500"
                 style={{ width: `${shownProgress}%` }}
               />
             </div>
@@ -3723,7 +3716,7 @@ function DailyBriefPanel() {
               </div>
             ) : (
             <>
-            <FileText className="w-12 h-12 text-[#10b981]/20" />
+            <FileText className="w-12 h-12 text-[#64748b]/40" />
             {isAuthed && failNote ? (
               <>
                 <p className="text-sm text-[#ef4444] leading-relaxed">브리핑을 만들지 못했습니다</p>
@@ -3912,7 +3905,7 @@ export default function AlphaTerminal() {
             <div className="flex items-center gap-2 px-4 py-2 text-xs text-[#ef4444]">
               <span>지표를 불러오지 못했습니다</span>
               <button onClick={() => metricsQ.refetch()}
-                className="px-2 py-0.5 rounded border border-[#ef4444]/40 hover:bg-[#ef4444]/10">
+                className="btn-secondary px-2 py-0.5">
                 재시도
               </button>
             </div>
@@ -4021,10 +4014,10 @@ export default function AlphaTerminal() {
             onMouseDown={e => e.preventDefault()}
             onClick={() => { void topSearch.submit() }}
             disabled={topSearch.resolving}
-            className="bg-[#10b981] hover:bg-[#059669] disabled:opacity-60 border border-[#10b981] rounded-r flex flex-nowrap shrink-0 items-center gap-1.5 whitespace-nowrap transition-colors"
+            className="btn-primary rounded-l-none flex-nowrap shrink-0 whitespace-nowrap"
             style={{ padding: '5px 12px' }}>
-            <Search size={13} color="#fff" />
-            <span className="text-white text-[11px] font-bold whitespace-nowrap">{topSearch.resolving ? '확인 중…' : '검색'}</span>
+            <Search size={13} />
+            <span className="text-[11px] font-bold whitespace-nowrap">{topSearch.resolving ? '확인 중…' : '검색'}</span>
           </button>
           <SuggestionList {...topSearch.listProps} minWidth={300} />
         </div>
@@ -4092,9 +4085,8 @@ export default function AlphaTerminal() {
             <div className="tab-row flex bg-[#060b14] border-b border-[#1e2d40] sticky top-0 z-10">
               {BOT_TABS.map((t, i) => (
                 <button key={t} onClick={() => setBotTab(i)}
-                  className={cn('px-5 py-2.5 text-[11px] font-bold tracking-normal md:tracking-widest transition-colors uppercase',
-                    botTab === i ? 'text-[#10b981] border-b-2 border-[#10b981]' : 'text-[#94a3b8] hover:text-[#cbd5e1]'
-                  )}>
+                  className={cn('tab px-5 py-2.5 text-[11px] tracking-normal md:tracking-widest uppercase',
+                    botTab === i && 'tab-on')}>
                   {t}
                 </button>
               ))}
@@ -4204,7 +4196,7 @@ export default function AlphaTerminal() {
         {!shortWide && <div
           onPointerDown={handlePanelResizeStart}
           title="드래그해서 패널 폭 조절"
-          className="hidden md:block w-1.5 flex-shrink-0 cursor-col-resize hover:bg-[#10b981]/30 active:bg-[#10b981]/50 transition-colors"
+          className="hidden md:block w-1.5 flex-shrink-0 cursor-col-resize hover:bg-[#2d3f56] active:bg-[#3d5270] transition-colors"
         />}
 
         {/* 휴대폰 전용 — 브리핑·AI 피드백·뉴스로 들어가는 카드. 본문 흐름 안(보유 종목 다음, m-order-3)에
@@ -4219,8 +4211,8 @@ export default function AlphaTerminal() {
               const Icon = i === 0 ? FileText : i === 1 ? MessageSquare : Newspaper
               return (
                 <button key={t} type="button" onClick={() => openRightPanel(i)}
-                  className="flex min-h-[52px] flex-col [align-items:center] justify-center gap-1 rounded-lg border border-[#1e2d40] bg-[#0b1220] px-1 py-2 text-[13px] font-bold text-[#cbd5e1] whitespace-nowrap hover:border-[#10b981]/40 hover:text-[#10b981]">
-                  <Icon className="w-4 h-4 text-[#10b981]" />
+                  className="btn-secondary min-h-[52px] flex-col [align-items:center] gap-1 bg-[#0b1220] px-1 py-2 text-[13px] font-bold whitespace-nowrap">
+                  <Icon className="w-4 h-4" />
                   {t}
                 </button>
               )
@@ -4262,9 +4254,8 @@ export default function AlphaTerminal() {
             <div className="tab-row flex-shrink-0 bg-[#060b14] border-b border-[#1e2d40] flex">
               {RIGHT_TABS.map((t, i) => (
                 <button key={t} onClick={() => setRightTab(i)}
-                  className={cn('flex-1 py-2.5 text-[10px] font-bold tracking-normal md:tracking-widest uppercase transition-colors',
-                    rightTab === i ? 'text-[#10b981] border-b-2 border-[#10b981] bg-[#10b981]/5' : 'text-[#94a3b8] hover:text-[#cbd5e1]'
-                  )}>
+                  className={cn('tab flex-1 py-2.5 text-[10px] tracking-normal md:tracking-widest uppercase',
+                    rightTab === i && 'tab-on')}>
                   {t}
                 </button>
               ))}
@@ -4282,8 +4273,8 @@ export default function AlphaTerminal() {
               <div className="h-full flex flex-col overflow-hidden">
                 <div className="flex-shrink-0 flex items-center justify-between px-4 py-2.5 border-b border-[#1e2d40] bg-[#060b14]">
                   <div className="flex items-center gap-2">
-                    <MessageSquare className="w-4 h-4 text-[#10b981]" />
-                    <span className="text-[11px] text-[#94a3b8] font-bold tracking-widest">AI 분석</span>
+                    <MessageSquare className="w-4 h-4 text-[#94a3b8]" />
+                    <span className="text-[11px] text-[#cbd5e1] font-bold tracking-widest">AI 분석</span>
                   </div>
                   <button
                     onClick={() => {
@@ -4291,7 +4282,7 @@ export default function AlphaTerminal() {
                       feedbackQ.refetch()
                     }}
                     disabled={feedbackQ.isFetching}
-                    className="flex items-center gap-1.5 text-[11px] text-[#10b981] hover:text-[#34d399] disabled:opacity-40 transition-colors">
+                    className="flex items-center gap-1.5 text-[11px] text-[#94a3b8] hover:text-[#e2e8f0] disabled:opacity-40 transition-colors">
                     <RefreshCw className={cn('w-3 h-3', feedbackQ.isFetching && 'animate-spin')} />
                     다시 불러오기
                   </button>
@@ -4353,8 +4344,7 @@ export default function AlphaTerminal() {
                   <a key={i} href={n.url} target="_blank" rel="noreferrer"
                     className="block p-3.5 hover:bg-[#0a1525] transition-colors">
                     <div className="flex items-center gap-2 mb-2">
-                      <span className={cn('text-[10px] font-bold px-2 py-0.5 rounded',
-                        isMacroNews(n.ticker) ? 'bg-[#9b59b6]/20 text-[#9b59b6]' : 'bg-[#3b82f6]/20 text-[#3b82f6]')}>
+                      <span className="badge badge-muted text-[10px]">
                         {/* 시장 전반 기사: 한국 화면은 '시장상황', 미국은 'MACRO' (lib/newsLabel.ts) */}
                         {newsTagLabel(n.ticker, market, t => displayTicker(t, names))}
                       </span>

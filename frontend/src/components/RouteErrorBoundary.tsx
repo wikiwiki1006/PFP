@@ -32,7 +32,7 @@ export default class RouteErrorBoundary extends Component<Props, State> {
     if (!this.state.failed) return this.props.children
     return (
       <div role="alert" className="flex min-h-[60vh] items-center justify-center px-4 py-10">
-        <div className="w-full max-w-sm rounded-2xl border border-[#1e2d40] bg-[#060b14] p-6 text-center">
+        <div className="w-full max-w-sm rounded-lg border border-[#1e2d40] bg-[#060b14] p-6 text-center">
           <AlertTriangle size={26} className="mx-auto mb-3 text-[#f59e0b]" />
           <h2 className="break-keep text-base font-semibold text-[#e2e8f0]">이 화면을 열지 못했습니다</h2>
           <p className="mt-2 break-keep text-sm leading-relaxed text-[#7d8ca3]">
@@ -42,14 +42,14 @@ export default class RouteErrorBoundary extends Component<Props, State> {
             <button
               type="button"
               onClick={() => this.setState({ failed: false })}
-              className="h-11 rounded-lg border border-[#2d3f56] text-sm font-medium text-[#94a3b8] transition hover:bg-[#0d1526]"
+              className="btn-secondary h-11 text-sm"
             >
               다시 시도
             </button>
             <Link
               to="/terminal"
               onClick={() => this.setState({ failed: false })}
-              className="flex h-11 items-center justify-center rounded-lg bg-[#10b981] text-sm font-semibold text-white transition hover:bg-[#059669]"
+              className="btn-primary h-11 text-sm"
             >
               포트폴리오로
             </Link>

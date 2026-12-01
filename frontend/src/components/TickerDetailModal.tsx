@@ -72,9 +72,12 @@ const DARK = {
   inputBg:'#0b1220',
   track:  '#1e2d40',
   hover:  '#1e2d40',
-  chipBg: '#0f3d2e',
-  chipText:'#6ee7b7',
-  btn:    '#10b981',
+  // 선택된 칩·주요 버튼은 연한 색 바탕이 아니라 반전 단색 (다크: 흰 바탕 + 검은 글씨,
+  // index.css 의 .chip-on / .btn-primary 와 같은 값). 라이트는 그 반대.
+  chipBg: '#f1f5f9',
+  chipText:'#0b0f1a',
+  btn:    '#f1f5f9',
+  btnText:'#0b0f1a',
   backdrop:'rgba(0,0,0,0.85)',
 }
 
@@ -108,9 +111,10 @@ const LIGHT: typeof DARK = {
   inputBg:'#f1f4f9',
   track:  '#dfe5ee',
   hover:  '#e6ebf3',
-  chipBg: '#d1fae5',
-  chipText:'#047857',
-  btn:    '#059669',
+  chipBg: '#0a0a0a',
+  chipText:'#ffffff',
+  btn:    '#0a0a0a',
+  btnText:'#ffffff',
   backdrop:'rgba(15,23,42,0.45)',
 }
 
@@ -553,7 +557,7 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
         aria-label="검색"
         style={{
           background: C.btn, border: 'none', borderRadius: '0 6px 6px 0',
-          color: '#fff', cursor: 'pointer', display: 'flex',
+          color: C.btnText, cursor: 'pointer', display: 'flex',
           ...(isMobile
             ? { minWidth: 44, height: 40, padding: '0 12px', alignItems: 'center', justifyContent: 'center' }
             : { padding: '5px 10px' }),
@@ -583,8 +587,8 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
   const periodButtons = PERIODS.map(p => (
     <button key={p} onClick={() => setPeriod(p)} aria-pressed={period === p}
       style={{
-        borderRadius: 4,
-        border: `1px solid ${period === p ? C.accent : C.border}`,
+        borderRadius: 6,
+        border: `1px solid ${period === p ? C.chipBg : C.border}`,
         background: period === p ? C.chipBg : 'transparent',
         color: period === p ? C.chipText : C.muted,
         cursor: 'pointer', fontWeight: period === p ? 700 : 400,
@@ -596,7 +600,7 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
     </button>
   ))
   const calcBadge = loading && !switching && (
-    <span style={{ fontSize: isMobile ? T.note : 10, color: C.accent, whiteSpace: 'nowrap', marginLeft: isMobile ? 'auto' : 4 }}>계산 중…</span>
+    <span style={{ fontSize: isMobile ? T.note : 10, color: C.muted, whiteSpace: 'nowrap', marginLeft: isMobile ? 'auto' : 4 }}>계산 중…</span>
   )
   const periodTitle = tvSymbol ? '차트 기간은 차트 위의 기간 막대로 바꿉니다. 이 버튼은 아래·오른쪽 통계(변동성·RSI·VaR·퀀트·패닉)를 계산하는 데이터 기간입니다. VaR 가 실제로 쓴 거래일 수는 VaR 제목에 있습니다.' : undefined
   const periodRow = isMobile ? (
@@ -633,20 +637,21 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
         return (
           <button key={n} onClick={() => toggleMa(n)} aria-pressed={on}
             title={tvSymbol ? '이 차트(TradingView 위젯)는 이평선 색을 바꿀 수 없어 같은 색으로 그려집니다. 차트 범례의 이름으로 구분하세요.' : undefined}
+            // 켜짐은 바탕을 칠하지 않고 선 색 테두리·글자로만 — 선 색이 곧 의미라 반전 바탕을 쓰지 않는다.
             style={{
-              borderRadius: 4, ...chipSize,
+              borderRadius: 6, ...chipSize,
               border: `1px solid ${on ? col : C.border}`,
-              background: on ? C.chipBg : 'transparent',
+              background: 'transparent',
               color: on ? col : C.muted, cursor: 'pointer', fontWeight: on ? 700 : 400,
             }}>MA{n}</button>
         )
       })}
       <button onClick={() => setOverlays(o => ({ ...o, bb: !o.bb }))} aria-pressed={showBB}
         style={{
-          borderRadius: 4, ...chipSize,
-          border: `1px solid ${showBB ? C.dim : C.border}`,
-          background: showBB ? 'rgba(100,116,139,0.15)' : 'transparent',
-          color: showBB ? C.text : C.muted, cursor: 'pointer', fontWeight: showBB ? 700 : 400,
+          borderRadius: 6, ...chipSize,
+          border: `1px solid ${showBB ? C.chipBg : C.border}`,
+          background: showBB ? C.chipBg : 'transparent',
+          color: showBB ? C.chipText : C.muted, cursor: 'pointer', fontWeight: showBB ? 700 : 400,
         }}>BB</button>
       {/* 휴대폰은 기간 줄에 자리가 없어 '계산 중' 을 이 줄 오른쪽 끝에 둔다 — 기간 줄 위에
           두면 나타났다 사라질 때마다 아래가 한 줄씩 밀린다. */}
@@ -1082,7 +1087,7 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
 
               {/* 시장 국면 + 옵티마이저 */}
               <div style={{ flex: cellFlex, minWidth: 0, padding: '10px 14px', ...cellBorder }}>
-                <div style={{ fontSize: T.note, color: C.warn, fontWeight: 700, marginBottom: 6, wordBreak: 'keep-all' }}>
+                <div style={{ fontSize: T.note, color: C.muted, fontWeight: 700, marginBottom: 6, wordBreak: 'keep-all' }}>
                   시장 국면: <span style={{ color: C.text }}>{data.quant.regime}</span>
                   {data.quant.regime_er != null && (
                     <span style={{ color: C.muted, fontWeight: 400, marginLeft: 6 }}>
@@ -1140,7 +1145,8 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
               </div>
 
               {/* 패닉 헌팅 점수 */}
-              <div style={{ flex: cellFlex, minWidth: 0, padding: '10px 14px', background: 'rgba(239,68,68,0.05)', border: `1px solid rgba(239,68,68,0.2)`, margin: '8px', borderRadius: 6 }}>
+              {/* 연한 빨강 바탕을 뺐다 — 점수 글자가 이미 빨강이라 칸 전체를 칠할 이유가 없다. */}
+              <div style={{ flex: cellFlex, minWidth: 0, padding: '10px 14px', border: `1px solid ${C.border}`, margin: '8px', borderRadius: 6 }}>
                 <div style={sectionHead(6)}>
                   패닉 헌팅 점수
                 </div>

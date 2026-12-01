@@ -58,18 +58,19 @@ export default function Layout() {
               end={to === '/'}
               className={({ isActive }) =>
                 cn(
-                  'flex items-center gap-2.5 px-2 py-2 rounded text-xs transition-all duration-150 group',
+                  'flex items-center gap-2.5 px-2 py-2 rounded-md text-xs transition-all duration-150 group border-l-2',
+                  // 활성 항목은 연한 초록 바탕 대신 왼쪽 2px 선 + 밝은 굵은 글씨
                   isActive
-                    ? 'bg-[#10b981]/15 text-[#10b981] border border-[#10b981]/25'
-                    : 'text-[#4a5568] hover:text-[#94a3b8] hover:bg-[#111827]/60'
+                    ? 'bg-[#111827] text-[#f1f5f9] border-[#f1f5f9]'
+                    : 'text-[#4a5568] border-transparent hover:text-[#94a3b8] hover:bg-[#111827]/60'
                 )
               }
             >
               {({ isActive }) => (
                 <>
-                  <Icon className={cn('w-4 h-4 flex-shrink-0', isActive ? 'text-[#10b981]' : '')} />
+                  <Icon className={cn('w-4 h-4 flex-shrink-0', isActive ? 'text-[#f1f5f9]' : '')} />
                   <div className="hidden lg:block min-w-0 flex-1">
-                    <div className={cn('font-bold tracking-wider text-[10px]', isActive ? 'text-[#10b981]' : 'text-[#94a3b8]')}>
+                    <div className={cn('font-bold tracking-wider text-[10px]', isActive ? 'text-[#f1f5f9]' : 'text-[#94a3b8]')}>
                       {label}
                     </div>
                   </div>
@@ -123,7 +124,7 @@ export default function Layout() {
             로그인한 사람이 이유 없이 로그아웃된 화면을 본다 (ISSUES Q-41). */}
         {user && serverUnreachable && (
           <div role="status"
-               className="flex-shrink-0 border-b border-[#f59e0b]/30 bg-[#f59e0b]/10 px-3 py-1.5 text-center text-[11px] text-[#f59e0b]">
+               className="note note-warn flex-shrink-0 rounded-none border-x-0 border-t-0 px-3 py-1.5 text-center text-[11px]">
             서버에 일시적으로 연결할 수 없습니다. 자동으로 다시 시도합니다.
           </div>
         )}
@@ -164,13 +165,13 @@ export default function Layout() {
                 cn(
                   // 탭 하나가 최소 48px 높이 — 손가락으로 정확히 누를 수 있는 크기다.
                   'flex-1 min-w-0 flex flex-col items-center justify-center gap-0.5 py-2 min-h-[52px] transition-colors',
-                  isActive ? 'text-[#10b981]' : 'text-[#64748b]'
+                  isActive ? 'text-[#f1f5f9]' : 'text-[#64748b]'
                 )
               }
             >
               {({ isActive }) => (
                 <>
-                  <Icon className={cn('w-5 h-5 flex-shrink-0', isActive ? 'text-[#10b981]' : '')} />
+                  <Icon className={cn('w-5 h-5 flex-shrink-0', isActive ? 'text-[#f1f5f9]' : '')} />
                   <span className="text-[10px] font-bold leading-none truncate max-w-full px-0.5">
                     {short}
                   </span>

@@ -232,7 +232,7 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
         </div>
         {/* 누르는 순간 입력칸 포커스를 뺏지 않는다 (상단 검색과 같은 처리). */}
         <button onMouseDown={e => e.preventDefault()} onClick={submit} disabled={search.resolving}
-          className="flex-1 sm:flex-none h-10 sm:h-auto px-4 py-2 bg-[#10b981]/10 border border-[#10b981]/25 text-[#10b981] text-sm rounded hover:bg-[#10b981]/18 font-bold whitespace-nowrap disabled:opacity-60">
+          className="btn-primary flex-1 sm:flex-none h-10 sm:h-auto px-4 py-2 text-sm whitespace-nowrap">
           {search.resolving ? '확인 중…' : '탐색'}
         </button>
       </div>
@@ -241,17 +241,13 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
       {holdingTickers.length > 0 && (
         <div>
           <div className="flex items-center gap-1.5 mb-1.5">
-            <Star className="w-3 h-3 text-[#f59e0b]" />
+            <Star className="w-3 h-3 text-[#94a3b8]" />
             <span className="text-[10px] text-[#64748b] font-bold tracking-widest uppercase">보유 종목</span>
           </div>
           <div className="flex flex-wrap gap-2 md:gap-1.5">
             {holdingTickers.map(t => (
               <button key={t} onClick={() => pickHolding(t)}
-                className={`h-10 md:h-auto px-3 md:px-2.5 py-1 text-[11px] whitespace-nowrap rounded border transition-colors ${
-                  ticker === t
-                    ? 'border-[#f59e0b] text-[#f59e0b] bg-[#f59e0b]/10'
-                    : 'border-[#1e2d40] text-[#64748b] hover:text-[#94a3b8]'
-                }`} title={t}>
+                className={`chip h-10 md:h-auto px-3 md:px-2.5 py-1 text-[11px] ${ticker === t ? 'chip-on' : ''}`} title={t}>
                 {displayTicker(t, names)}
               </button>
             ))}
@@ -271,29 +267,25 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
             <span className="text-sm text-[#94a3b8]">기준:</span>
             <span className="font-bold text-[#e2e8f0]">{displayTicker(q.data.ticker, names)}</span>
             {q.data.base_sector && q.data.base_sector !== 'Unknown' && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#f59e0b]/10 text-[#f59e0b] border border-[#f59e0b]/20">
+              <span className="badge badge-muted text-[10px]">
                 {toKoSector(q.data.base_sector)}
               </span>
             )}
             <span className="text-[#64748b]">↔</span>
-            <span className="font-bold text-[#3b82f6]">{displayTicker(activePair, names)}</span>
+            <span className="font-bold text-[#e2e8f0]">{displayTicker(activePair, names)}</span>
             {(() => {
               const m = q.data.matches.find(x => x.ticker === activePair)
               const badge = m ? matchSectorBadges(m, q.data.base_sector) : null
               return m && badge ? (
                 <>
                   {badge.sector && (
-                    <span className={`text-[10px] px-1.5 py-0.5 rounded border ${
-                      !badge.other
-                        ? 'bg-[#10b981]/10 text-[#10b981] border-[#10b981]/20'
-                        : 'bg-[#3b82f6]/10 text-[#3b82f6] border-[#3b82f6]/20'
-                    }`}>
+                    <span className={`badge text-[10px] ${!badge.other ? 'badge-up' : 'badge-muted'}`}>
                       {badge.sector}
                     </span>
                   )}
                   {/* 같은 섹터 후보가 모자라 채운 종목 (Q-13) */}
                   {badge.other && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded border bg-[#f59e0b]/10 text-[#f59e0b] border-[#f59e0b]/25">
+                    <span className="badge badge-warn text-[10px]">
                       {badge.other}
                     </span>
                   )}
@@ -334,24 +326,18 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
                 <button
                   key={m.ticker}
                   onClick={() => setSelectedPair(m.ticker)}
-                  className={`w-full md:w-auto h-11 md:h-auto flex md:block flex-nowrap items-center justify-between gap-2 text-left text-[11px] ${tickerName(m.ticker, names) ? 'md:font-mono' : 'font-mono'} px-3 md:px-2.5 py-1 rounded border transition-colors ${
-                    activePair === m.ticker
-                      ? 'border-[#10b981] bg-[#10b981]/10 text-[#10b981]'
-                      : 'border-[#1e2d40] text-[#94a3b8] hover:border-[#10b981]/50 hover:text-[#e2e8f0]'
-                  }`}
+                  className={`w-full md:w-auto h-11 md:h-auto flex md:block flex-nowrap items-center justify-between gap-2 text-left text-[11px] ${tickerName(m.ticker, names) ? 'md:font-mono' : 'font-mono'} px-3 md:px-2.5 py-1 chip ${activePair === m.ticker ? 'chip-on' : ''}`}
                 >
                   <span className="min-w-0 truncate md:overflow-visible">{displayTicker(m.ticker, names)}</span>
                   <span className="ml-1 shrink-0 whitespace-nowrap">
                   <span className="text-[10px] opacity-60">{m.correlation.toFixed(2)}</span>
                   {badge.sector && (
-                    <span className={`ml-1 text-[9px] max-md:font-sans opacity-70 ${
-                      !badge.other ? 'text-[#10b981]' : ''
-                    }`}>
+                    <span className="ml-1 text-[9px] max-md:font-sans opacity-70">
                       {badge.sector}
                     </span>
                   )}
                   {badge.other && (
-                    <span className="ml-1 text-[9px] font-sans text-[#f59e0b]">{badge.other}</span>
+                    <span className="ml-1 text-[9px] font-sans opacity-70">{badge.other}</span>
                   )}
                   </span>
                 </button>

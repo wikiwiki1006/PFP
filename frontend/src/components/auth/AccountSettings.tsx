@@ -85,7 +85,7 @@ export default function AccountSettings({ open, onClose }: Props) {
       onClick={onClose}
       role="dialog" aria-modal="true" aria-label="계정 설정"
     >
-      <div className="modal-panel w-full max-w-md rounded-2xl border border-[#1e2d40] bg-[#060b14] shadow-2xl"
+      <div className="modal-panel w-full max-w-md rounded-lg border border-[#1e2d40] bg-[#060b14] shadow-2xl"
            onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-[#1e2d40] px-6 py-4">
           <h2 className="text-lg font-semibold text-[#e2e8f0]">계정 설정</h2>
@@ -127,12 +127,7 @@ export default function AccountSettings({ open, onClose }: Props) {
                   type="button"
                   onClick={() => { setDefMarket(m); setSaved(false) }}
                   aria-pressed={defMarket === m}
-                  className={cn(
-                    'rounded-lg border px-3 py-2.5 text-sm font-semibold transition',
-                    defMarket === m
-                      ? 'border-[#10b981] bg-[#10b981]/10 text-[#e2e8f0]'
-                      : 'border-[#1e2d40] bg-[#0d1526] text-[#94a3b8] hover:border-[#2d3f56]',
-                  )}
+                  className={cn('chip px-3 py-2.5 text-sm', defMarket === m && 'chip-on')}
                 >
                   {MARKETS[m].label}
                 </button>
@@ -153,24 +148,24 @@ export default function AccountSettings({ open, onClose }: Props) {
           </div>
 
           {error && (
-            <div className="flex items-start gap-2 rounded-lg border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-300">
-              <AlertCircle size={14} className="mt-0.5 shrink-0" />
+            <div className="note note-err flex items-start gap-2 px-3 py-2 text-xs">
+              <AlertCircle size={14} className="mt-0.5 shrink-0 text-[#ef4444]" />
               <span>{error}</span>
             </div>
           )}
           {saved && (
-            <div className="flex items-center gap-2 rounded-lg border border-emerald-900/60 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-300">
-              <Check size={14} /> 저장되었습니다.
+            <div className="note note-ok flex items-center gap-2 px-3 py-2 text-xs">
+              <Check size={14} className="text-[#10b981]" /> 저장되었습니다.
             </div>
           )}
 
           <div className="flex gap-2 pt-1">
             <button onClick={onClose}
-                    className="flex-1 rounded-lg border border-[#2d3f56] px-4 py-2.5 text-sm font-medium text-[#94a3b8] transition hover:bg-[#0d1526]">
+                    className="btn-secondary flex-1 px-4 py-2.5 text-sm">
               닫기
             </button>
             <button onClick={save} disabled={busy || !!invalid}
-                    className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-[#10b981] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#059669] disabled:opacity-50">
+                    className="btn-primary flex-1 gap-2 px-4 py-2.5 text-sm">
               {busy && <Loader2 size={15} className="animate-spin" />}
               저장
             </button>

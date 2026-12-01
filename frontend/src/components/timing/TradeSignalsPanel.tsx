@@ -44,7 +44,7 @@ function PickRow({
   return (
     <button
       onClick={onClick}
-      className={`w-full text-left px-3 py-2.5 md:py-2 rounded border transition-colors ${selected ? 'border-[#10b981] bg-[#10b981]/10' : 'border-[#1e2d40] hover:bg-[#0a1525]'}`}
+      className={`w-full text-left px-3 py-2.5 md:py-2 rounded-md border transition-colors ${selected ? 'border-[#f1f5f9] bg-[#111827]' : 'border-[#1e2d40] hover:bg-[#0a1525]'}`}
     >
       <div className="flex flex-nowrap justify-between items-center gap-2">
         {/* 한국은 종목명이 주, 코드가 보조. 미국은 반대 (TickerLabel 참고) */}
@@ -172,8 +172,7 @@ function TickerScoreCard({ ticker, listAsOf, onStale, compact = false }: {
       <details className="group">
         <summary className="list-none [&::-webkit-details-marker]:hidden cursor-pointer select-none flex flex-nowrap items-center gap-2 min-h-[44px]">
           {sides.map(({ key, side, pass, label, color }) => (
-            <span key={key} className={`flex-1 min-w-0 h-10 px-1 flex flex-nowrap items-center justify-center gap-1 rounded-full border whitespace-nowrap overflow-hidden ${side ? '' : 'border-[#1e2d40]'}`}
-              style={side ? { borderColor: `${color}55`, background: `${color}12` } : undefined}>
+            <span key={key} className="flex-1 min-w-0 h-10 px-1 flex flex-nowrap items-center justify-center gap-1 rounded-md border border-[#2d3f56] whitespace-nowrap overflow-hidden">
               <span className="text-[12px]" style={{ color: side ? color : '#64748b' }}>{label}</span>
               {side ? (
                 // 1차 필터(추세·가격)를 통과하지 못한 쪽 — 점수는 계산되지만 믿을 근거가 약하다 (운영자 문구 2026-12).
@@ -297,7 +296,7 @@ export default function TradeSignalsPanel() {
       <button
         onClick={() => setSidebarOpen(v => !v)}
         title={sidebarOpen ? '패널 닫기' : '패널 열기'}
-        className="hidden md:flex absolute z-20 top-1/2 -translate-y-1/2 items-center justify-center w-5 h-12 bg-[#1a2035] border border-[#2d3f56] rounded-r text-[#64748b] hover:text-[#e2e8f0] transition-colors"
+        className="hidden md:flex absolute z-20 top-1/2 -translate-y-1/2 items-center justify-center w-5 h-12 bg-[#111827] border border-[#2d3f56] rounded-r text-[#94a3b8] hover:text-[#e2e8f0] transition-colors"
         style={{ left: sidebarOpen ? '300px' : '0px' }}
       >
         {sidebarOpen ? <ChevronLeft className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
@@ -349,8 +348,7 @@ export default function TradeSignalsPanel() {
                       .map(([k, label, color, n]) => (
                         <button key={k} type="button" role="tab" aria-selected={mobileSide === k}
                           onClick={() => setMobileSide(k)}
-                          className={`flex-1 min-w-0 h-10 rounded border text-[13px] font-bold whitespace-nowrap transition-colors ${mobileSide === k ? '' : 'border-[#1e2d40] text-[#64748b]'}`}
-                          style={mobileSide === k ? { color, borderColor: color, background: `${color}1a` } : undefined}>
+                          className={`chip flex-1 min-w-0 h-10 text-[13px] ${mobileSide === k ? 'chip-on' : ''}`}>
                           {label} <span className="font-normal opacity-80">{n}</span>
                         </button>
                       ))}
