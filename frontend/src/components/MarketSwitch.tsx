@@ -38,7 +38,7 @@ export default function MarketSwitch() {
     <div
       role="group"
       aria-label="시장 선택"
-      className="flex flex-shrink-0 items-center rounded-lg border border-[#1e2d40] bg-[#0b1220] p-0.5"
+      className="flex flex-shrink-0 items-center gap-0.5 rounded-md border border-[#2d3f56] bg-[#0b1220] p-0.5"
     >
       {(Object.keys(MARKETS) as Market[]).map((m) => (
         <button
@@ -46,9 +46,10 @@ export default function MarketSwitch() {
           onClick={() => pick(m)}
           aria-pressed={market === m}
           className={cn(
-            'whitespace-nowrap rounded-md px-2 py-1 text-[10px] font-bold tracking-wide transition-colors sm:px-2.5 sm:text-[11px]',
+            'whitespace-nowrap rounded px-2 py-1 text-[10px] font-bold tracking-wide transition-colors sm:px-2.5 sm:text-[11px]',
+            // 선택 = 단색 반전(다크 흰 바탕·검은 글씨, 라이트는 생성기가 뒤집는다). 연한 색 바탕은 쓰지 않는다.
             market === m
-              ? 'bg-[#10b981] text-white'
+              ? 'bg-[#f1f5f9] text-[#0b0f1a]'
               : 'text-[#64748b] hover:text-[#cbd5e1]',
           )}
         >
