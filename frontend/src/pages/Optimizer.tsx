@@ -40,6 +40,9 @@ type OptimizerResult = AIOptimizationResult & {
   realized_window?: RealizedWindow | null
   /** 이 결과에 쓴 무위험이자율과 출처 (국채 3년). 옛 세션 결과에는 없다. */
   risk_free?: RiskFreeInfo | null
+  /** 네 카드가 모두 같은 비중이고 최대 비중이 종목당 상한에 걸렸을 때만 서버가 주는 안내 문장.
+      옛 세션 결과에는 없다 → 아무것도 그리지 않는다. */
+  cap_notice?: string | null
 }
 
 interface RiskFreeInfo {
@@ -1578,6 +1581,15 @@ export default function Optimizer() {
           <div data-reveal className="bg-[#111827] border border-[#1e2d40] rounded-lg p-5">
             <AIViewsTable result={result} />
           </div>
+
+          {/* 네 방식이 모두 같은 비중으로 종목당 상한(70%)에 걸렸다는 안내 — 서버 문장 그대로 (운영자 요청 2026-12-02).
+              카드마다 붙는 '…카드와 비중이 같습니다' 표지는 넷이 다 같을 때 숨으므로 이 한 줄이 그 이유를 말한다. */}
+          {result.cap_notice && (
+            <p data-testid="opt-cap-notice" role="status"
+              className="note note-warn px-3 py-2 text-xs leading-relaxed break-keep [overflow-wrap:anywhere]">
+              {result.cap_notice}
+            </p>
+          )}
 
           {/* 4 Opt Cards */}
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">

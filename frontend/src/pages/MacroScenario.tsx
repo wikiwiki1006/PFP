@@ -1014,15 +1014,16 @@ export default function MacroScenario() {
         <div id="preset-detail" data-testid="preset-detail" aria-live="polite">
           {presetDetail && (
             <div className="mt-2.5 pt-2.5 border-t border-[#1e2d40] space-y-1.5">
-              <div className="text-xs font-semibold text-[#e2e8f0]">{presetDetail.label}</div>
-              {presetDetail.description && (
-                <p className="text-[11px] text-[#94a3b8] leading-relaxed">{presetDetail.description}</p>
-              )}
-              <p data-testid="preset-prompt" className="text-xs text-[#cbd5e1] leading-relaxed">{presetDetail.event}</p>
-              {/* 매주 만든 프리셋이면 그 근거 사건을 적는다 — 무엇에 기대 만든 가정인지. */}
-              {presetDetail.basis && (
-                <div data-testid="preset-basis" className="text-[10px] text-[#64748b] leading-relaxed">
-                  근거: {presetDetail.basis}
+              <div className="text-xs font-semibold text-[#10b981]">{presetDetail.label}</div>
+              {/* 프롬프트 문장은 여기 다시 적지 않는다 — 고르면 아래 입력칸에 그대로 들어가 두 번 보였다
+                  (운영자 요청 2026-12-02). 여기에는 '현재상황' 한 줄만: 매주 만든 프리셋은 근거 사건(basis),
+                  근거가 없는 기본 프리셋은 짧은 설명으로 채워 칸이 비지 않게 한다. */}
+              {(presetDetail.basis || presetDetail.description) && (
+                <div className="text-[11px] leading-relaxed">
+                  <span className="font-semibold text-[#94a3b8]">현재상황</span>
+                  <p data-testid="preset-basis" className="mt-0.5 text-[#cbd5e1]">
+                    {presetDetail.basis || presetDetail.description}
+                  </p>
                 </div>
               )}
             </div>

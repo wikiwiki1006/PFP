@@ -7,7 +7,7 @@ import {
 import ReactMarkdown from 'react-markdown'
 import {
   MessageSquare, RefreshCw,
-  Plus, Trash2, Edit3, Check, X, Play, FileText, ChevronRight, ChevronLeft,
+  Plus, Trash2, Edit3, Check, X, Play, FileText, ChevronRight, ChevronLeft, ChevronDown,
   Download, History, Search, Briefcase, Newspaper,
 } from 'lucide-react'
 import {
@@ -3219,6 +3219,7 @@ function SectorPerfPanel({ sectorTableQ }: { sectorTableQ: any }) {
 
 // sessionStorage keys
 const SK_CONTENT  = 'pfp_brief_content'
+const SK_METRICS_MORE = 'pfp_metrics_more'
 const SK_FILE     = 'pfp_brief_file'
 const SK_LOGS     = 'pfp_brief_logs'
 const SK_PENDING  = 'pfp_brief_pending'
@@ -3797,6 +3798,18 @@ export default function AlphaTerminal() {
   // 높이 고정·안쪽 스크롤 없음)를 쓴다. 배치를 가르는 클래스만 고른다 — 마우스 화면은 예전 그대로다.
   // 본문 구역 순서(m-order-*)는 styles/mobile.css 의 같은 조건 블록이 맞춘다.
   const shortWide = useShortWideTouch()
+  // 휴대폰 지표 칸 '상세보기' — 펼침 여부는 이 탭(세션) 동안만 기억한다. 저장소를 못 쓰면 접힌 채로 시작.
+  const narrow = useIsMobile()
+  const [metricsMore, setMetricsMore] = useState<boolean>(() => {
+    try { return sessionStorage.getItem(SK_METRICS_MORE) === '1' } catch { return false }
+  })
+  const toggleMetricsMore = useCallback(() => {
+    setMetricsMore(v => {
+      const next = !v
+      try { sessionStorage.setItem(SK_METRICS_MORE, next ? '1' : '0') } catch { /* 저장 못 해도 화면은 동작 */ }
+      return next
+    })
+  }, [])
 
   // ── 우측 패널(브리핑·피드백·뉴스) 폭 — 드래그로 조절, 값은 기억해 둔다.
   // 인라인 style 로 CSS 변수만 세팅하고 실제 width 는 Tailwind 클래스
@@ -3939,32 +3952,20 @@ export default function AlphaTerminal() {
               EmptyHoldings 와 0원 지표 바가 함께 뜬다. */}
           {!metricsQ.isError && m && !m.is_empty && typeof m.total_equity === 'number' && (
             <LockedPreview silent>
-            {/* 휴대폰: 6열 격자 — 1줄 총 자산 · 실현 손익(반반), 2·3줄 나머지 여섯(셋씩). 옆으로 밀지 않는다.
-                grid-cols-[…] 로 쓴다 — mobile.css 가 grid-cols-6 을 2열(380px 이하 1열)로 바꾼다. */}
-            {/* 가로 휴대폰은 4열 두 줄 — 6열 세 줄은 키 390px 화면의 절반(210px)을 먹었다. */}
-            <div className={cn('grid w-full gap-1.5 px-3 py-2.5', shortWide ? 'grid-cols-[repeat(4,minmax(0,1fr))]'
-              : 'grid-cols-[repeat(6,minmax(0,1fr))] md:flex md:w-auto md:items-stretch md:gap-0 md:p-0')}>
+            {/* 휴대폰은 6열 격자 — 옆으로 밀지 않는다. grid-cols-[…] 로 쓴다 — mobile.css 가 grid-cols-6 을
+                2열(380px 이하 1열)로 바꾼다. 가로 휴대폰은 4열 두 줄 — 6열 세 줄은 키 390px 화면의 절반(210px)을 먹었다. */}
+            {/* 휴대폰(767px 이하): 처음에는 총 자산 · 실현 손익 · 1DAY 세 칸만 — 나머지 다섯 칸(1WEEK · 1MONTH ·
+                보유 종목 수익 · 베타 · 변동성)은 아래 '상세보기' 로 펼친다 (운영자 요청 2026-12-02: 지표 칸이 첫 화면을
+                너무 많이 먹었다). 펼침은 grid-template-rows 0fr↔1fr 전환(높이)과 불투명도로 움직인다.
+                데스크탑(md 이상)과 가로 휴대폰(shortWide)은 예전 그대로 한 줄 — 감싼 상자들이 display:contents 가 되고
+                칸 순서는 md:order-N 이 예전 순서(총 자산·1DAY·1WEEK·1MONTH·보유 종목 수익·실현 손익·베타·변동성)로 놓는다. */}
+            <div className={cn('w-full px-3 py-2.5', shortWide ? 'grid grid-cols-[repeat(4,minmax(0,1fr))] gap-1.5'
+              : 'flex flex-col gap-1.5 md:flex-row md:w-auto md:items-stretch md:gap-0 md:p-0')}>
               {/* 총 자산은 축약하지 않는다. formatCompact 는 ₩1,235만 / $1.23M 처럼
                   끊어 원·센트 단위가 사라지는데, 내 자산 총액은 반올림된 값이
                   아니라 실제 금액으로 보여야 한다. */}
-              <Pill phone={shortWide} label="총 자산" value={formatPrice(m.total_equity)} className="col-span-3 order-first md:order-none" />
-              <Pill phone={shortWide} className="col-span-2"
-                label={m.market_open ? '1Day · LIVE' : m.as_of ? `1Day (${m.as_of.slice(5).replace('-', '/')})` : '1Day'}
-                value={fp(m.today_change_pct)}
-                color={chgColor(m.today_change_pct)} />
-              {/* 기간은 **거래일 수**다 (portfolio_calculator `_perf(5)`·`_perf(21)`). 차트의 '1M' 은
-                  달력 한 달이라 둘이 다른 값을 낸다 — 기준을 마우스를 올리면 밝힌다 (QA 2026-11-30). */}
-              <Pill phone={shortWide} label="1Week"        value={fp(m.perf_1w)}   color={chgColor(m.perf_1w)} className="col-span-2"
-                    title="최근 5거래일 수익률 (시간가중, 입출금 제외)" />
-              <Pill phone={shortWide} label="1Month"       value={fp(m.perf_1m)}   color={chgColor(m.perf_1m)} className="col-span-2"
-                    title="최근 21거래일 수익률 (시간가중, 입출금 제외) — 차트의 1M(달력 한 달)과 기준이 다르다" />
-              {/* 예전 라벨 '누적 수익' 은 차트 머리의 총자산 수익률(시간가중, 현금 포함)과 같은 것으로 읽혔다
-                  (+48.75% 대 +4.35% — 운영자 보고 2026-12-02). 이 칸은 **지금 보유한 주식의 평단가 대비**
-                  수익률이다 (stock_value / total_cost − 1): 현금·실현 손익을 빼고, 언제 샀는지와 무관하다.
-                  기준은 (i) 풀이로 밝힌다 — 휴대폰에는 마우스 올림(title)이 없다. */}
-              <Pill phone={shortWide} label="보유 종목 수익"  value={fp(m.total_return_pct)}  color={chgColor(m.total_return_pct)} className="col-span-2"
-                    info={<InfoTip label="보유 종목 수익 설명" title="보유 종목 수익" testId="info-holding-return">{HOLDING_RETURN_HELP}</InfoTip>}
-                    title="지금 보유한 주식의 평단가 대비 수익률 (주식 평가액 ÷ 취득원가 − 1). 현금은 빼고, 매도로 확정한 손익은 옆의 '실현 손익' 에 있다. 차트의 '총자산 수익률'(현금 포함 · 시간가중)과 기준이 다르다." />
+              <div className={shortWide ? 'contents' : 'grid grid-cols-[repeat(6,minmax(0,1fr))] gap-1.5 md:contents'}>
+              <Pill phone={shortWide} label="총 자산" value={formatPrice(m.total_equity)} className="col-span-3 md:order-1" />
               {/* 값은 **금액**이다. 옆 칸들이 전부 포트폴리오 기준 비율인데
                   realized_pnl_pct 의 분모는 '매도된 주식의 취득원가' 라, 나란히
                   놓으면 읽는 사람이 같은 기준으로 비교한다. 금액에는 그 혼동이
@@ -3972,14 +3973,39 @@ export default function AlphaTerminal() {
 
                   0 과 '—' 를 색으로도 가른다: chgColor 가 0 을 회색으로 주므로
                   "안 팔았다" 가 초록으로 칠해지지 않는다. */}
-              <Pill phone={shortWide} label="실현 손익" className="col-span-3 order-first md:order-none"
+              <Pill phone={shortWide} label="실현 손익" className="col-span-3 md:order-6"
                     value={fmtRealized(m.realized_pnl)}
                     color={chgColor(m.realized_pnl)}
                     title={realizedTitle(m)} />
+              <Pill phone={shortWide} className="col-span-6 md:order-2"
+                label={m.market_open ? '1Day · LIVE' : m.as_of ? `1Day (${m.as_of.slice(5).replace('-', '/')})` : '1Day'}
+                value={fp(m.today_change_pct)}
+                color={chgColor(m.today_change_pct)} />
+              </div>
+              <div id="metrics-more" data-testid="metrics-more" data-open={metricsMore ? 'true' : 'false'}
+                {...(narrow && !metricsMore ? { inert: '' } : {})}
+                className={shortWide ? 'contents' : cn(
+                  'grid md:contents transition-[grid-template-rows,opacity] duration-300 ease-out motion-reduce:transition-none',
+                  metricsMore ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 md:opacity-100')}>
+                <div className={shortWide ? 'contents' : 'min-h-0 overflow-hidden md:contents'}>
+                <div className={shortWide ? 'contents' : 'grid grid-cols-[repeat(6,minmax(0,1fr))] gap-1.5 md:contents'}>
+              {/* 기간은 **거래일 수**다 (portfolio_calculator `_perf(5)`·`_perf(21)`). 차트의 '1M' 은
+                  달력 한 달이라 둘이 다른 값을 낸다 — 기준을 마우스를 올리면 밝힌다 (QA 2026-11-30). */}
+              <Pill phone={shortWide} label="1Week"        value={fp(m.perf_1w)}   color={chgColor(m.perf_1w)} className="col-span-2 md:order-3"
+                    title="최근 5거래일 수익률 (시간가중, 입출금 제외)" />
+              <Pill phone={shortWide} label="1Month"       value={fp(m.perf_1m)}   color={chgColor(m.perf_1m)} className="col-span-2 md:order-4"
+                    title="최근 21거래일 수익률 (시간가중, 입출금 제외) — 차트의 1M(달력 한 달)과 기준이 다르다" />
+              {/* 예전 라벨 '누적 수익' 은 차트 머리의 총자산 수익률(시간가중, 현금 포함)과 같은 것으로 읽혔다
+                  (+48.75% 대 +4.35% — 운영자 보고 2026-12-02). 이 칸은 **지금 보유한 주식의 평단가 대비**
+                  수익률이다 (stock_value / total_cost − 1): 현금·실현 손익을 빼고, 언제 샀는지와 무관하다.
+                  기준은 (i) 풀이로 밝힌다 — 휴대폰에는 마우스 올림(title)이 없다. */}
+              <Pill phone={shortWide} label="보유 종목 수익"  value={fp(m.total_return_pct)}  color={chgColor(m.total_return_pct)} className="col-span-2 md:order-5"
+                    info={<InfoTip label="보유 종목 수익 설명" title="보유 종목 수익" testId="info-holding-return">{HOLDING_RETURN_HELP}</InfoTip>}
+                    title="지금 보유한 주식의 평단가 대비 수익률 (주식 평가액 ÷ 취득원가 − 1). 현금은 빼고, 매도로 확정한 손익은 옆의 '실현 손익' 에 있다. 차트의 '총자산 수익률'(현금 포함 · 시간가중)과 기준이 다르다." />
               {/* 라벨은 '베타' 만 쓴다 — 괄호 출처는 사용자 요청으로 뺐다. 서버가
                   시장별 벤치마크로 계산한다는 사실(^GSPC / ^KS11)은 사라지면 안
                   되므로 마우스를 올렸을 때 제목으로 밝힌다. */}
-              <Pill phone={shortWide} label="베타" className="col-span-2"
+              <Pill phone={shortWide} label="베타" className="col-span-3 md:order-7"
                     title={m.benchmark_label ? `${m.benchmark_label} 대비 베타` : undefined}
                     value={fn(m.portfolio_beta)} />
               {/* 값(`m.vix`)은 **그 시장의** 내재 변동성 지수다 — 미국 VIX, 한국
@@ -4003,9 +4029,21 @@ export default function AlphaTerminal() {
                   적고 가르므로, 첫째 자리로 적으면 20.0·30.0 이 되는 값에서는 둘의
                   등급이 한 칸 다르다 (실측: 19.99 칸 초록·AI 주의, 29.99 칸 노랑·AI
                   위험. 19.95 는 파이썬이 19.9 로 적어 둘 다 정상). */}
-              <Pill phone={shortWide} label="변동성" value={fn(m.vix)} className="col-span-2"
+              <Pill phone={shortWide} label="변동성" value={fn(m.vix)} className="col-span-3 md:order-8"
                     title={market === 'KR' ? 'VKOSPI — 코스피200 변동성 지수' : 'VIX — S&P 500 변동성 지수'}
                     color={volColor(m.vix)} />
+                </div>
+                </div>
+              </div>
+              {!shortWide && (
+                <button type="button" data-testid="metrics-more-toggle"
+                  aria-expanded={metricsMore} aria-controls="metrics-more"
+                  onClick={toggleMetricsMore}
+                  className="btn-secondary md:hidden w-full min-h-[40px] gap-1 py-1.5 text-[13px]">
+                  {metricsMore ? '접기' : '상세보기'}
+                  <ChevronDown className={cn('w-4 h-4 transition-transform duration-300 motion-reduce:transition-none', metricsMore && 'rotate-180')} aria-hidden />
+                </button>
+              )}
             </div>
             </LockedPreview>
           )}
