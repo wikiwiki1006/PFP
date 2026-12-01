@@ -49,6 +49,17 @@ _OUTPUT_KEYS = ("optimizations", "posterior_returns", "posterior_source", "histo
                 "effective_target_return", "frontier", "frontier_complete", "frontier_points",
                 "correlation")
 
+# 무위험이자율(미 국채 3년 · 국고채 3년)은 바깥 출처다 — 이 파일의 테스트에서는 닫는다
+# (출처를 못 받으면 대체값 + `risk_free.source="fallback"`, portfolio_optimizer._risk_free_for).
+_REAL_US_TREASURY_3Y = po._us_treasury_3y
+
+
+@pytest.fixture(autouse=True)
+def _offline_risk_free(monkeypatch):
+    monkeypatch.setattr(po, "_us_treasury_3y", lambda: None)
+    monkeypatch.setattr("backend.services.korea_macro.get_korea_macro", lambda *a, **kw: {})
+
+
 
 def _asked_sections(prompt: str) -> list[str]:
     """AI 뷰 프롬프트의 종목 섹션 머리(`■ 티커`)."""

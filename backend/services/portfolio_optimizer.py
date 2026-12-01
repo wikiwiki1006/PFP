@@ -1462,20 +1462,75 @@ def _prior_notes(prior: dict, bench_label: str, market: str) -> list[str]:
     return notes
 
 
-# 한국 무위험이자율을 ECOS 에서 못 받았을 때의 대체값 (연). 쓰면 응답의
+# 무위험이자율을 출처에서 못 받았을 때의 대체값 (연). 쓰면 응답의
 # `risk_free.source` 가 "fallback" 이라고 말하고 화면이 그 사실을 보여 준다.
 _KR_RF_FALLBACK = 0.030
+_US_RF_FALLBACK = 0.040
+
+
+def _us_treasury_3y() -> Optional[dict]:
+    """미 국채 3년 금리 `{"y3": %, "as_of": "YYYY-MM-DD", "src": "FMP"|"FRED"}` — 못 받으면 None.
+
+    FMP `treasury-rates`(시세의 ^TNX 류와 같은 출처) → FRED DGS3 순. 공용 캐시 1시간
+    (인스턴스마다 따로 받지 않는다, §3). 실패는 2분만 기억한다.
+    """
+    from datetime import date, datetime, timedelta
+    from backend.services import shared_cache
+
+    def _fetch() -> Optional[dict]:
+        from backend.services import fmp
+        if fmp.enabled():
+            try:
+                df = fmp.treasury_rates(date.today() - timedelta(days=14))
+                s = df["year3"].dropna() if "year3" in df else pd.Series(dtype=float)
+                if len(s):
+                    return {"y3": float(s.iloc[-1]), "as_of": s.index[-1].date().isoformat(),
+                            "src": "FMP"}
+                logger.warning("FMP 미 국채 금리에 3년물이 없다 — FRED 로 받는다")
+            except Exception:
+                logger.warning("FMP 미 국채 금리 조회 실패 — FRED 로 받는다", exc_info=True)
+        try:
+            import pandas_datareader.data as web
+            df = web.DataReader(["DGS3"], "fred", datetime.now() - timedelta(days=30))
+            s = df["DGS3"].dropna()
+            if len(s):
+                return {"y3": float(s.iloc[-1]), "as_of": s.index[-1].date().isoformat(),
+                        "src": "FRED"}
+        except Exception:
+            logger.warning("FRED 미 국채 3년(DGS3) 조회 실패", exc_info=True)
+        return None
+
+    return shared_cache.get_or_fetch("us_treasury:v1:US", _fetch, ttl=3600, neg_ttl=120,
+                                     label="미 국채 3년")
 
 
 def _risk_free_for(market: str, requested: float) -> tuple[float, dict]:
     """시장의 무위험이자율 (연, 비율) 과 그 출처.
 
-    한국은 **국고채 3년** 금리 (한국은행 ECOS, 매크로 화면과 같은 값 — `korea_macro`).
-    예전에는 화면이 미국 기준 4% 를 고정으로 보내 한국 샤프·CAPM 균형수익률도 미국
-    금리로 계산했다 (운영자 요청 2026-12-02). 국고채 3년을 못 받으면 기준금리,
-    그것도 없으면 `_KR_RF_FALLBACK` — 어느 쪽인지 `source` 가 말한다 (§2.3).
-    미국은 요청 값(화면 고정 4%)을 그대로 쓴다.
+    두 시장 모두 **국채 3년** 금리다 (운영자 요청 2026-12-02 — 예전에는 화면이 4% 를
+    고정으로 보냈다). 같은 만기라 두 시장의 샤프가 같은 잣대다.
+      · 미국: 미 국채 3년 (FMP → FRED DGS3). 못 받으면 `_US_RF_FALLBACK`.
+      · 한국: 국고채 3년 (ECOS, 매크로 화면과 같은 값). 못 받으면 기준금리 →
+        `_KR_RF_FALLBACK`.
+    어느 쪽인지 `source` 가 말한다 (§2.3). `requested` 는 정해진 시장이 아닐 때만 쓴다.
     """
+    if market == "US":
+        hit = None
+        try:
+            hit = _us_treasury_3y()
+        except Exception:
+            logger.warning("미 국채 3년 조회 실패 — 무위험이자율 대체값을 쓴다", exc_info=True)
+        try:
+            f = float(hit["y3"]) / 100.0 if isinstance(hit, dict) else None
+        except (TypeError, ValueError, KeyError):
+            f = None
+        if f is not None and math.isfinite(f) and 0.0 <= f < 0.2:
+            return f, {"rate": round(f, 4), "source": "y3", "label": "미 국채 3년",
+                       "as_of": hit.get("as_of")}
+        logger.warning("미 국채 3년을 못 받았다 — 무위험이자율 %.2f%% 대체값",
+                       _US_RF_FALLBACK * 100)
+        return _US_RF_FALLBACK, {"rate": _US_RF_FALLBACK, "source": "fallback",
+                                 "label": "대체값", "as_of": None}
     if market != "KR":
         return float(requested), {"rate": round(float(requested), 4), "source": "request",
                                   "label": "무위험이자율", "as_of": None}
@@ -1541,7 +1596,7 @@ def run_ai_optimization(
     # 이미 걸러 400 을 내지만(ISSUES Q-25), 이 함수만 부르는 경로도 같은 규칙을 지난다.
     tickers = list(dict.fromkeys(t.strip().upper() for t in tickers if t and t.strip()))
 
-    # 무위험이자율 — 한국은 국고채 3년 (요청 값은 미국 기준 고정 4% 다).
+    # 무위험이자율 — 두 시장 모두 국채 3년 (요청 값은 화면이 보내는 고정 4% 다).
     risk_free_rate, risk_free_info = _risk_free_for(market, risk_free_rate)
 
     # ① 투자기간 기반 데이터 기간 자동 선택 (user 입력 period 무시)

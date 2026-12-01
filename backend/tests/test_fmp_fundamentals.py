@@ -25,6 +25,17 @@ from backend.services import fmp
 from backend.services import portfolio_optimizer as po
 from backend.services import report_writer as rw
 
+# 무위험이자율(미 국채 3년 · 국고채 3년)은 바깥 출처다 — 이 파일의 테스트에서는 닫는다
+# (출처를 못 받으면 대체값 + `risk_free.source="fallback"`, portfolio_optimizer._risk_free_for).
+_REAL_US_TREASURY_3Y = po._us_treasury_3y
+
+
+@pytest.fixture(autouse=True)
+def _offline_risk_free(monkeypatch):
+    monkeypatch.setattr(po, "_us_treasury_3y", lambda: None)
+    monkeypatch.setattr("backend.services.korea_macro.get_korea_macro", lambda *a, **kw: {})
+
+
 
 # ── 대역 데이터 (KO 실측값을 줄였다) ─────────────────────────────────────────────
 

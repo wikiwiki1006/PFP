@@ -33,6 +33,17 @@ from backend.services import portfolio_optimizer as po
 _T = ["HOT", "BIG", "MID", "SML"]
 _BETA = {"HOT": 1.6, "BIG": 1.0, "MID": 0.9, "SML": 1.1}
 
+# 무위험이자율(미 국채 3년 · 국고채 3년)은 바깥 출처다 — 이 파일의 테스트에서는 닫는다
+# (출처를 못 받으면 대체값 + `risk_free.source="fallback"`, portfolio_optimizer._risk_free_for).
+_REAL_US_TREASURY_3Y = po._us_treasury_3y
+
+
+@pytest.fixture(autouse=True)
+def _offline_risk_free(monkeypatch):
+    monkeypatch.setattr(po, "_us_treasury_3y", lambda: None)
+    monkeypatch.setattr("backend.services.korea_macro.get_korea_macro", lambda *a, **kw: {})
+
+
 
 def _frame(seed: int = 3, n: int = 500) -> tuple[pd.DataFrame, pd.Series]:
     """HOT 은 과거 수익이 압도적이다 (연 100% 를 훌쩍 넘는 드리프트). 나머지는 평범하다.
@@ -391,12 +402,36 @@ def test_korea_falls_back_to_the_base_rate_then_a_flagged_constant(monkeypatch):
     assert info["source"] == "fallback"
 
 
-def test_us_keeps_the_requested_rate(monkeypatch):
+def test_us_uses_the_3y_treasury_and_never_asks_ecos(monkeypatch):
     def never(*a, **kw):
         raise AssertionError("US must not ask ECOS")
     monkeypatch.setattr("backend.services.korea_macro.get_korea_macro", never)
+    monkeypatch.setattr(po, "_us_treasury_3y", lambda: {"y3": 3.52, "as_of": "2026-12-01", "src": "FMP"})
     rf, info = po._risk_free_for("US", 0.04)
-    assert rf == 0.04 and info["source"] == "request"
+    assert rf == pytest.approx(0.0352)
+    assert info == {"rate": 0.0352, "source": "y3", "label": "미 국채 3년", "as_of": "2026-12-01"}
+
+
+def test_us_falls_back_to_a_flagged_constant(monkeypatch):
+    monkeypatch.setattr(po, "_us_treasury_3y", lambda: None)
+    rf, info = po._risk_free_for("US", 0.04)
+    assert rf == po._US_RF_FALLBACK and info["source"] == "fallback"
+
+    def boom():
+        raise RuntimeError("fmp down")
+    monkeypatch.setattr(po, "_us_treasury_3y", boom)
+    assert po._risk_free_for("US", 0.04)[1]["source"] == "fallback"
+
+
+def test_us_treasury_prefers_fmp_year3(monkeypatch):
+    import pandas as pd
+    from backend.services import fmp, shared_cache
+    monkeypatch.setattr(shared_cache, "get_or_fetch", lambda key, fetch, **kw: fetch())
+    monkeypatch.setattr(fmp, "enabled", lambda: True)
+    df = pd.DataFrame({"year3": [3.6, 3.55, None], "year10": [4.1, 4.0, 4.0]},
+                      index=pd.to_datetime(["2026-11-27", "2026-11-28", "2026-12-01"]))
+    monkeypatch.setattr(fmp, "treasury_rates", lambda start, end=None: df)
+    assert _REAL_US_TREASURY_3Y() == {"y3": 3.55, "as_of": "2026-11-28", "src": "FMP"}
 
 
 def test_korean_pipeline_runs_on_the_korean_rate(monkeypatch):

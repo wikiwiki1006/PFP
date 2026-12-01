@@ -37,20 +37,21 @@ type OptimizerResult = AIOptimizationResult & {
   weight_bounds?: [number, number] | null
   /** 리스크 표 실현 지표를 계산한 일별 수익 구간. 옛 세션 결과에는 없다. */
   realized_window?: RealizedWindow | null
-  /** 이 결과에 쓴 무위험이자율과 출처 (한국 = 국고채 3년). 옛 세션 결과에는 없다. */
+  /** 이 결과에 쓴 무위험이자율과 출처 (국채 3년). 옛 세션 결과에는 없다. */
   risk_free?: RiskFreeInfo | null
 }
 
 interface RiskFreeInfo {
   rate: number
-  /** 'request' 요청 값(미국) · 'y3' 국고채 3년 · 'base_rate' 기준금리 · 'fallback' 대체값 */
+  /** 'y3' 국채 3년(미 국채 · 국고채) · 'base_rate' 한국 기준금리 · 'fallback' 대체값 · 'request' 요청 값 */
   source: 'request' | 'y3' | 'base_rate' | 'fallback'
   label: string
   as_of: string | null
 }
 
-// 요청에 실어 보내는 무위험이자율 (미국 기준). 한국은 서버가 국고채 3년으로 바꾸고 결과의
-// `risk_free.rate` 로 알려 준다 — 화면 계산(프론티어 색·안내 문구)은 그 값을 쓴다.
+// 요청에 실어 보내는 무위험이자율. 서버가 시장의 국채 3년 금리(미 국채 · 국고채)로 바꾸고
+// 결과의 `risk_free.rate` 로 알려 준다 — 화면 계산(프론티어 색·안내 문구)은 그 값을 쓴다.
+// 이 값은 출처를 못 받은 옛 결과의 대체값일 뿐이다.
 const RISK_FREE = 0.04
 
 /** 결과에 실린 무위험이자율. 필드가 없는 옛 결과는 요청 값(4%)이다. */
@@ -132,7 +133,7 @@ const GLOSSARY: Record<string, string> = {
   '변동성': '수익률의 표준편차를 연간화한 수치입니다. 낮을수록 안정적이지만 기대수익도 제한됩니다.',
   '효율적 프론티어': '동일 위험에서 최대 수익, 동일 수익에서 최소 위험을 실현하는 포트폴리오 집합입니다. 이 선 위의 포트폴리오만 최적입니다.',
   'BL 사후수익률': '균형수익률(출발점)과 AI 전망을 Black-Litterman 방식으로 결합한 사후(posterior) 기대수익률입니다. 전망의 신뢰도가 높을수록 AI 예상수익 쪽으로, 낮을수록 균형수익률 쪽으로 갑니다.',
-  '균형수익률': '시장 전체가 적정 가격이라고 볼 때 각 종목에 기대할 수 있는 수익률입니다. π = 무위험이자율(미국 4% · 한국 국고채 3년) + 베타 × 장기 주식 위험프리미엄(미국 5.0% · 한국 5.5%). 베타는 기준 지수(S&P 500 · 코스피) 대비로 재고 1 쪽으로 조정합니다(0.67β + 0.33). Black-Litterman 의 출발점이며, 과거 수익률을 그대로 쓰지 않으므로 최근 많이 오른 종목에 비중이 쏠리지 않습니다.',
+  '균형수익률': '시장 전체가 적정 가격이라고 볼 때 각 종목에 기대할 수 있는 수익률입니다. π = 무위험이자율(미 국채 3년 · 한국 국고채 3년) + 베타 × 장기 주식 위험프리미엄(미국 5.0% · 한국 5.5%). 베타는 기준 지수(S&P 500 · 코스피) 대비로 재고 1 쪽으로 조정합니다(0.67β + 0.33). Black-Litterman 의 출발점이며, 과거 수익률을 그대로 쓰지 않으므로 최근 많이 오른 종목에 비중이 쏠리지 않습니다.',
   // 리스크 표의 실현 지표 — 분석 기간 동안 그 비중을 그대로 들고 있었다면의 값 (lib/optimizerRisk.ts).
   '실현 수익률': '분석 기간 동안 이 비중을 그대로 들고 있었다면 얻었을 연환산 수익률(복리)입니다. 비중을 같은 기간 데이터로 정했으므로 표본 내 값이며, 미래 수익을 뜻하지 않습니다.',
   '실현 변동성': '분석 기간 동안 이 비중 포트폴리오의 일별 수익률 표준편차를 연환산한 값입니다.',
@@ -315,7 +316,7 @@ function WeightsBar({ weights, order, color }: {
 function OptCard({
   card, mode, targetReturn, effectiveTarget, order, samePeers, riskFree,
 }: {
-  /** 이 결과에 쓴 무위험이자율 (한국 = 국고채 3년). */
+  /** 이 결과에 쓴 무위험이자율 (시장의 국채 3년). */
   riskFree: number
   card: typeof OPT_CARDS[number]
   mode: OptimizationMode | null
@@ -1182,7 +1183,7 @@ export default function Optimizer() {
   const [holdingYears, setHoldingYears]   = useState(1.0)
   const [loadingPortfolio, setLoadingPortfolio] = useState(false)
   const [result, setResult]               = useState<OptimizerResult | null>(_cachedResult)
-  // 결과에 쓴 무위험이자율 — 한국은 서버가 국고채 3년으로 정한다.
+  // 결과에 쓴 무위험이자율 — 서버가 시장의 국채 3년 금리로 정한다.
   const resultRf = resultRiskFree(result)
   const [jobId, setJobId]                 = useState<string | null>(() => marketSession.get('opt_job_id'))
   const [jobError, setJobError]           = useState<string | null>(null)
