@@ -82,6 +82,9 @@ import {
   type HoldingSortKey, type SortDir,
 } from '@/lib/portfolioView'
 import type { EquityCurvePoint, HoldingDeletePreview, PortfolioMetrics } from '@/types'
+import { activeStep, visibleSteps, allStepsReady, isAskableDate, closeSourceLabel, type TradeStep } from '@/lib/tradeEntry'
+import { useCloseFill } from '@/lib/useCloseFill'
+import { StepSummary, CloseNote, NextButton, STEP_LABEL } from '@/components/portfolio/TradeSteps'
 
 // 표시용 포맷터는 계산 불가를 '—'로 그린다. 0으로 위장하지 않는다.
 //
@@ -1460,8 +1463,40 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
   const [sugIdx,      setSugIdx]      = useState(-1)
   const [tickerError, setTickerError] = useState('')
   const [priceLoading,setPriceLoading]= useState(false)
-  // 현재가는 참고용 표시 전용 — form.price(평단가/거래가)에는 자동으로 채우지 않는다.
+  // 종목 확인 때 받은 현재가 — 종목 요약 줄의 참고 표시. 단가 칸은 아래 '그날 종가' 가 채운다.
   const [currentPrice, setCurrentPrice] = useState<number | null>(null)
+  // ── 단계식 입력 (종목 → 거래일 → 단가 → 수량, lib/tradeEntry.ts) ─────────────
+  // 넘긴 단계와 요약 줄을 눌러 다시 연 단계. 값이 무효가 되면(종목 404 등) 그 단계가 다시 열린다.
+  const [tradeConfirmed, setTradeConfirmed] = useState<Partial<Record<TradeStep, boolean>>>({})
+  const [tradeEditing,   setTradeEditing]   = useState<TradeStep | null>(null)
+  // 단계가 바뀌어 새로 그려진 칸에만 포커스를 준다 — 처음 화면을 열 때 종목 칸이 포커스를 훔치지 않게.
+  const [tradeStepMoved, setTradeStepMoved] = useState(false)
+  // 종목·거래일이 정해지면 단가를 그날 종가로 채운다. 사용자가 친 단가는 종목·날짜가 바뀔 때만 덮는다.
+  const closeFill = useCloseFill(form.ticker, form.date, marketToday(tradeMarket), form.price,
+    price => setForm(f => ({ ...f, price })))
+  const tradeSteps = {
+    valid: {
+      ticker: !!form.ticker,
+      date: isAskableDate(form.date, marketToday(tradeMarket)),
+      price: form.price > 0,
+      qty: form.q > 0,
+    },
+    confirmed: tradeConfirmed,
+    editing: tradeEditing,
+  }
+  const tradeActive = activeStep(tradeSteps)
+  /** 이 단계를 넘긴다 — 다음 미완료 단계가 열리고 포커스를 받는다. */
+  const confirmTradeStep = (k: TradeStep) => {
+    setTradeConfirmed(c => ({ ...c, [k]: true }))
+    setTradeEditing(null)
+    setTradeStepMoved(true)
+  }
+  const editTradeStep = (k: TradeStep) => { setTradeEditing(k); setTradeStepMoved(true) }
+  const resetTradeSteps = () => { setTradeConfirmed({}); setTradeEditing(null); setTradeStepMoved(false) }
+  // 종목·거래일이 바뀌면 단가는 새로 채워진다 — 넘겼던 단가 단계를 다시 열어 새 값을 보게 한다.
+  useEffect(() => {
+    setTradeConfirmed(c => (c.price ? { ...c, price: false } : c))
+  }, [closeFill.key])
   // 입력칸이 두 번 그려진다(데스크탑 하단 바 · 모바일 팝업). 한 ref 를 같이 쓰면
   // 팝업이 닫힐 때 React 가 ref 를 null 로 비워, 남아 있는 데스크탑 칸의 제안
   // 목록이 기준 요소를 잃는다. 그래서 칸마다 따로 둔다.
@@ -1502,6 +1537,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
       setSuggestions([]); setShowSug(false)   // 다음 입력에 옛 후보가 다시 펴지지 않게
       setCurrentPrice(null)
       setTickerError('')
+      resetTradeSteps()
       setShowTradeModal(false)
       // BUY 후 섹터 자동 분류 (백그라운드 스레드 완료 대기 후 재조회)
       if (vars.type === 'BUY') {
@@ -1647,6 +1683,8 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
     setForm(f => ({ ...f, ticker: s.ticker }))
     setTickerText(label)
     setSuggestions([]); setShowSug(false); setSugIdx(-1); setTickerError('')
+    // 종목이 정해졌다 — 거래일 단계로. 서버가 '없는 종목'(404)이라 하면 form.ticker 가 비어 종목 단계가 다시 열린다.
+    confirmTradeStep('ticker')
     await fetchCurrentPrice(s.ticker, label, my, miss)
   }
 
@@ -1729,6 +1767,8 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
     if (!showSug || suggestions.length === 0) {
       // 목록 없이 Enter — 친 글자를 푼다 (칸을 떠날 때와 같다).
       if (e.key === 'Enter' && !form.ticker) { e.preventDefault(); void resolveTyped(true) }
+      // 이미 정해진 종목(친 글자와 정확히 같은 종목) — Enter 는 '다음' 이다.
+      else if (e.key === 'Enter' && form.ticker) { e.preventDefault(); confirmTicker() }
       return
     }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -1742,6 +1782,16 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
     } else if (e.key === 'Escape') {
       setShowSug(false); setSugIdx(-1)
     }
+  }
+
+  /** 종목 단계의 '다음'·Enter. 친 글자와 정확히 같은 종목으로 정해졌으면(목록을 안 거침) 존재를
+   *  확인하는 현재가 조회를 여기서 건다 — 칸이 사라지면 blur 의 조회가 안 돈다. 아직 안 정해졌으면 푼다. */
+  const confirmTicker = () => {
+    const t = form.ticker.trim()
+    if (!t) { void resolveTyped(true); return }
+    const seq = tickerSeq.current
+    if (blurShouldAskPrice(t, seq, seq, priceAsked.current)) void fetchCurrentPrice(t, tickerText.trim() || t, seq)
+    confirmTradeStep('ticker')
   }
 
   const handleTickerBlur = () => {
@@ -1810,7 +1860,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
         <div className={cn('relative', inMobilePopup && 'w-full')}>
           <input
             ref={inMobilePopup ? tickerInputRefMobile : tickerInputRef}
-            autoFocus={inMobilePopup}
+            autoFocus={inMobilePopup || (tradeStepMoved && tradeActive === 'ticker')}
             value={tickerText}
             onChange={e => handleTickerChange(e.target.value)}
             onBlur={handleTickerBlur}
@@ -1842,23 +1892,148 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
         </div>
   )
 
-  // 휴대폰 입력 화면 — 칸마다 라벨을 붙이고 2열 격자로 (모바일 감사 T-08). 고정 폭 칸을 줄바꿈으로
-  // 흘리면 줄이 들쭉날쭉했고, 종목을 고르면 '현재가' 칸이 끼어들며 배치가 튀었다.
+  // ── 단계식 거래 입력 (종목 → 거래일 → 단가 → 수량, lib/tradeEntry.ts) ─────────────────────
+  // 한 번에 한 칸만 연다. 끝난 단계는 휴대폰에서는 폭 전체 요약 줄, 데스크탑 하단 바에서는 작은 알약으로
+  // 남고 누르면 그 단계로 돌아간다. 휴대폰 입력 화면은 칸마다 라벨을 붙인다 (모바일 감사 T-08).
+  // 단가는 종목·거래일이 정해지면 그날 종가로 채워진다 (useCloseFill) — 사용자가 고칠 수 있다.
+  const tradeMoneyMk = form.ticker ? moneyMarketOf(form.ticker, tradeMarket) : tradeMarket
+  const tradeCurLabel = tradeMoneyMk === 'KR' ? 'KRW' : 'USD'
+  const priceWord = form.type === 'SELL' ? '매도가' : '매수가'
+
+  const tradeSummary = (step: TradeStep, chip: boolean) => {
+    const onEdit = () => editTradeStep(step)
+    if (step === 'ticker') {
+      return <StepSummary key={step} step={step} chip={chip} onEdit={onEdit}
+        value={tickerText || form.ticker} mono={tradeMarket !== 'KR'}
+        sub={!chip && currentPrice != null ? `현재가 ${formatPrice(currentPrice, tradeMoneyMk)}` : undefined} />
+    }
+    if (step === 'date') {
+      return <StepSummary key={step} step={step} chip={chip} onEdit={onEdit} value={form.date} mono />
+    }
+    if (step === 'price') {
+      return <StepSummary key={step} step={step} chip={chip} onEdit={onEdit} label={priceWord}
+        value={formatPrice(form.price, tradeMoneyMk)} mono
+        sub={!chip && closeFill.answer ? (closeFill.edited ? '직접 입력' : closeSourceLabel(closeFill.answer)) : undefined} />
+    }
+    return null
+  }
+
+  /** 열린 단계의 칸. `mobile` — 휴대폰 입력 화면(라벨·폭 전체), 아니면 데스크탑 하단 바(한 줄). */
+  const renderStepField = (step: TradeStep, mobile: boolean) => {
+    // 단계가 바뀌어 새로 그린 칸만 포커스 — 처음 화면을 열 때 칸이 포커스를 훔치지 않게.
+    const focusNew = tradeStepMoved
+    const deskLabel = (text: string) => !mobile && <span className="text-[10px] text-[#64748b] flex-shrink-0">{text}</span>
+    if (step === 'ticker') {
+      return mobile ? (
+        <>
+          <SheetField label="종목">{renderTickerInput(true)}</SheetField>
+          {tickerError && (
+            <div className="flex items-start gap-1 text-[12px] text-[#ef4444] break-keep [overflow-wrap:anywhere]">
+              <X className="mt-0.5 w-3.5 h-3.5 flex-shrink-0" /><span>{tickerError}</span>
+            </div>
+          )}
+          <NextButton onClick={confirmTicker} disabled={!tickerText.trim() || priceLoading} />
+        </>
+      ) : (
+        <>
+          {renderTickerInput(false)}
+          <NextButton compact onClick={confirmTicker} disabled={!tickerText.trim() || priceLoading} />
+        </>
+      )
+    }
+    if (step === 'date') {
+      const input = (
+        <input type="date" value={form.date} aria-label="거래일"
+          autoFocus={focusNew}
+          onChange={e => setForm(f => ({ ...f, date: e.target.value }))}
+          onKeyDown={e => { if (e.key === 'Enter' && tradeSteps.valid.date) { e.preventDefault(); confirmTradeStep('date') } }}
+          max={todayStr}
+          className={mobile
+            ? cn(SHEET_INPUT, 'font-mono [color-scheme:dark]')
+            : 'bg-[#0b1220] border border-[#1e2d40] text-sm font-mono text-[#cbd5e1] rounded px-2 py-1.5 focus:outline-none focus:border-[#10b981] [color-scheme:dark]'} />
+      )
+      return mobile ? (
+        <>
+          <SheetField label="거래일">{input}</SheetField>
+          <NextButton onClick={() => confirmTradeStep('date')} disabled={!tradeSteps.valid.date} />
+        </>
+      ) : (
+        <>
+          {deskLabel('거래일')}{input}
+          <NextButton compact onClick={() => confirmTradeStep('date')} disabled={!tradeSteps.valid.date} />
+        </>
+      )
+    }
+    if (step === 'price') {
+      // 사용자가 친 값은 '직접 입력' — 같은 종목·날짜의 늦은 종가 응답이 덮지 않는다.
+      const p = amountInputProps(form.price || '', price => { closeFill.markEdited(); setForm(f => ({ ...f, price })) }, tradeMoneyMk)
+      const keyDown = (p as { onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void }).onKeyDown
+      const input = (
+        <input {...p} aria-label={priceWord}
+          autoFocus={focusNew}
+          onFocus={e => e.currentTarget.select()}
+          onKeyDown={e => {
+            keyDown?.(e)
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && tradeSteps.valid.price) { e.preventDefault(); confirmTradeStep('price') }
+          }}
+          placeholder={closeFill.loading ? '…' : '0'}
+          className={mobile ? cn(SHEET_INPUT, 'font-mono')
+            : 'w-32 bg-[#0b1220] border border-[#1e2d40] text-sm font-mono text-[#e2e8f0] rounded px-2 py-1.5 placeholder-[#334155] focus:outline-none focus:border-[#10b981]'} />
+      )
+      return mobile ? (
+        <>
+          <SheetField label={`${priceWord} (${tradeCurLabel})`}>{input}</SheetField>
+          <CloseNote note={closeFill.note} loading={closeFill.loading} failed={closeFill.failed} className="-mt-1" />
+          <NextButton onClick={() => confirmTradeStep('price')} disabled={!tradeSteps.valid.price} />
+        </>
+      ) : (
+        <>
+          {deskLabel(`${priceWord} (${tradeCurLabel})`)}{input}
+          <NextButton compact onClick={() => confirmTradeStep('price')} disabled={!tradeSteps.valid.price} />
+        </>
+      )
+    }
+    // 수량 — 마지막 단계. Enter·버튼이 거래를 기록한다.
+    const qtyInput = (
+      <input type="number" inputMode="decimal" value={form.q || ''} aria-label="수량"
+        autoFocus={focusNew}
+        onChange={e => setForm(f => ({ ...f, q: +e.target.value }))}
+        onWheel={mobile ? undefined : handleQtyWheel}
+        onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); submitTrade() } }}
+        placeholder={mobile ? '0' : '수량'} min={0} step="any"
+        className={mobile ? cn(SHEET_INPUT, 'font-mono')
+          : 'w-20 bg-[#0b1220] border border-[#1e2d40] text-sm font-mono text-[#e2e8f0] rounded px-2 py-1.5 placeholder-[#334155] focus:outline-none focus:border-[#10b981]'} />
+    )
+    return mobile ? (
+      <>
+        <SheetField label="수량">{qtyInput}</SheetField>
+        <button type="button"
+          onMouseDown={e => e.preventDefault()}
+          onClick={submitTrade}
+          disabled={!canSubmitTrade}
+          className={cn('h-11 w-full rounded-lg text-[15px] font-bold text-white transition-colors disabled:opacity-40',
+            form.type === 'SELL' ? 'bg-[#d97706] hover:bg-[#b45309]' : 'bg-[#10b981] hover:bg-[#059669]')}>
+          {tradeMut.isPending ? '기록 중…' : form.type === 'SELL' ? '매도 기록' : '매수 기록'}
+        </button>
+      </>
+    ) : (
+      <>
+        {deskLabel('수량')}{qtyInput}
+        {/* Submit — 누르는 동안 입력칸 포커스를 지킨다(onMouseDown). 보내기는 onClick (submitTrade 주석). */}
+        <button type="button" aria-label="거래 기록" title={form.type === 'SELL' ? '매도 기록' : '매수 기록'}
+          onMouseDown={e => e.preventDefault()}
+          onClick={submitTrade}
+          disabled={!canSubmitTrade}
+          className="bg-[#10b981] hover:bg-[#059669] disabled:opacity-40 text-white rounded px-3 py-1.5 transition-colors text-sm font-bold">
+          <Plus className="w-4 h-4" />
+        </button>
+      </>
+    )
+  }
+
   const renderMobileTradeFields = () => (
     <>
-      <SheetField label="종목">{renderTickerInput(true)}</SheetField>
-      {/* 현재가 — 참고용 표시 전용. 단가 칸에 자동으로 들어가지 않는다. 자리를 늘 잡아 두어 배치가 튀지 않게. */}
-      <div className="-mt-2 min-h-[20px] text-[12px] text-[#64748b]"
-        title="현재 시장가 — 참고용입니다. 자동으로 입력되지 않습니다.">
-        {form.ticker && (
-          <>현재가 <span className="font-mono text-[#cbd5e1]">{priceLoading ? '…' : formatPrice(currentPrice)}</span> · 참고용 (자동 입력 안 됨)</>
-        )}
-      </div>
-      {tickerError && (
-        <div className="flex items-start gap-1 text-[12px] text-[#ef4444] break-keep [overflow-wrap:anywhere]">
-          <X className="mt-0.5 w-3.5 h-3.5 flex-shrink-0" /><span>{tickerError}</span>
-        </div>
-      )}
+      {/* 매수/매도는 맨 위에 늘 — 단가 라벨(매수가/매도가)과 기록 버튼이 이 값을 따른다. */}
       <div role="radiogroup" aria-label="거래 유형"
         className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-1 rounded-lg border border-[#1e2d40] bg-[#070d18] p-1">
         {([['BUY', '매수', '#10b981'], ['SELL', '매도', '#f59e0b']] as const).map(([v, l, c]) => (
@@ -1871,33 +2046,9 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           </button>
         ))}
       </div>
-      <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-3">
-        <SheetField label="수량">
-          <input type="number" inputMode="decimal" value={form.q || ''}
-            onChange={e => setForm(f => ({ ...f, q: +e.target.value }))}
-            placeholder="0" min={0} step="any"
-            className={cn(SHEET_INPUT, 'font-mono')} />
-        </SheetField>
-        <SheetField label={`${form.type === 'SELL' ? '매도가' : '매수가'} (${curLabel})`}>
-          <input {...amountInputProps(form.price || '', price => setForm(f => ({ ...f, price })), tradeMarket)}
-            placeholder="0"
-            className={cn(SHEET_INPUT, 'font-mono')} />
-        </SheetField>
-      </div>
-      <SheetField label="거래일">
-        <input type="date" value={form.date}
-          onChange={e => setForm(f => ({ ...f, date: e.target.value }))}
-          max={todayStr}
-          className={cn(SHEET_INPUT, 'font-mono [color-scheme:dark]')} />
-      </SheetField>
-      <button type="button"
-        onMouseDown={e => e.preventDefault()}
-        onClick={submitTrade}
-        disabled={!canSubmitTrade}
-        className={cn('h-11 w-full rounded-lg text-[15px] font-bold text-white transition-colors disabled:opacity-40',
-          form.type === 'SELL' ? 'bg-[#d97706] hover:bg-[#b45309]' : 'bg-[#10b981] hover:bg-[#059669]')}>
-        {tradeMut.isPending ? '기록 중…' : form.type === 'SELL' ? '매도 기록' : '매수 기록'}
-      </button>
+      {visibleSteps(tradeSteps).map(({ step, mode }) => mode === 'summary'
+        ? tradeSummary(step, false)
+        : <div key={step} data-testid={`step-field-${step}`} className="space-y-3">{renderStepField(step, true)}</div>)}
     </>
   )
 
@@ -1908,59 +2059,21 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           <X className="w-3 h-3" />{tickerError}
         </div>
       )}
-      <div className="flex items-center gap-2 flex-wrap">
-        {/* Ticker — 시장별 상장 종목 검색 (한국은 이름으로도 찾는다) */}
-        {renderTickerInput(false)}
-
-        {/* BUY / SELL */}
+      <div className="flex items-center gap-2 flex-wrap" data-testid="trade-steps">
+        {/* BUY / SELL — 단계 밖, 늘 맨 앞 */}
         <select value={form.type} onChange={e => setForm(f => ({ ...f, type: e.target.value }))}
+          aria-label="거래 유형"
           className="bg-[#0b1220] border border-[#1e2d40] text-sm text-[#cbd5e1] rounded px-2 py-1.5 focus:outline-none focus:border-[#10b981]">
           <option value="BUY">매수</option>
           <option value="SELL">매도</option>
         </select>
-
-        {/* QTY — 스크롤 지원 */}
-        <input type="number" value={form.q || ''}
-          onChange={e => setForm(f => ({ ...f, q: +e.target.value }))}
-          onWheel={handleQtyWheel}
-          placeholder="수량" min={0} step={1}
-          className="w-14 bg-[#0b1220] border border-[#1e2d40] text-sm font-mono text-[#e2e8f0] rounded px-2 py-1.5 placeholder-[#334155] focus:outline-none focus:border-[#10b981]"
-        />
-
-        {/* 현재가 — 참고용 표시 전용. 옆 입력칸들과 같은 디자인으로 맞춘다.
-            평단가/거래가 입력에 자동으로 들어가지 않는다. */}
-        {form.ticker && (
-          <div
-            title="현재 시장가 — 참고용입니다. 자동으로 입력되지 않습니다."
-            className="flex items-center gap-1.5 px-2 py-1.5 text-sm font-mono rounded border border-[#1e2d40] bg-[#0b1220] flex-shrink-0"
-          >
-            <span className="text-[10px] text-[#64748b]">현재가</span>
-            <span className="text-[#e2e8f0]">{priceLoading ? '…' : formatPrice(currentPrice)}</span>
-          </div>
-        )}
-
-        {/* Price — 사용자가 직접 입력하는 매수/매도 단가. 자동으로 채우지 않는다. */}
-        <input {...amountInputProps(form.price || '', price => setForm(f => ({ ...f, price })), tradeMarket)}
-          placeholder={form.type === 'SELL' ? '매도가' : '매수가'}
-          className="w-32 bg-[#0b1220] border border-[#1e2d40] text-sm font-mono text-[#e2e8f0] rounded px-2 py-1.5 placeholder-[#334155] focus:outline-none focus:border-[#10b981]"
-        />
-
-        {/* Date — 매수/매도 날짜 */}
-        <input type="date" value={form.date}
-          onChange={e => setForm(f => ({ ...f, date: e.target.value }))}
-          max={todayStr}
-          className="bg-[#0b1220] border border-[#1e2d40] text-sm font-mono text-[#cbd5e1] rounded px-2 py-1.5 focus:outline-none focus:border-[#10b981] [color-scheme:dark]"
-        />
-
-        {/* Submit — 누르는 동안 종목 칸 포커스를 지킨다(onMouseDown). 보내기는 onClick (submitTrade 주석). */}
-        <button type="button" aria-label="거래 기록"
-          onMouseDown={e => e.preventDefault()}
-          onClick={submitTrade}
-          disabled={!canSubmitTrade}
-          className="bg-[#10b981] hover:bg-[#059669] disabled:opacity-40 text-white rounded px-3 py-1.5 transition-colors text-sm font-bold">
-          <Plus className="w-4 h-4" />
-        </button>
+        {visibleSteps(tradeSteps).map(({ step, mode }) => mode === 'summary'
+          ? tradeSummary(step, true)
+          : <React.Fragment key={step}>{renderStepField(step, false)}</React.Fragment>)}
       </div>
+      {tradeActive === 'price' && (
+        <CloseNote note={closeFill.note} loading={closeFill.loading} failed={closeFill.failed} />
+      )}
     </>
   )
 
