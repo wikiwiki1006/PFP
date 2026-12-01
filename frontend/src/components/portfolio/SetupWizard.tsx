@@ -423,7 +423,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
                   <div className={cn(
                     'flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full text-[11px] font-bold transition-colors',
                     done ? 'bg-[#10b981] text-white'
-                      : now ? 'bg-[#f1f5f9] text-[#0b0f1a]'
+                      : now ? 'bg-[#10b981] text-[#0b0f1a]'
                       : 'border border-[#2d3f56] text-[#4a5568]',
                   )}>
                     {done ? <Check size={13} /> : n}

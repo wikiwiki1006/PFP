@@ -2,8 +2,8 @@
  * 줍줍 소개 페이지 (landing.html) — 앱과 분리된 정적 페이지.
  *
  * 원칙 (운영자 요청 2026-12-02)
- *  · 색은 검정·흰색·회색이 기본, 강조는 로고 초록 하나만 아껴 쓴다.
- *  · 버튼은 연한 배경 채움 대신 검정 바탕 + 굵은 글씨. 모서리는 덜 둥글게(8px).
+ *  · 색은 검정·흰색·회색이 기본, 강조는 시그니처 에메랄드 하나만 쓴다.
+ *  · 버튼은 연한 배경 채움 대신 에메랄드 단색 바탕 + 흰 굵은 글씨. 모서리는 덜 둥글게(8px).
  *  · 같은 모양이 오래 이어지지 않게 장면을 자주 넘긴다 — 흰 장면 / 검은 장면 / 가로 넘김.
  *  · 데스크톱은 장면을 고정(pin)하고 스크롤로 넘긴다 (landing.ts, GSAP ScrollTrigger).
  *    휴대폰·낮은 화면·움직임 줄이기 설정에서는 세로로 이어 붙인 정적 배치다 — 아래
@@ -19,8 +19,10 @@
   --bg-2: #f4f4f5;
   --night: #0b0b0d;
   --night-2: #18181b;
-  --accent: #00b56f;
-  --accent-ink: #047a4c;
+  --accent: #10b981;
+  --accent-ink: #047857;
+  --brand: #059669;          /* 시그니처 에메랄드 — 주요 버튼 바탕 (흰 굵은 글씨) */
+  --brand-hover: #047857;
   --r: 8px;
   --ease: cubic-bezier(.2, .7, .2, 1);
   --nav-h: 64px;
@@ -55,8 +57,8 @@ ul, ol { padding: 0; list-style: none; }
 .btn:active { transform: scale(.97); }
 .btn--sm { height: 38px; padding: 0 16px; font-size: 15px; }
 .btn--lg { height: 54px; padding: 0 28px; font-size: 17px; }
-.btn--dark { background: var(--ink); color: #fff; }
-.btn--dark:hover { background: #27272a; }
+.btn--dark { background: var(--brand); color: #fff; }
+.btn--dark:hover { background: var(--brand-hover); }
 .link-arrow { font-weight: 700; font-size: 16px; color: var(--ink); display: inline-flex; align-items: center; gap: 6px; }
 .link-arrow::after { content: '→'; transition: transform .25s var(--ease); }
 .link-arrow:hover::after { transform: translateX(4px); }
@@ -78,7 +80,7 @@ ul, ol { padding: 0; list-style: none; }
 .nav__links a { transition: color .2s; }
 .nav__links a:hover, .nav__links a.is-current { color: var(--ink); }
 .nav__progress { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; }
-.nav__progress span { display: block; height: 100%; width: 100%; background: var(--ink); transform-origin: 0 50%; transform: scaleX(0); }
+.nav__progress span { display: block; height: 100%; width: 100%; background: var(--accent); transform-origin: 0 50%; transform: scaleX(0); }
 
 /* ── 공통 글 ─────────────────────────────────────────────────── */
 .kicker { font-size: 14px; font-weight: 700; color: var(--ink-3); letter-spacing: -0.01em; margin-bottom: 16px; }
@@ -130,7 +132,7 @@ ul, ol { padding: 0; list-style: none; }
 .scene__device { position: relative; height: 100%; display: flex; align-items: center; justify-content: center; perspective: 1800px; }
 .scene__dots { position: absolute; right: 22px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 9px; }
 .scene__dots li { width: 5px; height: 5px; border-radius: 99px; background: #d4d4d8; transition: height .35s var(--ease), background-color .35s; }
-.scene__dots li.is-active { height: 22px; background: var(--ink); }
+.scene__dots li.is-active { height: 22px; background: var(--accent); }
 
 /* ── 기기: 휴대폰 ↔ 노트북 (landing.ts 가 --fw … 변수를 움직여 모양을 바꾼다) ─ */
 .device { position: relative; transform-style: preserve-3d; will-change: transform; }

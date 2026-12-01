@@ -44,7 +44,7 @@ function PickRow({
   return (
     <button
       onClick={onClick}
-      className={`w-full text-left px-3 py-2.5 md:py-2 rounded-md border transition-colors ${selected ? 'border-[#f1f5f9] bg-[#111827]' : 'border-[#1e2d40] hover:bg-[#0a1525]'}`}
+      className={`w-full text-left px-3 py-2.5 md:py-2 rounded-md border transition-colors ${selected ? 'border-[#10b981] bg-[#111827]' : 'border-[#1e2d40] hover:bg-[#0a1525]'}`}
     >
       <div className="flex flex-nowrap justify-between items-center gap-2">
         {/* 한국은 종목명이 주, 코드가 보조. 미국은 반대 (TickerLabel 참고) */}

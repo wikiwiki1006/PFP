@@ -52,7 +52,7 @@ function Seg<T extends string>({ items, value, onChange, label }: {
         <button key={v} type="button" onClick={() => onChange(v)} aria-pressed={value === v}
           className={`h-10 flex-1 min-w-0 px-1 text-[13px] whitespace-nowrap border transition-colors first:rounded-l last:rounded-r -ml-px first:ml-0 ${
             value === v
-              ? 'relative z-[1] border-[#f1f5f9] bg-[#f1f5f9] text-[#0b0f1a] font-bold'
+              ? 'relative z-[1] border-[#10b981] bg-[#10b981] text-[#0b0f1a] font-bold'
               : 'border-[#2d3f56] text-[#cbd5e1]'
           }`}>
           {text}
@@ -635,7 +635,7 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
               <button key={m} onClick={() => setWeeklyMode(m)}
                 className={`px-1.5 py-0.5 text-[10px] border transition-colors first:rounded-l last:rounded-r ${
                   weeklyMode === m
-                    ? 'border-[#f1f5f9] bg-[#f1f5f9] text-[#0b0f1a] font-bold'
+                    ? 'border-[#10b981] bg-[#10b981] text-[#0b0f1a] font-bold'
                     : 'border-[#2d3f56] text-[#94a3b8] hover:text-[#e2e8f0] hover:border-[#3d5270]'
                 }`}>
                 {m === 'daily' ? '일봉' : m === 'weekly' ? '주봉' : '자동'}

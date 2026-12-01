@@ -49,7 +49,7 @@ export default function MarketSwitch() {
             'whitespace-nowrap rounded px-2 py-1 text-[10px] font-bold tracking-wide transition-colors sm:px-2.5 sm:text-[11px]',
             // 선택 = 단색 반전(다크 흰 바탕·검은 글씨, 라이트는 생성기가 뒤집는다). 연한 색 바탕은 쓰지 않는다.
             market === m
-              ? 'bg-[#f1f5f9] text-[#0b0f1a]'
+              ? 'bg-[#10b981] text-[#0b0f1a]'
               : 'text-[#64748b] hover:text-[#cbd5e1]',
           )}
         >

@@ -61,7 +61,7 @@ export default function Layout() {
                   'flex items-center gap-2.5 px-2 py-2 rounded-md text-xs transition-all duration-150 group border-l-2',
                   // 활성 항목은 연한 초록 바탕 대신 왼쪽 2px 선 + 밝은 굵은 글씨
                   isActive
-                    ? 'bg-[#111827] text-[#f1f5f9] border-[#f1f5f9]'
+                    ? 'bg-[#111827] text-[#f1f5f9] border-[#10b981]'
                     : 'text-[#4a5568] border-transparent hover:text-[#94a3b8] hover:bg-[#111827]/60'
                 )
               }

@@ -1038,7 +1038,7 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
               <button key={b.key} onClick={() => setBm(b.key)}
                 // 선택 = 단색 반전. 어느 선인지는 위 범례의 색 표본이 말한다 — 버튼까지 색칠하지 않는다.
                 className={cn('flex-1 md:flex-none min-h-10 md:min-h-0 whitespace-nowrap text-[11px] px-2.5 py-1 rounded font-bold transition-colors duration-100',
-                  bm === b.key ? 'bg-[#f1f5f9] text-[#0b0f1a]' : 'text-[#94a3b8] hover:text-[#cbd5e1]'
+                  bm === b.key ? 'bg-[#10b981] text-[#0b0f1a]' : 'text-[#94a3b8] hover:text-[#cbd5e1]'
                 )}>
                 {b.label}
               </button>
@@ -1051,7 +1051,7 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
                 // 21거래일이라 값이 다를 수 있다 — 기준을 밝힌다 (QA 2026-11-30).
                 title={r === 'ALL' ? '전체 기간' : `달력 기준 최근 ${r === '1M' ? '1개월' : r === '3M' ? '3개월' : '1년'}`}
                 className={cn('flex-1 md:flex-none min-h-10 md:min-h-0 whitespace-nowrap text-[11px] px-2.5 py-1 rounded font-bold transition-colors duration-100',
-                  range === r ? 'bg-[#f1f5f9] text-[#0b0f1a]' : 'text-[#94a3b8] hover:text-[#cbd5e1]'
+                  range === r ? 'bg-[#10b981] text-[#0b0f1a]' : 'text-[#94a3b8] hover:text-[#cbd5e1]'
                 )}>
                 {r === 'ALL' ? '전체' : r}
               </button>
@@ -2040,7 +2040,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
             onClick={() => setForm(f => ({ ...f, type: v }))}
             // 고른 쪽은 연한 색 바탕 대신 단색 반전
             className={cn('h-10 rounded text-[14px] font-bold transition-colors',
-              form.type === v ? 'bg-[#f1f5f9] text-[#0b0f1a]' : 'text-[#94a3b8]')}>
+              form.type === v ? 'bg-[#10b981] text-[#0b0f1a]' : 'text-[#94a3b8]')}>
             {l}
           </button>
         ))}
@@ -3140,7 +3140,7 @@ function SectorPerfPanel({ sectorTableQ }: { sectorTableQ: any }) {
               className={cn(
                 'flex-1 md:flex-none min-h-10 md:min-h-0 px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-colors',
                 period === p.key
-                  ? 'bg-[#f1f5f9] text-[#0b0f1a]'
+                  ? 'bg-[#10b981] text-[#0b0f1a]'
                   : 'text-[#94a3b8] hover:text-[#cbd5e1]'
               )}>
               {p.label}
