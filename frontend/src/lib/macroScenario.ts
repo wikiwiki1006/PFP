@@ -72,7 +72,7 @@ export interface ResolvedPresets {
   presets: readonly ScenarioPreset[]
   /** 'generated' = 매주 만든 세트 · 'default' = 위 기본 8개 (서버가 기본이라고 했거나 아직/못 받았다) */
   source: 'generated' | 'default'
-  /** 화면에 작게 적는 기준 주 — '12월 1주차 기준'. 기본 8개면 null. */
+  /** 프리셋 칸 머리글 — '12월 1주차 주요 예상 시나리오'. 기본 8개면 null (화면은 '주요 예상 시나리오'). */
   weekNote: string | null
 }
 
@@ -94,7 +94,7 @@ export function resolvePresets(
     .map(p => ({ label: p.title, event: p.prompt, description: p.description || undefined, basis: p.basis || undefined }))
   if (presets.length === 0) return fallback
   const weekNote = resp.week_label
-    ? `${resp.week_label} 기준${resp.current ? '' : ' · 이번 주 갱신 전'}`
+    ? `${resp.week_label} 주요 예상 시나리오${resp.current ? '' : ' · 이번 주 갱신 전'}`
     : null
   return { presets, source: 'generated', weekNote }
 }
