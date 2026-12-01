@@ -284,9 +284,9 @@ export function historyNoteText(h: HistoryWindow | null | undefined): string | n
   if (!h?.history_truncated || !h.history_start) return null
   const years = h.history_years ?? 5
   if (h.history_reason === 'no_prices') {
-    return `누적 수익률은 ${h.history_start}부터 계산합니다 — 첫 거래일부터 그날 전까지의 일봉이 없습니다`
+    return `총자산 수익률은 ${h.history_start}부터 계산합니다 — 첫 거래일부터 그날 전까지의 일봉이 없습니다`
   }
-  return `누적 수익률은 최근 ${years}년(${h.history_start}~) 기준입니다 — 일봉은 최근 ${years}년만 보관합니다`
+  return `총자산 수익률은 최근 ${years}년(${h.history_start}~) 기준입니다 — 일봉은 최근 ${years}년만 보관합니다`
 }
 
 /** 곡선 마지막 점의 '시간외 가격' 표시 — 서버가 그 점에 시간외 **체결**이 들어갔다고 할 때만

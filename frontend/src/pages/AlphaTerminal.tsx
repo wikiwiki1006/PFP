@@ -20,8 +20,9 @@ import {
   autoDetectSectors,
 } from '@/api'
 import { cn } from '@/lib/utils'
-import { periodReturn, firstFinite, rebasePct } from '@/lib/periodReturn'
+import { periodReturn, periodBasisText, firstFinite, rebasePct } from '@/lib/periodReturn'
 import TickerDetailModal from '@/components/TickerDetailModal'
+import InfoTip from '@/components/InfoTip'
 import { FinancialTips } from '@/components/FinancialTips'
 import LockedPreview, { AuthOverlay } from '@/components/auth/LockedPreview'
 import SetupWizard from '@/components/portfolio/SetupWizard'
@@ -365,22 +366,40 @@ const AUTO_SECTOR_RETRY_MS = 4_000
 
 // ── Metric Pill ───────────────────────────────────────────────────────────────
 // md 이상은 가로 띠의 알약, 휴대폰은 격자의 칸 (모바일 감사 T-09 — 8개 알약 띠가 711px 이라
-// 누적 수익·실현 손익·베타·변동성이 옆으로 밀어야만 보였다). 휴대폰 크기는 여기 클래스가 정한다 —
+// 보유 종목 수익·실현 손익·베타·변동성이 옆으로 밀어야만 보였다). 휴대폰 크기는 여기 클래스가 정한다 —
 // mobile.css 의 `.metric-pill*` 규칙(띠용 여백·11px 라벨)이 걸리지 않게 그 클래스 이름은 쓰지 않는다.
 // phone: 가로로 눕힌 휴대폰(폭 768 이상)의 카드 모양 — `md:` 클래스를 빼고 4열 격자에 한 칸씩
 // (휴대폰 6열 격자의 col-span 도 뺀다). 순서(order-first)는 휴대폰과 같다: 총 자산·실현 손익이 맨 앞.
 const phoneCls = (c?: string) => c?.split(/\s+/).filter(t => !t.startsWith('md:') && !t.startsWith('col-span-')).join(' ')
-function Pill({ label, value, color, title, className, phone = false }: {
-  label: string; value: string; color?: string; title?: string; className?: string; phone?: boolean
+// 두 수익률의 쉬운 말 풀이 — (i) 단추가 연다 (운영자 결정 2026-12-02).
+const HOLDING_RETURN_HELP =
+  '지금 가지고 있는 주식이 산 가격(평단가)보다 얼마나 올랐는지예요. 현금은 빼고 계산하고, ' +
+  "이미 팔아서 확정한 손익은 '실현 손익'에 따로 보여 드려요. 언제 샀는지와 상관없이 평단가만 기준으로 해요."
+const TOTAL_RETURN_HELP =
+  '현금까지 포함한 내 계좌 전체가 선택한 기간 동안 얼마나 불었는지예요. 입금·출금한 돈은 수익으로 치지 않고 ' +
+  '빼서 계산해요. 그래서 S&P 500·코스피 같은 지수와 나란히 비교할 수 있어요 (시간가중수익률, TWRR).'
+// 띠 여백: 1440×900 에서 8칸 합(약 1,250px)이 띠 폭(1,042px)을 넘어 베타·변동성이 띠 안 가로 스크롤
+// 뒤로 잘렸다. 1800px 미만은 좌우 여백 12px · 라벨 자간 wider 로 줄여 1440 에서 다 들어가게 하고,
+// 그보다 넓은 화면은 예전(24px · widest) 그대로 (2026-12-02).
+// info: 라벨 옆 (i) 설명 단추(components/InfoTip) — 기준이 헷갈리는 칸만. title 툴팁은 휴대폰에서
+// 안 보인다. 단추는 음수 여백으로 누름 칸만 넓히고 라벨 줄의 폭·높이는 아이콘 크기만큼만 쓴다.
+function Pill({ label, value, color, title, info, className, phone = false }: {
+  label: string; value: string; color?: string; title?: string; info?: React.ReactNode; className?: string; phone?: boolean
 }) {
   return (
     <div className={cn(
       'min-w-0 rounded-md border border-[#1e2d40] bg-[#0b1220] px-2.5 py-1.5 text-left',
-      !phone && 'md:rounded-none md:border-0 md:border-r md:bg-transparent md:text-center md:px-6 md:py-3 md:last:border-r-0 md:flex-shrink-0',
+      !phone && 'md:rounded-none md:border-0 md:border-r md:bg-transparent md:text-center md:px-3 min-[1800px]:px-6 md:py-3 md:last:border-r-0 md:flex-shrink-0',
       phone ? phoneCls(className) : className,
     )}
          title={title}>
-      <div className={cn('text-[0.75rem] text-[#94a3b8] font-bold tracking-normal uppercase whitespace-nowrap', !phone && 'md:text-[17px] md:tracking-widest')}>{label}</div>
+      {/* (i) 가 붙은 라벨은 휴대폰 칸(약 98px)에 한 줄로 안 들어간다('보유 종목 수익' + 아이콘) — 그 칸만
+          낱말 단위로 줄을 넘기고(아이콘은 마지막 낱말에 붙는다), md 이상은 한 줄. */}
+      <div className={cn('text-[0.75rem] text-[#94a3b8] font-bold tracking-normal uppercase',
+        info ? 'whitespace-normal break-keep' : 'whitespace-nowrap',
+        !phone && 'md:whitespace-nowrap md:text-[17px] md:tracking-wider min-[1800px]:tracking-widest')}>
+        {label}{info && <>{' '}{info}</>}
+      </div>
       {/* 색 미지정(중립) 값은 인라인 style 대신 클래스로 — 라이트모드에서 light-theme.css 가
           text-[#e2e8f0] 를 검정으로 재정의해야 흰 배경에서 읽힌다. 인라인 style 은 그 재정의가 닿지 않는다. */}
       <div
@@ -726,6 +745,8 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
   const portPct  = periodReturn(displayData, 'port')
   const benchPct = periodReturn(displayData, 'benchmark_pct')
   const nqPct    = periodReturn(displayData, 'nasdaq')
+  // 헤더 아래 기준 문구 — 시작일(위 portPct 와 같은 첫 유효점) · 현금 포함 · 입출금 제외.
+  const periodBasis = periodBasisText(displayData, 'port', zoomDomain != null)
 
   const BM_BTNS: { key: BenchmarkMode; label: string; color: string }[] = [
     { key: 'benchmark', label: benchLabel, color: mk.bench },
@@ -952,7 +973,17 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
           떨어져 선(---)과 값이 갈라졌다. md 이상은 예전 그대로 한 줄. */}
       <div className="flex flex-col gap-2 mb-3 md:flex-row md:items-center md:justify-between md:flex-wrap">
         <div className="flex flex-col gap-1.5 md:flex-row md:items-center md:gap-4 md:flex-wrap">
-          <span className="text-[11px] text-[#cbd5e1] font-bold tracking-normal md:tracking-[3px] uppercase">포트폴리오 수익률</span>
+          {/* 예전 제목 '포트폴리오 수익률' 은 위 지표 칸의 '누적 수익'(평단가 대비, 주식만)과 같은 것으로
+              읽혔다 (+4.35% 대 +48.75% — 운영자 보고 2026-12-02). 이 값은 보이는 구간의 시간가중수익률
+              (TWRR)이고 현금을 포함한다 — 제목을 '총자산 수익률' 로 하고, 기준은 옆 문구와 (i) 풀이로 밝힌다. */}
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0"
+            title="현금을 포함한 계좌 전체의 선택 기간 수익률 (시간가중, 입출금 제외). 위 '보유 종목 수익'(보유 주식의 평단가 대비)과 기준이 다르다.">
+            <span className="inline-flex items-center gap-1">
+              <span className="text-[11px] text-[#cbd5e1] font-bold tracking-normal md:tracking-[3px] uppercase whitespace-nowrap">총자산 수익률</span>
+              <InfoTip label="총자산 수익률 설명" title="총자산 수익률" testId="info-total-return">{TOTAL_RETURN_HELP}</InfoTip>
+            </span>
+            <span data-testid="equity-period-basis" className="text-[10px] md:text-[11px] text-[#64748b] whitespace-nowrap">{periodBasis}</span>
+          </div>
           <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-x-3 gap-y-1 md:flex md:items-center md:gap-4 md:flex-wrap">
           <div className="flex flex-nowrap items-center gap-2 whitespace-nowrap">
             <svg width="20" height="5" className="flex-shrink-0 self-center"><line x1="0" y1="2.5" x2="20" y2="2.5" stroke="#00e6ff" strokeWidth="2.5" /></svg>
@@ -3800,8 +3831,13 @@ export default function AlphaTerminal() {
                     title="최근 5거래일 수익률 (시간가중, 입출금 제외)" />
               <Pill phone={shortWide} label="1Month"       value={fp(m.perf_1m)}   color={chgColor(m.perf_1m)} className="col-span-2"
                     title="최근 21거래일 수익률 (시간가중, 입출금 제외) — 차트의 1M(달력 한 달)과 기준이 다르다" />
-              <Pill phone={shortWide} label="누적 수익"  value={fp(m.total_return_pct)}  color={chgColor(m.total_return_pct)} className="col-span-2"
-                    title="보유 중인 주식의 평가손익. 매도로 확정한 손익은 옆의 '실현 손익' 에 있다." />
+              {/* 예전 라벨 '누적 수익' 은 차트 머리의 총자산 수익률(시간가중, 현금 포함)과 같은 것으로 읽혔다
+                  (+48.75% 대 +4.35% — 운영자 보고 2026-12-02). 이 칸은 **지금 보유한 주식의 평단가 대비**
+                  수익률이다 (stock_value / total_cost − 1): 현금·실현 손익을 빼고, 언제 샀는지와 무관하다.
+                  기준은 (i) 풀이로 밝힌다 — 휴대폰에는 마우스 올림(title)이 없다. */}
+              <Pill phone={shortWide} label="보유 종목 수익"  value={fp(m.total_return_pct)}  color={chgColor(m.total_return_pct)} className="col-span-2"
+                    info={<InfoTip label="보유 종목 수익 설명" title="보유 종목 수익" testId="info-holding-return">{HOLDING_RETURN_HELP}</InfoTip>}
+                    title="지금 보유한 주식의 평단가 대비 수익률 (주식 평가액 ÷ 취득원가 − 1). 현금은 빼고, 매도로 확정한 손익은 옆의 '실현 손익' 에 있다. 차트의 '총자산 수익률'(현금 포함 · 시간가중)과 기준이 다르다." />
               {/* 값은 **금액**이다. 옆 칸들이 전부 포트폴리오 기준 비율인데
                   realized_pnl_pct 의 분모는 '매도된 주식의 취득원가' 라, 나란히
                   놓으면 읽는 사람이 같은 기준으로 비교한다. 금액에는 그 혼동이
