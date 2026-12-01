@@ -1,0 +1,228 @@
+"""
+services/close_on.py
+────────────────────
+**그 날의 종가** 하나 — 거래 입력(등록 마법사·추가 매수/매도)의 단가 자동 채움용.
+
+예전 입력 폼은 종목을 고르면 '오늘 현재가' 를 참고로만 보였다. 사용자가 넣는 것은 대개
+지난 거래라 단가는 그날 종가가 더 가깝다 — 운영자 결정(2026-12-02): 거래일을 알면 그날
+종가로 채우고, 사용자가 고치거나 덮어쓰게 한다.
+
+규칙
+  · 오늘이고 아직 확정 전 (미국 16:00 ET · 조기 폐장 13:00 ET / 한국 16:00 KST,
+    `market_calendar`) → 실시간가 (`live_quotes`), settled=False. 화면은 '현재가 (장중)'.
+  · 휴장일 → 그 날 이전 마지막 종가. date_used 가 요청일과 다르다 — 화면이 '11/28 종가' 로 말한다.
+  · 확정된 날인데 출처에 그날 봉이 아직 없다(마감 직후 출처 지연) — 오늘이면 실시간가로,
+    지난날이면 그 앞 종가를 date_used 와 함께 그대로 말한다(위조하지 않는다).
+  · 못 받음 → 예외. 0 이나 지어낸 값을 돌려주지 않는다 (§2.3).
+
+값은 **수정주가가 아니다.** market_prices·화면 차트는 배당 반영 수정주가라 지난 종가가 실제
+체결가보다 낮게 나온다. 여기는 그날 실제로 찍힌 종가가 필요해 미조정 일봉을 따로 받는다
+(FMP `historical-price-eod/full` · yfinance `auto_adjust=False`). 두 출처 모두 **분할은 반영**한
+값이다 — 분할 뒤의 주식 수 기준이라, 지금 보유 수량과 같은 단위다.
+
+캐시: 확정된 날의 답은 공용 캐시(`close_on:{시장}:{티커}:{날짜}`)에 둔다 — 모두에게 같은
+값이고(§3) 키에 시장이 들어 있다(§2.1). 확정 전 실시간가는 캐시하지 않는다(`live_quotes` 의
+60초 캐시만).
+"""
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Optional
+
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+# 요청일 앞으로 이만큼(달력일) 받아 그 안의 마지막 종가를 쓴다. 설·추석 연휴(주말 포함 최대
+# 9일 남짓)를 넘겨야 한다.
+_WINDOW_DAYS = 14
+
+# 공용 캐시 수명. 확정된 날의 종가는 바뀌지 않는다 (분할이 나면 값의 단위가 바뀌므로 무한은 아니다).
+_TTL_SETTLED = 7 * 86400
+# 요청일 봉이 없어 앞 종가를 쓴 답 — 휴장일이면 그대로 맞고, 출처 지연이면 곧 채워진다.
+_TTL_GAP_RECENT = 30 * 60
+_GAP_RECENT_DAYS = 7
+
+
+class CloseOnError(Exception):
+    """사용자에게 보일 문장을 가진 실패. status 는 HTTP 상태 (400·404·503)."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _is_kr(sym: str) -> bool:
+    from backend.services.market_calendar import uses_kr_session_calendar
+    return uses_kr_session_calendar(sym)
+
+
+def local_now(sym: str) -> datetime:
+    """그 종목 거래소의 현지 시각 (한국 KST · 그 밖 ET)."""
+    from backend.services import market_calendar as mc
+    return mc.now_kst() if _is_kr(sym) else mc.now_et()
+
+
+def round_price(px: float, sym: str) -> float:
+    """화면 입력칸과 같은 단위로 — 원화는 1원(입력칸이 원 단위만 받는다), 달러는 센트
+    ($1 미만은 소수 4자리). 반올림은 사사오입 (`toFixed` 와 같다, CLAUDE.md §2.4)."""
+    q = Decimal("1") if _is_kr(sym) else (Decimal("0.01") if px >= 1 else Decimal("0.0001"))
+    return float(Decimal(repr(float(px))).quantize(q, rounding=ROUND_HALF_UP))
+
+
+def _session_day(sym: str, d: date) -> bool:
+    """그 날이 그 종목 거래소의 개장일인가."""
+    from backend.services import market_calendar as mc
+    if _is_kr(sym):
+        return mc.is_kr_trading_day(d)
+    return mc.is_us_trading_day(d)
+
+
+def _today_is_session(sym: str, now: datetime) -> bool:
+    """오늘 세션이 열리는 날인가. 한국은 **평일 여부만** 본다 — 관측 기반 캘린더는 첫 체결 전에는
+    오늘을 모른다 (`market_calendar.kr_market_status` 와 같은 판단)."""
+    if _is_kr(sym):
+        return now.weekday() < 5
+    from backend.services.market_calendar import is_us_trading_day
+    return is_us_trading_day(now.date())
+
+
+def is_settled(sym: str, d: date, now: datetime) -> bool:
+    """그 날의 종가가 확정됐는가 — 지난날이거나, 오늘 확정 시각 뒤."""
+    from backend.services import market_calendar as mc
+    if _is_kr(sym):
+        return mc.is_kr_day_settled(d, now)
+    if d < now.date():
+        return True
+    if not mc.is_us_trading_day(d):
+        return True            # 오늘이 휴장일 — 받을 수 있는 종가는 전부 확정이다
+    n = now if now.tzinfo is not None else now.replace(tzinfo=mc.ET)
+    return n >= mc.us_close_datetime(d)
+
+
+def _session(sym: str, now: datetime) -> str:
+    """그 시각 그 거래소의 세션 — 'pre' | 'open' | 'post' | 'closed'. 실시간가 안내('장중'·'개장 전')에 쓴다."""
+    from backend.services import market_calendar as mc
+    if _is_kr(sym):
+        return mc.kr_market_status(now)
+    return mc.us_market_status(now)
+
+
+def _raw_closes(sym: str, start: date, end: date) -> pd.Series:
+    """미조정(배당 미반영·분할 반영) 일봉 종가. index=날짜(자정, tz 없음). 출처 실패는 예외."""
+    from backend.services import price_source
+    route = price_source.route(sym)
+    if route[0] == "fmp":
+        from backend.services import fmp
+        df = fmp.eod(route[1], start, end, adjusted=False)
+        s = df["close"] if "close" in df.columns else pd.Series(dtype=float)
+    elif route[0] == "yf":
+        import yfinance as yf
+        from backend.db.market_cache import _yf_sem
+        with _yf_sem:
+            h = yf.Ticker(sym).history(start=start, end=end + timedelta(days=1), auto_adjust=False)
+        if h is None or h.empty or "Close" not in h.columns:
+            return pd.Series(dtype=float)
+        s = h["Close"]
+        if getattr(s.index, "tz", None) is not None:
+            s.index = s.index.tz_localize(None)
+        s.index = s.index.normalize()
+    else:
+        s = price_source.ohlcv(sym, start, end).get("Close", pd.Series(dtype=float))
+    s = pd.to_numeric(s, errors="coerce")
+    s = s[(s > 0) & s.notna()]
+    return s[~s.index.duplicated(keep="last")].sort_index()
+
+
+def _last_close_on_or_before(sym: str, day: date) -> Optional[dict]:
+    """day 이전(포함) 마지막 종가 {'date_used', 'close'} — 창 안에 없으면 {'date_used': None}.
+    출처 실패는 예외 (호출자가 실패로 기억한다)."""
+    s = _raw_closes(sym, day - timedelta(days=_WINDOW_DAYS), day)
+    if not s.empty:
+        # 빈 계열은 RangeIndex 라 날짜와 비교할 수 없다 (상장 전 날짜 — yfinance 가 빈 표를 준다)
+        s = s[pd.DatetimeIndex(s.index) <= pd.Timestamp(day)]
+    if s.empty:
+        return {"date_used": None, "close": None}
+    return {"date_used": s.index[-1].date().isoformat(), "close": float(s.iloc[-1])}
+
+
+def _cached_close(sym: str, day: date, today: date) -> Optional[dict]:
+    """공용 캐시를 거친 `_last_close_on_or_before`. 받지 못하면 None."""
+    from backend.services import shared_cache as sc
+    key = f"close_on:{sc.ticker_market(sym)}:{sym}:{day.isoformat()}"
+
+    def ttl_of(v: dict) -> float:
+        if v.get("date_used") == day.isoformat():
+            return _TTL_SETTLED
+        # 앞 종가로 답했다 — 휴장일이면 그대로 맞다. 최근이면 출처 지연일 수 있어 짧게.
+        return _TTL_GAP_RECENT if (today - day).days <= _GAP_RECENT_DAYS else _TTL_SETTLED
+
+    return sc.get_or_fetch(key, lambda: _last_close_on_or_before(sym, day),
+                           ttl=_TTL_SETTLED, ttl_of=ttl_of, neg_ttl=60, label=f"그날 종가 {sym} {day}")
+
+
+def _live_price(sym: str) -> Optional[float]:
+    from backend.services.live_quotes import get_quote, DEFAULT_MAX_AGE
+    try:
+        q = get_quote(sym, max_age=DEFAULT_MAX_AGE, backfill=False, interval="5m")
+    except Exception as e:
+        logger.warning("[close-on] %s 실시간가 조회 실패: %s", sym, e)
+        return None
+    try:
+        px = float((q or {}).get("price"))
+    except (TypeError, ValueError):
+        return None
+    return px if px > 0 else None
+
+
+def _md(d: date, today: date) -> str:
+    """'11/28' — 올해가 아니면 '2019/1/2' (화면 lib/tradeEntry.shortDate 와 같은 표기)."""
+    return f"{d.month}/{d.day}" if d.year == today.year else f"{d.year}/{d.month}/{d.day}"
+
+
+def close_on(sym: str, day: date, *, label: str = "", now: Optional[datetime] = None) -> dict:
+    """{ticker, date_requested, date_used, close, currency, settled, source}.
+
+    source: 'close' (그 날 또는 앞 거래일의 확정 종가) | 'live' (실시간가 — 확정 전 오늘).
+    source='live' 에만 session('pre'|'open'|'post'|'closed') — 화면이 '장중'·'개장 전' 을 가른다.
+    실패는 CloseOnError (문장은 사용자용, 원인은 로그).
+    """
+    from backend.services.markets import get_market, market_of_ticker
+    sym = str(sym).upper().strip()
+    who = label or sym
+    n = now or local_now(sym)
+    today = n.date()
+    if day > today:
+        raise CloseOnError(400, "미래 날짜의 종가는 없습니다 — 오늘이나 지난 날짜를 골라 주세요")
+    # 통화는 화면 시장이 아니라 티커로 (§2.4)
+    currency = get_market(market_of_ticker(sym)).currency
+    settled = is_settled(sym, day, n)
+    base = {"ticker": sym, "date_requested": day.isoformat(), "currency": currency, "settled": settled}
+
+    def live(reason: str) -> dict:
+        px = _live_price(sym)
+        if px is None:
+            logger.warning("[close-on] %s %s %s — 실시간가도 못 받았다", sym, day, reason)
+            raise CloseOnError(503, f"{who} 현재가를 지금 받아오지 못했습니다 — 단가를 직접 입력해 주세요")
+        return {**base, "date_used": today.isoformat(), "close": round_price(px, sym), "source": "live",
+                "session": _session(sym, n)}
+
+    if day == today and _today_is_session(sym, n) and not settled:
+        return live("확정 전")
+
+    got = _cached_close(sym, day, today)
+    if got is None:
+        raise CloseOnError(503, f"{who} {_md(day, today)} 종가를 지금 받아오지 못했습니다 — 단가를 직접 입력해 주세요")
+    used = got.get("date_used")
+    if used != day.isoformat() and day == today and _today_is_session(sym, n):
+        # 마감은 지났는데 출처에 오늘 봉이 아직 없다 — 어제 종가를 오늘 값으로 내지 않는다.
+        return live("확정 뒤인데 오늘 봉이 아직 없다")
+    if used is None or got.get("close") is None:
+        raise CloseOnError(404, f"{_md(day, today)} 이전 2주 안에 {who} 종가가 없습니다 — 단가를 직접 입력해 주세요")
+    if used != day.isoformat() and _session_day(sym, day):
+        # 개장일인데 그날 봉이 없다 (출처 구멍) — 앞 종가를 쓰되 흔적을 남긴다. 화면은 날짜로 말한다.
+        logger.warning("[close-on] %s %s 개장일인데 그날 봉이 없어 %s 종가로 답한다", sym, day, used)
+    return {**base, "date_used": used, "close": round_price(float(got["close"]), sym), "source": "close"}
