@@ -146,7 +146,7 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
     return (
       <div className={`bg-[#060b14] border border-[#1e2d40] rounded px-3 py-2.5 ${className}`}>
         <div className="flex items-center justify-between mb-1.5">
-          <span className="text-[10px] text-[#64748b] font-bold tracking-wider uppercase">
+          <span className="metric-label text-[10px] uppercase">
             효율성 비율 (ER · {d.window ?? 20}일)
           </span>
           <span className="font-mono text-sm font-bold" style={{ color: currentColor }}>
@@ -194,7 +194,7 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
             같은 입력이 Enter 와 다르게 처리된다 (상단 검색과 같은 처리). */}
         <button onMouseDown={e => e.preventDefault()} onClick={() => void search.submit()}
           disabled={search.resolving}
-          className="h-10 md:h-auto px-4 md:px-3 py-2 bg-[#10b981]/10 border border-[#10b981]/25 text-[#10b981] text-sm rounded hover:bg-[#10b981]/18 font-bold whitespace-nowrap disabled:opacity-60">
+          className="btn-primary h-10 md:h-auto px-4 md:px-3 py-2 text-sm whitespace-nowrap">
           {search.resolving ? '확인 중…' : '조회'}
         </button>
       </div>
@@ -203,7 +203,7 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
       {holdingTickers.length > 0 && (
         <div>
           <div className="flex items-center gap-1.5 mb-1.5">
-            <Star className="w-3 h-3 text-[#f59e0b]" />
+            <Star className="w-3 h-3 text-[#94a3b8]" />
             <span className="text-[10px] text-[#64748b] font-bold tracking-widest uppercase">보유 종목</span>
           </div>
           {/* 휴대폰은 40px 높이·넓은 간격 (손가락). 고정폭 글꼴은 코드일 때만 — 한글 이름에
@@ -211,7 +211,7 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
           <div className="flex flex-wrap gap-2 md:gap-1.5">
             {holdingTickers.map(t => (
               <button key={t} onClick={() => setTicker(t)} title={t}
-                className={`h-10 md:h-auto px-3 md:px-2.5 py-1 text-[11px] whitespace-nowrap ${tickerName(t, names) ? '' : 'font-mono'} rounded border ${ticker === t ? 'border-[#f59e0b] text-[#f59e0b] bg-[#f59e0b]/10' : 'border-[#1e2d40] text-[#64748b] hover:text-[#94a3b8]'}`}>
+                className={`chip h-10 md:h-auto px-3 md:px-2.5 py-1 text-[11px] ${tickerName(t, names) ? '' : 'font-mono'} ${ticker === t ? 'chip-on' : ''}`}>
                 {displayTicker(t, names)}
               </button>
             ))}
@@ -225,7 +225,7 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
         <span className="text-[10px] text-[#64748b] font-bold tracking-widest whitespace-nowrap">기간</span>
         {YEAR_OPTIONS.map(y => (
           <button key={y} onClick={() => setYears(y as 1 | 2 | 3 | 5)}
-            className={`flex-1 md:flex-none h-10 md:h-auto px-2.5 py-1 text-[11px] font-mono rounded border transition-colors ${years === y ? 'border-[#10b981] text-[#10b981] bg-[#10b981]/10' : 'border-[#1e2d40] text-[#64748b] hover:text-[#94a3b8]'}`}>
+            className={`chip flex-1 md:flex-none h-10 md:h-auto px-2.5 py-1 text-[11px] font-mono ${years === y ? 'chip-on' : ''}`}>
             {y}Y
           </button>
         ))}
@@ -244,8 +244,8 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
             {indexDisplayName(q.data.ticker) !== q.data.ticker && (
               <span className="text-[11px] font-mono text-[#64748b] -ml-1.5">{q.data.ticker}</span>
             )}
-            <span className="text-[11px] font-bold px-2 py-1 rounded uppercase tracking-wider" style={{ color: currentColor, backgroundColor: `${currentColor}1a` }}>
-              현재 국면: {regimeLabel(current ?? '')}
+            <span className="badge px-2 py-1 text-[11px] uppercase tracking-wider">
+              현재 국면: <span style={{ color: currentColor }}>{regimeLabel(current ?? '')}</span>
             </span>
             {/* 국면·차트가 며칠 종가까지인가. 막 끝난 세션이 DB 에 아직 없으면 주황으로
                 '세션 미반영' 을 밝힌다 — 예전에는 아무 표시 없이 전 세션에서 끝났다 (R-5). */}

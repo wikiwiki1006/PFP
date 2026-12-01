@@ -65,13 +65,13 @@ export default function UserMenu() {
         <div className="flex items-center gap-1.5 max-[379px]:gap-1 sm:gap-2">
           <button
             onClick={() => openAuth('login')}
-            className="inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 max-[379px]:px-1.5 text-[12px] font-medium text-[#94a3b8] transition hover:bg-[#0d1526] hover:text-[#e2e8f0] sm:px-3 sm:text-sm"
+            className="btn-secondary flex-shrink-0 whitespace-nowrap px-2 py-1.5 max-[379px]:px-1.5 text-[12px] sm:px-3 sm:text-sm"
           >
             <LogIn size={15} className="hidden sm:block" /> 로그인
           </button>
           <button
             onClick={() => openAuth('signup')}
-            className="inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#10b981] px-2 py-1.5 max-[379px]:px-1.5 text-[12px] font-semibold text-white transition hover:bg-[#059669] sm:px-3 sm:text-sm"
+            className="btn-primary flex-shrink-0 whitespace-nowrap px-2 py-1.5 max-[379px]:px-1.5 text-[12px] sm:px-3 sm:text-sm"
           >
             <UserPlus size={15} className="hidden sm:block" /> 회원가입
           </button>
@@ -89,7 +89,7 @@ export default function UserMenu() {
         {photo ? (
           <img src={photo} alt="" className="h-7 w-7 rounded-full object-cover" />
         ) : (
-          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#10b981] text-xs font-semibold text-white">
+          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#f1f5f9] text-xs font-bold text-[#0b0f1a]">
             {initial}
           </span>
         )}
@@ -98,7 +98,7 @@ export default function UserMenu() {
       </button>
 
       {open && (
-        <div className="absolute right-0 z-50 mt-2 w-64 overflow-hidden rounded-xl border border-[#1e2d40] bg-[#060b14] shadow-2xl">
+        <div className="absolute right-0 z-50 mt-2 w-64 overflow-hidden rounded-lg border border-[#1e2d40] bg-[#060b14] shadow-2xl">
           <div className="border-b border-[#1e2d40] px-4 py-3">
             <p className="truncate text-sm font-medium text-[#e2e8f0]">{label}</p>
             <p className="mt-0.5 truncate text-xs text-[#4a5568]">
@@ -115,7 +115,7 @@ export default function UserMenu() {
           {features.is_admin && (
             <button
               onClick={() => { setOpen(false); setAdminOpen(true) }}
-              className="flex w-full items-center gap-2 px-4 py-2.5 text-sm text-[#10b981] transition hover:bg-[#0d1526]"
+              className="flex w-full items-center gap-2 px-4 py-2.5 text-sm font-semibold text-[#e2e8f0] transition hover:bg-[#0d1526]"
             >
               <ShieldCheck size={15} /> 관리자 설정
             </button>

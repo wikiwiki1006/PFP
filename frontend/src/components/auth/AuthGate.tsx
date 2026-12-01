@@ -41,13 +41,13 @@ export default function AuthGate({ children, feature = '이 기능', description
     <div className="flex flex-wrap items-center gap-2">
       <button
         onClick={() => openAuth('login')}
-        className="inline-flex items-center gap-1.5 rounded-lg bg-[#10b981] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#059669]"
+        className="btn-primary px-4 py-2 text-sm"
       >
         <LogIn size={15} /> 로그인
       </button>
       <button
         onClick={() => openAuth('signup')}
-        className="inline-flex items-center gap-1.5 rounded-lg border border-[#2d3f56] px-4 py-2 text-sm font-medium text-[#94a3b8] transition hover:border-[#3d5270] hover:bg-[#0d1526]"
+        className="btn-secondary px-4 py-2 text-sm"
       >
         <UserPlus size={15} /> 회원가입
       </button>
@@ -57,7 +57,7 @@ export default function AuthGate({ children, feature = '이 기능', description
   return (
     <>
       {compact ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1e2d40] bg-[#0d1526]/60 px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#1e2d40] bg-[#0d1526]/60 px-4 py-3">
           <div className="flex items-center gap-2.5">
             <Lock size={16} className="shrink-0 text-[#4a5568]" />
             <p className="text-sm text-[#cbd5e1]">로그인 후 사용 가능</p>
@@ -65,7 +65,7 @@ export default function AuthGate({ children, feature = '이 기능', description
           {buttons}
         </div>
       ) : (
-        <div className="m-6 flex flex-col items-center justify-center rounded-2xl border border-[#1e2d40] bg-[#0d1526]/50 px-6 py-14 text-center">
+        <div className="m-6 flex flex-col items-center justify-center rounded-lg border border-[#1e2d40] bg-[#0d1526]/50 px-6 py-14 text-center">
           <div className="mb-4 rounded-full border border-[#1e2d40] bg-[#0d1526] p-3.5">
             <Lock size={22} className="text-[#4a5568]" />
           </div>

@@ -72,13 +72,13 @@ export default function LockedPreview({
           </span>
           <button
             onClick={() => openAuth('login')}
-            className="rounded bg-[#10b981] px-2 py-0.5 text-[10px] font-semibold text-white transition hover:bg-[#059669]"
+            className="btn-primary px-2 py-0.5 text-[10px]"
           >
             로그인
           </button>
           <button
             onClick={() => openAuth('signup')}
-            className="rounded border border-[#2d3f56] px-2 py-0.5 text-[10px] font-medium text-[#94a3b8] transition hover:bg-[#0d1526]"
+            className="btn-secondary px-2 py-0.5 text-[10px]"
           >
             회원가입
           </button>
@@ -101,7 +101,7 @@ export default function LockedPreview({
       {/* 잠금 안내 */}
       <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#0b0f1a]/45 p-3">
         <div
-          className={`pointer-events-auto flex flex-col items-center rounded-xl border border-[#1e2d40] bg-[#060b14]/95 text-center shadow-xl backdrop-blur-sm ${
+          className={`pointer-events-auto flex flex-col items-center rounded-lg border border-[#1e2d40] bg-[#060b14]/95 text-center shadow-xl backdrop-blur-sm ${
             size === 'sm' ? 'gap-2 px-4 py-3' : 'gap-2.5 px-6 py-5'
           }`}
         >
@@ -115,7 +115,7 @@ export default function LockedPreview({
           <div className="mt-0.5 flex items-center gap-1.5">
             <button
               onClick={() => openAuth('login')}
-              className={`inline-flex items-center gap-1 rounded-md bg-[#10b981] font-semibold text-white transition hover:bg-[#059669] ${
+              className={`btn-primary gap-1 ${
                 size === 'sm' ? 'px-2.5 py-1 text-[10px]' : 'px-3 py-1.5 text-[11px]'
               }`}
             >
@@ -123,7 +123,7 @@ export default function LockedPreview({
             </button>
             <button
               onClick={() => openAuth('signup')}
-              className={`inline-flex items-center gap-1 rounded-md border border-[#2d3f56] font-medium text-[#94a3b8] transition hover:border-[#3d5270] hover:bg-[#0d1526] ${
+              className={`btn-secondary gap-1 ${
                 size === 'sm' ? 'px-2.5 py-1 text-[10px]' : 'px-3 py-1.5 text-[11px]'
               }`}
             >
@@ -181,7 +181,7 @@ export function AuthOverlay() {
     <>
       {!hideCard && (
         <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
-          <div className="pointer-events-auto flex flex-col items-center gap-3 rounded-xl border border-[#1e2d40] bg-[#060b14]/95 px-7 py-5 shadow-2xl backdrop-blur-sm">
+          <div className="pointer-events-auto flex flex-col items-center gap-3 rounded-lg border border-[#1e2d40] bg-[#060b14]/95 px-7 py-5 shadow-2xl backdrop-blur-sm">
             <div className="flex items-center gap-2">
               <Lock size={15} className="text-[#10b981]" />
               <span className="text-sm font-bold text-[#e2e8f0]">로그인 후 사용 가능</span>
@@ -189,13 +189,13 @@ export function AuthOverlay() {
             <div className="flex items-center gap-2">
               <button
                 onClick={() => openAuth('login')}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#10b981] px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-[#059669]"
+                className="btn-primary px-4 py-1.5 text-xs"
               >
                 <LogIn size={13} /> 로그인
               </button>
               <button
                 onClick={() => openAuth('signup')}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#2d3f56] px-4 py-1.5 text-xs font-medium text-[#94a3b8] transition hover:border-[#3d5270] hover:bg-[#0d1526]"
+                className="btn-secondary px-4 py-1.5 text-xs"
               >
                 <UserPlus size={13} /> 회원가입
               </button>

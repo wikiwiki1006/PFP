@@ -68,6 +68,85 @@
   .table-row-stripe:hover {
     background-color: #1a2540;
   }
+
+  /* ── 공용 조작 요소 (2026-12 디자인 정리) ─────────────────────────────────
+   *
+   * 버튼·칩·탭이 화면마다 제각각(연한 색 바탕·둥근 알약·보라/파랑 강조)이라
+   * 한 벌로 모았다. 규칙:
+   *   · 주요 동작(btn-primary)은 다크에서 **흰 바탕 + 검은 굵은 글씨**, 라이트에서 그 반대
+   *     (light-theme-manual.css). 그라데이션·연한 색 바탕은 쓰지 않는다.
+   *   · 보조 동작(btn-secondary)·칩(chip)·표지(badge)는 1px 테두리 + 중립색 글자.
+   *   · 선택 상태(chip-on)는 진한 단색 바탕 + 반전 굵은 글씨. 탭은 아래 2px 선 + 굵은 글씨.
+   *   · 모서리는 버튼·칩 6px(rounded-md), 카드 8px(rounded-lg). 알약(rounded-full)은
+   *     점·아바타·진행 막대에만 둔다.
+   *   · 색은 의미가 있을 때만: 상승·주요=초록, 하락=빨강, 경고=호박. 장식 색은 쓰지 않는다.
+   * 라이트 값은 light-theme-manual.css 에 같은 이름으로 있다 — 둘을 같이 고친다.
+   */
+  /* 색은 @apply 가 아니라 일반 선언으로 쓴다 — `@apply text-[#cbd5e1]` 는 그 유틸리티를 겨냥한
+     `[data-theme="dark"] .text-\[\#cbd5e1\] { … !important }` 재정의까지 함께 끌어와
+     `.chip-on` 같은 선택 상태를 덮어 버렸다(선택 칩이 흰 바탕에 흰 글씨). */
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md border font-bold transition-colors
+           disabled:cursor-not-allowed disabled:opacity-40;
+    background-color: #f1f5f9; color: #0a0a0a; border-color: transparent;
+  }
+  .btn-primary:hover:not(:disabled) { background-color: #ffffff; }
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md border font-semibold transition-colors
+           disabled:cursor-not-allowed disabled:opacity-40;
+    background-color: transparent; color: #e2e8f0; border-color: #2d3f56;
+  }
+  .btn-secondary:hover:not(:disabled) { background-color: #111827; border-color: #3d5270; }
+  /* 위험 동작(삭제·탈퇴): 테두리는 중립, 글자만 빨강 */
+  .btn-danger {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md border font-semibold transition-colors
+           disabled:cursor-not-allowed disabled:opacity-40;
+    background-color: transparent; color: #ef4444; border-color: #2d3f56;
+  }
+  .btn-danger:hover:not(:disabled) { background-color: #111827; border-color: #ef4444; }
+  /* 칩: 선택지·필터·종목 표식. 선택되면 chip-on 을 덧붙인다. */
+  .chip {
+    @apply inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md border font-medium transition-colors
+           disabled:cursor-not-allowed disabled:opacity-40;
+    background-color: transparent; color: #cbd5e1; border-color: #2d3f56;
+  }
+  .chip:hover:not(:disabled) { color: #f1f5f9; border-color: #3d5270; }
+  .chip.chip-on, .chip.chip-on:hover:not(:disabled) {
+    @apply font-bold;
+    background-color: #f1f5f9; color: #0a0a0a; border-color: #f1f5f9;
+  }
+  /* 탭: 밑줄형. 선택되면 tab-on. */
+  .tab {
+    @apply whitespace-nowrap border-b-2 font-semibold transition-colors;
+    color: #94a3b8; border-color: transparent;
+  }
+  .tab:hover { color: #e2e8f0; }
+  .tab.tab-on, .tab.tab-on:hover {
+    @apply font-bold;
+    color: #f1f5f9; border-color: #f1f5f9;
+  }
+  /* 표지(배지): 상태·구분 표시. 바탕 없이 테두리 + 글자. 의미 색은 글자에만. */
+  .badge {
+    @apply inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[11px] font-bold leading-tight;
+    color: #e2e8f0; border-color: #2d3f56;
+  }
+  .badge.badge-up    { color: #10b981; }
+  .badge.badge-down  { color: #ef4444; }
+  .badge.badge-warn  { color: #f59e0b; }
+  .badge.badge-muted { color: #94a3b8; font-weight: 600; }
+  /* 안내 상자: 연한 색 바탕 대신 카드색 바탕 + 왼쪽 3px 선 */
+  .note {
+    @apply rounded-md border border-l-[3px];
+    background-color: #0d1526; color: #cbd5e1; border-color: #1e2d40;
+  }
+  .note.note-warn { border-left-color: #f59e0b; }
+  .note.note-err  { border-left-color: #ef4444; }
+  .note.note-ok   { border-left-color: #10b981; }
+  /* 지표 칸 제목: 굵은 중립색 */
+  .metric-label {
+    @apply font-bold tracking-wide;
+    color: #cbd5e1;
+  }
 }
 
 /* Recharts custom styles */

@@ -338,7 +338,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
           한국어는 어절 단위로 줄을 바꾼다 (break-keep 은 상속 — 패널에 한 번). 기본값(word-break: normal)은
           360px 에서 '넘어가도 됩니|다' '거래 이|력' 처럼 어절 가운데서 끊었다 (모바일 최종 점검).
           한 어절이 칸보다 길 때만 anywhere 가 끊어 넘치지 않게 한다. */}
-      <div className="flex max-h-[calc(100dvh-2rem)] w-full max-w-3xl flex-col rounded-2xl border border-[#1e2d40] bg-[#060b14] shadow-2xl md:max-h-[88vh] break-keep [overflow-wrap:anywhere]">
+      <div className="flex max-h-[calc(100dvh-2rem)] w-full max-w-3xl flex-col rounded-lg border border-[#1e2d40] bg-[#060b14] shadow-2xl md:max-h-[88vh] break-keep [overflow-wrap:anywhere]">
         {/* 헤더 */}
         <div className="flex flex-shrink-0 items-center justify-between border-b border-[#1e2d40] px-6 py-4 [@media(max-height:480px)]:py-2">
           <div>
@@ -371,13 +371,13 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
                   <div className={cn(
                     'flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full text-[11px] font-bold transition-colors',
                     done ? 'bg-[#10b981] text-white'
-                      : now ? 'bg-[#10b981] text-white'
+                      : now ? 'bg-[#f1f5f9] text-[#0b0f1a]'
                       : 'border border-[#2d3f56] text-[#4a5568]',
                   )}>
                     {done ? <Check size={13} /> : n}
                   </div>
-                  <span className={cn('text-[11px] font-medium whitespace-nowrap',
-                    now ? 'text-[#e2e8f0]' : done ? 'text-[#10b981]' : 'text-[#4a5568]')}>
+                  <span className={cn('text-[11px] whitespace-nowrap',
+                    now ? 'font-bold text-[#e2e8f0]' : done ? 'font-medium text-[#cbd5e1]' : 'font-medium text-[#4a5568]')}>
                     {label}
                   </span>
                   {n === 1 && (
@@ -409,8 +409,8 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
                     // 행의 기본 날짜를 고른 시장의 현지 날짜로 다시 만든다 (P-12).
                     onClick={() => { setMarket(m); setRows([emptyRow(m)]); setStep(1) }}
                     className={cn(
-                      'rounded-xl border-2 px-4 py-5 text-left transition',
-                      'border-[#2d3f56] hover:border-[#10b981] hover:bg-[#10b981]/5',
+                      'rounded-lg border-2 px-4 py-5 text-left transition',
+                      'border-[#2d3f56] hover:border-[#f1f5f9] hover:bg-[#111827]',
                     )}
                   >
                     <div className="text-sm font-bold text-[#e2e8f0]">{MARKETS[m].label}</div>
@@ -421,7 +421,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
                 ))}
               </div>
               <button onClick={onClose}
-                      className="mt-5 rounded-lg border border-[#2d3f56] px-5 py-2 text-sm font-medium text-[#94a3b8] transition hover:bg-[#0d1526]">
+                      className="btn-secondary mt-5 px-5 py-2 text-sm">
                 취소
               </button>
             </div>
@@ -440,11 +440,11 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
               </p>
               <div className="mt-6 flex gap-2">
                 <button onClick={onClose}
-                        className="rounded-lg border border-[#2d3f56] px-5 py-2.5 text-sm font-medium text-[#94a3b8] transition hover:bg-[#0d1526]">
+                        className="btn-secondary px-5 py-2.5 text-sm">
                   취소
                 </button>
                 <button onClick={() => setStep(1)}
-                        className="rounded-lg bg-[#dc2626] px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-[#b91c1c]">
+                        className="btn-danger px-5 py-2.5 text-sm">
                   삭제하고 계속
                 </button>
               </div>
@@ -466,7 +466,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
               </div>
 
               {rows.map((r, i) => (
-                <div key={i} className="relative rounded-xl border border-[#1e2d40] bg-[#0b1220]/40 p-2.5 sm:border-0 sm:bg-transparent sm:p-0">
+                <div key={i} className="relative rounded-lg border border-[#1e2d40] bg-[#0b1220]/40 p-2.5 sm:border-0 sm:bg-transparent sm:p-0">
                   {/* 종목 한 건 = 카드 하나.
                       모바일은 2×2(종목·수량 / 단가·매수일)로 놓아 좌우로 밀 일이 없고,
                       종목을 추가하면 카드가 아래로 쌓여 세로 스크롤만으로 등록된다.
@@ -548,7 +548,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
                                 title={s.name || s.ticker}
                                 onMouseDown={e => e.preventDefault()}
                                 onClick={() => pickSuggestion(i, s)}
-                                className="rounded border border-[#1e2d40] px-2 py-0.5 text-[11px] text-[#cbd5e1] transition hover:border-[#10b981]/50 hover:text-[#e2e8f0]">
+                                className="chip px-2 py-0.5 text-[11px]">
                           {selectionLabel(market, s.ticker, s.name)}
                         </button>
                       ))}
@@ -570,23 +570,23 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
               ))}
 
               <button onClick={() => setRows(rs => [...rs, emptyRow(market)])}
-                      className="flex items-center gap-1.5 rounded-lg border border-dashed border-[#1e2d40] px-3 py-2 text-xs text-[#7d8ca3] transition hover:border-[#10b981]/50 hover:text-[#cbd5e1]">
+                      className="flex items-center gap-1.5 rounded-md border border-dashed border-[#2d3f56] px-3 py-2 text-xs font-semibold text-[#94a3b8] transition hover:border-[#3d5270] hover:text-[#e2e8f0]">
                 <Plus size={13} /> 종목 추가
               </button>
 
               {/* 같은 종목 두 줄 — 예전에는 서버가 뒤 줄로 덮어써 보유가 5주인데 거래 내역은
                   25주였다 (ISSUES P-3). 조용히 합치지 않고, 합친 결과를 줄에 보여 준다. */}
               {dups.map(d => (
-                <div key={d.ticker} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#f59e0b]/40 bg-[#f59e0b]/10 px-3 py-2 text-xs text-[#f59e0b]">
+                <div key={d.ticker} className="note note-warn flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
                   <span>{d.label} 이(가) {d.rows.length}줄에 있습니다. 한 종목은 한 줄로 등록합니다.</span>
                   <button onClick={() => mergeDup(d.ticker)}
-                          className="flex items-center gap-1 rounded border border-[#f59e0b]/50 px-2 py-1 font-semibold hover:bg-[#f59e0b]/15">
+                          className="btn-secondary gap-1 px-2 py-1 text-xs">
                     <Merge size={12} /> 한 줄로 합치기
                   </button>
                 </div>
               ))}
               {mergeNote && (
-                <p className="rounded-lg border border-[#10b981]/30 bg-[#10b981]/5 px-3 py-2 text-[11px] leading-relaxed text-[#10b981]">
+                <p className="note note-ok px-3 py-2 text-[11px] leading-relaxed">
                   {mergeNote}
                 </p>
               )}
@@ -642,7 +642,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
               </div>
 
               {error && (
-                <div className="rounded-lg border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-300">
+                <div className="note note-err px-3 py-2 text-xs">
                   {error}
                 </div>
               )}
@@ -664,7 +664,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
             <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-2 sm:flex sm:justify-between">
             <button
               onClick={() => (step === 1 ? onClose() : setStep(1))}
-              className="h-11 whitespace-nowrap rounded-lg border border-[#2d3f56] px-5 text-sm font-medium text-[#94a3b8] transition hover:bg-[#0d1526] sm:h-auto sm:px-4 sm:py-2">
+              className="btn-secondary h-11 whitespace-nowrap px-5 text-sm sm:h-auto sm:px-4 sm:py-2">
               {step === 1 ? '취소' : '이전'}
             </button>
 
@@ -681,7 +681,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
                 <button
                   onClick={() => { setError(''); setStep(2) }}
                   disabled={!canNext}
-                  className="flex h-11 w-full flex-shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-[#10b981] px-5 text-sm font-semibold text-white transition hover:bg-[#059669] disabled:opacity-50 sm:h-auto sm:w-auto sm:py-2">
+                  className="btn-primary h-11 w-full flex-shrink-0 whitespace-nowrap px-5 text-sm sm:h-auto sm:w-auto sm:py-2">
                   다음 <ArrowRight size={15} />
                 </button>
               </div>
@@ -689,7 +689,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
               <button
                 onClick={() => { void submit() }}
                 disabled={busy || (filled.length === 0 && cashNum <= 0)}
-                className="flex h-11 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-[#10b981] px-5 text-sm font-semibold text-white transition hover:bg-[#059669] disabled:opacity-50 sm:h-auto sm:w-auto sm:py-2">
+                className="btn-primary h-11 w-full whitespace-nowrap px-5 text-sm sm:h-auto sm:w-auto sm:py-2">
                 {busy ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />}
                 포트폴리오 등록 완료
               </button>

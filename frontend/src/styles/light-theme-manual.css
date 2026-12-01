@@ -166,3 +166,49 @@
 [data-theme="light"] .text-emerald-400 { color: #047857 !important; }
 [data-theme="light"] .text-amber-400   { color: #b45309 !important; }
 [data-theme="light"] .text-red-400     { color: #dc2626 !important; }
+
+/* ── 공용 조작 요소 (index.css 의 .btn-primary 등) ───────────────────────────
+   다크가 원본이다(흰 바탕 + 검은 글씨). 라이트는 그 반전 — 검은 바탕 + 흰 글씨.
+   이 클래스들은 Tailwind 임의값 클래스가 아니라 생성기(gen-light-theme.py)가 못 보므로 여기서 맞춘다.
+   이 파일은 index.css 의 components 보다 **앞에** 끼워지므로 특이도로 이겨야 한다 — 선택 상태는
+   index.css 가 `.chip.chip-on`(0,2,0) 으로 쓰니 여기서는 `[data-theme="light"] .chip.chip-on`(0,3,0) 이다.
+   index.css 의 정의와 같은 이름·같은 순서로 둔다. */
+[data-theme="light"] .btn-primary {
+  background-color: #0a0a0a; color: #ffffff; border-color: #0a0a0a;
+}
+[data-theme="light"] .btn-primary:hover:not(:disabled) { background-color: #262626; }
+[data-theme="light"] .btn-secondary {
+  background-color: #ffffff; color: #111827; border-color: #c2ccdb;
+}
+[data-theme="light"] .btn-secondary:hover:not(:disabled) { background-color: #f1f4f9; border-color: #9aa8bb; }
+[data-theme="light"] .btn-danger {
+  background-color: #ffffff; color: #b91c1c; border-color: #c2ccdb;
+}
+[data-theme="light"] .btn-danger:hover:not(:disabled) { background-color: #fef2f2; border-color: #dc2626; }
+
+[data-theme="light"] .chip {
+  background-color: #ffffff; color: #334155; border-color: #c9d2e0;
+}
+[data-theme="light"] .chip:hover:not(:disabled) { color: #0f172a; border-color: #9aa8bb; }
+[data-theme="light"] .chip.chip-on,
+[data-theme="light"] .chip.chip-on:hover:not(:disabled) {
+  background-color: #0a0a0a; color: #ffffff; border-color: #0a0a0a;
+}
+
+[data-theme="light"] .tab { color: #5b6a80; border-color: transparent; }
+[data-theme="light"] .tab:hover { color: #111827; }
+[data-theme="light"] .tab.tab-on,
+[data-theme="light"] .tab.tab-on:hover { color: #0a0a0a; border-color: #0a0a0a; }
+
+[data-theme="light"] .badge { color: #111827; border-color: #c9d2e0; }
+[data-theme="light"] .badge.badge-up    { color: #059669; }
+[data-theme="light"] .badge.badge-down  { color: #dc2626; }
+[data-theme="light"] .badge.badge-warn  { color: #b45309; }
+[data-theme="light"] .badge.badge-muted { color: #5b6a80; }
+
+[data-theme="light"] .note { background-color: #f6f8fb; border-color: #dfe5ee; color: #334155; }
+[data-theme="light"] .note.note-warn { border-left-color: #c2740a; }
+[data-theme="light"] .note.note-err  { border-left-color: #dc2626; }
+[data-theme="light"] .note.note-ok   { border-left-color: #059669; }
+
+[data-theme="light"] .metric-label { color: #1f2937; }

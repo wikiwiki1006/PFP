@@ -203,7 +203,7 @@ export default function TourOverlay() {
       <div
         ref={cardRef}
         data-tour-card={place.mode}
-        className="absolute rounded-xl border border-[#2d3f56] bg-[#0b1220] p-4 shadow-2xl"
+        className="absolute rounded-lg border border-[#2d3f56] bg-[#0b1220] p-4 shadow-2xl"
         style={cardStyle}
       >
         {/* 화살표 */}
@@ -220,7 +220,7 @@ export default function TourOverlay() {
         )}
 
         <div className="mb-1 flex items-start justify-between gap-2">
-          <div className="text-[11px] font-bold tracking-wider text-[#10b981]">
+          <div className="text-[11px] font-bold tracking-wider text-[#94a3b8]">
             {step + 1} / {total}
           </div>
           <button onClick={skip} aria-label="안내 건너뛰기"
@@ -238,16 +238,16 @@ export default function TourOverlay() {
         <div className="mt-4 flex flex-wrap items-center gap-2">
           {step > 0 && (
             <button onClick={prev}
-                    className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[#2d3f56] px-3 py-2 text-xs text-[#94a3b8] transition hover:bg-[#111827]">
+                    className="btn-secondary shrink-0 gap-1 whitespace-nowrap px-3 py-2 text-xs">
               <ChevronLeft size={14} /> 이전
             </button>
           )}
           <button onClick={skip}
-                  className="shrink-0 whitespace-nowrap rounded-lg px-3 py-2 text-xs text-[#64748b] transition hover:text-[#94a3b8]">
+                  className="shrink-0 whitespace-nowrap rounded-md px-3 py-2 text-xs font-semibold text-[#64748b] transition hover:text-[#94a3b8]">
             건너뛰기
           </button>
           <button onClick={next}
-                  className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-[#10b981] px-4 py-2 text-xs font-bold text-white transition hover:bg-[#059669]">
+                  className="btn-primary ml-auto shrink-0 gap-1 whitespace-nowrap px-4 py-2 text-xs">
             {isLast ? '등록 시작' : '다음'}
             {!isLast && <ChevronRight size={14} />}
           </button>

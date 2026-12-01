@@ -66,11 +66,7 @@ export default function TimingEngine({ holdings }: TimingEngineProps) {
           <button
             key={t.label}
             onClick={() => setTab(i)}
-            className={`flex-1 min-w-0 md:flex-none px-1 md:px-3 py-2.5 md:py-2 text-center md:text-left rounded-t border-b-2 transition-colors ${
-              tab === i
-                ? 'border-[#10b981] text-[#e2e8f0] bg-[#0a1525]'
-                : 'border-transparent text-[#64748b] hover:text-[#94a3b8]'
-            }`}
+            className={`tab flex-1 min-w-0 md:flex-none px-1 md:px-3 py-2.5 md:py-2 text-center md:text-left ${tab === i ? 'tab-on' : ''}`}
           >
             <div className="md:hidden text-[13px] font-bold leading-tight whitespace-nowrap [word-break:keep-all]">{t.short}</div>
             <div className="hidden md:block text-[12px] font-bold leading-tight">{t.label}</div>

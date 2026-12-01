@@ -52,8 +52,8 @@ function Seg<T extends string>({ items, value, onChange, label }: {
         <button key={v} type="button" onClick={() => onChange(v)} aria-pressed={value === v}
           className={`h-10 flex-1 min-w-0 px-1 text-[13px] whitespace-nowrap border transition-colors first:rounded-l last:rounded-r -ml-px first:ml-0 ${
             value === v
-              ? 'relative z-[1] border-[#10b981] text-[#10b981] bg-[#10b981]/10 font-bold'
-              : 'border-[#1e2d40] text-[#64748b]'
+              ? 'relative z-[1] border-[#f1f5f9] bg-[#f1f5f9] text-[#0b0f1a] font-bold'
+              : 'border-[#2d3f56] text-[#cbd5e1]'
           }`}>
           {text}
         </button>
@@ -203,8 +203,8 @@ function Chip({ label, checked, onChange, color }: {
       // 꺼진 상태는 클래스로 — 라이트 테마(light-theme.css)가 클래스 색만 바꾼다. 켜진 색은 지표 색 그대로.
       // 켜짐은 색만으로 가르지 않는다: ✓ · 굵은 글씨 · 진한 테두리. '중앙선'(회색)은 색만으로는
       // 꺼진 칩과 구별되지 않았다 (모바일 검수 timing-new-03).
-      className={`h-10 px-3 rounded-full border text-[13px] whitespace-nowrap transition-colors ${checked ? 'font-bold' : 'border-[#1e2d40] text-[#64748b]'}`}
-      style={checked ? { color, borderColor: color, background: `${color}26` } : undefined}>
+      className={`chip h-10 px-3 text-[13px] ${checked ? 'font-bold' : ''}`}
+      style={checked ? { color, borderColor: color } : undefined}>
       {checked && <span aria-hidden className="mr-1">✓</span>}{label}
     </button>
   )
@@ -478,7 +478,7 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
     const RANGES = MOBILE_RANGES.map(([k, label]) => [k, label] as const)
     const resetBtn = (
       <button type="button" onClick={() => setResetN(n => n + 1)} aria-label="확대·이동 되돌리기"
-        className="h-10 shrink-0 px-2.5 flex flex-nowrap items-center gap-1 rounded border border-[#1e2d40] text-[13px] text-[#94a3b8] active:text-[#e2e8f0]">
+        className="btn-secondary h-10 shrink-0 px-2.5 text-[13px]">
         <RotateCcw className="w-4 h-4" aria-hidden /><span>맞춤</span>
       </button>
     )
@@ -501,12 +501,12 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
         <div className="flex flex-nowrap items-center gap-2 mb-2">
           <Seg label="기간" items={RANGES} value={mobileRange} onChange={pickRange} />
           <button type="button" onClick={() => setResetN(n => n + 1)} aria-label="확대·이동 되돌리기" title="처음 보기로 되돌리기"
-            className="w-11 h-10 shrink-0 flex items-center justify-center rounded border border-[#1e2d40] text-[#94a3b8] active:text-[#e2e8f0]">
+            className="btn-secondary w-11 h-10 shrink-0">
             <RotateCcw className="w-4 h-4" />
           </button>
           <button type="button" onClick={() => { setFull(true); setFullChips(false) }} aria-label="차트 전체 화면" title="전체 화면"
             disabled={!q.data || chartData.length === 0}
-            className="w-11 h-10 shrink-0 flex items-center justify-center rounded border border-[#10b981]/40 text-[#10b981] bg-[#10b981]/10 disabled:opacity-40">
+            className="btn-secondary w-11 h-10 shrink-0">
             <Maximize2 className="w-4 h-4" />
           </button>
         </div>
@@ -519,7 +519,7 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
           <div className="flex flex-nowrap items-center justify-end gap-2 text-[12px] leading-tight">
             <AsOfBadge data={q.data} />
             {q.isFetching
-              ? <span className="text-[#10b981]">계산 중…</span>
+              ? <span className="text-[#94a3b8]">계산 중…</span>
               : q.data && <span className="font-mono font-bold" style={{ color: zColor }}>Z {q.data.current_z.toFixed(2)}</span>}
           </div>
           {chips}
@@ -537,11 +537,11 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
                 <div className="order-2 sm:order-3 flex flex-nowrap items-center gap-1.5">
                   {resetBtn}
                   <button type="button" onClick={() => setFullChips(v => !v)} aria-pressed={fullChips} aria-label="지표·봉 단위 펼치기"
-                    className={`h-10 shrink-0 px-2.5 flex flex-nowrap items-center gap-1 rounded border text-[13px] ${fullChips ? 'border-[#10b981] text-[#10b981] bg-[#10b981]/10' : 'border-[#1e2d40] text-[#94a3b8]'}`}>
+                    className={`chip h-10 shrink-0 px-2.5 text-[13px] ${fullChips ? 'chip-on' : ''}`}>
                     <SlidersHorizontal className="w-4 h-4" aria-hidden /><span>지표</span>
                   </button>
                   <button type="button" onClick={() => setFull(false)} aria-label="전체 화면 닫기"
-                    className="w-11 h-11 shrink-0 flex items-center justify-center rounded text-[#e2e8f0] bg-[#1e2d40]/60">
+                    className="btn-secondary w-11 h-11 shrink-0">
                     <X className="w-5 h-5" />
                   </button>
                 </div>
@@ -635,8 +635,8 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
               <button key={m} onClick={() => setWeeklyMode(m)}
                 className={`px-1.5 py-0.5 text-[10px] border transition-colors first:rounded-l last:rounded-r ${
                   weeklyMode === m
-                    ? 'border-[#10b981] text-[#10b981] bg-[#10b981]/10'
-                    : 'border-[#1e2d40] text-[#374151] hover:text-[#64748b] hover:border-[#374151]'
+                    ? 'border-[#f1f5f9] bg-[#f1f5f9] text-[#0b0f1a] font-bold'
+                    : 'border-[#2d3f56] text-[#94a3b8] hover:text-[#e2e8f0] hover:border-[#3d5270]'
                 }`}>
                 {m === 'daily' ? '일봉' : m === 'weekly' ? '주봉' : '자동'}
               </button>
@@ -645,7 +645,7 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
           {weeklyMode === 'auto' && (
             <span className="text-[10px] text-[#374151]">({isWeekly ? '주봉' : '일봉'})</span>
           )}
-          {q.isFetching && <span className="text-[10px] text-[#10b981]">계산 중…</span>}
+          {q.isFetching && <span className="text-[10px] text-[#94a3b8]">계산 중…</span>}
           {/* 차트가 며칠 종가까지인가 — 막 끝난 세션의 일봉이 아직 없으면 주황 (R-5). */}
           <span className="ml-auto flex items-center gap-2">
             <AsOfBadge data={q.data} />

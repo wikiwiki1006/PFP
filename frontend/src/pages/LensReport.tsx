@@ -223,7 +223,8 @@ function headerCardMetrics(headerContent: string): HeaderMetric[] {
 }
 
 const TONE_SCREEN: Record<MetricTone, string> = {
-  pos: '#10b981', neg: '#ef4444', hold: '#f59e0b', price: '#60a5fa', plain: '#94a3b8',
+  // 현재가(price)는 의미 색이 아니다 — 중립으로 (장식용 파랑 제거).
+  pos: '#10b981', neg: '#ef4444', hold: '#f59e0b', price: '#94a3b8', plain: '#94a3b8',
 }
 // PDF 는 흰 바탕이다 — 화면색(어두운 바탕용)은 흐려서 안 읽힌다.
 const TONE_PDF: Record<MetricTone, string> = {
@@ -444,9 +445,9 @@ function SharedCacheBadge({ info }: { info: CacheInfo | null | undefined }) {
     <span
       data-testid="shared-cache-note"
       title={abs ? `생성 시각 ${abs}` : undefined}
-      className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded border border-[#f59e0b]/30 bg-[#f59e0b]/10 text-[#fbbf24] font-medium whitespace-nowrap"
+      className="badge badge-warn text-[10px] font-medium"
     >
-      {note}{abs && <span className="text-[#a3a3a3] font-normal">· {abs}</span>}
+      {note}{abs && <span className="text-[#94a3b8] font-normal">· {abs}</span>}
     </span>
   )
 }
@@ -486,7 +487,7 @@ function ProgressBar({ progress, elapsedMs, type }: {
           className="h-full rounded-full transition-all duration-500"
           style={{
             width: `${progress}%`,
-            background: 'linear-gradient(90deg, #10b981, #059669)',
+            background: '#10b981',
           }}
         />
       </div>
@@ -534,13 +535,13 @@ function QualityWarningsNotice({ info }: {
     <div
       data-testid="quality-warnings"
       role="note"
-      className="rounded-lg border border-[#f59e0b]/30 bg-[#f59e0b]/10 px-3 py-2.5 space-y-1.5"
+      className="note note-warn px-3 py-2.5 space-y-1.5"
     >
-      <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#fbbf24]">
+      <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#f59e0b]">
         <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
         자동 검사 경고 {warnings.length}건{repaired ? ' — 고쳐 쓴 뒤에도 남은 문제' : ''}
       </div>
-      <div className="text-[10px] text-[#fbbf24] leading-relaxed">
+      <div className="text-[10px] text-[#cbd5e1] leading-relaxed">
         아래 수치·서술은 그대로 믿지 말고 본문과 대조해 확인하세요.
       </div>
       <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-[#cbd5e1] leading-relaxed">
@@ -578,7 +579,7 @@ function ReportSection({ title, content, defaultExpanded = false, sectionIndex }
         style={{ flexWrap: 'nowrap', gap: 8 }}
       >
         <div className="flex items-center gap-2.5 min-w-0" style={{ flexWrap: 'nowrap' }}>
-          <div className="flex-shrink-0 w-5 h-5 rounded-full bg-[#10b981]/20 border border-[#10b981]/30 flex items-center justify-center text-[10px] font-mono text-[#10b981]">
+          <div className="badge badge-muted flex-shrink-0 w-5 h-5 justify-center px-0 text-[10px] font-mono">
             {sectionIndex + 1}
           </div>
           <span className="text-sm font-semibold text-[#f1f5f9] min-w-0 text-left">{sectionTitle(title)}</span>
@@ -942,7 +943,7 @@ function EquityTab() {
       {/* 히스토리 모달 */}
       {showHist && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setShowHist(false)}>
-          <div className="bg-[#0a1628] border border-[#1e2d40] rounded-xl w-full max-w-lg max-h-[70vh] flex flex-col" onClick={e => e.stopPropagation()}>
+          <div className="bg-[#0a1628] border border-[#1e2d40] rounded-lg w-full max-w-lg max-h-[70vh] flex flex-col" onClick={e => e.stopPropagation()}>
             <div className="flex items-center justify-between px-4 py-3 border-b border-[#1e2d40]">
               <span className="text-sm font-bold text-[#e2e8f0]">과거 주식 레포트</span>
               <button onClick={() => setShowHist(false)} aria-label="닫기" className="text-[#64748b] hover:text-[#e2e8f0] max-md:w-10 max-md:h-10 max-md:-my-2 max-md:-mr-2">
@@ -970,7 +971,7 @@ function EquityTab() {
                   className="w-full text-left px-4 py-3 hover:bg-[#0f172a] transition-colors"
                 >
                   <div className="flex items-center gap-1.5 mb-0.5">
-                    <span className={cn('max-md:flex-shrink-0 text-xs md:text-[9px] md:leading-normal px-1 py-0.5 rounded font-bold', r.model_tier === 'deep' ? 'bg-[#9b59b6]/20 text-[#c084fc]' : 'bg-[#2e75b6]/20 text-[#60a5fa]')}>
+                    <span className={cn('badge max-md:flex-shrink-0 text-xs md:text-[9px] md:leading-normal px-1 py-0.5', r.model_tier === 'deep' ? '' : 'badge-muted')}>
                       {r.model_tier === 'deep' ? '심층' : '기본'}
                     </span>
                     {/* 한국은 종목명 — 파일명에는 코드가 들어 있다 (historyTitle). */}
@@ -1001,7 +1002,7 @@ function EquityTab() {
             onClick={() => requireLogin(() => setShowHist(true))}
             disabled={isRunning}
             title={isAuthed ? '저장된 리포트 보기' : '로그인 후 사용 가능합니다'}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0] hover:border-[#10b981]/40 rounded transition-colors disabled:opacity-40 max-md:!items-center max-md:!min-h-[40px]"
+            className="btn-secondary px-2.5 py-1.5 text-[11px] max-md:!items-center max-md:!min-h-[40px]"
           >
             {isAuthed ? <History className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
             과거 레포트
@@ -1010,15 +1011,10 @@ function EquityTab() {
             <button
               onClick={downloadPDF}
               disabled={pdfBusy}
-              className={cn(
-                'flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] rounded font-bold transition-colors max-md:!items-center max-md:!min-h-[40px]',
-                pdfBusy
-                  ? 'border border-[#1e2d40] text-[#64748b] opacity-50 cursor-not-allowed'
-                  : 'border border-[#10b981]/50 bg-[#10b981]/10 text-[#34d399] hover:bg-[#10b981]/20'
-              )}
+              className="btn-secondary px-2.5 py-1.5 text-[11px] max-md:!items-center max-md:!min-h-[40px]"
             >
               {pdfBusy
-                ? <span className="w-3.5 h-3.5 border-2 border-[#10b981] border-t-transparent rounded-full animate-spin" />
+                ? <span className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />
                 : <Download className="w-3.5 h-3.5" />
               }
               PDF
@@ -1110,8 +1106,8 @@ function EquityTab() {
                 <button key={t} onClick={() => setModelTier(t)} disabled={isRunning || locked}
                   title={locked ? '심층 분석은 현재 사용할 수 없습니다' : undefined}
                   className={cn(
-                    'px-3 py-1.5 text-left rounded font-medium transition-colors min-w-[80px] disabled:opacity-40 disabled:cursor-not-allowed max-md:!min-h-[40px]',
-                    modelTier === t ? 'bg-[#10b981] text-white' : 'bg-[#0b0f1a] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0]'
+                    'chip flex-col !items-start px-3 py-1.5 text-left min-w-[80px] max-md:!min-h-[40px]',
+                    modelTier === t && 'chip-on'
                   )}>
                   <div className="text-[11px] font-bold whitespace-nowrap">{label}</div>
                   {locked && <div className="text-xs md:text-[9px] md:leading-normal opacity-70">사용 불가</div>}
@@ -1125,7 +1121,7 @@ function EquityTab() {
               <button
                 onClick={cancelAnalysis}
                 disabled={cancelMut.isPending}
-                className="flex items-center justify-center gap-1.5 px-3 py-2 max-md:flex-1 bg-[#ef4444]/10 hover:bg-[#ef4444]/20 border border-[#ef4444]/40 text-[#f87171] text-sm font-bold rounded transition-colors disabled:opacity-50 max-md:!items-center max-md:!min-h-[40px]"
+                className="btn-danger px-3 py-2 max-md:flex-1 text-sm font-bold max-md:!items-center max-md:!min-h-[40px]"
               >
                 <Square className="w-3 h-3 fill-current" />
                 중단
@@ -1134,7 +1130,7 @@ function EquityTab() {
             <button
               onClick={() => requireLogin(startAnalysis)}
               disabled={isRunning || !ticker.trim()}
-              className="flex items-center justify-center gap-1.5 px-4 py-2 max-md:flex-1 bg-[#10b981] hover:bg-[#059669] disabled:opacity-50 text-white text-sm font-bold rounded transition-colors max-md:!items-center max-md:!min-h-[40px]"
+              className="btn-primary px-4 py-2 max-md:flex-1 text-sm max-md:!items-center max-md:!min-h-[40px]"
             >
               {isAuthed ? <Play className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
               {isRunning ? '생성 중...' : '리포트 생성'}
@@ -1170,14 +1166,14 @@ function EquityTab() {
               {/* 한국은 종목명만 — 코드는 붙이지 않는다. 이름이 없으면 사전, 거기도
                   없으면 티커. */}
               {market === 'KR' ? (
-                <span className="text-sm font-bold text-[#10b981]">
+                <span className="text-sm font-bold text-[#f1f5f9]">
                   {result.company_name && result.company_name !== result.ticker
                     ? result.company_name
                     : displayTicker(result.ticker, names)}
                 </span>
               ) : (
                 <>
-                  <span className="text-sm font-mono font-bold text-[#10b981]">{result.ticker}</span>
+                  <span className="text-sm font-mono font-bold text-[#f1f5f9]">{result.ticker}</span>
                   {result.company_name && result.company_name !== result.ticker && (
                     <span className="text-sm text-[#94a3b8] ml-2">— {result.company_name}</span>
                   )}
@@ -1438,7 +1434,7 @@ function IndustryTab() {
       {/* 히스토리 모달 */}
       {showHist && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setShowHist(false)}>
-          <div className="bg-[#0a1628] border border-[#1e2d40] rounded-xl w-full max-w-lg max-h-[70vh] flex flex-col" onClick={e => e.stopPropagation()}>
+          <div className="bg-[#0a1628] border border-[#1e2d40] rounded-lg w-full max-w-lg max-h-[70vh] flex flex-col" onClick={e => e.stopPropagation()}>
             <div className="flex items-center justify-between px-4 py-3 border-b border-[#1e2d40]">
               <span className="text-sm font-bold text-[#e2e8f0]">과거 산업 레포트</span>
               <button onClick={() => setShowHist(false)} aria-label="닫기" className="text-[#64748b] hover:text-[#e2e8f0] max-md:w-10 max-md:h-10 max-md:-my-2 max-md:-mr-2">
@@ -1463,7 +1459,7 @@ function IndustryTab() {
                   className="w-full text-left px-4 py-3 hover:bg-[#0f172a] transition-colors"
                 >
                   <div className="flex items-center gap-1.5 mb-0.5">
-                    <span className={cn('max-md:flex-shrink-0 text-xs md:text-[9px] md:leading-normal px-1 py-0.5 rounded font-bold', r.model_tier === 'deep' ? 'bg-[#9b59b6]/20 text-[#c084fc]' : 'bg-[#2e75b6]/20 text-[#60a5fa]')}>
+                    <span className={cn('badge max-md:flex-shrink-0 text-xs md:text-[9px] md:leading-normal px-1 py-0.5', r.model_tier === 'deep' ? '' : 'badge-muted')}>
                       {r.model_tier === 'deep' ? '심층' : '기본'}
                     </span>
                     {/* 파일명이 아니라 산업 이름 (ISSUES Q-26). */}
@@ -1493,7 +1489,7 @@ function IndustryTab() {
             onClick={() => requireLogin(() => setShowHist(true))}
             disabled={isRunning}
             title={isAuthed ? '저장된 리포트 보기' : '로그인 후 사용 가능합니다'}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0] hover:border-[#10b981]/40 rounded transition-colors disabled:opacity-40 max-md:!items-center max-md:!min-h-[40px]"
+            className="btn-secondary px-2.5 py-1.5 text-[11px] max-md:!items-center max-md:!min-h-[40px]"
           >
             {isAuthed ? <History className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
             과거 레포트
@@ -1502,15 +1498,10 @@ function IndustryTab() {
             <button
               onClick={downloadPDF}
               disabled={pdfBusy}
-              className={cn(
-                'flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] rounded font-bold transition-colors max-md:!items-center max-md:!min-h-[40px]',
-                pdfBusy
-                  ? 'border border-[#1e2d40] text-[#64748b] opacity-50 cursor-not-allowed'
-                  : 'border border-[#10b981]/50 bg-[#10b981]/10 text-[#34d399] hover:bg-[#10b981]/20'
-              )}
+              className="btn-secondary px-2.5 py-1.5 text-[11px] max-md:!items-center max-md:!min-h-[40px]"
             >
               {pdfBusy
-                ? <span className="w-3.5 h-3.5 border-2 border-[#10b981] border-t-transparent rounded-full animate-spin" />
+                ? <span className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />
                 : <Download className="w-3.5 h-3.5" />
               }
               PDF
@@ -1535,10 +1526,11 @@ function IndustryTab() {
               }}
               disabled={isRunning}
               className={cn(
-                'text-left p-2.5 rounded border transition-all disabled:opacity-40 disabled:cursor-not-allowed',
+                'text-left p-2.5 rounded-md border transition-colors disabled:opacity-40 disabled:cursor-not-allowed',
+                // 고른 산업은 바탕칠 대신 밝은 테두리
                 selectedId === ind.id
-                  ? 'border-[#10b981]/50 bg-[#10b981]/10'
-                  : 'border-[#1e2d40] hover:border-[#10b981]/30 hover:bg-[#0a1628]',
+                  ? 'border-[#f1f5f9]'
+                  : 'border-[#1e2d40] hover:border-[#3d5270]',
               )}
             >
               {/* 휴대폰: 이모지는 span 이라 전역 줄바꿈 규칙에 걸려 이름 위 줄로 떨어졌고,
@@ -1547,7 +1539,7 @@ function IndustryTab() {
                 <span className="text-sm flex-shrink-0">{ind.icon}</span>
                 <span className={cn(
                   'text-[10px] font-bold truncate min-w-0 max-md:whitespace-normal max-md:leading-snug',
-                  selectedId === ind.id ? 'text-[#34d399]' : 'text-[#94a3b8]',
+                  selectedId === ind.id ? 'text-[#f1f5f9]' : 'text-[#94a3b8]',
                 )}>{ind.name_kr}</span>
               </div>
               <div className="text-xs md:text-[9px] md:leading-normal text-[#475569] truncate max-md:whitespace-normal max-md:line-clamp-2 max-md:leading-snug">{ind.name_en}</div>
@@ -1568,8 +1560,8 @@ function IndustryTab() {
               <button key={t} onClick={() => setModelTier(t)} disabled={isRunning || locked}
                 title={locked ? '심층 분석은 현재 사용할 수 없습니다' : undefined}
                 className={cn(
-                  'px-3 py-1.5 text-left rounded font-medium transition-colors min-w-[80px] disabled:opacity-40 disabled:cursor-not-allowed max-md:!min-h-[40px]',
-                  modelTier === t ? 'bg-[#10b981] text-white' : 'bg-[#0b0f1a] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0]'
+                  'chip flex-col !items-start px-3 py-1.5 text-left min-w-[80px] max-md:!min-h-[40px]',
+                  modelTier === t && 'chip-on'
                 )}>
                 <div className="text-[11px] font-bold whitespace-nowrap">{label}</div>
                 {locked && <div className="text-xs md:text-[9px] md:leading-normal opacity-70">사용 불가</div>}
@@ -1583,7 +1575,7 @@ function IndustryTab() {
             <button
               onClick={cancelAnalysis}
               disabled={cancelMut.isPending}
-              className="flex items-center justify-center gap-1.5 px-3 py-2 max-md:flex-1 bg-[#ef4444]/10 hover:bg-[#ef4444]/20 border border-[#ef4444]/40 text-[#f87171] text-sm font-bold rounded transition-colors disabled:opacity-50 max-md:!items-center max-md:!min-h-[40px]"
+              className="btn-danger px-3 py-2 max-md:flex-1 text-sm font-bold max-md:!items-center max-md:!min-h-[40px]"
             >
               <Square className="w-3 h-3 fill-current" />
               중단
@@ -1592,7 +1584,7 @@ function IndustryTab() {
           <button
             onClick={() => requireLogin(startAnalysis)}
             disabled={isRunning || !selectedId}
-            className="flex items-center justify-center gap-1.5 px-4 py-2 max-md:flex-1 bg-[#10b981] hover:bg-[#059669] disabled:opacity-50 text-white text-sm font-bold rounded transition-colors max-md:!items-center max-md:!min-h-[40px]"
+            className="btn-primary px-4 py-2 max-md:flex-1 text-sm max-md:!items-center max-md:!min-h-[40px]"
           >
             {isAuthed ? <Play className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
             {isRunning ? '생성 중...' : '산업 레포트 생성'}
@@ -1618,7 +1610,7 @@ function IndustryTab() {
           <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
               <span className="text-[10px] text-[#4a5568] font-bold tracking-wider">산업: </span>
-              <span className="text-sm font-bold text-[#34d399]">
+              <span className="text-sm font-bold text-[#f1f5f9]">
                 {result.industry_name_kr || result.industry_id}
               </span>
               {result.industry_name_en && (
@@ -1752,10 +1744,8 @@ function HistoryTab() {
             key={f}
             onClick={() => { setFilter(f); setSelected(null); setViewResult(null) }}
             className={cn(
-              'px-3 py-1 text-[11px] rounded font-bold transition-colors max-md:!min-h-[40px] max-md:px-4',
-              filter === f
-                ? 'bg-[#10b981] text-white'
-                : 'bg-[#0b0f1a] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0]',
+              'chip px-3 py-1 text-[11px] max-md:!min-h-[40px] max-md:px-4',
+              filter === f && 'chip-on',
             )}
           >
             {f === 'all' ? '전체' : f === 'equity' ? '주식' : '산업'}
@@ -1791,22 +1781,18 @@ function HistoryTab() {
               onClick={() => { setSelected(r.name); scrollOnOpenRef.current = true; fileMut.mutate(r.name) }}
               disabled={fileMut.isPending}
               className={cn(
-                'w-full text-left px-4 py-3 rounded border transition-all',
+                'w-full text-left px-4 py-3 rounded-md border transition-colors',
                 selected === r.name
-                  ? 'border-[#10b981]/50 bg-[#0a1628]'
-                  : 'border-[#1e2d40] bg-[#060b14] hover:border-[#10b981]/30 hover:bg-[#0a1628]',
+                  ? 'border-[#f1f5f9] bg-[#0a1628]'
+                  : 'border-[#1e2d40] bg-[#060b14] hover:border-[#3d5270] hover:bg-[#0a1628]',
               )}
             >
               <div className="flex items-center gap-2 mb-1">
-                <span className={cn(
-                  'text-xs md:text-[9px] md:leading-normal px-1.5 py-0.5 rounded font-bold',
-                  isEq  ? 'bg-[#2e75b6]/20 text-[#60a5fa]'
-                  : isInd ? 'bg-[#9b59b6]/20 text-[#c084fc]'
-                  : 'bg-[#64748b]/20 text-[#94a3b8]',
-                )}>
+                {/* 종류·등급 표지는 테두리형 — 색으로 종류를 가르지 않는다 */}
+                <span className="badge text-xs md:text-[9px] md:leading-normal px-1.5 py-0.5">
                   {isEq ? '주식' : isInd ? '산업' : r.type}
                 </span>
-                <span className={cn('text-xs md:text-[9px] md:leading-normal px-1 py-0.5 rounded font-bold', r.model_tier === 'deep' ? 'bg-[#9b59b6]/20 text-[#c084fc]' : 'bg-[#475569]/20 text-[#94a3b8]')}>
+                <span className={cn('badge text-xs md:text-[9px] md:leading-normal px-1 py-0.5', r.model_tier === 'deep' ? '' : 'badge-muted')}>
                   {r.model_tier === 'deep' ? '심층' : '기본'}
                 </span>
                 <span className="text-[10px] text-[#475569]">
@@ -1834,15 +1820,10 @@ function HistoryTab() {
             <button
               onClick={downloadPDF}
               disabled={pdfBusy}
-              className={cn(
-                'flex-shrink-0 flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] rounded font-bold transition-colors max-md:!items-center max-md:!min-h-[40px]',
-                pdfBusy
-                  ? 'border border-[#1e2d40] text-[#64748b] opacity-50 cursor-not-allowed'
-                  : 'border border-[#10b981]/50 bg-[#10b981]/10 text-[#10b981] hover:bg-[#10b981]/20'
-              )}
+              className="btn-secondary flex-shrink-0 px-2.5 py-1.5 text-[11px] max-md:!items-center max-md:!min-h-[40px]"
             >
               {pdfBusy
-                ? <span className="w-3.5 h-3.5 border-2 border-[#10b981] border-t-transparent rounded-full animate-spin" />
+                ? <span className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />
                 : <Download className="w-3.5 h-3.5" />
               }
               PDF
@@ -1893,11 +1874,11 @@ function MacroLinkTab() {
                 href={item.href}
                 target="_blank"
                 rel="noreferrer"
-                className="block bg-[#060b14] border border-[#1e2d40] rounded p-3 hover:border-[#10b981]/40 hover:bg-[#0a1628] transition-all group"
+                className="block bg-[#060b14] border border-[#1e2d40] rounded-md p-3 hover:border-[#3d5270] hover:bg-[#0a1628] transition-colors group"
               >
                 <div className="flex items-center justify-between gap-2 mb-1">
-                  <span className="text-xs font-medium text-[#e2e8f0] group-hover:text-[#10b981] transition-colors">{item.label}</span>
-                  <span className="text-[#1e2d40] group-hover:text-[#10b981] transition-colors">↗</span>
+                  <span className="text-xs font-medium text-[#e2e8f0] group-hover:text-[#f1f5f9] transition-colors">{item.label}</span>
+                  <span className="text-[#64748b] group-hover:text-[#e2e8f0] transition-colors">↗</span>
                 </div>
                 <p className="text-[10px] text-[#4a5568]">{item.desc}</p>
               </a>
@@ -1933,11 +1914,9 @@ export default function LensReport() {
             key={t}
             onClick={() => setTab(i)}
             className={cn(
-              'px-4 py-2.5 text-[11px] font-bold tracking-wider transition-colors',
+              'tab px-4 py-2.5 text-[11px] tracking-wider',
               'max-md:flex-1 max-md:min-w-0 max-md:px-1 max-md:whitespace-nowrap max-md:tracking-normal max-md:!min-h-[44px]',
-              tab === i
-                ? 'text-[#10b981] border-b-2 border-[#10b981]'
-                : 'text-[#4a5568] hover:text-[#64748b]',
+              tab === i && 'tab-on',
             )}
           >
             {t}

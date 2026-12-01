@@ -188,7 +188,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
         className="pointer-events-auto fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
         role="dialog" aria-modal="true" aria-label="회원가입 완료"
       >
-        <div className="modal-panel w-full max-w-md rounded-2xl border border-[#1e2d40] bg-[#060b14] p-6 shadow-2xl">
+        <div className="modal-panel w-full max-w-md rounded-lg border border-[#1e2d40] bg-[#060b14] p-6 shadow-2xl">
           <div className="flex flex-col items-center text-center">
             <CheckCircle2 size={28} className="mb-3 text-[#10b981]" />
             <h2 className="text-lg font-semibold text-[#e2e8f0]">회원가입이 완료되었습니다</h2>
@@ -238,14 +238,14 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
             <button
               onClick={() => finish(false)}
               disabled={!!busy}
-              className="flex-1 rounded-lg border border-[#2d3f56] px-4 py-2.5 text-sm font-medium text-[#94a3b8] transition hover:bg-[#0d1526] disabled:opacity-50"
+              className="btn-secondary flex-1 px-4 py-2.5 text-sm"
             >
               건너뛰기
             </button>
             <button
               onClick={() => finish(true)}
               disabled={!!busy}
-              className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-[#10b981] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#059669] disabled:opacity-50"
+              className="btn-primary flex-1 gap-2 px-4 py-2.5 text-sm"
             >
               {busy === 'profile' && <Loader2 size={15} className="animate-spin" />}
               시작하기
@@ -479,7 +479,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
       aria-label={title}
     >
       <div
-        className="modal-panel w-full max-w-md rounded-2xl border border-[#1e2d40] bg-[#060b14] shadow-2xl"
+        className="modal-panel w-full max-w-md rounded-lg border border-[#1e2d40] bg-[#060b14] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 헤더 */}
@@ -528,7 +528,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
                 <button
                   type="submit"
                   disabled={!!busy}
-                  className="flex h-11 w-full shrink-0 flex-col items-center justify-center rounded-lg bg-[#10b981] text-sm font-bold text-white transition hover:bg-[#059669] disabled:opacity-50 sm:h-auto sm:w-[86px]"
+                  className="btn-primary h-11 w-full shrink-0 flex-col text-sm sm:h-auto sm:w-[86px]"
                 >
                   {busy === 'submit'
                     ? <Loader2 size={18} className="animate-spin" />
@@ -634,8 +634,8 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
 
               {error && <ErrorBox text={error} />}
               {notice && (
-                <div className="flex items-start gap-2 rounded-lg border border-emerald-900/60 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-300">
-                  <CheckCircle2 size={14} className="mt-0.5 shrink-0" />
+                <div className="note note-ok flex items-start gap-2 px-3 py-2 text-xs">
+                  <CheckCircle2 size={14} className="mt-0.5 shrink-0 text-[#10b981]" />
                   <span>{notice}</span>
                 </div>
               )}
@@ -643,7 +643,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
               <button
                 type="submit"
                 disabled={!!busy}
-                className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#10b981] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#059669] disabled:opacity-50"
+                className="btn-primary w-full gap-2 px-4 py-2.5 text-sm"
               >
                 {(busy === 'submit' || busy === 'reset') && <Loader2 size={15} className="animate-spin" />}
                 {mode === 'signup' ? '가입하기' : '재설정 메일 보내기'}
@@ -686,8 +686,8 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
                   : setError('Google 로그인이 아직 설정되지 않았습니다.')}
               />
               {providersStatus === 'error' && (
-                <div className="mt-2 flex items-start gap-2 rounded-lg border border-[#f59e0b]/40 bg-[#f59e0b]/10 px-3 py-2 text-xs text-[#f59e0b]" role="status">
-                  <AlertCircle size={14} className="mt-0.5 shrink-0" />
+                <div className="note note-warn mt-2 flex items-start gap-2 px-3 py-2 text-xs" role="status">
+                  <AlertCircle size={14} className="mt-0.5 shrink-0 text-[#f59e0b]" />
                   <span className="flex-1">{PROVIDERS_ERROR_TEXT}</span>
                   <button
                     type="button"
@@ -705,7 +705,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
           {mode !== 'login' && (
             <div className="mt-4 text-xs">
               <button onClick={() => { setMode('login'); setError(''); setNotice('') }}
-                      className="text-[#10b981] transition hover:text-[#34d399]">
+                      className="font-semibold text-[#cbd5e1] underline underline-offset-2 transition hover:text-[#f1f5f9]">
                 ← 로그인으로 돌아가기
               </button>
             </div>
@@ -758,8 +758,8 @@ function Field({
 
 function ErrorBox({ text }: { text: string }) {
   return (
-    <div className="flex items-start gap-2 rounded-lg border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-300">
-      <AlertCircle size={14} className="mt-0.5 shrink-0" />
+    <div className="note note-err flex items-start gap-2 px-3 py-2 text-xs">
+      <AlertCircle size={14} className="mt-0.5 shrink-0 text-[#ef4444]" />
       <span>{text}</span>
     </div>
   )
@@ -813,11 +813,11 @@ function SocialButton({
       disabled={disabled || pending}
       title={title}
       data-provider-state={state}
-      className={`flex items-center justify-center gap-2 rounded-lg border text-sm font-medium transition ${
+      className={`flex items-center justify-center gap-2 rounded-md border text-sm font-semibold transition ${
         wide ? 'mt-2 w-full px-4 py-2.5' : 'px-3 py-2.5'
       } ${
         enabled
-          ? 'border-[#1e2d40] bg-[#0d1526] text-[#e2e8f0] hover:bg-[#111c2e] disabled:opacity-50'
+          ? 'border-[#2d3f56] bg-transparent text-[#e2e8f0] hover:border-[#3d5270] hover:bg-[#111827] disabled:opacity-50'
           : pending
             ? `${state === 'loading' ? 'cursor-wait' : 'cursor-not-allowed'} border-[#1e2d40] bg-[#0d1526] text-[#4a5568]`
             : 'border-[#1e2d40] bg-[#0d1526] text-[#374151] disabled:opacity-50'

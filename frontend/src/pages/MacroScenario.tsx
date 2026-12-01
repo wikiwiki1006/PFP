@@ -78,11 +78,12 @@ const VERDICT_AGENT_ID = 9
 
 // ── 판정 카드 렌더러 (Agent 9 전용) ──────────────────────────────────────────
 
+// 색은 의미(위험·경고·긍정)에만 쓴다 — 표지는 테두리형(badge), 바탕칠 없음. '정보' 는 중립.
 const VERDICT_COLOR_MAP: Record<string, { border: string; badge: string; text: string }> = {
-  danger:  { border: '#ef4444', badge: 'bg-[#ef4444]/20 text-[#f87171]',  text: 'text-[#f87171]'  },
-  warning: { border: '#f59e0b', badge: 'bg-[#f59e0b]/20 text-[#fbbf24]',  text: 'text-[#fbbf24]'  },
-  success: { border: '#10b981', badge: 'bg-[#10b981]/20 text-[#34d399]',  text: 'text-[#34d399]'  },
-  info:    { border: '#3b82f6', badge: 'bg-[#3b82f6]/20 text-[#60a5fa]',  text: 'text-[#60a5fa]'  },
+  danger:  { border: '#ef4444', badge: 'badge badge-down',  text: 'text-[#ef4444]' },
+  warning: { border: '#f59e0b', badge: 'badge badge-warn',  text: 'text-[#f59e0b]' },
+  success: { border: '#10b981', badge: 'badge badge-up',    text: 'text-[#10b981]' },
+  info:    { border: '#2d3f56', badge: 'badge',             text: 'text-[#e2e8f0]' },
 }
 
 function VerdictCardsDisplay({ cards }: { cards: import('@/types').VerdictCard[] }) {
@@ -94,12 +95,12 @@ function VerdictCardsDisplay({ cards }: { cards: import('@/types').VerdictCard[]
         return (
           <div
             key={i}
-            className="rounded-lg p-4 bg-[#060b14]"
-            style={{ border: `1px solid ${colors.border}40` }}
+            className="rounded-lg p-4 bg-[#060b14] border border-[#1e2d40] border-l-[3px]"
+            style={{ borderLeftColor: colors.border }}
           >
             <div className="flex items-center gap-2 mb-2">
               <span className="text-lg">{card.icon}</span>
-              <span className={`text-xs font-bold px-2 py-0.5 rounded-full ${colors.badge}`}>
+              <span className={`text-xs px-2 py-0.5 ${colors.badge}`}>
                 {card.title}
               </span>
             </div>
@@ -138,7 +139,7 @@ function ProgressBar({ progress, elapsedMs, mode }: { progress: number; elapsedM
           className="h-full rounded-full transition-all duration-500"
           style={{
             width: `${progress}%`,
-            background: 'linear-gradient(90deg, #10b981, #059669)',
+            background: '#10b981',
           }}
         />
       </div>
@@ -181,7 +182,7 @@ function AgentCard({
         className="w-full flex items-center justify-between px-4 py-3 hover:bg-[#0a1628] transition-colors"
       >
         <div className="flex items-center gap-2.5">
-          <div className="w-5 h-5 rounded-full bg-[#10b981]/20 border border-[#10b981]/30 flex items-center justify-center text-[10px] font-mono text-[#10b981]">
+          <div className="badge badge-muted w-5 h-5 justify-center px-0 text-[10px] font-mono">
             {index + 1}
           </div>
           <span className="text-sm font-semibold text-[#f1f5f9]">{agent.name}</span>
@@ -223,10 +224,6 @@ function AgentCard({
 // 특정인의 보유 상태를 전제한 매매 지시라 투자자문업 쪽으로 넘어간다.
 // 지금은 '입력한 종목에 이벤트가 어떤 영향을 주는가' 만 서술한다.
 
-const HORIZON_COLOR: Record<string, string> = {
-  '단기(1개월)': '#f59e0b', '중기(3개월)': '#60a5fa', '장기(1년)': '#10b981',
-}
-
 function ImpactTable({ impacts }: { impacts: Array<Record<string, unknown>> }) {
   const names = useTickerNames()
   const market = useMarket()
@@ -239,11 +236,11 @@ function ImpactTable({ impacts }: { impacts: Array<Record<string, unknown>> }) {
       // 한국은 종목명으로 (사전에 없는 값 — AI 가 지어낸 심볼 등 — 은 받은 그대로).
       label:   a.ticker == null ? '—' : displayTicker(String(a.ticker), names),
       impact:  String(a.impact ?? '—'),
-      pill:    /긍정|POSITIVE/i.test(imp) ? 'bg-[#10b981]/20 text-[#10b981]'
-             : /부정|NEGATIVE/i.test(imp) ? 'bg-[#ef4444]/20 text-[#ef4444]'
-             : 'bg-[#64748b]/20 text-[#94a3b8]',
+      // 영향 표지: 바탕칠 없이 글자색으로만 긍정·부정을 가른다. 시계(단기·중기·장기)는 의미 색이 아니라 중립.
+      pill:    /긍정|POSITIVE/i.test(imp) ? 'badge badge-up'
+             : /부정|NEGATIVE/i.test(imp) ? 'badge badge-down'
+             : 'badge badge-muted',
       horizon,
-      horColor: HORIZON_COLOR[horizon] ?? '#94a3b8',
       reason:  String(a.reason ?? '—'),
     }
   }
@@ -263,11 +260,11 @@ function ImpactTable({ impacts }: { impacts: Array<Record<string, unknown>> }) {
                 <span className={cn('min-w-0 text-sm font-bold text-[#f1f5f9] break-keep', market !== 'KR' && 'font-mono')}>
                   {v.label}
                 </span>
-                <span className={cn('flex-shrink-0 whitespace-nowrap text-xs px-2.5 py-1 rounded-full font-bold', v.pill)}>
+                <span className={cn('flex-shrink-0 text-xs px-2.5 py-1', v.pill)}>
                   {v.impact}
                 </span>
               </div>
-              <div className="text-xs font-semibold whitespace-nowrap" style={{ color: v.horColor }}>{v.horizon}</div>
+              <div className="text-xs font-semibold whitespace-nowrap text-[#94a3b8]">{v.horizon}</div>
               <p className="text-sm text-[#cbd5e1] leading-relaxed break-keep">{v.reason}</p>
             </div>
           )
@@ -292,11 +289,11 @@ function ImpactTable({ impacts }: { impacts: Array<Record<string, unknown>> }) {
                     {v.label}
                   </td>
                   <td className="py-3 px-4">
-                    <span className={cn('text-xs px-2.5 py-1 rounded-full font-bold', v.pill)}>
+                    <span className={cn('text-xs px-2.5 py-1', v.pill)}>
                       {v.impact}
                     </span>
                   </td>
-                  <td className="py-3 px-4 text-xs font-semibold" style={{ color: v.horColor }}>{v.horizon}</td>
+                  <td className="py-3 px-4 text-xs font-semibold text-[#94a3b8]">{v.horizon}</td>
                   <td className="py-3 px-4 text-sm text-[#cbd5e1] leading-relaxed">{v.reason}</td>
                 </tr>
               )
@@ -885,7 +882,7 @@ export default function MacroScenario() {
       {showHist && (
         // p-4: 휴대폰에서 패널이 화면 가장자리에 붙지 않게 (데스크탑은 max-w-lg 라 차이 없음).
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setShowHist(false)}>
-          <div className="bg-[#0a1628] border border-[#1e2d40] rounded-xl w-full max-w-lg max-h-[70vh] flex flex-col" onClick={e => e.stopPropagation()}>
+          <div className="bg-[#0a1628] border border-[#1e2d40] rounded-lg w-full max-w-lg max-h-[70vh] flex flex-col" onClick={e => e.stopPropagation()}>
             <div className="flex items-center justify-between px-4 py-3 border-b border-[#1e2d40]">
               <span className="text-sm font-bold text-[#e2e8f0]">저장된 레포트</span>
               <button onClick={() => setShowHist(false)} aria-label="닫기"
@@ -939,7 +936,7 @@ export default function MacroScenario() {
             onClick={() => requireLogin(() => setShowHist(true))}
             disabled={isRunning}
             title={isAuthed ? '저장된 분석 보기' : '로그인 후 사용 가능합니다'}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0] hover:border-[#10b981]/40 rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed max-md:!items-center max-md:!min-h-[40px]"
+            className="btn-secondary px-2.5 py-1.5 text-[11px] max-md:!items-center max-md:!min-h-[40px]"
           >
             {isAuthed ? <History className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
             과거 레포트
@@ -948,15 +945,10 @@ export default function MacroScenario() {
             <button
               onClick={downloadPDF}
               disabled={pdfBusy}
-              className={cn(
-                'flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] rounded font-bold transition-colors max-md:!items-center max-md:!min-h-[40px]',
-                pdfBusy
-                  ? 'border border-[#1e2d40] text-[#64748b] opacity-50 cursor-not-allowed'
-                  : 'border border-[#059669]/50 bg-[#059669]/10 text-[#34d399] hover:bg-[#059669]/20'
-              )}
+              className="btn-secondary px-2.5 py-1.5 text-[11px] max-md:!items-center max-md:!min-h-[40px]"
             >
               {pdfBusy
-                ? <span className="w-3.5 h-3.5 border-2 border-[#059669] border-t-transparent rounded-full animate-spin" />
+                ? <span className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />
                 : <Download className="w-3.5 h-3.5" />
               }
               PDF
@@ -985,12 +977,13 @@ export default function MacroScenario() {
             <button key={p.label} onClick={() => setEvent(p.event)} disabled={isRunning}
               title={p.description}
               className={cn(
-                'text-left p-2 rounded border transition-all text-xs disabled:opacity-40 disabled:cursor-not-allowed',
+                'text-left p-2 rounded-md border transition-colors text-xs disabled:opacity-40 disabled:cursor-not-allowed',
+                // 고른 카드는 바탕칠 대신 밝은 테두리 + 굵은 제목
                 event === p.event
-                  ? 'border-[#10b981]/50 bg-[#10b981]/10 text-[#34d399]'
-                  : 'border-[#1e2d40] text-[#64748b] hover:border-[#10b981]/30 hover:text-[#94a3b8] hover:bg-[#0a1628]'
+                  ? 'border-[#f1f5f9] text-[#f1f5f9]'
+                  : 'border-[#1e2d40] text-[#94a3b8] hover:border-[#3d5270] hover:text-[#e2e8f0]'
               )}>
-              <span className="font-medium block">{p.label}</span>
+              <span className={cn('block', event === p.event ? 'font-bold' : 'font-medium')}>{p.label}</span>
               {p.description && (
                 // line-clamp 는 display:-webkit-box 라 `block` 을 같이 쓰면 잘리지 않는다.
                 <span className="mt-0.5 text-[10px] leading-snug text-[#475569] line-clamp-2">{p.description}</span>
@@ -1091,11 +1084,11 @@ export default function MacroScenario() {
               {modes.map(m => (
                 <button key={m} onClick={() => setMode(m)} disabled={isRunning}
                   className={cn(
-                    'px-3 py-1.5 text-left rounded font-medium transition-colors min-w-[90px] disabled:opacity-40 disabled:cursor-not-allowed max-md:text-center max-md:!min-h-[40px]',
-                    mode === m ? 'bg-[#10b981] text-white' : 'bg-[#0b0f1a] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0]'
+                    'chip flex-col !items-start px-3 py-1.5 text-left min-w-[90px] max-md:!items-center max-md:text-center max-md:!min-h-[40px]',
+                    mode === m && 'chip-on'
                   )}>
                   <div className="text-[11px] font-bold">{MODE_LABELS[m] ?? m}</div>
-                  <div className={cn('hidden md:block text-[9px] mt-0.5 leading-tight', mode === m ? 'text-emerald-200' : 'text-[#475569]')}>
+                  <div className={cn('hidden md:block text-[9px] mt-0.5 leading-tight', mode === m ? 'text-[#374151]' : 'text-[#64748b]')}>
                     {MODE_DESCRIPTIONS[m]}
                   </div>
                 </button>
@@ -1117,11 +1110,11 @@ export default function MacroScenario() {
                 <button key={m} onClick={() => setModel(m)} disabled={isRunning || locked}
                   title={locked ? '심층 분석은 현재 사용할 수 없습니다' : undefined}
                   className={cn(
-                    'px-3 py-1.5 text-left rounded font-medium transition-colors min-w-[90px] disabled:opacity-40 disabled:cursor-not-allowed max-md:!min-h-[40px]',
-                    model === m ? 'bg-[#10b981] text-white' : 'bg-[#0b0f1a] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0]'
+                    'chip flex-col !items-start px-3 py-1.5 text-left min-w-[90px] max-md:!min-h-[40px]',
+                    model === m && 'chip-on'
                   )}>
                   <div className="text-[11px] font-bold whitespace-nowrap">{label}</div>
-                  <div className={cn('text-xs md:text-[9px] mt-0.5 leading-tight', model === m ? 'text-emerald-200' : 'text-[#475569]')}>
+                  <div className={cn('text-xs md:text-[9px] mt-0.5 leading-tight', model === m ? 'text-[#374151]' : 'text-[#64748b]')}>
                     {locked ? '사용 불가' : limited ? '하루 1회 · ' + desc : desc}
                   </div>
                 </button>
@@ -1133,7 +1126,7 @@ export default function MacroScenario() {
               <button
                 onClick={cancelAnalysis}
                 disabled={cancelMut.isPending}
-                className="flex items-center justify-center gap-1.5 px-3 py-2 bg-[#ef4444]/10 hover:bg-[#ef4444]/20 border border-[#ef4444]/40 text-[#f87171] text-sm font-bold rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed max-md:flex-1 max-md:!items-center max-md:!min-h-[44px]"
+                className="btn-danger px-3 py-2 text-sm font-bold max-md:flex-1 max-md:!items-center max-md:!min-h-[44px]"
               >
                 <Square className="w-3 h-3 fill-current" />
                 중단
@@ -1142,7 +1135,7 @@ export default function MacroScenario() {
             <button
               onClick={() => requireLogin(startAnalysis)}
               disabled={isRunning || !event.trim()}
-              className="flex items-center justify-center gap-1.5 px-4 py-2 bg-[#10b981] hover:bg-[#059669] disabled:opacity-50 text-white text-sm font-bold rounded transition-colors max-md:flex-1 max-md:!items-center max-md:!min-h-[44px]"
+              className="btn-primary px-4 py-2 text-sm max-md:flex-1 max-md:!items-center max-md:!min-h-[44px]"
             >
               {isAuthed ? <Play className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
               {isRunning ? '분석 중...' : '분석 실행'}

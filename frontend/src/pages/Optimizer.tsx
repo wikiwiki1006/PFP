@@ -338,8 +338,8 @@ function OptCard({
 
   return (
     <div className="bg-[#111827] border border-[#1e2d40] rounded-lg overflow-hidden">
-      <div className="px-4 pt-4 pb-3 border-b border-[#1e2d40]"
-        style={{ borderTop: `2px solid ${card.color}` }}>
+      {/* 카드 머리는 중립색이다 — 방식 색(card.color)은 차트·범례·비중 막대에만 쓴다 (2026-12 디자인 정리). */}
+      <div className="px-4 pt-4 pb-3 border-b border-[#1e2d40]">
         <div className="flex items-start justify-between gap-2">
           <div className="flex-1">
             <p className="text-[10px] text-[#64748b]">
@@ -349,8 +349,7 @@ function OptCard({
           </div>
           {card.key === 'target_return' && (
             <div className="text-right shrink-0">
-              <span className="text-xs font-mono font-bold px-2 py-1 rounded"
-                style={{ background: `${card.color}25`, color: card.color }}>
+              <span className="badge font-mono text-xs">
                 목표 {(targetReturn * 100).toFixed(0)}%
               </span>
               {showAdjusted && effectiveTarget != null && (
@@ -371,20 +370,20 @@ function OptCard({
               숫자 세 개는 90px 칸에 충분히 들어가고 1열이면 카드 높이가 세 배가 된다 (OPT-10). */}
           <div className="grid grid-cols-[repeat(3,minmax(0,1fr))] gap-2">
             {[
-              { label: `기대수익 · ${card.basis}`, value: `${(mode.expected_return * 100).toFixed(1)}%`, color: '#10b981' },
-              { label: '변동성',   value: `${(mode.volatility * 100).toFixed(1)}%`,      color: '#ef4444' },
+              { label: `기대수익 · ${card.basis}`, value: `${(mode.expected_return * 100).toFixed(1)}%`, missing: false },
+              { label: '변동성',   value: `${(mode.volatility * 100).toFixed(1)}%`,      missing: false },
               // 변동성이 0 이면 샤프는 정의되지 않는다. `?? 0` 으로 메우면
-              // "위험조정수익 0" 이라는 판정이 되고, 이 칸은 그걸 카드 색으로
-              // 칠해 근거 있는 결론처럼 보인다. 값이 없으면 색도 중립이다.
+              // "위험조정수익 0" 이라는 판정이 되고 근거 있는 결론처럼 보인다. 값이 없으면 '—' 다.
               // 기대수익·변동성과 같은 사전 추정이다 — 리스크 표의 '실현 샤프' 와 구별한다.
+              // 값 색은 전부 중립 — 기대수익·변동성은 상승/하락이 아니라 수준이다 (2026-12 디자인 정리).
               { label: '기대 샤프',
                 value: mode.sharpe_ratio != null ? mode.sharpe_ratio.toFixed(2) : '—',
-                color: mode.sharpe_ratio != null ? card.color : '#64748b' },
-            ].map(({ label, value, color }) => (
+                missing: mode.sharpe_ratio == null },
+            ].map(({ label, value, missing }) => (
               <div key={label} className="bg-[#0b0f1a] rounded p-2 text-center flex flex-col justify-between">
                 {/* 줄바꿈 허용(낱말 단위) — nowrap 이면 '기대수익 · BL 사후' 가 칸 밖으로 넘쳤다. */}
-                <p className="text-[9px] text-[#64748b] mb-0.5 break-keep leading-tight">{label}</p>
-                <p className="text-sm font-mono font-bold" style={{ color }}>{value}</p>
+                <p className="metric-label text-[9px] mb-0.5 break-keep leading-tight">{label}</p>
+                <p className={cn('text-sm font-mono font-bold', missing ? 'text-[#64748b]' : 'text-[#f1f5f9]')}>{value}</p>
               </div>
             ))}
           </div>
@@ -396,7 +395,7 @@ function OptCard({
             </p>
           )}
           {mode.solver_note === 'no_excess_return' && (
-            <p className="text-[10px] text-[#fbbf24] bg-[#f59e0b]/10 rounded px-2 py-1 leading-snug" data-testid="opt-card-no-excess">
+            <p className="note note-warn text-[10px] px-2 py-1 leading-snug" data-testid="opt-card-no-excess">
               무위험이자율({(riskFree * 100).toFixed(1)}%)보다 높은 기대수익을 내는 조합이 없어, 위험이 가장 낮은 비중으로 대신했습니다.
             </p>
           )}
@@ -507,7 +506,7 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
           const color = val == null ? '#4a5568' : barColor(m.good, n)
           return (
             <div key={c.key} className="min-w-0">
-              <p className="text-[10px] font-semibold break-keep leading-tight" style={{ color: c.color }}>{c.title}</p>
+              <p className="text-[10px] font-semibold break-keep leading-tight text-[#cbd5e1]">{c.title}</p>
               <p className="text-sm font-mono font-bold mt-0.5" style={{ color }}>
                 {val == null ? '—' : m.fmt(val)}
                 {sub && <span className="ml-1 text-[10px] font-sans font-normal text-[#4a5568]">{sub}</span>}
@@ -542,7 +541,7 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
           <tr className="border-b border-[#1e2d40]">
             <th className="py-2 px-3 text-left text-[#64748b] w-28">지표</th>
             {cols.map(c => (
-              <th key={c.key} className="py-2 px-3 text-center font-semibold break-keep" style={{ color: c.color }}>
+              <th key={c.key} className="py-2 px-3 text-center font-semibold break-keep text-[#e2e8f0]">
                 {c.title}
               </th>
             ))}
@@ -757,7 +756,7 @@ function FrontierChart({
             <div key={s.label} className="flex flex-nowrap items-start gap-1.5 min-w-0">
               <span className="w-2.5 h-2.5 rounded-full shrink-0 mt-1" style={{ backgroundColor: s.color }} />
               <span className="min-w-0 leading-tight">
-                <span className="block text-xs font-semibold break-keep" style={{ color: s.color }}>{s.label}</span>
+                <span className="block text-xs font-semibold break-keep text-[#e2e8f0]">{s.label}</span>
                 <span className="block text-[10px] text-[#64748b] font-mono">
                   Sharpe {s.sharpe != null ? s.sharpe.toFixed(2) : '—'}
                 </span>
@@ -780,13 +779,14 @@ function CorrelationHeatmap({ corr }: { corr: AIOptimizationResult['correlation'
   const { tickers, matrix } = corr
   if (!tickers.length) return null
 
+  // 대각선(자기상관)은 값이 아니라 자리표시라 중립 회색이다 — 보라 강조를 뺐다 (2026-12 디자인 정리).
   const cellBg = (v: number, diag: boolean) => {
-    if (diag) return 'rgba(139, 92, 246, 0.18)'
+    if (diag) return 'rgba(45, 63, 86, 0.6)'
     if (v >= 0) return `rgba(59, 130, 246, ${Math.min(v * 0.82, 0.82)})`
     return `rgba(239, 68, 68, ${Math.min(-v * 0.82, 0.82)})`
   }
   const cellFg = (v: number, diag: boolean) => {
-    if (diag) return '#a78bfa'
+    if (diag) return '#94a3b8'
     return Math.abs(v) > 0.5 ? '#f1f5f9' : '#94a3b8'
   }
 
@@ -859,7 +859,7 @@ function CorrelationHeatmap({ corr }: { corr: AIOptimizationResult['correlation'
       <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-[#64748b]">
         <span><span className="text-[#3b82f6] font-semibold">0.7 이상</span> 강한 양상관 (분산 효과 낮음)</span>
         <span><span className="text-[#ef4444] font-semibold">음수</span> 분산 효과 높음 (이상적)</span>
-        <span><span className="text-[#a78bfa] font-semibold">■</span> 자기상관 (항상 1)</span>
+        <span><span className="text-[#94a3b8] font-semibold">■</span> 자기상관 (항상 1)</span>
       </div>
     </div>
   )
@@ -959,7 +959,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                   isFallback ? 'text-[#64748b]' : colorForValue(view?.expected_return))}>
                   {view ? `${view.expected_return >= 0 ? '+' : ''}${(view.expected_return * 100).toFixed(1)}%` : '—'}
                   {view && isFallback && (
-                    <span className="ml-1.5 px-1 py-0.5 rounded bg-[#1e2d40] text-[10px] font-sans font-medium text-[#94a3b8] whitespace-nowrap">
+                    <span className="badge badge-muted ml-1.5 text-[10px] font-sans">
                       과거 수익률
                     </span>
                   )}
@@ -977,7 +977,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                     ? `${prior >= 0 ? '+' : ''}${(prior * 100).toFixed(1)}%` : '—'}
                 </span>, 'BL 의 출발점 — 시가총액 비중으로 역산한 균형수익률')}
                 {kv('BL 사후수익', <span className={cn('font-mono font-semibold',
-                  post == null ? 'text-[#64748b]' : post >= 0 ? 'text-[#8b5cf6]' : 'text-[#ef4444]')}>
+                  post == null ? 'text-[#64748b]' : post >= 0 ? 'text-[#10b981]' : 'text-[#ef4444]')}>
                   {post != null ? `${post >= 0 ? '+' : ''}${(post * 100).toFixed(1)}%` : '—'}
                 </span>)}
               </dl>
@@ -1050,7 +1050,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                     title={aiTitle}>
                     {view ? `${view.expected_return >= 0 ? '+' : ''}${(view.expected_return * 100).toFixed(1)}%` : '—'}
                     {view && isFallback && (
-                      <span className="ml-1.5 px-1 py-0.5 rounded bg-[#1e2d40] text-[10px] font-sans font-medium text-[#94a3b8] whitespace-nowrap">
+                      <span className="badge badge-muted ml-1.5 text-[10px] font-sans">
                         과거 수익률
                       </span>
                     )}
@@ -1070,10 +1070,9 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                     {typeof prior === 'number' && Number.isFinite(prior)
                       ? `${prior >= 0 ? '+' : ''}${(prior * 100).toFixed(1)}%` : '—'}
                   </td>
-                  {/* 위와 같다. 이쪽은 양수 색이 보라라 colorForValue 를 쓸 수 없어
-                      null 을 직접 갈라낸다. */}
+                  {/* 위와 같다 — null 은 회색, 양수 초록, 음수 빨강 (보라 강조는 2026-12 디자인 정리로 뺐다). */}
                   <td className={cn('py-2 px-3 font-mono',
-                    post == null ? 'text-[#64748b]' : post >= 0 ? 'text-[#8b5cf6]' : 'text-[#ef4444]')}>
+                    post == null ? 'text-[#64748b]' : post >= 0 ? 'text-[#10b981]' : 'text-[#ef4444]')}>
                     {post != null ? `${post >= 0 ? '+' : ''}${(post * 100).toFixed(1)}%` : '—'}
                   </td>
                 </tr>,
@@ -1114,8 +1113,7 @@ function PriorBanner({ prior, posteriorSource }: {
   const warn = !!summary?.fallback || !!postNote
   return (
     <div data-testid="bl-prior"
-      className={cn('rounded-lg border px-3 py-2 text-[10px] leading-relaxed',
-        warn ? 'border-[#f59e0b]/40 bg-[#f59e0b]/10 text-[#fbbf24]' : 'border-[#1e2d40] bg-[#111827] text-[#64748b]')}>
+      className={cn('note px-3 py-2 text-[10px] leading-relaxed', warn ? 'note-warn' : 'text-[#94a3b8]')}>
       {summary && (
         <p>
           <span className="text-[#94a3b8] font-medium">AI 뷰 반영(BL) 출발점:</span>{' '}
@@ -1141,11 +1139,8 @@ function ProgressBar({ stage, stageText, elapsed }: { stage: number; stageText: 
       </div>
       <div className="w-full h-2 bg-[#1e2d40] rounded-full overflow-hidden">
         <div
-          className="h-full rounded-full transition-all duration-700"
-          style={{
-            width: `${pct}%`,
-            background: 'linear-gradient(90deg, #10b981, #059669)',
-          }}
+          className="h-full rounded-full bg-[#10b981] transition-all duration-700"
+          style={{ width: `${pct}%` }}
         />
       </div>
       <div className="grid grid-cols-3 text-[10px] text-[#374151]">
@@ -1367,7 +1362,7 @@ export default function Optimizer() {
             <label className="text-xs text-[#64748b] uppercase tracking-wider">종목 입력</label>
             <button onClick={loadFromPortfolio} disabled={loadingPortfolio || isRunning}
               title={isAuthed ? '내 보유 종목을 불러옵니다' : '로그인 후 사용 가능합니다'}
-              className="text-xs text-[#10b981] hover:text-[#34d399] flex flex-nowrap items-center gap-1 disabled:opacity-50 min-h-[40px] -my-2 px-2 -mr-2 md:min-h-0 md:my-0 md:px-0 md:mr-0">
+              className="btn-secondary flex-nowrap gap-1 px-2.5 py-1 text-xs min-h-[40px] -my-2 -mr-2 md:min-h-0 md:my-0 md:mr-0">
               {loadingPortfolio
                 ? <LoadingSpinner size="sm" />
                 : isAuthed ? <Download className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
@@ -1382,11 +1377,12 @@ export default function Optimizer() {
             {chips.map(c => (
               <span key={c.id} data-chip-status={c.status}
                 title={c.message ?? (c.status === 'checking' ? '종목을 확인하는 중입니다' : undefined)}
-                className={cn('flex flex-nowrap items-center gap-1 text-xs px-2 py-0.5 rounded border min-h-[36px] md:min-h-0',
-                  c.status === 'ok' && !c.unverified && 'bg-[#1e2d40] border-transparent text-[#e2e8f0]',
-                  c.status === 'ok' && c.unverified && 'bg-[#1e2d40] border-[#f59e0b]/50 text-[#e2e8f0]',
-                  c.status === 'checking' && 'bg-[#1e2d40]/60 border-[#334155] text-[#94a3b8]',
-                  c.status === 'error' && 'bg-[#ef4444]/10 border-[#ef4444]/50 text-[#ef4444] line-through decoration-[#ef4444]/60')}>
+                // 종목 칩은 공용 chip(테두리 + 중립 글자). 상태는 테두리·글자색으로만 — 연한 색 바탕은 쓰지 않는다.
+                className={cn('chip flex-nowrap gap-1 text-xs px-2 py-0.5 min-h-[36px] md:min-h-0',
+                  c.status === 'ok' && !c.unverified && 'text-[#f1f5f9]',
+                  c.status === 'ok' && c.unverified && 'border-[#f59e0b] text-[#f1f5f9]',
+                  c.status === 'checking' && 'text-[#94a3b8]',
+                  c.status === 'error' && 'border-[#ef4444] text-[#ef4444] hover:border-[#ef4444] hover:text-[#ef4444] line-through decoration-[#ef4444]/60')}>
                 {c.status === 'checking' && <LoadingSpinner size="sm" />}
                 {chipLabel(c, names)}
                 <button onClick={(e) => { e.stopPropagation(); updateChips(prev => removeChip(prev, c.id)) }}
@@ -1421,7 +1417,7 @@ export default function Optimizer() {
             />
             {tickerInput && (
               <button onClick={() => addTicker(tickerInput)} aria-label="종목 추가"
-                className="text-[#10b981] hover:text-[#34d399] inline-flex items-center justify-center w-10 h-10 -my-1 md:w-auto md:h-auto md:my-0">
+                className="text-[#cbd5e1] hover:text-[#f1f5f9] inline-flex items-center justify-center w-10 h-10 -my-1 md:w-auto md:h-auto md:my-0">
                 <Plus className="w-3.5 h-3.5" />
               </button>
             )}
@@ -1437,7 +1433,7 @@ export default function Optimizer() {
                       {c.candidates.map(sg => (
                         <button key={sg.ticker} disabled={isRunning}
                           onClick={() => updateChips(prev => pickCandidate(prev, c.id, sg))}
-                          className="px-1.5 py-0.5 rounded bg-[#1e2d40] text-[#e2e8f0] hover:bg-[#334155] disabled:opacity-40">
+                          className="chip px-1.5 py-0.5 text-[#e2e8f0]">
                           {sg.name && sg.name !== sg.ticker ? `${sg.name} (${sg.ticker})` : sg.ticker}
                         </button>
                       ))}
@@ -1463,7 +1459,7 @@ export default function Optimizer() {
           {/* Target return */}
           <div>
             <label className="text-xs text-[#64748b] uppercase tracking-wider block mb-2">
-              목표 수익률: <span className="text-[#10b981] font-mono font-bold">{targetReturn}%</span>
+              목표 수익률: <span className="text-[#f1f5f9] font-mono font-bold">{targetReturn}%</span>
             </label>
             <input type="range" min={1} max={50} step={1} value={targetReturn}
               disabled={isRunning}
@@ -1478,7 +1474,7 @@ export default function Optimizer() {
           <div>
             <label className="text-xs text-[#64748b] uppercase tracking-wider block mb-2">
               투자 기간:{' '}
-              <span className="text-[#10b981] font-mono">
+              <span className="text-[#f1f5f9] font-mono font-bold">
                 {holdingYears === 0.25 ? '3개월' : holdingYears === 0.5 ? '6개월' : holdingYears === 1 ? '1년' : '2년'}
               </span>
             </label>
@@ -1486,10 +1482,7 @@ export default function Optimizer() {
               {[{ v: 0.25, l: '3M', d: '2y' }, { v: 0.5, l: '6M', d: '2y' },
                 { v: 1, l: '1Y', d: '3y' }, { v: 2, l: '2Y', d: '5y' }].map(o => (
                 <button key={o.v} onClick={() => setHoldingYears(o.v)} disabled={isRunning}
-                  className={cn('flex-1 py-2.5 md:py-1.5 text-xs rounded transition-colors disabled:opacity-50',
-                    holdingYears === o.v
-                      ? 'bg-[#10b981] text-white'
-                      : 'bg-[#0b0f1a] border border-[#1e2d40] text-[#64748b] hover:text-[#e2e8f0]')}>
+                  className={cn('chip flex-1 py-2.5 md:py-1.5 text-xs', holdingYears === o.v && 'chip-on')}>
                   {o.l}
                 </button>
               ))}
@@ -1511,12 +1504,12 @@ export default function Optimizer() {
               // 400 으로 막지만, 여기서 막아야 화면의 칩과 요청 본문이 어긋나지 않는다.
               <button onClick={startOptimize} disabled={!!runBlocked}
                 title={runBlocked ?? undefined}
-                className="flex items-center gap-2 px-6 py-2.5 bg-[#10b981] hover:bg-[#059669] text-white text-sm font-semibold rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#10b981]">
+                className="btn-primary gap-2 px-6 py-2.5 text-sm">
                 <Brain className="w-4 h-4" /> AI 최적화 실행
               </button>
             ) : (
               <button onClick={stopOptimize}
-                className="flex items-center gap-2 px-5 py-2.5 bg-[#ef4444]/20 hover:bg-[#ef4444]/30 text-[#ef4444] text-sm font-semibold rounded-lg border border-[#ef4444]/40 transition-colors">
+                className="btn-danger gap-2 px-5 py-2.5 text-sm">
                 <Square className="w-3.5 h-3.5 fill-current" /> 중단
               </button>
             )}
@@ -1532,7 +1525,7 @@ export default function Optimizer() {
           )}
 
           {jobError && (
-            <p className="text-xs text-[#ef4444] bg-[#ef4444]/10 border border-[#ef4444]/30 rounded px-3 py-2">
+            <p className="note note-err text-xs px-3 py-2">
               {jobError}
             </p>
           )}
@@ -1545,11 +1538,11 @@ export default function Optimizer() {
           {/* 분석 메타 */}
           {result.data_period && (
             <div className="flex flex-wrap items-center gap-2 text-[10px] text-[#4a5568]">
-              <span className="px-2 py-0.5 rounded bg-[#1e2d40] text-[#64748b] font-mono">
+              <span className="badge badge-muted font-mono text-[10px]">
                 데이터 기간: {result.data_period}
               </span>
               <span>· 투자기간 기반 자동 선택 · Ledoit-Wolf 공분산 · 네 카드의 기대수익은 모두 BL 사후수익 기준</span>
-              <span data-testid="opt-risk-free" className={cn(result.risk_free?.source === 'fallback' && 'text-[#fbbf24]')}>
+              <span data-testid="opt-risk-free" className={cn(result.risk_free?.source === 'fallback' && 'text-[#f59e0b]')}>
                 · 무위험이자율 {(resultRf * 100).toFixed(2)}%
                 {result.risk_free && result.risk_free.source !== 'request' && (
                   ` (${result.risk_free.label}${result.risk_free.as_of ? ` · ${result.risk_free.as_of} 기준` : ''})`
@@ -1658,8 +1651,11 @@ export default function Optimizer() {
                     const m = result.optimizations[c.key]
                     return (
                       <div key={c.key} className="flex flex-nowrap items-center justify-between gap-2">
-                        <span className="text-xs break-keep" style={{ color: c.color }}>{c.title}</span>
-                        <span className="text-xs font-mono whitespace-nowrap" style={{ color: c.color }}>
+                        <span className="flex flex-nowrap items-center gap-1 text-xs text-[#94a3b8] break-keep">
+                          <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: c.color }} />
+                          {c.title}
+                        </span>
+                        <span className="text-xs font-mono whitespace-nowrap text-[#e2e8f0]">
                           {m ? `${(m.expected_return * 100).toFixed(1)}% / ${(m.volatility * 100).toFixed(1)}%` : '—'}
                         </span>
                       </div>
@@ -1674,7 +1670,7 @@ export default function Optimizer() {
                   <tr className="border-b border-[#1e2d40]">
                     <th className="py-2 px-3 text-left text-[#64748b]">종목</th>
                     {OPT_CARDS.map(c => (
-                      <th key={c.key} className="py-2 px-3 text-center font-medium break-keep" style={{ color: c.color }}>
+                      <th key={c.key} className="py-2 px-3 text-center font-semibold break-keep text-[#e2e8f0]">
                         {c.title}
                       </th>
                     ))}
@@ -1705,7 +1701,7 @@ export default function Optimizer() {
                         const m = result.optimizations[c.key]
                         const val = m ? row.get(m) : undefined
                         return (
-                          <td key={c.key} className="py-2 px-3 text-center font-mono text-[10px]" style={{ color: c.color }}>
+                          <td key={c.key} className="py-2 px-3 text-center font-mono text-[10px] text-[#cbd5e1]">
                             {val ?? '—'}
                           </td>
                         )

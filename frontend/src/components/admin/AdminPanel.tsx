@@ -91,11 +91,11 @@ export default function AdminPanel({ open, onClose }: Props) {
       {/* 한국어는 어절 단위로 줄을 바꾼다 (break-keep 은 상속 — 패널에 한 번). 기본값은 360px 에서
           '하루 1회 제|한' '소비합니|다' 처럼 어절 가운데서 끊었다 (모바일 최종 점검).
           한 어절이 칸보다 길 때만 anywhere 가 끊어 넘치지 않게 한다. */}
-      <div className="modal-panel w-full max-w-md rounded-2xl border border-[#1e2d40] bg-[#060b14] shadow-2xl break-keep [overflow-wrap:anywhere]"
+      <div className="modal-panel w-full max-w-md rounded-lg border border-[#1e2d40] bg-[#060b14] shadow-2xl break-keep [overflow-wrap:anywhere]"
            onClick={e => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-[#1e2d40] px-6 py-4">
           <h2 className="flex items-center gap-2 text-lg font-semibold text-[#e2e8f0]">
-            <ShieldCheck size={18} className="text-[#10b981]" />
+            <ShieldCheck size={18} className="text-[#94a3b8]" />
             관리자 설정
           </h2>
           <button onClick={onClose} aria-label="닫기"
@@ -150,17 +150,19 @@ export default function AdminPanel({ open, onClose }: Props) {
                 </button>
               </div>
               {/* 이 항목만 '켜짐 = 제한'이라 색 의미가 반대다 */}
-              <div className={cn('mt-2 text-[10px] font-bold tracking-wider',
-                                 (key === 'deep_analysis_daily_limit' ? !settings[key] : settings[key])
-                                   ? 'text-emerald-400' : 'text-amber-400')}>
-                {settings[key] ? (onLabel ?? '사용 가능') : (offLabel ?? '차단됨')}
+              <div className="mt-2">
+                <span className={cn('badge text-[10px] tracking-wider',
+                                    (key === 'deep_analysis_daily_limit' ? !settings[key] : settings[key])
+                                      ? 'badge-up' : 'badge-warn')}>
+                  {settings[key] ? (onLabel ?? '사용 가능') : (offLabel ?? '차단됨')}
+                </span>
               </div>
               {error && errorKey === key && <ErrorNote text={error} className="mt-2" />}
             </div>
           ))}
 
           <button onClick={onClose}
-                  className="w-full rounded-lg border border-[#2d3f56] px-4 py-2.5 text-sm font-medium text-[#94a3b8] transition hover:bg-[#0d1526]">
+                  className="btn-secondary w-full px-4 py-2.5 text-sm">
             닫기
           </button>
         </div>
@@ -175,8 +177,8 @@ function ErrorNote({ text, className }: { text: string; className?: string }) {
   useEffect(() => { ref.current?.scrollIntoView({ block: 'nearest' }) }, [text])
   return (
     <div ref={ref} role="alert"
-         className={cn('flex items-start gap-2 rounded-lg border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-300', className)}>
-      <AlertCircle size={14} className="mt-0.5 shrink-0" />
+         className={cn('note note-err flex items-start gap-2 px-3 py-2 text-xs', className)}>
+      <AlertCircle size={14} className="mt-0.5 shrink-0 text-[#ef4444]" />
       <span className="break-keep">{text}</span>
     </div>
   )
