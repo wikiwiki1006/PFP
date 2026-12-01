@@ -121,9 +121,10 @@
     color: #94a3b8; border-color: transparent;
   }
   .tab:hover { color: #e2e8f0; }
+  /* 선택된 탭 글자는 에메랄드 — 운영자: 필요한 글자는 색을 넣어도 된다 (2026-12-02). */
   .tab.tab-on, .tab.tab-on:hover {
     @apply font-bold;
-    color: #f1f5f9; border-color: #10b981;
+    color: #10b981; border-color: #10b981;
   }
   /* 표지(배지): 상태·구분 표시. 바탕 없이 테두리 + 글자. 의미 색은 글자에만. */
   .badge {
@@ -134,6 +135,9 @@
   .badge.badge-down  { color: #ef4444; }
   .badge.badge-warn  { color: #f59e0b; }
   .badge.badge-muted { color: #94a3b8; font-weight: 600; }
+  /* 구분용 글자색(바탕 없음): 정보·배당락·종목 뉴스 = 파랑, 시간외·심층·시장 뉴스 = 보라 */
+  .badge.badge-info   { color: #60a5fa; }
+  .badge.badge-accent { color: #a78bfa; }
   /* 안내 상자: 연한 색 바탕 대신 카드색 바탕 + 왼쪽 3px 선 */
   .note {
     @apply rounded-md border border-l-[3px];
@@ -147,6 +151,31 @@
     @apply font-bold tracking-wide;
     color: #cbd5e1;
   }
+}
+
+/* ── 등장 동작 (lib/revealObserver.ts · 2026-12) ─────────────────────────────
+ * 숨김(motion-pending)은 관찰자가 붙일 때만 생긴다 — JS 가 없거나 실패하면 처음부터 보인다.
+ * transform·opacity·clip-path 만 바꾼다(레이아웃 이동 없음). 끝나면 관찰자가 두 클래스를 지운다.
+ */
+.motion-pending[data-reveal] { opacity: 0; transform: translate3d(0, 16px, 0); }
+.motion-pending[data-reveal="wipe"] { opacity: 1; transform: none; clip-path: inset(0 100% 0 0); }
+.motion-pending[data-grow] { transform: scaleX(0); transform-origin: left center; }
+.motion-pending[data-grow="x-end"] { transform-origin: right center; }
+.motion-pending[data-grow="y"] { transform: scaleY(0); transform-origin: center bottom; }
+.motion-pending.motion-in[data-reveal] {
+  opacity: 1; transform: none;
+  transition: opacity 520ms cubic-bezier(0.2, 0.7, 0.2, 1), transform 520ms cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+.motion-pending.motion-in[data-reveal="wipe"] {
+  clip-path: inset(0 0 0 0);
+  transition: clip-path 900ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+.motion-pending.motion-in[data-grow] {
+  transform: none;
+  transition: transform 750ms cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .motion-pending { opacity: 1 !important; transform: none !important; clip-path: none !important; transition: none !important; }
 }
 
 /* Recharts custom styles */

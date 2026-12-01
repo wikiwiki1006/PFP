@@ -83,7 +83,7 @@ const VERDICT_COLOR_MAP: Record<string, { border: string; badge: string; text: s
   danger:  { border: '#ef4444', badge: 'badge badge-down',  text: 'text-[#ef4444]' },
   warning: { border: '#f59e0b', badge: 'badge badge-warn',  text: 'text-[#f59e0b]' },
   success: { border: '#10b981', badge: 'badge badge-up',    text: 'text-[#10b981]' },
-  info:    { border: '#2d3f56', badge: 'badge',             text: 'text-[#e2e8f0]' },
+  info:    { border: '#3b82f6', badge: 'badge badge-info',  text: 'text-[#60a5fa]' },
 }
 
 function VerdictCardsDisplay({ cards }: { cards: import('@/types').VerdictCard[] }) {
@@ -95,6 +95,7 @@ function VerdictCardsDisplay({ cards }: { cards: import('@/types').VerdictCard[]
         return (
           <div
             key={i}
+            data-reveal
             className="rounded-lg p-4 bg-[#060b14] border border-[#1e2d40] border-l-[3px]"
             style={{ borderLeftColor: colors.border }}
           >
@@ -182,7 +183,7 @@ function AgentCard({
         className="w-full flex items-center justify-between px-4 py-3 hover:bg-[#0a1628] transition-colors"
       >
         <div className="flex items-center gap-2.5">
-          <div className="badge badge-muted w-5 h-5 justify-center px-0 text-[10px] font-mono">
+          <div className="badge badge-up w-5 h-5 justify-center px-0 text-[10px] font-mono">
             {index + 1}
           </div>
           <span className="text-sm font-semibold text-[#f1f5f9]">{agent.name}</span>
@@ -224,6 +225,12 @@ function AgentCard({
 // 특정인의 보유 상태를 전제한 매매 지시라 투자자문업 쪽으로 넘어간다.
 // 지금은 '입력한 종목에 이벤트가 어떤 영향을 주는가' 만 서술한다.
 
+// 시계 글자색: 단기 호박 · 중기 파랑 · 장기 초록 (2026-12 디자인 정리에서 뺐다가 운영자 요청으로 되살림).
+function horizonText(h: string): string {
+  return h.startsWith('단기') ? 'text-[#f59e0b]' : h.startsWith('중기') ? 'text-[#60a5fa]'
+    : h.startsWith('장기') ? 'text-[#10b981]' : 'text-[#94a3b8]'
+}
+
 function ImpactTable({ impacts }: { impacts: Array<Record<string, unknown>> }) {
   const names = useTickerNames()
   const market = useMarket()
@@ -245,9 +252,9 @@ function ImpactTable({ impacts }: { impacts: Array<Record<string, unknown>> }) {
     }
   }
   return (
-    <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg overflow-hidden">
+    <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg overflow-hidden">
       <div className="px-4 py-2.5 border-b border-[#1e2d40]">
-        <span className="text-[11px] text-[#64748b] font-bold tracking-wider">종목별 이벤트 영향</span>
+        <span className="text-[11px] text-[#10b981] font-bold tracking-wider">종목별 이벤트 영향</span>
       </div>
       {/* 휴대폰: 종목마다 카드 한 장. 4열 표를 360px 에 넣으면 종목명·'단기(1개월)' 이
           한 글자씩 세로로 쌓이고 근거 열은 오른쪽 밖으로 밀렸다 (모바일 감사 LM-1). */}
@@ -264,7 +271,7 @@ function ImpactTable({ impacts }: { impacts: Array<Record<string, unknown>> }) {
                   {v.impact}
                 </span>
               </div>
-              <div className="text-xs font-semibold whitespace-nowrap text-[#94a3b8]">{v.horizon}</div>
+              <div className={cn('text-xs font-semibold whitespace-nowrap', horizonText(v.horizon))}>{v.horizon}</div>
               <p className="text-sm text-[#cbd5e1] leading-relaxed break-keep">{v.reason}</p>
             </div>
           )
@@ -293,7 +300,7 @@ function ImpactTable({ impacts }: { impacts: Array<Record<string, unknown>> }) {
                       {v.impact}
                     </span>
                   </td>
-                  <td className="py-3 px-4 text-xs font-semibold text-[#94a3b8]">{v.horizon}</td>
+                  <td className={cn('py-3 px-4 text-xs font-semibold', horizonText(v.horizon))}>{v.horizon}</td>
                   <td className="py-3 px-4 text-sm text-[#cbd5e1] leading-relaxed">{v.reason}</td>
                 </tr>
               )
@@ -967,7 +974,7 @@ export default function MacroScenario() {
       </div>
 
       {/* 프리셋 시나리오 */}
-      <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3" data-testid="scenario-presets"
+      <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3" data-testid="scenario-presets"
         data-preset-source={presetView.source}>
         <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 mb-2">
           <div className="text-[10px] text-[#4a5568] font-bold tracking-wider">프리셋 시나리오</div>
@@ -1007,15 +1014,16 @@ export default function MacroScenario() {
         <div id="preset-detail" data-testid="preset-detail" aria-live="polite">
           {presetDetail && (
             <div className="mt-2.5 pt-2.5 border-t border-[#1e2d40] space-y-1.5">
-              <div className="text-xs font-semibold text-[#e2e8f0]">{presetDetail.label}</div>
-              {presetDetail.description && (
-                <p className="text-[11px] text-[#94a3b8] leading-relaxed">{presetDetail.description}</p>
-              )}
-              <p data-testid="preset-prompt" className="text-xs text-[#cbd5e1] leading-relaxed">{presetDetail.event}</p>
-              {/* 매주 만든 프리셋이면 그 근거 사건을 적는다 — 무엇에 기대 만든 가정인지. */}
-              {presetDetail.basis && (
-                <div data-testid="preset-basis" className="text-[10px] text-[#64748b] leading-relaxed">
-                  근거: {presetDetail.basis}
+              <div className="text-xs font-semibold text-[#10b981]">{presetDetail.label}</div>
+              {/* 프롬프트 문장은 여기 다시 적지 않는다 — 고르면 아래 입력칸에 그대로 들어가 두 번 보였다
+                  (운영자 요청 2026-12-02). 여기에는 '현재상황' 한 줄만: 매주 만든 프리셋은 근거 사건(basis),
+                  근거가 없는 기본 프리셋은 짧은 설명으로 채워 칸이 비지 않게 한다. */}
+              {(presetDetail.basis || presetDetail.description) && (
+                <div className="text-[11px] leading-relaxed">
+                  <span className="font-semibold text-[#94a3b8]">현재상황</span>
+                  <p data-testid="preset-basis" className="mt-0.5 text-[#cbd5e1]">
+                    {presetDetail.basis || presetDetail.description}
+                  </p>
                 </div>
               )}
             </div>
@@ -1024,7 +1032,7 @@ export default function MacroScenario() {
       </div>
 
       {/* 이벤트 입력 */}
-      <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 space-y-3">
+      <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 space-y-3">
         <textarea
           value={event} onChange={e => setEvent(e.target.value)} rows={3}
           readOnly={isRunning}
@@ -1195,7 +1203,7 @@ export default function MacroScenario() {
       {displayResult && (
         <div className="space-y-4">
 
-          <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3">
+          <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3">
             <div className="text-[10px] text-[#4a5568] font-bold tracking-wider mb-1.5">분석 이벤트</div>
             <p className="text-sm text-[#cbd5e1] leading-relaxed">{displayResult.event}</p>
           </div>

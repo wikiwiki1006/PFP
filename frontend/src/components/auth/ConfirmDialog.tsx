@@ -31,7 +31,7 @@ const ICONS: Record<Tone, typeof AlertTriangle> = {
 }
 
 const ACCENT: Record<Tone, string> = {
-  default: 'text-[#94a3b8]',
+  default: 'text-[#10b981]',
   danger:  'text-[#ef4444]',
   success: 'text-[#10b981]',
 }

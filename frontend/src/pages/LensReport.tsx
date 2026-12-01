@@ -579,7 +579,7 @@ function ReportSection({ title, content, defaultExpanded = false, sectionIndex }
         style={{ flexWrap: 'nowrap', gap: 8 }}
       >
         <div className="flex items-center gap-2.5 min-w-0" style={{ flexWrap: 'nowrap' }}>
-          <div className="badge badge-muted flex-shrink-0 w-5 h-5 justify-center px-0 text-[10px] font-mono">
+          <div className="badge badge-up flex-shrink-0 w-5 h-5 justify-center px-0 text-[10px] font-mono">
             {sectionIndex + 1}
           </div>
           <span className="text-sm font-semibold text-[#f1f5f9] min-w-0 text-left">{sectionTitle(title)}</span>
@@ -609,13 +609,13 @@ function ReportHeaderCard({ headerContent, type }: {
   if (!metrics.length) return null
 
   return (
-    <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-4">
-      <div className="text-[10px] text-[#4a5568] font-bold tracking-wider mb-3">
+    <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-4">
+      <div className="text-[10px] text-[#10b981] font-bold tracking-wider mb-3">
         {type === 'equity' ? '종목 핵심 지표' : '산업 핵심 지표'}
       </div>
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
         {metrics.map((m, i) => (
-          <div key={i} className="bg-[#0a1628] rounded-lg p-2.5 border border-[#1e2d40]">
+          <div key={i} data-reveal className="bg-[#0a1628] rounded-lg p-2.5 border border-[#1e2d40]">
             <div className="text-xs md:text-[9px] md:leading-normal text-[#64748b] mb-1 font-medium">{m.label}</div>
             <div className="text-xs font-bold truncate max-md:whitespace-normal" style={{ color: TONE_SCREEN[m.tone] }}>{m.value}</div>
           </div>
@@ -971,7 +971,7 @@ function EquityTab() {
                   className="w-full text-left px-4 py-3 hover:bg-[#0f172a] transition-colors"
                 >
                   <div className="flex items-center gap-1.5 mb-0.5">
-                    <span className={cn('badge max-md:flex-shrink-0 text-xs md:text-[9px] md:leading-normal px-1 py-0.5', r.model_tier === 'deep' ? '' : 'badge-muted')}>
+                    <span className={cn('badge max-md:flex-shrink-0 text-xs md:text-[9px] md:leading-normal px-1 py-0.5', r.model_tier === 'deep' ? 'badge-accent' : 'badge-muted')}>
                       {r.model_tier === 'deep' ? '심층' : '기본'}
                     </span>
                     {/* 한국은 종목명 — 파일명에는 코드가 들어 있다 (historyTitle). */}
@@ -1024,7 +1024,7 @@ function EquityTab() {
       </div>
 
       {/* 입력 영역 */}
-      <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 space-y-3">
+      <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 space-y-3">
         {/* 티커 자동완성 */}
         <div className="relative">
           {/* label: 휴대폰에서 칸의 여백·아이콘을 눌러도 입력에 포커스가 간다 (모바일 감사 LM-9). */}
@@ -1160,20 +1160,20 @@ function EquityTab() {
       {/* 결과 */}
       {result && (
         <div className="space-y-3">
-          <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">
+          <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
               <span className="text-[10px] text-[#4a5568] font-bold tracking-wider">종목: </span>
               {/* 한국은 종목명만 — 코드는 붙이지 않는다. 이름이 없으면 사전, 거기도
                   없으면 티커. */}
               {market === 'KR' ? (
-                <span className="text-sm font-bold text-[#f1f5f9]">
+                <span className="text-sm font-bold text-[#10b981]">
                   {result.company_name && result.company_name !== result.ticker
                     ? result.company_name
                     : displayTicker(result.ticker, names)}
                 </span>
               ) : (
                 <>
-                  <span className="text-sm font-mono font-bold text-[#f1f5f9]">{result.ticker}</span>
+                  <span className="text-sm font-mono font-bold text-[#10b981]">{result.ticker}</span>
                   {result.company_name && result.company_name !== result.ticker && (
                     <span className="text-sm text-[#94a3b8] ml-2">— {result.company_name}</span>
                   )}
@@ -1459,7 +1459,7 @@ function IndustryTab() {
                   className="w-full text-left px-4 py-3 hover:bg-[#0f172a] transition-colors"
                 >
                   <div className="flex items-center gap-1.5 mb-0.5">
-                    <span className={cn('badge max-md:flex-shrink-0 text-xs md:text-[9px] md:leading-normal px-1 py-0.5', r.model_tier === 'deep' ? '' : 'badge-muted')}>
+                    <span className={cn('badge max-md:flex-shrink-0 text-xs md:text-[9px] md:leading-normal px-1 py-0.5', r.model_tier === 'deep' ? 'badge-accent' : 'badge-muted')}>
                       {r.model_tier === 'deep' ? '심층' : '기본'}
                     </span>
                     {/* 파일명이 아니라 산업 이름 (ISSUES Q-26). */}
@@ -1511,7 +1511,7 @@ function IndustryTab() {
       </div>
 
       {/* 산업 선택 그리드 */}
-      <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3">
+      <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3">
         <div className="text-[10px] text-[#4a5568] font-bold tracking-wider mb-2">산업 선택</div>
         {industriesQ.isLoading && (
           <div className="text-xs text-[#64748b] py-4 text-center">산업 목록 로딩 중...</div>
@@ -1539,7 +1539,7 @@ function IndustryTab() {
                 <span className="text-sm flex-shrink-0">{ind.icon}</span>
                 <span className={cn(
                   'text-[10px] font-bold truncate min-w-0 max-md:whitespace-normal max-md:leading-snug',
-                  selectedId === ind.id ? 'text-[#f1f5f9]' : 'text-[#94a3b8]',
+                  selectedId === ind.id ? 'text-[#10b981]' : 'text-[#94a3b8]',
                 )}>{ind.name_kr}</span>
               </div>
               <div className="text-xs md:text-[9px] md:leading-normal text-[#475569] truncate max-md:whitespace-normal max-md:line-clamp-2 max-md:leading-snug">{ind.name_en}</div>
@@ -1607,10 +1607,10 @@ function IndustryTab() {
       {/* 결과 */}
       {result && (
         <div className="space-y-3">
-          <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">
+          <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
               <span className="text-[10px] text-[#4a5568] font-bold tracking-wider">산업: </span>
-              <span className="text-sm font-bold text-[#f1f5f9]">
+              <span className="text-sm font-bold text-[#10b981]">
                 {result.industry_name_kr || result.industry_id}
               </span>
               {result.industry_name_en && (
@@ -1792,7 +1792,7 @@ function HistoryTab() {
                 <span className="badge text-xs md:text-[9px] md:leading-normal px-1.5 py-0.5">
                   {isEq ? '주식' : isInd ? '산업' : r.type}
                 </span>
-                <span className={cn('badge text-xs md:text-[9px] md:leading-normal px-1 py-0.5', r.model_tier === 'deep' ? '' : 'badge-muted')}>
+                <span className={cn('badge text-xs md:text-[9px] md:leading-normal px-1 py-0.5', r.model_tier === 'deep' ? 'badge-accent' : 'badge-muted')}>
                   {r.model_tier === 'deep' ? '심층' : '기본'}
                 </span>
                 <span className="text-[10px] text-[#475569]">
@@ -1812,7 +1812,7 @@ function HistoryTab() {
       )}
       {viewResult && !fileMut.isPending && (
         <div ref={viewRef} className="space-y-3 mt-4 scroll-mt-2">
-          <div className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 flex flex-nowrap items-center justify-between gap-2">
+          <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 flex flex-nowrap items-center justify-between gap-2">
             <div className="min-w-0">
               <span className="text-[10px] text-[#4a5568] font-bold tracking-wider">레포트: </span>
               <span className="text-xs text-[#94a3b8]">{selectedTitle || viewResult.name}</span>

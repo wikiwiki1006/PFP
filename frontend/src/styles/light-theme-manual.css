@@ -198,13 +198,15 @@
 [data-theme="light"] .tab { color: #5b6a80; border-color: transparent; }
 [data-theme="light"] .tab:hover { color: #111827; }
 [data-theme="light"] .tab.tab-on,
-[data-theme="light"] .tab.tab-on:hover { color: #0a0a0a; border-color: #059669; }
+[data-theme="light"] .tab.tab-on:hover { color: #059669; border-color: #059669; }
 
 [data-theme="light"] .badge { color: #111827; border-color: #c9d2e0; }
 [data-theme="light"] .badge.badge-up    { color: #059669; }
 [data-theme="light"] .badge.badge-down  { color: #dc2626; }
 [data-theme="light"] .badge.badge-warn  { color: #b45309; }
 [data-theme="light"] .badge.badge-muted { color: #5b6a80; }
+[data-theme="light"] .badge.badge-info   { color: #2563eb; }
+[data-theme="light"] .badge.badge-accent { color: #7c3aed; }
 
 [data-theme="light"] .note { background-color: #f6f8fb; border-color: #dfe5ee; color: #334155; }
 [data-theme="light"] .note.note-warn { border-left-color: #c2740a; }
