@@ -29,3 +29,14 @@ test('no value is null, not 0%', () => {
 test('gaps are skipped', () => {
   assert.equal(periodReturn([{ port: 0 }, { port: undefined }, { port: 10 }], 'port').toFixed(6), '10.000000')
 })
+
+// 차트 머리 기준 문구 — 위 '보유 종목 수익'(평단가 대비)과 헷갈리지 않게 시작일·현금 포함을 적는다 (2026-12-02).
+test('basis caption starts where the return starts', async () => {
+  const { periodBasisText } = await import('../../src/lib/periodReturn.ts')
+  const d = [{ date: '2026-01-02', port: undefined }, { date: '2026-01-05', port: 0 }, { date: '2026-03-02', port: 4 }]
+  assert.equal(periodBasisText(d, 'port'), '2026-01-05부터 · 현금 포함 · 입출금 제외')
+  assert.equal(periodBasisText(d, 'port', true), '2026-01-05~2026-03-02 · 현금 포함 · 입출금 제외')
+  // 시작일을 모르면 날짜를 지어내지 않는다
+  assert.equal(periodBasisText([], 'port'), '현금 포함 · 입출금 제외')
+  assert.equal(periodBasisText([{ date: '2026-01-05', port: null }], 'port'), '현금 포함 · 입출금 제외')
+})

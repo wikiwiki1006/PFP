@@ -12,6 +12,12 @@
  * 종목 입력 단계에서는 현금이 아직 0이지만 매수를 허용해야 하므로, 일반 매매
  * 경로(POST /trades)를 쓰지 않고 등록 전용 경로로 한 번에 보낸다.
  *
+ * 종목 한 줄은 **단계식**으로 받는다 (2026-12-02 운영자 요청, 규칙은 lib/tradeEntry.ts):
+ *   종목 → 매수일 → 매수 단가 → 수량. 한 번에 한 칸만 열리고, 끝난 단계는 위에 짧은 요약 줄로
+ *   남아 누르면 돌아간다. 단가는 종목·매수일이 정해지면 **그날 종가**로 채운다 (lib/useCloseFill —
+ *   확정 전 오늘은 현재가, 휴장일은 직전 거래일 종가). 사용자가 고칠 수 있고, 친 값은 종목·날짜가
+ *   바뀔 때만 덮는다. 줄을 끝내면 한 줄 요약으로 접힌다.
+ *
  * 보내기 전에 막는 것 (규칙은 lib/portfolioInput.ts — node 로 잰다):
  *  · 서버가 확인하지 못한 종목 · 접미사 없는 한국 코드 (ISSUES P-8)
  *  · 같은 종목 두 줄 — 서버가 뒤 줄로 덮어써 보유가 틀어졌다 (ISSUES P-3)
@@ -19,7 +25,7 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { X, Plus, Trash2, Loader2, AlertTriangle, ArrowRight, Check, Merge } from 'lucide-react'
+import { X, Plus, Trash2, Loader2, AlertTriangle, ArrowRight, Check, Merge, Pencil } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { marketSymbol, MARKETS, getMarket, setMarket, type Market } from '@/lib/market'
 import { useMarket } from '@/lib/useMarket'
@@ -37,6 +43,12 @@ import {
   setupBlockers, duplicateTickers, mergeDuplicateRows, serverChecksTyped, priceLookupOutcome,
 } from '@/lib/portfolioInput'
 import { setupConflictCode, conflictDetail } from '@/lib/portfolioView'
+import {
+  activeStep, visibleSteps, allStepsReady, isAskableDate, closeKey, closeSourceLabel,
+  type StepState, type TradeStep,
+} from '@/lib/tradeEntry'
+import { useCloseFill } from '@/lib/useCloseFill'
+import { StepSummary, CloseNote, NextButton } from '@/components/portfolio/TradeSteps'
 
 interface Props {
   open: boolean
@@ -53,9 +65,8 @@ interface Row extends SetupHolding {
   /** 티커별 가격 자동조회 진행 표시 */
   loading?: boolean
   error?: string
-  /** 참고용 현재 시장가 — 매수 단가(price) 입력에 자동으로 채우지 않는다.
-      실제 매수한 단가는 오늘 시세와 다른 경우가 대부분이라, 자동 채움은
-      사용자가 못 알아채고 잘못된 평단가를 그대로 등록하게 만든다. */
+  /** 종목 확인 때 받은 현재가 — 종목 칸 오른쪽의 참고 표시. 단가 칸은 그날 **종가**로 채운다
+      (useCloseFill) — 오늘 시세를 지난 매수의 평단으로 넣지 않게. */
   currentPrice?: number
   /** 서버가 존재를 확인하고 돌려준 정식 심볼. `ticker` 와 같아야 확인된 행이다 —
       `035420` 을 치면 서버가 `035420.KS` 로 확인해 주고, 그 값이 ticker 가 된다. */
@@ -66,12 +77,45 @@ interface Row extends SetupHolding {
   /** 친 글자와 정확히 같은 종목은 없고 후보만 있을 때(`삼성`) — 행 아래에 눌러 고를 수 있게 보인다.
       칸을 떠난 뒤라 목록(SuggestionList)은 이미 닫혔다. */
   choices?: Suggestion[]
+  // ── 단계식 입력 (lib/tradeEntry.ts) ──
+  /** 행을 가리키는 고정 번호 — 앞 행을 지워도 이 행의 단계·종가 상태가 다른 행으로 옮겨가지 않게 */
+  id: number
+  /** 넘긴 단계 (수량은 '완료' — 줄이 접힌다) */
+  confirmed?: Partial<Record<TradeStep, boolean>>
+  /** 요약 줄을 눌러 다시 연 단계 */
+  editing?: TradeStep | null
+  /** 단계가 바뀌어 새로 그린 칸 — 그 칸에 포커스 */
+  moved?: boolean
+  /** 단가를 사용자가 직접 쳤다 (안내 문장만 가른다 — 덮지 않는 규칙은 useCloseFill) */
+  priceEdited?: boolean
+  /** 이 열쇠(종목|날짜)로 바뀔 때는 단가를 비우거나 덮지 않는다 — 같은 종목 합치기의 가중평균 단가 */
+  keepPriceFor?: string
 }
 
 // 날짜 기본값·최대값은 **그 시장의 현지 날짜** (ISSUES P-12). 예전 UTC 날짜는
 // 한국 00:02 에 최대값이 어제라 오늘 매수를 넣을 수 없었다.
-const emptyRow = (market: Market = getMarket()): Row =>
-  ({ ticker: '', q: 0, price: 0, date: marketToday(market) })
+let rowSeq = 0
+const emptyRow = (market: Market = getMarket(), focus = false): Row =>
+  ({ id: ++rowSeq, ticker: '', q: 0, price: 0, date: marketToday(market), moved: focus })
+
+/** 행의 단계 상태 — 종목은 서버가 확인한 정식 심볼이어야 유효하다. */
+function rowSteps(r: Row, today: string): StepState {
+  return {
+    valid: {
+      ticker: !!r.verified && r.verified === r.ticker.trim().toUpperCase() && !r.loading && !r.error,
+      date: isAskableDate(r.date, today),
+      price: r.price > 0,
+      qty: r.q > 0,
+    },
+    confirmed: r.confirmed ?? {},
+    editing: r.editing ?? null,
+  }
+}
+/** 다 넣고 '완료' 한 행 — 한 줄 요약으로 접힌다. */
+const rowDone = (r: Row, today: string) => {
+  const s = rowSteps(r, today)
+  return allStepsReady(s) && !!s.confirmed.qty && !s.editing
+}
 
 /** 목록이 닫힌 행에 넘기는 빈 목록 — 렌더마다 새 배열을 만들지 않는다. */
 const NO_SUGGESTIONS: Suggestion[] = []
@@ -159,16 +203,19 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
     if (label == null && rows[i]?.verified === t) return   // 이미 확인한 칸을 떠난 것뿐
     setRow(i, { ticker: t, ...(label != null ? { label } : {}), loading: true, error: '',
                 currentPrice: undefined, verified: undefined, pending: t, choices: undefined })
-    const settle = (patch: Partial<Row>) =>
-      setRows(rs => rs.map((r, k) => (k === i && r.pending === t ? { ...r, ...patch, pending: undefined } : r)))
+    const settle = (patch: Partial<Row> | ((row: Row) => Partial<Row>)) =>
+      setRows(rs => rs.map((r, k) => (k === i && r.pending === t
+        ? { ...r, ...(typeof patch === 'function' ? patch(r) : patch), pending: undefined } : r)))
     try {
       const r = await getTickerPrice(t)
       const resolved = (r.ticker || t).toUpperCase()
-      settle({
+      settle(row => ({
         loading: false, currentPrice: r.price, ticker: resolved, verified: resolved,
         // 직접 친 한국 코드는 이름으로 바꿔 보인다 — 목록에서 고른 것과 같게.
         ...(label == null ? { label: selectionLabel(market, resolved, r.name) } : {}),
-      })
+        // 종목이 확인됐다 — 매수일 단계로 넘어간다.
+        confirmed: { ...row.confirmed, ticker: true }, editing: null, moved: true,
+      }))
     } catch (e) {
       // 거래 바와 같은 처리 (`priceLookupOutcome`). 후보(APPLE → AAPL …)를 보이는 것은 서버가
       // '그런 종목 없음'(404 류)이라고 답했을 때뿐이다. 503(상장은 돼 있는데 시세를 못 받음 ·
@@ -279,7 +326,12 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
   /** 같은 종목 줄들을 하나로 (수량 합 · 가중평균 단가 · 가장 이른 매수일). */
   const mergeDup = (ticker: string) => {
     const { rows: next, note } = mergeDuplicateRows(rows, ticker, market)
-    setRows(next)
+    // 합친 줄의 단가는 가중평균이다 — 매수일이 가장 이른 날로 바뀌어도 그날 종가가 덮지 않는다.
+    const t = ticker.trim().toUpperCase()
+    setRows(next.map(r => (r.ticker.trim().toUpperCase() === t
+      ? { ...r, keepPriceFor: closeKey(r.ticker, r.date, today), priceEdited: true,
+          confirmed: { ticker: true, date: true, price: true, qty: true }, editing: null, moved: false }
+      : r)))
     setMergeNote(note)
     setSug({ i: -1, list: [] }); setSugIdx(-1)
   }
@@ -455,121 +507,38 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
           {step === 1 && (
             <div className="space-y-3">
               <p className="text-xs leading-relaxed text-[#7d8ca3]">
-                현재 보유 중인 종목을 <span className="text-[#e2e8f0]">매수일</span>과
-                <span className="text-[#e2e8f0]"> 매수 단가({curLabel})</span>와 함께 입력해 주세요.
+                현재 보유 중인 종목을 하나씩 입력해 주세요 — 종목, <span className="text-[#e2e8f0]">매수일</span>,
+                <span className="text-[#e2e8f0]"> 매수 단가({curLabel})</span>, 수량 순서입니다. 단가는 매수일 종가로 채워지며 고칠 수 있습니다.
                 <br />없으면 비워 두고 다음으로 넘어가도 됩니다.
               </p>
 
-              {/* 좁은 화면에서는 각 입력칸에 자리표시자가 라벨 노릇을 하므로 이 줄은 숨긴다 */}
-              <div className="hidden sm:grid grid-cols-[1.4fr_0.8fr_1fr_1.1fr_auto] gap-2 px-1 text-[10px] font-bold uppercase tracking-wider text-[#4a5568]">
-                <span>종목</span><span>수량</span><span>매수 단가 ({curLabel})</span><span>매수일</span><span />
-              </div>
-
+              {/* 종목 한 건 = 카드 하나. 카드 안은 단계식(종목 → 매수일 → 매수 단가 → 수량) — 한 칸씩
+                  열리고 끝난 단계는 위에 요약 줄로 남는다. '완료' 한 카드는 한 줄 요약으로 접힌다.
+                  폭과 무관하게 세로로 쌓는다 — 휴대폰에서 좌우로 밀 일이 없다. */}
               {rows.map((r, i) => (
-                <div key={i} className="relative rounded-lg border border-[#1e2d40] bg-[#0b1220]/40 p-2.5 sm:border-0 sm:bg-transparent sm:p-0">
-                  {/* 종목 한 건 = 카드 하나.
-                      모바일은 2×2(종목·수량 / 단가·매수일)로 놓아 좌우로 밀 일이 없고,
-                      종목을 추가하면 카드가 아래로 쌓여 세로 스크롤만으로 등록된다.
-                      넓은 화면에서는 예전처럼 한 줄 5칸을 유지한다. */}
-                  <div className="grid grid-cols-2 sm:grid-cols-[1.4fr_0.8fr_1fr_1.1fr_auto] gap-2">
-
-                    {/* 종목 — 조회한 현재가를 칸 안 오른쪽에 함께 보여준다.
-                        아래 별도 줄에 두면 카드가 한 줄 더 길어지고, 어느 종목의
-                        가격인지도 눈으로 이어 붙여야 한다. */}
-                    <div className="relative col-span-2 sm:col-span-1">
-                      <input
-                        value={r.label ?? r.ticker}
-                        onChange={e => onTickerInput(i, e.target.value)}
-                        onFocus={e => { activeInputRef.current = e.currentTarget }}
-                        onKeyDown={e => onTickerKeyDown(i, e)}
-                        onBlur={() => { searchSeq.current++; setTimeout(() => { setSug({ i: -1, list: [] }); setSugIdx(-1) }, 150); void resolveRow(i) }}
-                        placeholder={MARKETS[getMarket()].tickerExample}
-                        autoComplete="off"
-                        className={cn(
-                          'w-full rounded-lg border border-[#1e2d40] bg-[#0d1526] py-2 pl-3 pr-20 text-sm text-[#e2e8f0] outline-none focus:border-[#10b981]',
-                          // 이름(한글)에는 고정폭을 쓰지 않는다 — 글자 사이가 벌어진다.
-                          market !== 'KR' && 'font-mono',
-                        )}
-                      />
-                      <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
-                        {r.loading && <Loader2 size={12} className="animate-spin text-[#10b981]" />}
-                        {!r.loading && !r.error && r.currentPrice != null && (
-                          <span className="font-mono text-[11px] text-[#64748b]">{money(r.currentPrice, market)}</span>
-                        )}
-                      </span>
-                    </div>
-
-                    <input
-                      type="number" min="0" step="any" value={r.q || ''}
-                      onChange={e => { setRow(i, { q: parseFloat(e.target.value) || 0 }); setMergeNote('') }}
-                      placeholder="수량"
-                      className="rounded-lg border border-[#1e2d40] bg-[#0d1526] px-3 py-2 text-sm text-[#e2e8f0] outline-none focus:border-[#10b981]"
-                    />
-
-                    <div className="relative">
-                      <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-[#4a5568]">{marketSymbol(market)}</span>
-                      {/* 원화는 1원 단위만 받는다 (ISSUES P-15 — 245000.5 가 저장됐다). */}
-                      <input
-                        {...amountInputProps(r.price || '', price => { setRow(i, { price }); setMergeNote('') }, market)}
-                        placeholder="매수 단가"
-                        className="w-full rounded-lg border border-[#1e2d40] bg-[#0d1526] py-2 pl-6 pr-2 text-sm text-[#e2e8f0] outline-none focus:border-[#10b981]"
-                      />
-                    </div>
-
-                    {/* 매수일 + 삭제. 휴대폰은 한 줄(두 칸 폭)에 놓고 매수일이 남는 폭을 다 쓴다 —
-                        삭제를 매수일과 반반으로 나누면 360 에서 날짜 칸이 123px 이라 달력 아이콘이
-                        마지막 글자를 덮었다('2026-11-3(', 모바일 최종 점검). 삭제는 40×40 아이콘이다.
-                        한 줄을 다 쓰는 삭제 버튼은 매수일 옆이 비어 빠진 칸처럼 보였다 (shell-11).
-                        넓은 화면은 sm:contents 로 이 묶음이 없는 것처럼 되어 예전 5칸 그대로다. */}
-                    <div className="col-span-2 flex items-center gap-2 sm:contents">
-                      <input
-                        type="date" value={r.date} max={today}
-                        onChange={e => setRow(i, { date: e.target.value })}
-                        aria-label="매수일"
-                        className="rounded-lg border border-[#1e2d40] bg-[#0d1526] px-2 py-2 text-sm max-sm:min-w-0 max-sm:flex-1 text-[#e2e8f0] outline-none focus:border-[#10b981]"
-                      />
-
-                      <button
-                        onClick={() => { setRows(rs => (rs.length > 1 ? rs.filter((_, k) => k !== i) : [emptyRow(market)])); setMergeNote('') }}
-                        aria-label="행 삭제" title="이 종목 삭제"
-                        className="flex h-[40px] w-[40px] shrink-0 items-center justify-center gap-1 rounded-lg border border-[#1e2d40] text-[11px] text-[#4a5568] transition hover:bg-[#0d1526] hover:text-[#ef4444] sm:h-auto sm:w-auto sm:border-0 sm:py-0 sm:text-0">
-                        <Trash2 size={14} />
-                      </button>
-                    </div>
-                  </div>
-
-                  {r.error && <p className="mt-1 pl-1 text-[11px] text-[#ef4444]">{r.error}</p>}
-                  {/* 정확히 같은 종목이 없을 때의 후보 — 눌러 고른다. 칸을 떠난 뒤라 목록은 닫혀 있다. */}
-                  {r.choices && r.choices.length > 0 && (
-                    <div className="mt-1 flex flex-wrap items-center gap-1 pl-1" aria-label="종목 후보">
-                      <span className="text-[11px] text-[#7d8ca3]">후보</span>
-                      {r.choices.map(s => (
-                        <button key={s.ticker} type="button"
-                                title={s.name || s.ticker}
-                                onMouseDown={e => e.preventDefault()}
-                                onClick={() => pickSuggestion(i, s)}
-                                className="chip px-2 py-0.5 text-[11px]">
-                          {selectionLabel(market, s.ticker, s.name)}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* 목록은 body 로 띄운다. 예전에는 이 카드 안에 absolute 로 붙여서
-                      스크롤 영역에 갇혔고, 마지막 줄이 하단 '취소' 버튼 밑에 깔려
-                      눌리지 않았다 (실측 5줄 중 4줄만 눌림). 한국은 이름만 보인다. */}
-                  <SuggestionList
-                    anchorRef={activeInputRef}
-                    open={sug.i === i}
-                    items={sug.i === i ? sug.list : NO_SUGGESTIONS}
-                    highlighted={sugIdx}
-                    onPick={s => pickSuggestion(i, s)}
-                    minWidth={rowCards ? 0 : 288}
-                  />
-                </div>
+                <HoldingSteps
+                  key={r.id}
+                  row={r}
+                  n={i + 1}
+                  market={market}
+                  today={today}
+                  sugOpen={sug.i === i}
+                  sugItems={sug.i === i ? sug.list : NO_SUGGESTIONS}
+                  sugIdx={sugIdx}
+                  anchorRef={activeInputRef}
+                  listMinWidth={rowCards ? 0 : 288}
+                  onTickerChange={v => onTickerInput(i, v)}
+                  onTickerKeyDown={e => onTickerKeyDown(i, e)}
+                  onTickerBlur={() => { searchSeq.current++; setTimeout(() => { setSug({ i: -1, list: [] }); setSugIdx(-1) }, 150); void resolveRow(i) }}
+                  onPick={s => pickSuggestion(i, s)}
+                  onResolve={() => { searchSeq.current++; setSug({ i: -1, list: [] }); setSugIdx(-1); void resolveRow(i) }}
+                  patch={fn => setRows(rs => rs.map(x => (x.id === r.id ? { ...x, ...fn(x) } : x)))}
+                  onChanged={() => setMergeNote('')}
+                  onRemove={() => { setRows(rs => (rs.length > 1 ? rs.filter(x => x.id !== r.id) : [emptyRow(market)])); setMergeNote('') }}
+                />
               ))}
 
-              <button onClick={() => setRows(rs => [...rs, emptyRow(market)])}
+              <button onClick={() => setRows(rs => [...rs, emptyRow(market, true)])}
                       className="flex items-center gap-1.5 rounded-md border border-dashed border-[#2d3f56] px-3 py-2 text-xs font-semibold text-[#94a3b8] transition hover:border-[#3d5270] hover:text-[#e2e8f0]">
                 <Plus size={13} /> 종목 추가
               </button>
@@ -700,5 +669,243 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
       </div>
     </div>,
     document.body,
+  )
+}
+
+// ── 종목 한 줄 (단계식) ──────────────────────────────────────────────────────
+
+interface HoldingStepsProps {
+  row: Row
+  /** 화면의 순번 (1부터) */
+  n: number
+  market: Market
+  today: string
+  sugOpen: boolean
+  sugItems: Suggestion[]
+  sugIdx: number
+  anchorRef: React.MutableRefObject<HTMLInputElement | null>
+  listMinWidth: number
+  onTickerChange: (v: string) => void
+  onTickerKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => void
+  onTickerBlur: () => void
+  onPick: (s: Suggestion) => void
+  /** 종목 단계의 '다음' — 아직 확인 안 된 글자를 푼다 (칸을 떠날 때와 같다) */
+  onResolve: () => void
+  /** 이 행 고치기 — id 로 찾으므로 앞 행을 지운 뒤에도 맞는 행을 고친다 */
+  patch: (fn: (r: Row) => Partial<Row>) => void
+  /** 수량·단가가 바뀌었다 — 합치기 안내를 지운다 */
+  onChanged: () => void
+  onRemove: () => void
+}
+
+const WIZ_INPUT = 'w-full rounded-lg border border-[#1e2d40] bg-[#0d1526] px-3 py-2 text-sm text-[#e2e8f0] outline-none focus:border-[#10b981]'
+const WIZ_LABEL = 'mb-1 block text-[11px] font-semibold text-[#7d8ca3]'
+
+function HoldingSteps(p: HoldingStepsProps) {
+  const { row, market, today, patch } = p
+  const steps = rowSteps(row, today)
+  const active = activeStep(steps)
+  const label = (row.label && row.label.trim()) || row.ticker
+  // 확인된 종목과 매수일이 있으면 그날 종가로 단가를 채운다 (사용자가 친 값은 종목·날짜가 바뀔 때만 덮는다).
+  const fill = useCloseFill(steps.valid.ticker ? row.ticker : '', row.date, today, row.price,
+    price => patch(() => ({ price })),
+    { keepPriceFor: row.keepPriceFor, initiallyEdited: row.priceEdited })
+
+  // 종목·날짜가 바뀌어 단가가 새로 채워지면 단가 단계를 다시 연다 — 새 값을 보고 넘기게.
+  const prevKey = useRef(fill.key)
+  useEffect(() => {
+    if (prevKey.current === fill.key) return
+    prevKey.current = fill.key
+    if (row.keepPriceFor && row.keepPriceFor === fill.key) return
+    patch(r => (r.confirmed?.price ? { confirmed: { ...r.confirmed, price: false } } : {}))
+  }, [fill.key])   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!!row.priceEdited !== fill.edited) patch(() => ({ priceEdited: fill.edited }))
+  }, [fill.edited])   // eslint-disable-line react-hooks/exhaustive-deps
+
+  const confirm = (k: TradeStep) =>
+    patch(r => ({ confirmed: { ...r.confirmed, [k]: true }, editing: null, moved: true }))
+  const edit = (k: TradeStep) => patch(() => ({ editing: k, moved: true }))
+  const focusNew = !!row.moved
+
+  const removeBtn = (
+    <button type="button" onClick={p.onRemove}
+      aria-label="행 삭제" title="이 종목 삭제"
+      className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg text-[#4a5568] transition hover:bg-[#0d1526] hover:text-[#ef4444]">
+      <Trash2 size={14} />
+    </button>
+  )
+
+  // ── 다 넣은 줄 — 한 줄 요약. 누르면 펼쳐 고친다 (단계 요약 줄 + 수량 칸). ──
+  if (rowDone(row, today)) {
+    return (
+      <div data-testid="setup-row" data-done="1"
+        className="flex items-center gap-2 rounded-xl border border-[#1e2d40] bg-[#0b1220]/40 py-1.5 pl-3 pr-1">
+        <button type="button" onClick={() => edit('qty')} aria-label={`${label} 고치기`}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left">
+          {/* 첫 줄: 종목 · 매수금, 둘째 줄: 수량 × 단가 · 매수일 — 360px 에서도 날짜가 잘리지 않게 둘로 나눈다. */}
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="flex min-w-0 items-baseline justify-between gap-2">
+              <span className={cn('truncate text-sm font-semibold text-[#e2e8f0]', market !== 'KR' && 'font-mono')}>{label}</span>
+              <span className="flex-shrink-0 font-mono text-sm text-[#cbd5e1]">{money(moneyTotal([row], 0, market), market)}</span>
+            </span>
+            <span className="truncate font-mono text-[11px] text-[#7d8ca3]">
+              {row.q}주 × {money(row.price, market)} · {row.date}
+            </span>
+          </span>
+          <Pencil size={13} className="flex-shrink-0 text-[#64748b]" />
+        </button>
+        {removeBtn}
+      </div>
+    )
+  }
+
+  const summary = (step: TradeStep) => {
+    if (step === 'ticker') {
+      return <StepSummary key={step} step={step} onEdit={() => edit(step)} value={label} mono={market !== 'KR'}
+        sub={row.currentPrice != null ? `현재가 ${money(row.currentPrice, market)}` : undefined} />
+    }
+    if (step === 'date') return <StepSummary key={step} step={step} label="매수일" onEdit={() => edit(step)} value={row.date} mono />
+    if (step === 'price') {
+      return <StepSummary key={step} step={step} label="단가" onEdit={() => edit(step)} value={money(row.price, market)} mono
+        sub={fill.answer ? (fill.edited ? '직접 입력' : closeSourceLabel(fill.answer)) : undefined} />
+    }
+    return null
+  }
+
+  const field = (step: TradeStep) => {
+    if (step === 'ticker') {
+      const typed = (row.label ?? row.ticker).trim()
+      return (
+        <>
+          {/* 종목 — 조회한 현재가를 칸 안 오른쪽에 함께 보여준다. */}
+          <div className="relative">
+            <input
+              value={row.label ?? row.ticker}
+              onChange={e => p.onTickerChange(e.target.value)}
+              onFocus={e => { p.anchorRef.current = e.currentTarget }}
+              onKeyDown={p.onTickerKeyDown}
+              onBlur={p.onTickerBlur}
+              autoFocus={focusNew}
+              aria-label="종목"
+              placeholder={MARKETS[market].tickerExample}
+              autoComplete="off"
+              className={cn(WIZ_INPUT, 'pr-20', market !== 'KR' && 'font-mono')}
+            />
+            <span className="pointer-events-none absolute right-2.5 top-1/2 flex -translate-y-1/2 items-center gap-1">
+              {row.loading && <Loader2 size={12} className="animate-spin text-[#10b981]" />}
+              {!row.loading && !row.error && row.currentPrice != null && (
+                <span className="font-mono text-[11px] text-[#64748b]">{money(row.currentPrice, market)}</span>
+              )}
+            </span>
+          </div>
+          {row.error && <p className="pl-1 text-[11px] text-[#ef4444]">{row.error}</p>}
+          {/* 정확히 같은 종목이 없을 때의 후보 — 눌러 고른다. 칸을 떠난 뒤라 목록은 닫혀 있다. */}
+          {row.choices && row.choices.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1 pl-1" aria-label="종목 후보">
+              <span className="text-[11px] text-[#7d8ca3]">후보</span>
+              {row.choices.map(s => (
+                <button key={s.ticker} type="button"
+                        title={s.name || s.ticker}
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={() => p.onPick(s)}
+                        className="rounded border border-[#1e2d40] px-2 py-0.5 text-[11px] text-[#cbd5e1] transition hover:border-[#10b981]/50 hover:text-[#e2e8f0]">
+                  {selectionLabel(market, s.ticker, s.name)}
+                </button>
+              ))}
+            </div>
+          )}
+          {/* 목록은 body 로 띄운다 — 카드 안 absolute 는 스크롤 영역에 갇혀 마지막 줄이 하단 버튼에 깔렸다. */}
+          <SuggestionList
+            anchorRef={p.anchorRef}
+            open={p.sugOpen}
+            items={p.sugItems}
+            highlighted={p.sugIdx}
+            onPick={p.onPick}
+            minWidth={p.listMinWidth}
+          />
+          <NextButton disabled={!typed || !!row.loading}
+            onClick={() => (steps.valid.ticker ? confirm('ticker') : p.onResolve())} />
+        </>
+      )
+    }
+    if (step === 'date') {
+      return (
+        <>
+          <label className="block">
+            <span className={WIZ_LABEL}>매수일</span>
+            <input
+              type="date" value={row.date} max={today}
+              autoFocus={focusNew}
+              onChange={e => patch(() => ({ date: e.target.value }))}
+              onKeyDown={e => { if (e.key === 'Enter' && steps.valid.date) { e.preventDefault(); confirm('date') } }}
+              className={cn(WIZ_INPUT, 'px-2 font-mono [color-scheme:dark]')}
+            />
+          </label>
+          <NextButton disabled={!steps.valid.date} onClick={() => confirm('date')} />
+        </>
+      )
+    }
+    if (step === 'price') {
+      // 원화는 1원 단위만 받는다 (ISSUES P-15 — 245000.5 가 저장됐다).
+      const ip = amountInputProps(row.price || '', price => { fill.markEdited(); patch(() => ({ price })); p.onChanged() }, market)
+      const keyDown = (ip as { onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void }).onKeyDown
+      return (
+        <>
+          <label className="block">
+            <span className={WIZ_LABEL}>매수 단가 ({market === 'KR' ? 'KRW' : 'USD'})</span>
+            <span className="relative block">
+              <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-[#4a5568]">{marketSymbol(market)}</span>
+              <input
+                {...ip}
+                autoFocus={focusNew}
+                onFocus={e => e.currentTarget.select()}
+                onKeyDown={e => {
+                  keyDown?.(e)
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && steps.valid.price) { e.preventDefault(); confirm('price') }
+                }}
+                placeholder={fill.loading ? '…' : '매수 단가'}
+                className={cn(WIZ_INPUT, 'pl-6 font-mono')}
+              />
+            </span>
+          </label>
+          <CloseNote note={fill.note} loading={fill.loading} failed={fill.failed} className="pl-1" />
+          <NextButton disabled={!steps.valid.price} onClick={() => confirm('price')} />
+        </>
+      )
+    }
+    return (
+      <>
+        <label className="block">
+          <span className={WIZ_LABEL}>수량</span>
+          <input
+            type="number" inputMode="decimal" min="0" step="any" value={row.q || ''}
+            autoFocus={focusNew}
+            onChange={e => { patch(() => ({ q: parseFloat(e.target.value) || 0 })); p.onChanged() }}
+            onKeyDown={e => { if (e.key === 'Enter' && steps.valid.qty) { e.preventDefault(); confirm('qty') } }}
+            placeholder="수량"
+            className={cn(WIZ_INPUT, 'font-mono')}
+          />
+        </label>
+        <NextButton finish label="이 종목 완료" disabled={!steps.valid.qty} onClick={() => confirm('qty')} />
+      </>
+    )
+  }
+
+  return (
+    <div data-testid="setup-row" className="space-y-2 rounded-xl border border-[#1e2d40] bg-[#0b1220]/40 p-2.5">
+      <div className="flex items-center justify-between">
+        <span className="pl-1 text-[11px] font-semibold text-[#7d8ca3]">종목 {p.n}</span>
+        {removeBtn}
+      </div>
+      {visibleSteps(steps).map(({ step, mode }) => (mode === 'summary'
+        ? summary(step)
+        : <div key={step} data-testid={`step-field-${step}`} className="space-y-2">{field(step)}</div>))}
+      {active === 'qty' && steps.valid.qty && !steps.confirmed.qty && (
+        <p className="pl-1 text-[11px] text-[#64748b]">
+          매수금 {money(moneyTotal([row], 0, market), market)}
+        </p>
+      )}
+    </div>
   )
 }

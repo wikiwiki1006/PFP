@@ -33,6 +33,29 @@ export function periodReturn<T extends Record<string, unknown>>(
   return compoundBetween(vals[0], vals[vals.length - 1])
 }
 
+/**
+ * 차트 머리 '총자산 수익률' 옆 기준 문구 — 예: `2026-01-05부터 · 현금 포함 · 입출금 제외`.
+ *
+ * 위 지표 칸의 '보유 종목 수익'(보유 주식의 평단가 대비)과 이 값을 같은 것으로 읽는 일이 있었다
+ * (+48.75% 대 +4.35%, 운영자 보고 2026-12-02). 이 값은 **보이는 구간의 첫 유효점부터**의
+ * 시간가중수익률이고 현금을 포함한다 — 그 시작일을 `periodReturn` 과 같은 점(첫 유효값)에서 읽는다.
+ * 확대(zoom) 중이면 끝 날짜도 적는다. 시작일을 모르면 날짜를 빼고 기준만 (날짜를 지어내지 않는다).
+ */
+export function periodBasisText<T extends { date?: unknown }>(
+  points: readonly T[] | null | undefined,
+  key: keyof T,
+  zoomed = false,
+): string {
+  const dated = (points ?? []).filter(p => {
+    const v = p[key] as unknown
+    return typeof v === 'number' && Number.isFinite(v) && typeof p.date === 'string' && p.date !== ''
+  })
+  const start = dated.length ? (dated[0].date as string) : null
+  const end = dated.length ? (dated[dated.length - 1].date as string) : null
+  const span = start == null ? null : zoomed && end != null && end !== start ? `${start}~${end}` : `${start}부터`
+  return [span, '현금 포함', '입출금 제외'].filter(Boolean).join(' · ')
+}
+
 /** 구간의 첫 유효값 — 차트를 다시 기준 잡을 때의 기준(0%) 점. 없으면 null.
  *  (서버 값을 그대로 받으므로 `isFinite` 는 전역 판정이다 — 예전 AlphaTerminal 과 같은 규칙.) */
 export function firstFinite<T>(points: readonly T[], key: keyof T): number | null {

@@ -32,7 +32,7 @@ describe('곡선 시작 안내 (O-1)', () => {
     assert.equal(V.historyNoteText({ history_truncated: true, history_start: null }), null)
   })
   test('보관 범위 — 옛 응답(이유 없음)도 같은 문장', () => {
-    const want = '누적 수익률은 최근 5년(2021-11-29~) 기준입니다 — 일봉은 최근 5년만 보관합니다'
+    const want = '총자산 수익률은 최근 5년(2021-11-29~) 기준입니다 — 일봉은 최근 5년만 보관합니다'
     assert.equal(V.historyNoteText({ history_truncated: true, history_start: '2021-11-29',
                                      history_reason: 'retention', history_years: 5 }), want)
     assert.equal(V.historyNoteText({ history_truncated: true, history_start: '2021-11-29' }), want)
@@ -40,7 +40,7 @@ describe('곡선 시작 안내 (O-1)', () => {
   test('그 앞 일봉 없음 — 보관 범위 탓이라고 말하지 않는다', () => {
     const s = V.historyNoteText({ history_truncated: true, history_start: '2024-03-04',
                                   history_reason: 'no_prices', history_years: 5 })
-    assert.equal(s, '누적 수익률은 2024-03-04부터 계산합니다 — 첫 거래일부터 그날 전까지의 일봉이 없습니다')
+    assert.equal(s, '총자산 수익률은 2024-03-04부터 계산합니다 — 첫 거래일부터 그날 전까지의 일봉이 없습니다')
     assert.doesNotMatch(s, /보관/)
   })
 })

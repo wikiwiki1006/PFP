@@ -28,12 +28,12 @@ describe('주간 프리셋 해석', () => {
     assert.equal(r.source, 'generated')
     assert.equal(r.presets.length, 8)
     assert.deepEqual(r.presets[0], { label: '제목 0', event: '시나리오 문장 0', description: '설명 0', basis: '근거 0' })
-    assert.equal(r.weekNote, '12월 1주차 기준')
+    assert.equal(r.weekNote, '12월 1주차 주요 예상 시나리오')
   })
 
   test('지난 세트면 갱신 전이라고 적는다', () => {
     assert.equal(M.resolvePresets(gen('US', { current: false, week_label: '11월 4주차' }), 'US').weekNote,
-      '11월 4주차 기준 · 이번 주 갱신 전')
+      '11월 4주차 주요 예상 시나리오 · 이번 주 갱신 전')
   })
 
   test('서버가 기본이라 하거나 응답이 없으면 기본 8개', () => {

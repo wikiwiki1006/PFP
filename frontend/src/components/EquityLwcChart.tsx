@@ -1,7 +1,7 @@
 /**
  * components/EquityLwcChart.tsx
  * ─────────────────────────────
- * 포트폴리오 화면의 '포트폴리오 수익률' 그래프 — TradingView lightweight-charts (v5).
+ * 포트폴리오 화면의 '총자산 수익률' 그래프 — TradingView lightweight-charts (v5).
  *
  * 예전 recharts 그래프와 **같은 정보**를 그린다 (2026-10 변경, 사용자 요청):
  *   · 포트폴리오 / 벤치마크 / 나스닥 수익률(%) 선 — 표시 지수 선택은 부모가 정한다

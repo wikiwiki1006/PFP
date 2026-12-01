@@ -1944,6 +1944,48 @@ def get_ticker_price(ticker: str, _auth: dict = Depends(current_user), market: s
                                 message=no_quote)
 
 
+@router.get("/close-on")
+def get_close_on(ticker: str, date: str, _auth: dict = Depends(current_user),
+                 market: str = Depends(market_param)):
+    """그 날의 종가 — 거래 입력(등록 마법사·추가 매수/매도)의 단가 자동 채움용.
+
+    응답 {ticker, date_requested, date_used, close, currency, settled, source[, session]}.
+      · 확정 전 오늘 → 실시간가 (source='live', settled=False, session=pre|open|post) — 화면 '현재가 (장중)'
+      · 휴장일 → 그 앞 마지막 종가 (date_used ≠ date_requested) — 화면 '11/28 종가'
+      · 못 받음 → 503 (확인 불가) / 404 (그 날 앞 2주 안에 종가 없음). 0 이나 지어낸 값은 없다 (§2.3)
+    규칙은 `services/close_on.py`. 화면은 실패하면 칸을 비워 두고 짧게 말한다.
+    """
+    from backend.services.close_on import close_on, CloseOnError
+    from backend.services.markets import universe_lookup, market_of_ticker
+
+    sym = (ticker or "").upper().strip()
+    if not sym:
+        raise HTTPException(status_code=400, detail="티커를 입력하세요")
+    try:
+        day = _date.fromisoformat((date or "").strip())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="거래일은 YYYY-MM-DD 형식이어야 합니다")
+    # '005930' 처럼 접미사 없이 와도 정식 심볼로 (상장 목록, DB 1ms). 목록에 없으면 받은 그대로 —
+    # 종목 확인은 /ticker-price 의 몫이고, 여기서는 출처가 답을 정한다.
+    try:
+        known = universe_lookup(sym, market)
+    except Exception as e:
+        logger.warning("[close-on] %s 상장 목록 조회 실패 — 받은 심볼 그대로: %s", sym, e)
+        known = None
+    sym = (known or {}).get("ticker") or sym
+    label = _ticker_label(sym)
+    if label == sym and market_of_ticker(sym) == "KR" and str((known or {}).get("name") or "").strip():
+        label = str(known["name"]).strip()
+    try:
+        return close_on(sym, day, label=label)
+    except CloseOnError as e:
+        raise HTTPException(status_code=e.status, detail=e.message)
+    except Exception as e:
+        # 출처 라이브러리의 문장은 로그로만 (routers/_errors.py)
+        raise hidden_http_error(logger, f"그날 종가 ({sym}, {day}, {market})", e, status_code=503,
+                                message=f"{label} 종가를 지금 받아오지 못했습니다 — 단가를 직접 입력해 주세요")
+
+
 @router.post("/auto-sector")
 def auto_sector(_auth: dict = Depends(current_user), market: str = Depends(market_param)):
     """보유 종목 중 sector='Other'인 종목의 섹터를 yfinance로 자동 분류."""

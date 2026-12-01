@@ -12,6 +12,7 @@ import type {
   TickerDetail, AIOptimizationResult,
 } from '@/types'
 import type { CashFlowTrade } from '@/lib/portfolioInput'
+import type { CloseOnAnswer } from '@/lib/tradeEntry'
 
 // 개발(로컬+LAN): VITE_API_URL 미설정 → undefined → axios 상대경로 → Vite proxy가 /api/* 를 localhost:8000 으로 중계
 // 배포(단일서버): VITE_API_URL 미설정 → FastAPI 가 /api/* 직접 처리, 정적파일도 FastAPI 서빙
@@ -145,6 +146,11 @@ export const getTickerPrice = async (ticker: string): Promise<{
   ticker: string; price: number; name: string; currency: string; sector?: string
 }> =>
   (await api.get('/api/portfolio/ticker-price', { params: { ticker } })).data
+
+/** 그 날의 종가 — 거래 입력의 단가 자동 채움 (lib/tradeEntry.ts). 확정 전 오늘은 실시간가(source='live'),
+ *  휴장일은 그 앞 종가(date_used ≠ date_requested). 못 받으면 503/404 — 값을 지어내지 않는다. */
+export const getCloseOn = async (ticker: string, date: string): Promise<CloseOnAnswer> =>
+  (await api.get('/api/portfolio/close-on', { params: { ticker, date } })).data
 
 /** `indices` — 지수(코스피 → ^KS11)도 찾는다. 국면·종목 상세 칸만 켠다 (포트폴리오·최적화 칸은 지수를 못 담는다). */
 export const searchTickers = async (
