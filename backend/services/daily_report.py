@@ -30,6 +30,10 @@ _BENCHMARKS = {
     "KR": [("KOSPI", "^KS11"), ("KOSDAQ", "^KQ11"), ("USDKRW", "USDKRW=X")],
 }
 
+# 전날 브리핑 모델 (운영자 결정 2026-12-02: Sonnet 4.6 → Haiku 4.5, 비용 약 1/3).
+# 웹검색 대체 호출도 같은 모델이다 — web_search_20250305(기본형)는 Haiku 4.5 에서 쓸 수 있다.
+BRIEF_MODEL = "claude-haiku-4-5-20251001"
+
 
 def _vol_outside_benchmarks(market: str) -> str | None:
     """그 시장 변동성 지수가 `_BENCHMARKS` 로 받아지지 않으면 그 이름, 받아지면 None.
@@ -1802,7 +1806,7 @@ def _generate_with_claude(holdings, price_data, news, api_key, log,
             log("Perplexity 결과 없음 — Claude 웹서치로 대체 중...")
             try:
                 sr = client.messages.create(
-                    model="claude-sonnet-4-6",
+                    model=BRIEF_MODEL,
                     max_tokens=3000,
                     tools=[{"type": "web_search_20250305", "name": "web_search"}],
                     messages=[{"role": "user", "content": query}],
@@ -1818,7 +1822,7 @@ def _generate_with_claude(holdings, price_data, news, api_key, log,
                                 kr_press=kr_press, web_ctx=web_ctx, names=names)
 
     resp = client.messages.create(
-        model="claude-sonnet-4-6",
+        model=BRIEF_MODEL,
         max_tokens=4000,
         system=(
             ("당신은 한국 증권사 리서치센터의 수석 포트폴리오 애널리스트입니다. "

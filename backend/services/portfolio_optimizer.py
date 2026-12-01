@@ -1365,6 +1365,13 @@ def _run_pypfopt(
             "target_return":   tgt_ret,
         },
         "effective_target_return": round(effective_target, 4),
+        # 네 방식이 같은 비중으로 모였고 그 비중이 종목당 상한에 걸렸는가 — 화면이 '왜 같은지'
+        # 를 말할 근거 (`_cap_notice`). 같은 비중 자체는 오류가 아니다: 한 종목이 모든 기준에서
+        # 우세하면 방식마다 그 종목을 최대한 담으려다 같은 상한에서 멈춘다.
+        "cap_check": _cap_check(
+            {"black_litterman": bl_max_sharpe, "max_sharpe_hist": hist_sharpe,
+             "hrp": hrp, "target_return": tgt_ret},
+            effective_bounds[1]),
         # 실제로 적용한 종목당 비중 범위 — 화면이 "종목당 최대 70%" 를 말할 근거.
         "weight_bounds": [round(effective_bounds[0], 4), round(effective_bounds[1], 4)],
         "posterior_returns": posterior_returns,
@@ -1440,6 +1447,43 @@ def _insufficient_data_sentence(valid: list[str], short: list[str], market: str)
         parts.append("사용할 수 있는 종목이 없습니다.")
     parts.append("상장한 지 오래된 종목을 추가해 다시 시도해 주세요.")
     return " ".join(parts)
+
+
+def _same_weights(a: dict, b: dict, tol: float = 0.005) -> bool:
+    """두 비중이 같은가 — 종목마다 차이가 `tol`(0.5%p) 이하. 화면의 lib/optimizerWeights.sameWeights 와 같은 기준."""
+    keys = set(a) | set(b)
+    return all(abs(float(a.get(k, 0.0)) - float(b.get(k, 0.0))) <= tol for k in keys)
+
+
+def _cap_check(cards: dict, cap: float) -> Optional[dict]:
+    """결과가 나온 모든 카드의 비중이 같고, 그 비중의 최대 종목이 상한에 닿았으면 그 사실.
+
+    아니면 None. 카드가 둘 미만이면 판정하지 않는다 (비교할 것이 없다).
+    """
+    ws = [c["weights"] for c in cards.values() if c and c.get("weights")]
+    if len(ws) < 2 or cap >= 1.0:
+        return None
+    first = ws[0]
+    if not all(_same_weights(first, w) for w in ws[1:]):
+        return None
+    top = max(first, key=lambda t: float(first[t]))
+    if float(first[top]) < cap - 1e-3:
+        return None
+    return {"dominant": top, "cap": round(float(cap), 4), "cards": len(ws)}
+
+
+def _cap_notice(check: Optional[dict], n_tickers: int, market: str) -> Optional[str]:
+    """`_cap_check` 결과를 화면에 그대로 그릴 문장으로. 해당 없으면 None."""
+    if not check:
+        return None
+    from backend.services.korean_text import josa
+    name = _display_names([check["dominant"]], market)[0]
+    cap_pct = round(check["cap"] * 100)
+    head = (f"두 종목 중 {josa(name, '이가')}" if n_tickers == 2 else josa(name, '이가'))
+    tail = ("종목을 3개 이상 넣으면 방식별 차이를 볼 수 있어요." if n_tickers == 2
+            else "성격이 다른 종목을 더 넣으면 방식별 차이를 볼 수 있어요.")
+    return (f"{head} 모든 기준에서 우세해 네 방식이 모두 종목당 상한({cap_pct}%)에 걸렸습니다 — "
+            f"{tail}")
 
 
 def _prior_notes(prior: dict, bench_label: str, market: str) -> list[str]:
@@ -1802,4 +1846,6 @@ def run_ai_optimization(
         # 프론티어 색·안내 문구도 이 값으로 계산한다.
         "risk_free":              risk_free_info,
         "beta_benchmark_label":   bench_label,
+        # 네 방식이 모두 같은 비중으로 상한에 걸렸을 때 결과 위에 그릴 문장. 해당 없으면 None.
+        "cap_notice":             _cap_notice(opt.get("cap_check"), len(valid), market),
     }
