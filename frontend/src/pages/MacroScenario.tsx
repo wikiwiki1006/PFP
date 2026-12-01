@@ -565,6 +565,15 @@ export default function MacroScenario() {
   const presetView = resolvePresets(presetsQ.data, pageMarket)
   const presets = presetView.presets
   const chosenPreset = presets.find(p => p.event === event) ?? null
+  // 고른 프리셋의 자세한 문장·근거는 칸 아래에 펼친다 — 같은 프리셋을 다시 누르면 접는다.
+  // 펼침 여부는 '고른 프리셋' 에서 파생한다: 입력란을 고쳐 프리셋과 달라지면 저절로 닫힌다.
+  const [presetCollapsed, setPresetCollapsed] = useState(false)
+  const presetDetail = chosenPreset && !presetCollapsed ? chosenPreset : null
+  const onPresetClick = (p: { event: string }) => {
+    if (p.event === event) { setPresetCollapsed(c => !c); return }
+    setEvent(p.event)
+    setPresetCollapsed(false)
+  }
 
   // ── 분석 대상 칸의 자동완성 ──
   // 칸은 쉼표 목록 한 줄이고, 목록은 **마지막 조각**만 찾는다 (lib/macroScenario.currentToken).
@@ -970,33 +979,54 @@ export default function MacroScenario() {
         data-preset-source={presetView.source}>
         <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 mb-2">
           <div className="text-[10px] text-[#4a5568] font-bold tracking-wider">프리셋 시나리오</div>
-          {presetView.weekNote && (
-            <div data-testid="preset-week" className="text-[10px] text-[#475569]"
-              title={presetsQ.data?.generated_at ? `생성 ${presetsQ.data.generated_at}` : undefined}>
-              {presetView.weekNote}
-            </div>
-          )}
+          {/* 매주 만든 세트면 '12월 1주차 주요 예상 시나리오', 기본 8개면 주차 없이. */}
+          <div data-testid="preset-week" className="text-[10px] text-[#64748b]"
+            title={presetView.weekNote && presetsQ.data?.generated_at ? `생성 ${presetsQ.data.generated_at}` : undefined}>
+            {presetView.weekNote ?? '주요 예상 시나리오'}
+          </div>
           {presetsQ.isError && (
             <div className="text-[10px] text-[#64748b]">이번 주 프리셋을 불러오지 못해 기본 프리셋을 보여 줍니다.</div>
           )}
         </div>
+        {/* 칸에는 제목만. 고르면 자세한 문장·근거를 아래에 펼친다 (운영자 요청 2026-12-02).
+            고른 칸은 채움색 없이 실선 테두리·굵은 글씨로만 표시한다. */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-          {presets.map(p => (
-            <button key={p.label} onClick={() => setEvent(p.event)} disabled={isRunning}
-              title={p.description}
-              className={cn(
-                'text-left p-2 rounded border transition-all text-xs disabled:opacity-40 disabled:cursor-not-allowed',
-                event === p.event
-                  ? 'border-[#10b981]/50 bg-[#10b981]/10 text-[#34d399]'
-                  : 'border-[#1e2d40] text-[#64748b] hover:border-[#10b981]/30 hover:text-[#94a3b8] hover:bg-[#0a1628]'
-              )}>
-              <span className="font-medium block">{p.label}</span>
-              {p.description && (
-                // line-clamp 는 display:-webkit-box 라 `block` 을 같이 쓰면 잘리지 않는다.
-                <span className="mt-0.5 text-[10px] leading-snug text-[#475569] line-clamp-2">{p.description}</span>
+          {presets.map(p => {
+            const selected = event === p.event
+            return (
+              <button key={p.label} type="button" onClick={() => onPresetClick(p)} disabled={isRunning}
+                title={p.description}
+                aria-pressed={selected}
+                aria-expanded={selected && !presetCollapsed}
+                aria-controls="preset-detail"
+                data-testid="preset-chip"
+                className={cn(
+                  'min-w-0 text-left px-2.5 py-2 rounded-md border transition-colors text-xs leading-snug break-keep [overflow-wrap:anywhere] disabled:opacity-40 disabled:cursor-not-allowed',
+                  selected
+                    ? 'border-[#10b981] text-[#e2e8f0] font-semibold'
+                    : 'border-[#1e2d40] text-[#94a3b8] font-medium hover:border-[#10b981]/40 hover:text-[#cbd5e1]'
+                )}>
+                {p.label}
+              </button>
+            )
+          })}
+        </div>
+        <div id="preset-detail" data-testid="preset-detail" aria-live="polite">
+          {presetDetail && (
+            <div className="mt-2.5 pt-2.5 border-t border-[#1e2d40] space-y-1.5">
+              <div className="text-xs font-semibold text-[#e2e8f0]">{presetDetail.label}</div>
+              {presetDetail.description && (
+                <p className="text-[11px] text-[#94a3b8] leading-relaxed">{presetDetail.description}</p>
               )}
-            </button>
-          ))}
+              <p data-testid="preset-prompt" className="text-xs text-[#cbd5e1] leading-relaxed">{presetDetail.event}</p>
+              {/* 매주 만든 프리셋이면 그 근거 사건을 적는다 — 무엇에 기대 만든 가정인지. */}
+              {presetDetail.basis && (
+                <div data-testid="preset-basis" className="text-[10px] text-[#64748b] leading-relaxed">
+                  근거: {presetDetail.basis}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1011,12 +1041,6 @@ export default function MacroScenario() {
             isRunning && 'opacity-50 cursor-not-allowed',
           )}
         />
-        {/* 고른 프리셋이 매주 만든 것이면 그 근거 사건을 적는다 — 무엇에 기대 만든 가정인지. */}
-        {chosenPreset?.basis && (
-          <div data-testid="preset-basis" className="-mt-1.5 text-[10px] text-[#64748b] leading-relaxed">
-            근거: {chosenPreset.basis}
-          </div>
-        )}
         {/* 분석 대상 종목 — 직접 입력(자동완성) 또는 '포트폴리오에서 불러오기'. */}
         <div>
           <div className="flex items-center justify-between gap-2 mb-1.5">
