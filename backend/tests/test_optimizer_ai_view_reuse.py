@@ -98,8 +98,6 @@ class _Pipeline:
         monkeypatch.setattr(po, "_fetch_prices",
                             lambda tickers, period="1y": self.frame[[t for t in tickers if t in self.frame]])
         monkeypatch.setattr(po, "_gather_fundamentals", lambda tickers: {t: {} for t in tickers})
-        # BL 사전분포의 시가총액 (ISSUES Q-24) — 바깥(FMP·yfinance)으로 나가지 않게 닫는다.
-        monkeypatch.setattr(po, "_fetch_market_caps", lambda tickers, fundamentals, market: {})
         monkeypatch.setattr(po, "_fetch_benchmark", lambda ticker, period: bench["Close"])
         monkeypatch.setattr("backend.services.markets.name_map_for",
                             lambda tickers, market=None: {t: t for t in tickers})

@@ -165,6 +165,9 @@ DB 를 채우는 쪽은 `services/price_source.refresh_prices` 다 (수집기·`
 - 기간 수익률(1D·1W·1M·차트 헤더)은 **TWRR** 이다 — 입출금·정정은 성과가 아니다.
 - 가격을 못 받은 보유는 마지막 DB 종가, 없으면 원가로 평가하고(`price_source`) 수익률은 `None`.
 - 최적화는 종목당 비중 **최대 70%** (`portfolio_optimizer.MAX_SINGLE_WEIGHT`, 운영자 결정) — 모든 카드 공통.
+- 최적화 BL 출발점은 **기준 지수 대비 CAPM 균형수익률** π = rf + (0.67β+0.33)·ERP (ERP 미국 5.0% · 한국 5.5%, `_EQUITY_RISK_PREMIUM`, 2026-12-02).
+  입력 종목을 '시장' 으로 보던 시총 균형수익률은 NVDA 출발점이 44~66% 로 부풀고 함께 담은 종목에 따라 바뀌어 버렸다. 네 카드의 기대수익·변동성은
+  **같은 잣대**(BL 사후 · 같은 공분산 · 표시 비중)로 잰다 — 비중이 같으면 숫자도 같다. 과거 평균 기준 값은 `expected_return_hist` 로 따로. 최대수익은 비중 상한 아래에서 구한다(`_max_return_under_bounds`).
 
 ---
 

@@ -98,7 +98,6 @@ def _short_history_pipeline(monkeypatch, frame):
     monkeypatch.setattr(po, "_fetch_prices", lambda t, period="1y": frame[[x for x in t if x in frame]])
     monkeypatch.setattr(po, "_fetch_benchmark", lambda t, p: None)
     monkeypatch.setattr(po, "_gather_fundamentals", lambda t: {x: {} for x in t})
-    monkeypatch.setattr(po, "_fetch_market_caps", lambda t, f, m: {})
     monkeypatch.setattr("backend.services.perplexity.search", lambda prompt, **kw: "")
 
 

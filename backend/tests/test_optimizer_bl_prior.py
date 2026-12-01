@@ -1,17 +1,22 @@
 """
-Black-Litterman 사전분포는 **시총 가중 균형수익률**이다 — ISSUES Q-24 (운영자 결정 2026-11-23).
+Black-Litterman 사전분포는 **기준 지수 대비 CAPM 균형수익률**이다 (운영자 요청 2026-12-02).
 
-예전에는 사전분포 `pi` 가 과거 기하평균(`mu_hist`)이었다. 과거 수익이 압도적인 종목은
-사전분포부터 앞서 있어 AI 뷰가 끌어내리지 못했다 — 한국 6M 에서 SK하이닉스 과거 연 145%
-가 사전분포가 되어, AI 뷰가 '중립 +3% (신뢰도 0.46)' 인데도 결과가 SK하이닉스 100%,
-기대수익 75.7% 였다.
+    π_i = rf + (0.67·β_i + 0.33) × ERP(시장별 장기 위험프리미엄)
+
+이력:
+  · ~2026-11-23  사전분포 = 과거 기하평균. SK하이닉스 과거 연 145% 가 출발점이 되어
+                 AI 뷰가 중립이어도 하이닉스 100%, 기대수익 75.7% (ISSUES Q-24).
+  · ~2026-12-02  사용자가 넣은 2~4종목을 '시장' 으로 본 시총 가중 균형수익률. 바구니가
+                 곧 시장이라 NVDA 출발점이 44~66%, 같은 종목도 함께 담은 종목에 따라 바뀌었다.
 
 재는 것:
-  · 뷰가 중립이면 사후수익이 **균형수익률 근처**에 머문다 (과거 평균 근처가 아니다).
-  · 강한 양의 뷰는 그 종목의 비중을 올린다 — 뷰가 실제로 결과를 움직인다.
-  · 뷰가 사전분포와 같으면 BL 비중이 시총 비중으로 돌아온다 (표준 BL 의 정의).
-  · 시총을 못 구하면 동일 비중으로 바꾸고 **응답이 그렇다고 말한다** (§2.3).
-  · 과거 실적 카드(`max_sharpe_hist`)는 사전분포와 무관하게 그대로다.
+  · π 가 위 식 그대로다 — 베타는 윈저화한 일별 수익으로 지수 대비, ERP 는 시장별.
+  · 출발점이 현실적인 범위다 (과거 수익이 압도적인 종목도 rf + 몇 % 안).
+  · 같은 종목의 π 는 함께 담은 종목에 따라 바뀌지 않는다.
+  · 뷰가 실제로 결과를 움직인다 (강한 양/음의 뷰).
+  · 네 카드의 기대수익이 같은 잣대(BL 사후)다 — 비중이 같으면 숫자도 같다.
+  · 최대수익은 비중 상한 아래에서 구한다 — 프론티어가 끊기지 않고 목표 카드가 실패하지 않는다.
+  · 지수 대비로 못 재면 응답이 그렇다고 말한다 (§2.3).
 
 전부 합성 데이터다 — 바깥(시세 DB·FMP·yfinance·Perplexity)을 부르지 않는다.
 """
@@ -20,14 +25,13 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
-from pypfopt import EfficientFrontier, black_litterman as pbl, expected_returns
+from pypfopt import EfficientFrontier, expected_returns
 from pypfopt.risk_models import CovarianceShrinkage
 
 from backend.services import portfolio_optimizer as po
 
 _T = ["HOT", "BIG", "MID", "SML"]
-# 원화 크기의 시가총액 — 단위는 상관없고 비율만 쓰인다.
-_CAPS = {"HOT": 4.0e14, "BIG": 6.0e14, "MID": 1.5e14, "SML": 0.5e14}
+_BETA = {"HOT": 1.6, "BIG": 1.0, "MID": 0.9, "SML": 1.1}
 
 
 def _frame(seed: int = 3, n: int = 500) -> tuple[pd.DataFrame, pd.Series]:
@@ -37,19 +41,12 @@ def _frame(seed: int = 3, n: int = 500) -> tuple[pd.DataFrame, pd.Series]:
     idx = pd.bdate_range("2024-06-03", periods=n)
     mkt = rng.normal(0.0005, 0.011, n)
     drift = {"HOT": 0.0038, "BIG": 0.0004, "MID": 0.0002, "SML": -0.0001}
-    beta = {"HOT": 1.6, "BIG": 1.0, "MID": 0.9, "SML": 1.1}
     idio = {"HOT": 0.022, "BIG": 0.010, "MID": 0.013, "SML": 0.016}
     prices = pd.DataFrame({
-        t: 100 * np.exp(np.cumsum(drift[t] + beta[t] * (mkt - 0.0005) + rng.normal(0, idio[t], n)))
+        t: 100 * np.exp(np.cumsum(drift[t] + _BETA[t] * (mkt - 0.0005) + rng.normal(0, idio[t], n)))
         for t in _T}, index=idx)
     bench = pd.Series(1000 * np.exp(np.cumsum(mkt)), index=idx, name="BENCH")
     return prices, bench
-
-
-def _caps(**over) -> dict:
-    caps = {t: {"cap": c, "currency": "KRW"} for t, c in _CAPS.items()}
-    caps.update(over)
-    return {t: v for t, v in caps.items() if v is not None}
 
 
 def _views(er: dict, conf: float = 0.46) -> dict:
@@ -57,73 +54,104 @@ def _views(er: dict, conf: float = 0.46) -> dict:
                 "key_driver": "합성"} for t, v in er.items()}
 
 
-def _run(prices, bench, views, caps=None, rf=0.04):
-    return po._run_pypfopt(prices, views, 0.10, rf, (0.0, 1.0), benchmark=bench,
-                           market_caps=_caps() if caps is None else caps)
+def _run(prices, bench, views, rf=0.04, market="US", target=0.10):
+    return po._run_pypfopt(prices, views, target, rf, (0.0, 1.0), benchmark=bench, market=market)
+
+
+def _clean(rets: pd.DataFrame | pd.Series):
+    return rets.clip(lower=rets.quantile(0.01), upper=rets.quantile(0.99), axis=(1 if isinstance(rets, pd.DataFrame) else None))
 
 
 # ── 사전분포가 무엇인가 ───────────────────────────────────────────────────────
 
-def test_prior_is_the_market_implied_equilibrium_not_the_trailing_mean():
+def test_prior_is_rf_plus_blume_beta_times_the_market_premium():
     prices, bench = _frame()
     out = _run(prices, bench, {})
     prior = out["prior"]
 
-    assert prior["method"] == "market_implied"
-    assert prior["weights_source"] == "market_cap" and prior["missing_market_cap"] == []
-    assert prior["risk_aversion_source"] == "benchmark"
-    expected_delta = float(pbl.market_implied_risk_aversion(bench, frequency=252, risk_free_rate=0.04))
-    assert prior["risk_aversion"] == pytest.approx(expected_delta, abs=1e-4)
-    total = sum(_CAPS.values())
+    assert prior["method"] == "capm"
+    assert prior["beta_source"] == "benchmark" and prior["beta_reason"] is None
+    assert prior["equity_risk_premium"] == pytest.approx(po._EQUITY_RISK_PREMIUM["US"])
+
+    # 같은 식을 직접 — 윈저화한 일별 수익, 지수와 겹치는 날, 표본 공분산 / 지수 분산.
+    rets = _clean(prices.pct_change().dropna())
+    m = _clean(bench.pct_change().dropna())
+    j = rets.join(m.rename("m"), how="inner").dropna()
     for t in _T:
-        assert prior["market_weights"][t] == pytest.approx(_CAPS[t] / total, abs=1e-4)
+        beta = j[t].cov(j["m"]) / j["m"].var()
+        assert prior["betas"][t] == pytest.approx(beta, abs=1e-3)
+        pi = 0.04 + (0.67 * beta + 0.33) * po._EQUITY_RISK_PREMIUM["US"]
+        assert prior["returns"][t] == pytest.approx(pi, abs=1e-4)
+    # 합성 데이터의 진짜 베타를 대략 되찾는다.
+    assert prior["betas"]["HOT"] > prior["betas"]["BIG"] > prior["betas"]["MID"] - 0.2
 
-    # 같은 식을 pypfopt 로 직접 — π = rf + δ Σ w
-    rets = prices.pct_change().dropna()
-    S = CovarianceShrinkage(rets.clip(lower=rets.quantile(0.01), upper=rets.quantile(0.99), axis=1),
-                            returns_data=True, frequency=252).ledoit_wolf()
-    pi = pbl.market_implied_prior_returns(pd.Series(_CAPS), expected_delta, S, risk_free_rate=0.04)
+
+def test_the_starting_point_is_realistic_even_for_a_runaway_stock():
+    """과거 연 100%+ 종목도 출발점은 rf + 베타×프리미엄 — 한 자릿수~10%대다."""
+    prices, bench = _frame()
+    out = _run(prices, bench, {})
+    hist, pi = out["historical_returns"], out["prior"]["returns"]
+    assert hist["HOT"] > 0.8, hist
     for t in _T:
-        assert prior["returns"][t] == pytest.approx(float(pi[t]), abs=1e-4)
+        assert 0.04 < pi[t] < 0.04 + 2.5 * po._EQUITY_RISK_PREMIUM["US"], pi
 
-    # 그리고 과거 평균과는 다르다 — 이 데이터에서 HOT 의 과거 평균은 균형수익률의 몇 배다.
-    hist = out["historical_returns"]
-    assert hist["HOT"] > 2 * prior["returns"]["HOT"], (hist["HOT"], prior["returns"]["HOT"])
 
+def test_a_tickers_prior_does_not_depend_on_its_basket_mates():
+    """예전(바구니 = 시장)에는 같은 종목의 π 가 함께 담은 종목에 따라 바뀌었다."""
+    prices, bench = _frame()
+    a = _run(prices[["HOT", "BIG"]], bench, {})["prior"]["returns"]
+    b = _run(prices, bench, {})["prior"]["returns"]
+    assert a["HOT"] == pytest.approx(b["HOT"], abs=1e-4)
+    assert a["BIG"] == pytest.approx(b["BIG"], abs=1e-4)
+
+
+def test_the_premium_is_per_market():
+    prices, bench = _frame()
+    us = _run(prices, bench, {}, market="US")["prior"]
+    kr = _run(prices, bench, {}, market="KR")["prior"]
+    assert kr["equity_risk_premium"] == pytest.approx(po._EQUITY_RISK_PREMIUM["KR"])
+    assert kr["betas"] == us["betas"]
+    for t in _T:
+        assert kr["returns"][t] - 0.04 == pytest.approx(
+            kr["adjusted_betas"][t] * po._EQUITY_RISK_PREMIUM["KR"], abs=1e-4)
+
+
+# ── 뷰가 결과를 움직인다 ──────────────────────────────────────────────────────
 
 def test_neutral_view_keeps_the_posterior_near_equilibrium_not_history():
     """Q-24 의 재현 모양 — 과거 수익이 압도적인 종목에 '중립 +3%, 신뢰도 0.46' 뷰."""
     prices, bench = _frame()
-    eq = _run(prices, bench, {})["prior"]["returns"]
-    hist = _run(prices, bench, {})["historical_returns"]
+    base = _run(prices, bench, {})
+    eq, hist = base["prior"]["returns"], base["historical_returns"]
 
-    # 나머지 종목은 균형수익률 그대로를 뷰로 둔다 — 중립.
     views = _views({**{t: eq[t] for t in _T}, "HOT": 0.03}, conf=0.46)
     out = _run(prices, bench, views)
     post = out["posterior_returns"]
     assert out["posterior_source"] == "black_litterman"
 
-    # HOT 의 사후수익은 균형수익률과 뷰(+3%) 사이 — 과거 평균 쪽으로 가지 않는다.
     lo, hi = sorted((0.03, eq["HOT"]))
     assert lo - 1e-3 <= post["HOT"] <= hi + 1e-3, (post["HOT"], eq["HOT"])
     assert abs(post["HOT"] - eq["HOT"]) < abs(post["HOT"] - hist["HOT"]) / 3, (post, eq, hist)
-    # 중립 뷰 종목은 균형수익률 근처에 남는다 (HOT 의 뷰가 공분산을 타고 조금 끌어내린다).
     for t in ("BIG", "MID", "SML"):
         assert abs(post[t] - eq[t]) < 0.05, (t, post[t], eq[t])
-
-    # 결과가 한 종목 100% 로 쏠리지 않는다 (예전: SK하이닉스 100%).
     w = out["optimizations"]["black_litterman"]["weights"]
     assert w.get("HOT", 0.0) < 0.5, w
 
 
-def test_views_equal_to_the_prior_give_back_the_market_cap_weights():
-    """표준 BL 의 정의 — 뷰가 사전분포와 같으면 최대 샤프 비중이 시장(시총) 비중이다."""
+def test_views_equal_to_the_prior_leave_the_weights_where_the_prior_puts_them():
+    """뷰가 사전분포와 같으면 BL 은 아무것도 움직이지 않는다 — 비중은 π 의 최대 샤프다."""
     prices, bench = _frame()
-    eq = _run(prices, bench, {})["prior"]
-    out = _run(prices, bench, _views(eq["returns"], conf=0.6))
+    eq = _run(prices, bench, {})["prior"]["returns"]
+    out = _run(prices, bench, _views(eq, conf=0.6))
     w = out["optimizations"]["black_litterman"]["weights"]
+
+    rets = prices.pct_change().dropna()
+    S = CovarianceShrinkage(_clean(rets), returns_data=True, frequency=252).ledoit_wolf()
+    ef = EfficientFrontier(pd.Series(eq), S, weight_bounds=(0.0, po.MAX_SINGLE_WEIGHT))
+    ef.max_sharpe(risk_free_rate=0.04)
+    ref = ef.clean_weights()
     for t in _T:
-        assert w.get(t, 0.0) == pytest.approx(eq["market_weights"][t], abs=0.02), (w, eq["market_weights"])
+        assert w.get(t, 0.0) == pytest.approx(ref[t], abs=0.02), (w, ref)
 
 
 def test_a_strong_positive_view_raises_that_assets_weight():
@@ -149,76 +177,106 @@ def test_a_strong_negative_view_lowers_that_assets_weight():
     assert w.get("BIG", 0.0) < base.get("BIG", 0.0) - 0.10, (base, w)
 
 
-# ── 다른 카드는 그대로 ────────────────────────────────────────────────────────
+# ── 카드는 같은 잣대로 잰다 ───────────────────────────────────────────────────
 
-def test_the_historical_card_does_not_depend_on_the_prior():
-    """'위험대비 수익 최대(과거 실적)' 는 과거 평균으로만 최적화한다 — 사전분포를 바꿔도 같다."""
+def test_every_card_is_measured_on_the_posterior_with_the_shown_weights():
+    """네 카드 모두 기대수익 = Σ 표시 비중 × BL 사후, 변동성 = √(wᵀΣw). 같은 비중이면 같은 숫자."""
+    prices, bench = _frame()
+    out = _run(prices, bench, _views({t: 0.08 for t in _T}))
+    post = out["posterior_returns"]
+    rets = prices.pct_change().dropna()
+    S = CovarianceShrinkage(_clean(rets), returns_data=True, frequency=252).ledoit_wolf()
+    for name, card in out["optimizations"].items():
+        assert card is not None, name
+        w = card["weights"]
+        er = sum(w.get(t, 0.0) * post[t] for t in _T)
+        wv = np.array([w.get(t, 0.0) for t in _T])
+        vol = float(np.sqrt(wv @ S.loc[_T, _T].values @ wv))
+        assert card["expected_return"] == pytest.approx(er, abs=2e-4), name
+        assert card["volatility"] == pytest.approx(vol, abs=2e-4), name
+        assert card["sharpe_ratio"] == pytest.approx((er - 0.04) / vol, abs=2e-3), name
+
+
+def test_the_historical_card_picks_weights_by_history_and_reports_both_yardsticks():
     prices, bench = _frame()
     views = _views({t: 0.05 for t in _T})
     a = _run(prices, bench, views)
-    b = _run(prices, bench, views, caps=_caps(HOT=None))            # 동일 비중 사전분포
-    assert a["prior"]["weights_source"] == "market_cap"
-    assert b["prior"]["weights_source"] == "equal_weight"
-    assert a["optimizations"]["max_sharpe_hist"] == b["optimizations"]["max_sharpe_hist"]
-    assert a["historical_returns"] == b["historical_returns"]
+    b = _run(prices, None, views)              # 사전분포가 달라도 이 카드의 비중은 같다
+    assert a["optimizations"]["max_sharpe_hist"]["weights"] == b["optimizations"]["max_sharpe_hist"]["weights"]
 
-    # 그리고 그 카드는 과거 평균 + 같은 공분산의 최대 샤프와 같다 (예전 계산 그대로).
     rets = prices.pct_change().dropna()
-    S = CovarianceShrinkage(rets.clip(lower=rets.quantile(0.01), upper=rets.quantile(0.99), axis=1),
-                            returns_data=True, frequency=252).ledoit_wolf()
+    S = CovarianceShrinkage(_clean(rets), returns_data=True, frequency=252).ledoit_wolf()
     mu = expected_returns.mean_historical_return(prices, frequency=252, compounding=True)
-    # 종목당 상한 70% 는 모든 카드에 적용된다 (운영자 결정 2026-11-23, test_optimizer_weight_cap).
     ef = EfficientFrontier(mu, S, weight_bounds=(0.0, po.MAX_SINGLE_WEIGHT))
     ef.max_sharpe(risk_free_rate=0.04)
-    r, _, _ = ef.portfolio_performance(risk_free_rate=0.04)
-    assert a["optimizations"]["max_sharpe_hist"]["expected_return"] == pytest.approx(r, abs=1e-4)
+    r_hist, _, _ = ef.portfolio_performance(risk_free_rate=0.04)
+
+    card = a["optimizations"]["max_sharpe_hist"]
+    assert card["expected_return_hist"] == pytest.approx(r_hist, abs=5e-4)
+    # 카드의 기대수익은 BL 사후 기준 — 과거 평균 기준보다 훨씬 낮다 (HOT 이 과거 연 100%+).
+    assert card["expected_return"] < card["expected_return_hist"] - 0.1, card
+    # 다른 카드에는 과거 기준 값이 없다.
+    assert "expected_return_hist" not in a["optimizations"]["black_litterman"]
 
 
-# ── 시총·δ 를 못 구하면 응답이 말한다 ─────────────────────────────────────────
+# ── 최대수익은 상한 아래에서 ─────────────────────────────────────────────────
 
-def test_missing_market_cap_falls_back_to_equal_weight_and_says_so():
+def test_max_return_under_bounds_fills_the_best_assets_up_to_the_cap():
+    mu = pd.Series({"A": 0.30, "B": 0.10, "C": 0.05})
+    assert po._max_return_under_bounds(mu, 0.0, 0.7) == pytest.approx(0.7 * 0.30 + 0.3 * 0.10)
+    assert po._max_return_under_bounds(mu, 0.0, 1.0) == pytest.approx(0.30)
+    assert po._max_return_under_bounds(mu, 0.1, 0.7) == pytest.approx(0.7 * 0.30 + 0.2 * 0.10 + 0.1 * 0.05)
+    assert po._max_return_under_bounds(mu, 0.0, 0.3) is None          # 0.3 × 3 < 1 — 불가능
+
+
+def test_an_unreachable_target_is_clipped_to_what_the_cap_allows_and_the_frontier_is_whole():
+    """두 종목·상한 70% — 예전에는 한 종목 100% 의 수익을 최대로 보고 그 위 목표를 요청해
+    프론티어 점이 비고(solver_gaps) 목표 카드가 '실패' 했다."""
     prices, bench = _frame()
-    out = _run(prices, bench, {}, caps=_caps(SML=None))
-    prior = out["prior"]
-    assert prior["weights_source"] == "equal_weight"
-    assert prior["weights_reason"] == "missing_market_cap"
-    assert prior["missing_market_cap"] == ["SML"]
-    assert all(v == pytest.approx(0.25, abs=1e-4) for v in prior["market_weights"].values())
+    pair = prices[["HOT", "MID"]]
+    out = _run(pair, bench, _views({"HOT": 0.40, "MID": 0.02}, conf=0.9), target=0.60)
+    post = out["posterior_returns"]
+    cap_max = 0.7 * max(post.values()) + 0.3 * min(post.values())
 
-    notes = po._prior_notes(prior, "코스피", "US")
-    assert len(notes) == 1 and "SML" in notes[0] and "동일 비중" in notes[0], notes
-
-
-def test_mixed_currencies_are_not_weighed_on_one_scale():
-    prices, bench = _frame()
-    out = _run(prices, bench, {}, caps=_caps(BIG={"cap": 3.0e12, "currency": "USD"}))
-    prior = out["prior"]
-    assert prior["weights_source"] == "equal_weight" and prior["weights_reason"] == "mixed_currency"
-    assert prior["missing_market_cap"] == []
-    assert "통화" in po._prior_notes(prior, "코스피", "KR")[0]
+    assert out["frontier_complete"] is True, out["frontier_reason"]
+    assert out["optimizations"]["target_return"] is not None
+    assert out["effective_target_return"] <= cap_max + 1e-6
+    assert out["effective_target_return"] > cap_max - 0.01
+    for p in out["frontier"]:
+        assert p["return"] <= cap_max + 1e-4
 
 
-def test_no_benchmark_uses_the_conventional_risk_aversion_and_says_so():
+# ── 지수 대비로 못 재면 응답이 말한다 ─────────────────────────────────────────
+
+def test_no_benchmark_measures_beta_against_the_basket_and_says_so():
     prices, _ = _frame()
-    out = _run(prices, None, {})
-    prior = out["prior"]
-    assert prior["risk_aversion"] == po._DEFAULT_RISK_AVERSION
-    assert prior["risk_aversion_source"] == "default"
-    assert prior["risk_aversion_reason"] == "no_benchmark"
+    prior = _run(prices, None, {})["prior"]
+    assert prior["method"] == "capm"
+    assert prior["beta_source"] == "basket" and prior["beta_reason"] == "no_benchmark"
     notes = po._prior_notes(prior, "코스피", "KR")
-    assert any("코스피" in n and "관례값" in n for n in notes), notes
+    assert len(notes) == 1 and "코스피" in notes[0] and "묶음" in notes[0], notes
 
 
-def test_a_falling_benchmark_does_not_flip_every_equilibrium_return():
-    """하락장에서 δ 는 음수가 된다 — 그대로 쓰면 모든 균형수익률이 뒤집힌다."""
+def test_too_little_overlap_with_the_benchmark_measures_against_the_basket():
     prices, bench = _frame()
-    falling = pd.Series(1000 * np.exp(np.cumsum(np.full(len(bench), -0.002)
-                                                + np.random.default_rng(1).normal(0, 0.01, len(bench)))),
-                        index=bench.index)
-    assert pbl.market_implied_risk_aversion(falling, frequency=252, risk_free_rate=0.04) < 0
-    prior = _run(prices, falling, {})["prior"]
-    assert prior["risk_aversion_source"] == "default" and prior["risk_aversion_reason"] == "non_positive"
-    assert all(r > 0.04 for r in prior["returns"].values()), prior["returns"]
+    prior = _run(prices, bench.iloc[:40], {})["prior"]
+    assert prior["beta_source"] == "basket" and prior["beta_reason"] == "short_overlap"
+    assert "겹치는 거래일" in po._prior_notes(prior, "S&P 500", "US")[0]
+
+
+def test_a_broken_beta_falls_back_to_one_premium_for_all_and_says_so(monkeypatch):
+    prices, bench = _frame()
+
+    def boom(*a, **kw):
+        raise ValueError("synthetic")
+    monkeypatch.setattr(po, "_equilibrium_prior", boom)
+    out = _run(prices, bench, {})
+    prior = out["prior"]
+    assert prior["method"] == "flat_premium"
+    for v in prior["returns"].values():
+        assert v == pytest.approx(0.04 + po._EQUITY_RISK_PREMIUM["US"])
+    assert "베타를 계산하지 못해" in po._prior_notes(prior, "S&P 500", "US")[0]
+    assert out["optimizations"]["hrp"] is not None
 
 
 def test_standard_prior_has_no_notes():
@@ -226,91 +284,35 @@ def test_standard_prior_has_no_notes():
     assert po._prior_notes(_run(prices, bench, {})["prior"], "S&P 500", "US") == []
 
 
-# ── 시총 수집 ─────────────────────────────────────────────────────────────────
-
-@pytest.fixture
-def common_store(monkeypatch):
-    store: dict = {}
-    monkeypatch.setattr("backend.db.market_cache.get_common", lambda k: store.get(k))
-    monkeypatch.setattr("backend.db.market_cache.save_common",
-                        lambda k, v, ttl_seconds=3600: store.__setitem__(k, v))
-    return store
-
-
-def test_market_caps_come_from_fundamentals_first_and_are_cached_per_market(common_store, monkeypatch):
-    def no_network(*a, **kw):
-        raise AssertionError("fundamentals already had the market cap")
-    monkeypatch.setattr("yfinance.Ticker", no_network)
-
-    funds = {"005930.KS": {"market_cap": 6.1e14, "market_cap_currency": "KRW"},
-             # 12시간 캐시에 남은 옛 모양 — 원값 없이 프롬프트용 10억 단위만 있다
-             "000660.KS": {"market_cap_b": 410000.0}}
-    got = po._fetch_market_caps(["005930.KS", "000660.KS"], funds, "KR")
-    assert got == {"005930.KS": {"cap": 6.1e14, "currency": "KRW"},
-                   "000660.KS": {"cap": pytest.approx(4.1e14), "currency": "KRW"}}
-    assert set(common_store) == {"opt_market_cap:KR:005930.KS", "opt_market_cap:KR:000660.KS"}
-
-
-def test_market_cap_zero_or_missing_is_not_a_weight(common_store, monkeypatch):
-    class _T:
-        def __init__(self, t):
-            self.info = {"marketCap": 0, "currency": "KRW"} if t == "ZERO.KS" else {"currency": "KRW"}
-    monkeypatch.setattr("yfinance.Ticker", _T)
-    assert po._fetch_market_caps(["ZERO.KS", "NONE.KS"], {}, "KR") == {}
-    assert common_store == {}, "a missing cap must not be cached as if it were a value"
-
-
-def test_us_market_cap_uses_one_fmp_quote_and_the_cache_after(common_store, monkeypatch):
-    from backend.services import fmp
-    monkeypatch.setenv("FMP_API_KEY", "test-key")
-    calls: list[str] = []
-    monkeypatch.setattr(fmp, "quote", lambda sym: (calls.append(sym), {"marketCap": 3.4e12})[1])
-
-    assert po._fetch_market_caps(["AAPL"], {}, "US") == {"AAPL": {"cap": 3.4e12, "currency": "USD"}}
-    assert po._fetch_market_caps(["AAPL"], {}, "US") == {"AAPL": {"cap": 3.4e12, "currency": "USD"}}
-    assert calls == ["AAPL"], calls
-    assert list(common_store) == ["opt_market_cap:US:AAPL"]
-
-
-# ── 파이프라인 — 시총이 BL 에 닿는다 ──────────────────────────────────────────
+# ── 파이프라인 ────────────────────────────────────────────────────────────────
 
 def _pipeline(monkeypatch, stored: dict, frame: pd.DataFrame, bench: pd.Series):
-    seen: dict = {"cap_calls": [], "run_caps": None}
+    seen: dict = {"market": None}
     monkeypatch.setattr("backend.db.ai_view_cache.get_ai_views", lambda m, h, t: dict(stored))
     monkeypatch.setattr("backend.db.ai_view_cache.save_ai_views", lambda m, h, v: None)
     monkeypatch.setattr(po, "_fetch_prices", lambda t, period="1y": frame[[x for x in t if x in frame]])
     monkeypatch.setattr(po, "_fetch_benchmark", lambda t, p: bench)
-    monkeypatch.setattr(po, "_gather_fundamentals",
-                        lambda t: {x: {"market_cap": _CAPS[x], "market_cap_currency": "KRW"}
-                                   for x in t})
+    monkeypatch.setattr(po, "_gather_fundamentals", lambda t: {x: {} for x in t})
     monkeypatch.setattr("backend.services.perplexity.search", lambda prompt, **kw: "{}")
-
-    def fake_caps(tickers, fundamentals, market):
-        seen["cap_calls"].append((list(tickers), dict(fundamentals)))
-        return {t: {"cap": _CAPS[t], "currency": "KRW"} for t in tickers}
-    monkeypatch.setattr(po, "_fetch_market_caps", fake_caps)
 
     real = po._run_pypfopt
 
     def watched(prices, ai_views, *a, **kw):
-        seen["run_caps"] = kw.get("market_caps")
+        seen["market"] = kw.get("market")
         return real(prices, ai_views, *a, **kw)
     monkeypatch.setattr(po, "_run_pypfopt", watched)
     return seen
 
 
-def test_pipeline_feeds_market_caps_into_the_prior(monkeypatch):
+def test_pipeline_passes_the_market_and_names_the_benchmark(monkeypatch):
     frame, bench = _frame()
     stored = {"HOT": {"expected_return": 0.03, "confidence": 0.46, "sentiment": "Neutral",
                       "key_driver": "저장된 뷰"}}
     seen = _pipeline(monkeypatch, stored, frame, bench)
 
     result = po.run_ai_optimization(list(_T), holding_period_years=0.5, market="US")
-
-    # 저장된 뷰 종목(HOT)만 미리 따로 구하고, 나머지는 펀더멘털에서 꺼낸다.
-    assert seen["cap_calls"][0] == (["HOT"], {})
-    assert set(seen["run_caps"]) == set(_T)
-    assert result["prior"]["weights_source"] == "market_cap"
+    assert seen["market"] == "US"
+    assert result["prior"]["method"] == "capm"
     assert result["prior"]["benchmark"] == "^GSPC"
     assert result["prior"]["notes"] == []
     assert result["posterior_source"] == "black_litterman"
@@ -318,24 +320,41 @@ def test_pipeline_feeds_market_caps_into_the_prior(monkeypatch):
 
 def test_duplicate_tickers_are_one_ticker(monkeypatch):
     frame, bench = _frame()
-    seen = _pipeline(monkeypatch, {}, frame, bench)
+    _pipeline(monkeypatch, {}, frame, bench)
     result = po.run_ai_optimization(["HOT", "hot", "BIG", "MID"], holding_period_years=0.5)
     assert result["tickers"] == ["HOT", "BIG", "MID"]
-    assert set(seen["run_caps"]) == {"HOT", "BIG", "MID"}
 
 
-def test_market_cap_collection_blowing_up_degrades_the_prior_not_the_job(monkeypatch):
-    """시총 수집이 통째로 터져도 최적화는 끝난다 — 사전분포가 동일 비중으로 바뀌고 응답이 말한다."""
-    frame, bench = _frame()
-    _pipeline(monkeypatch, {}, frame, bench)
+# ── 최대 샤프 솔버가 실패해도 카드는 남는다 ───────────────────────────────────
 
-    def boom(*a, **kw):
-        raise RuntimeError("market cap source down")
-    monkeypatch.setattr(po, "_fetch_market_caps", boom)
+def test_a_failing_max_sharpe_solver_is_replaced_by_a_frontier_scan(monkeypatch):
+    """실측(2026-12-02): rf 를 겨우 넘는 종목이 하나뿐이면 솔버가 `user_limit` 으로 멈춰
+    'AI 뷰 반영' 카드가 통째로 실패했다. 효율적 투자선을 훑은 답은 진짜 최대 샤프에 가깝다."""
+    prices, bench = _frame()
+    views = _views({"HOT": 0.12, "BIG": 0.09, "MID": 0.07, "SML": 0.05}, conf=0.6)
+    ref = _run(prices, bench, views)["optimizations"]["black_litterman"]
 
-    result = po.run_ai_optimization(list(_T), holding_period_years=0.5, market="US")
-    prior = result["prior"]
-    assert prior["weights_source"] == "equal_weight"
-    assert sorted(prior["missing_market_cap"]) == sorted(_T)
-    assert prior["notes"] and "동일 비중" in prior["notes"][0], prior["notes"]
-    assert result["optimizations"]["black_litterman"] is not None
+    def boom(self, *a, **kw):
+        raise RuntimeError("synthetic user_limit")
+    monkeypatch.setattr(EfficientFrontier, "max_sharpe", boom)
+    out = _run(prices, bench, views)
+    card = out["optimizations"]["black_litterman"]
+    assert card is not None
+    assert card["solver_note"] == "frontier_scan"
+    assert card["sharpe_ratio"] == pytest.approx(ref["sharpe_ratio"], abs=0.01)
+    assert out["optimizations"]["max_sharpe_hist"] is not None
+
+
+def test_no_portfolio_beats_the_risk_free_rate_falls_back_to_min_risk_and_says_so():
+    """모든 종목의 기대수익이 rf 아래면 샤프 최대화는 정의되지 않는다 — 최소 위험 비중."""
+    prices, bench = _frame()
+    out = _run(prices, bench, _views({t: -0.10 for t in _T}, conf=0.9), rf=0.04)
+    card = out["optimizations"]["black_litterman"]
+    assert card is not None and card["solver_note"] == "no_excess_return"
+    assert card["expected_return"] < 0.04
+    rets = prices.pct_change().dropna()
+    S = CovarianceShrinkage(_clean(rets), returns_data=True, frequency=252).ledoit_wolf()
+    ef = EfficientFrontier(pd.Series(out["posterior_returns"]), S, weight_bounds=(0.0, po.MAX_SINGLE_WEIGHT))
+    ef.min_volatility()
+    for t, w in ef.clean_weights().items():
+        assert card["weights"].get(t, 0.0) == pytest.approx(w, abs=0.01)

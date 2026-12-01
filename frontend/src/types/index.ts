@@ -531,6 +531,13 @@ export interface OptimizationMode {
    *  수익이 없다" 는 판정이고 화면에서 최악으로 칠해진다.
    *  sortino_ratio·max_drawdown 과 같은 규약이다. */
   sharpe_ratio: number | null
+  /** '위험대비 수익 최대' 카드만 — 과거 평균 수익률로 잰 기대수익·샤프. 카드의
+   *  `expected_return` 은 다른 카드와 같은 BL 사후 기준이다 (2026-12-02). */
+  expected_return_hist?: number | null
+  sharpe_ratio_hist?: number | null
+  /** 최대 샤프 솔버가 실패했을 때 어떻게 구했는지. 'no_excess_return' = 무위험이자율을
+   *  넘는 조합이 없어 최소 위험 비중으로 대신했다 (화면이 말한다). */
+  solver_note?: 'frontier_scan' | 'no_excess_return' | null
   // 확장 리스크 지표 (역사 데이터 기반)
   sortino_ratio?: number
   max_drawdown?: number

@@ -438,10 +438,8 @@ def _fundamentals_from_info(info: dict) -> dict:
         # 0 으로 채우지 않는다 — 시가총액·FCF 를 모르는 것과 0 인 것은 다르다 (§2.3).
         "market_cap_b":     _round_or_none(info["marketCap"] / 1e9, 1)
                             if info.get("marketCap") is not None else None,
-        # BL 사전분포(시총 가중 균형수익률, ISSUES Q-24)용 원값과 그 통화. 위의
-        # `market_cap_b` 는 프롬프트용으로 0.1B 에서 반올림돼 소형주($40M → 0.0)의
-        # 비중을 0 으로 만든다. 통화는 바구니에 다른 시장 종목이 섞였을 때 원과
-        # 달러를 한 저울에 올리지 않으려고 싣는다.
+        # 원값과 그 통화 (프롬프트의 `market_cap_b` 는 0.1B 에서 반올림된다). BL 사전분포는
+        # 2026-12-02 부터 시총이 아니라 지수 베타로 만든다 — 지금은 표시·프롬프트용.
         "market_cap":          _round_or_none(info.get("marketCap"), 0),
         "market_cap_currency": (info.get("currency") or None),
         # ── 성장 & 수익성 ────────────────────────────────
@@ -541,104 +539,6 @@ def _gather_fundamentals(tickers: list[str]) -> dict:
             t, data = f.result()
             result[t] = data
     return result
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 2-b. 시가총액 — Black-Litterman 사전분포(시총 가중 균형수익률)의 비중 (ISSUES Q-24)
-# ─────────────────────────────────────────────────────────────────────────────
-
-# 시가총액은 공개 정보이고 하루 안에 비중을 뒤집을 만큼 움직이지 않는다 — 종목별
-# 12시간 공용 캐시. 키에 시장을 넣는다 (CLAUDE.md §2.1: 캐시 키에 시장).
-_MCAP_CACHE_KEY = "opt_market_cap:{market}:{ticker}"
-_MCAP_CACHE_TTL = 12 * 3600
-
-
-def _cap_entry(cap, currency) -> Optional[dict]:
-    """시총 한 건 → `{"cap", "currency"}`. 양의 유한수가 아니면 None (0 은 '모름' 이다)."""
-    if isinstance(cap, bool):
-        return None
-    try:
-        v = float(cap)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(v) or v <= 0:
-        return None
-    cur = str(currency).strip().upper() if currency else None
-    return {"cap": v, "currency": cur or None}
-
-
-def _cap_from_fundamentals(t: str, f: dict) -> Optional[dict]:
-    """이번 요청에서 이미 받은 펀더멘털의 시총. 원값이 없으면(12시간 캐시에 남은 옛
-    모양) 프롬프트용 `market_cap_b` 로 되돌린다."""
-    from backend.services.markets import get_market, market_of_ticker
-    cur = f.get("market_cap_currency") or get_market(market_of_ticker(t)).currency
-    e = _cap_entry(f.get("market_cap"), cur)
-    if e is None and f.get("market_cap_b") is not None:
-        try:
-            e = _cap_entry(float(f["market_cap_b"]) * 1e9, cur)
-        except (TypeError, ValueError):
-            e = None
-    return e
-
-
-def _fetch_market_caps(tickers: list[str], fundamentals: dict, market: str) -> dict:
-    """종목별 시가총액 `{ticker: {"cap": float, "currency": str|None}}` — 구한 종목만.
-
-    순서: 이번 요청의 펀더멘털 → 공용 캐시 → 미국은 FMP quote(1회) · 그 밖 yfinance
-    `info`. 펀더멘털은 AI 뷰가 저장돼 있지 않은 종목만 받으므로(`_gather_fundamentals`),
-    저장된 뷰를 재사용한 종목은 여기서 따로 구한다.
-
-    **못 구한 종목은 결과에 넣지 않는다** — 0 이나 평균으로 채우면 그 종목의 균형
-    비중이 지어낸 값이 된다. 무엇이 빠졌는지는 호출자(`_equilibrium_prior`)가 응답에
-    싣고, 사전분포는 동일 비중으로 바뀐다 (§2.3: 실패는 신호를 남긴다).
-    """
-    from backend.db.market_cache import get_common, save_common
-    from backend.services.price_source import route
-
-    def _one(t: str) -> tuple[str, Optional[dict]]:
-        key = _MCAP_CACHE_KEY.format(market=market, ticker=t.strip().upper())
-        e = _cap_from_fundamentals(t, fundamentals.get(t) or {})
-        if e is not None:
-            # 다음 요청은 뷰를 재사용해 펀더멘털을 안 받으므로 여기서 캐시에 남긴다.
-            save_common(key, e, ttl_seconds=_MCAP_CACHE_TTL)
-            return t, e
-        hit = get_common(key)
-        if isinstance(hit, dict):
-            e = _cap_entry(hit.get("cap"), hit.get("currency"))
-            if e is not None:
-                return t, e
-        r = route(t)
-        try:
-            if r[0] == "fmp":
-                from backend.services import fmp
-                q = fmp.quote(r[1]) or {}
-                # FMP Starter 는 미국 상장만 준다 — 거래 통화는 달러다.
-                e = _cap_entry(q.get("marketCap"), "USD")
-            else:
-                import yfinance as yf
-                from backend.db.market_cache import _yf_sem
-                with _yf_sem:            # 한국 yfinance 는 IP 단위로 막힌다 — 동시성 한도를 지난다
-                    info = yf.Ticker(t).info or {}
-                e = _cap_entry(info.get("marketCap"), info.get("currency"))
-        except Exception:
-            logger.warning("시가총액 조회 실패 (%s) — 균형수익률 비중에서 빠진다", t,
-                           exc_info=True)
-            return t, None
-        if e is None:
-            logger.warning("시가총액 없음 (%s, 출처 %s) — 균형수익률 비중에서 빠진다", t, r[0])
-            return t, None
-        save_common(key, e, ttl_seconds=_MCAP_CACHE_TTL)
-        return t, e
-
-    if not tickers:
-        return {}
-    out: dict = {}
-    with ThreadPoolExecutor(max_workers=min(len(tickers), 8)) as ex:
-        for f in as_completed([ex.submit(_one, t) for t in tickers]):
-            t, e = f.result()
-            if e is not None:
-                out[t] = e
-    return out
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -979,97 +879,125 @@ def _parse_ai_view(v) -> tuple[Optional[dict], Optional[str]]:
 # 5. PyPortfolioOpt 최적화
 # ─────────────────────────────────────────────────────────────────────────────
 
-# 기준 지수로 위험회피계수를 못 구할 때의 관례값 (He & Litterman 1999 의 2.5).
-# 이 값을 쓰면 응답의 `prior.risk_aversion_source` 가 "default" 라고 말한다.
-_DEFAULT_RISK_AVERSION = 2.5
+# 장기 주식 위험프리미엄(연) — Black-Litterman 균형수익률 π = rf + β·ERP 의 ERP.
+# 분석 기간의 지수 수익률로 정하지 않는다: 강세장 3년(S&P 연 20%대)을 그대로 쓰면
+# 모든 종목의 출발점이 부풀어 NVDA 가 33%, 바구니를 시장으로 보던 예전 방식에선
+# 44~66% 였다 (운영자 요청 2026-12-02). 값은 장기 실증·내재 ERP 의 통상 범위다
+# (미국 4.5~5.5% · 한국은 국가위험 프리미엄만큼 높게). 바꾸면 화면의 '균형수익률'
+# 설명과 함께 고친다.
+_EQUITY_RISK_PREMIUM = {"US": 0.050, "KR": 0.055}
+_DEFAULT_ERP = 0.050
+
+# Blume 조정 베타 — 0.67·β + 0.33. 표본 베타는 1 쪽으로 회귀한다 (Blume 1975,
+# 블룸버그 '조정 베타' 와 같은 식). 짧은 표본의 극단 베타가 그대로 π 로 가지 않게 한다.
+_BLUME_WEIGHT = 0.67
+
+# 베타를 지수 대비로 재려면 겹치는 거래일이 이만큼은 있어야 한다.
+_MIN_BETA_OVERLAP = 60
 
 
 def _equilibrium_prior(
-    S: pd.DataFrame,
+    daily_rets: pd.DataFrame,
     tickers: list[str],
-    market_caps: Optional[dict],
     benchmark: "pd.Series | None",
     risk_free_rate: float,
+    market: str = "US",
 ) -> tuple[pd.Series, dict]:
-    """Black-Litterman 사전분포 — **시총 가중 균형수익률** π = rf + δ·Σ·w_mkt (ISSUES Q-24).
+    """Black-Litterman 사전분포 — **기준 지수에 대한 CAPM 균형수익률**
+    π_i = rf + β_i(Blume 조정) × ERP(시장별 장기 위험프리미엄).
 
-    예전에는 사전분포로 과거 기하평균(`mu_hist`)을 썼다. 과거 수익이 큰 종목은
-    사전분포부터 크게 앞서 있어서 AI 뷰가 그걸 끌어내리지 못했다 — 한국 6M 에서
-    SK하이닉스 과거 연 145% 가 사전분포가 되어, AI 뷰가 '중립 +3% (신뢰도 0.46)' 인데도
-    결과가 SK하이닉스 100%, 기대수익 75.7% 였다. 표준 BL(운영자 결정 2026-11-23)은
-    시장 포트폴리오가 최적이 되도록 역산한 균형수익률에서 출발한다. 뷰가 없으면 이
-    사전분포의 최대 샤프 비중이 곧 시총 비중이다 — 과거 수익률을 쫓지 않는다.
+    BL 의 균형수익률 π = δ·Σ·w_mkt 에서 w_mkt 가 **시장 전체**면 Σ·w_mkt 는 각 종목과
+    시장의 공분산이고 δ = ERP/σ²_m 이므로 π − rf = β·ERP 다 — 같은 식을 지수로 바로 잰다.
 
-    - w_mkt: 시가총액 비중. 한 종목이라도 시총이 없거나 통화가 섞이면(원·달러를 한
-      저울에 올릴 수 없다) **동일 비중**으로 바꾸고 그 사실을 `weights_source`·
-      `weights_reason`·`missing_market_cap` 으로 싣는다. 조용히 채우지 않는다.
-    - δ: 그 시장 기준 지수의 (연 기대수익 − rf) / 연 분산
-      (`pypfopt.black_litterman.market_implied_risk_aversion`). 지수가 없거나 δ 가
-      양의 유한수가 아니면(하락장에서 음수가 나온다 — 음수 δ 는 모든 균형수익을
-      뒤집는다) 관례값 2.5 를 쓰고 `risk_aversion_source="default"` 로 알린다.
-    - rf: 호출자가 받은 무위험이자율 그대로 (최적화의 샤프 계산과 같은 값).
+    예전(2026-11-23 ~ 12-02)에는 사용자가 넣은 2~4종목을 '시장' 으로 보고 그 시총 비중으로
+    역산했다. 바구니가 곧 시장이라 큰 종목일수록 자기 자신과의 공분산으로 π 가 커졌고
+    (NVDA 44~66%), 같은 종목의 출발점이 함께 담은 종목에 따라 바뀌었다. δ 도 분석 기간의
+    지수 수익률로 정해 강세장에서 부풀었다.
+
+    - 베타: 1%/99% 윈저화한 일별 수익으로 지수와 겹치는 날만 (`_MIN_BETA_OVERLAP` 이상).
+      지수가 없거나 겹치는 날이 모자라면 **입력 종목의 동일 비중 바구니** 대비로 재고
+      `beta_source="basket"` 으로 알린다.
+    - 그것도 못 하면(예외) 모든 종목 β=1 — `method="flat_premium"` 으로 알린다.
     """
-    from pypfopt import black_litterman as _bl
+    erp = float(_EQUITY_RISK_PREMIUM.get(market, _DEFAULT_ERP))
+    rets = daily_rets.reindex(columns=tickers)
 
-    n = len(tickers)
-    caps = market_caps or {}
-    missing = [t for t in tickers if t not in caps]
-    currencies = sorted({caps[t].get("currency") or "?" for t in tickers if t in caps})
-
-    weights_reason: Optional[str] = None
-    if n and not missing and len(currencies) == 1:
-        raw = pd.Series({t: float(caps[t]["cap"]) for t in tickers}, dtype=float)
-        w = raw / raw.sum()
-        weights_source = "market_cap"
+    beta_source = "benchmark"
+    beta_reason: Optional[str] = None
+    joined = None
+    if benchmark is not None:
+        b = benchmark.dropna().pct_change().dropna()
+        b = b.clip(lower=b.quantile(0.01), upper=b.quantile(0.99))
+        joined = rets.join(b.rename("__mkt__"), how="inner").dropna()
+        if len(joined) < _MIN_BETA_OVERLAP:
+            beta_reason = "short_overlap"
+            joined = None
     else:
-        w = pd.Series(1.0 / n if n else 0.0, index=tickers, dtype=float)
-        weights_source = "equal_weight"
-        weights_reason = "missing_market_cap" if missing else "mixed_currency"
-        logger.warning(
-            "BL 사전분포를 동일 비중으로 계산한다 (%s) — 시총 없음 %s · 통화 %s",
-            weights_reason, missing, currencies)
+        beta_reason = "no_benchmark"
+    if joined is None:
+        beta_source = "basket"
+        joined = rets.dropna().copy()
+        joined["__mkt__"] = joined[tickers].mean(axis=1)
+        logger.warning("BL 베타를 기준 지수 대신 입력 종목 바구니 대비로 잰다 (%s)", beta_reason)
 
-    delta: Optional[float] = None
-    delta_reason: Optional[str] = None
-    if benchmark is None or benchmark.dropna().size < 30:
-        delta_reason = "no_benchmark"
-    else:
-        try:
-            d = float(_bl.market_implied_risk_aversion(
-                benchmark.dropna(), frequency=252, risk_free_rate=risk_free_rate))
-            if math.isfinite(d) and d > 0:
-                delta = d
-            else:
-                delta_reason = "non_positive"
-                logger.warning("기준 지수로 구한 위험회피계수가 양수가 아니다 (%.4f) — "
-                               "관례값 %.1f 를 쓴다", d, _DEFAULT_RISK_AVERSION)
-        except Exception:
-            delta_reason = "exception"
-            logger.warning("위험회피계수 계산 실패 — 관례값 %.1f 를 쓴다",
-                           _DEFAULT_RISK_AVERSION, exc_info=True)
-    delta_source = "benchmark" if delta is not None else "default"
-    if delta is None:
-        delta = _DEFAULT_RISK_AVERSION
-
-    S_ = S.reindex(index=tickers, columns=tickers)
-    pi = _bl.market_implied_prior_returns(w, delta, S_, risk_free_rate=risk_free_rate)
-    pi = pd.Series(pi, index=tickers, dtype=float)
-    if not np.isfinite(pi.values).all():
-        raise ValueError(f"균형수익률에 유한하지 않은 값이 있다: {pi.to_dict()}")
+    m = joined["__mkt__"]
+    var_m = float(m.var())
+    if not math.isfinite(var_m) or var_m <= 0:
+        raise ValueError(f"기준 수익의 분산이 양수가 아니다 ({var_m!r})")
+    raw_beta = pd.Series({t: float(joined[t].cov(m)) / var_m for t in tickers}, dtype=float)
+    if not np.isfinite(raw_beta.values).all():
+        raise ValueError(f"베타에 유한하지 않은 값: {raw_beta.to_dict()}")
+    adj_beta = _BLUME_WEIGHT * raw_beta + (1.0 - _BLUME_WEIGHT)
+    pi = (risk_free_rate + adj_beta * erp).astype(float)
 
     info = {
-        "method":               "market_implied",
-        "weights_source":       weights_source,
-        "weights_reason":       weights_reason,
-        "market_weights":       {t: round(float(w[t]), 4) for t in tickers},
-        "missing_market_cap":   missing,
-        "risk_aversion":        round(float(delta), 4),
-        "risk_aversion_source": delta_source,
-        "risk_aversion_reason": delta_reason,
-        "risk_free_rate":       round(float(risk_free_rate), 4),
-        "returns":              {t: round(float(pi[t]), 4) for t in tickers},
+        "method":              "capm",
+        "beta_source":         beta_source,
+        "beta_reason":         beta_reason,
+        "beta_days":           int(len(joined)),
+        "betas":               {t: round(float(raw_beta[t]), 3) for t in tickers},
+        "adjusted_betas":      {t: round(float(adj_beta[t]), 3) for t in tickers},
+        "equity_risk_premium": round(erp, 4),
+        "risk_free_rate":      round(float(risk_free_rate), 4),
+        "returns":             {t: round(float(pi[t]), 4) for t in tickers},
     }
     return pi, info
+
+
+def _flat_prior(tickers: list[str], risk_free_rate: float, market: str) -> tuple[pd.Series, dict]:
+    """베타를 못 잴 때 — 모든 종목 β=1. 과거 평균으로 내려가지 않는다 (과거 수익을
+    쫓는 출발점은 Q-24 의 그 문제다). 무엇을 했는지는 `method` 가 말한다."""
+    erp = float(_EQUITY_RISK_PREMIUM.get(market, _DEFAULT_ERP))
+    pi = pd.Series(risk_free_rate + erp, index=tickers, dtype=float)
+    return pi, {
+        "method": "flat_premium", "beta_source": None, "beta_reason": "exception",
+        "beta_days": 0, "betas": {}, "adjusted_betas": {},
+        "equity_risk_premium": round(erp, 4),
+        "risk_free_rate": round(float(risk_free_rate), 4),
+        "returns": {t: round(float(pi[t]), 4) for t in tickers},
+    }
+
+
+def _max_return_under_bounds(mu: pd.Series, lb: float, ub: float) -> Optional[float]:
+    """비중 범위 [lb, ub]·합 1·공매도 없음에서 낼 수 있는 최대 기대수익.
+
+    선형계획이지만 제약이 상자 + 합 하나라 탐욕법이 정확하다: 모두 lb 에서 시작해
+    남은 비중을 기대수익 높은 순으로 ub 까지 채운다. 예전에는 `mu.max()`(한 종목 100%)
+    를 상한으로 써서, 상한 70% 아래에선 닿을 수 없는 목표수익을 프론티어 점·목표 카드에
+    요청했다 — 그 점은 해가 없어 곡선이 빈칸이 되고 목표 카드가 '실패' 로 떴다.
+    """
+    n = len(mu)
+    if n == 0 or n * lb > 1.0 + 1e-9 or n * ub < 1.0 - 1e-9:
+        return None
+    w = pd.Series(lb, index=mu.index, dtype=float)
+    left = 1.0 - n * lb
+    for t in mu.sort_values(ascending=False).index:
+        add = min(ub - lb, left)
+        w[t] += add
+        left -= add
+        if left <= 1e-12:
+            break
+    return float((w * mu).sum())
 
 
 def _run_pypfopt(
@@ -1079,7 +1007,7 @@ def _run_pypfopt(
     risk_free_rate: float = 0.04,
     weight_bounds: tuple[float, float] = (0.0, 1.0),
     benchmark: "pd.Series | None" = None,
-    market_caps: Optional[dict] = None,
+    market: str = "US",
 ) -> dict:
     from pypfopt import EfficientFrontier, expected_returns
     from pypfopt.risk_models import CovarianceShrinkage
@@ -1123,21 +1051,14 @@ def _run_pypfopt(
     if benchmark is not None:
         bench_ret = benchmark.pct_change().dropna()
 
-    # BL 사전분포 — 시총 가중 균형수익률. 계산 자체가 깨지면(공분산에 NaN 등) 예전
-    # 사전분포(과거 평균)로 내려가되, 응답의 `prior.method` 가 그렇다고 말한다.
+    # BL 사전분포 — 기준 지수에 대한 CAPM 균형수익률. 베타를 못 재면 모든 종목 β=1
+    # (`method="flat_premium"`) — 과거 평균으로 내려가지 않는다.
     try:
-        pi, prior_info = _equilibrium_prior(S, tickers, market_caps, benchmark, risk_free_rate)
+        pi, prior_info = _equilibrium_prior(daily_rets_clean, tickers, benchmark,
+                                            risk_free_rate, market)
     except Exception:
-        logger.warning("균형수익률 계산 실패 — BL 사전분포를 과거 평균으로 대체한다",
-                       exc_info=True)
-        pi = mu_hist
-        prior_info = {
-            "method": "historical_mean", "weights_source": None, "weights_reason": "exception",
-            "market_weights": {}, "missing_market_cap": [t for t in tickers if t not in (market_caps or {})],
-            "risk_aversion": None, "risk_aversion_source": None, "risk_aversion_reason": None,
-            "risk_free_rate": round(float(risk_free_rate), 4),
-            "returns": {t: round(float(mu_hist.get(t, 0.0)), 4) for t in tickers},
-        }
+        logger.warning("균형수익률(베타) 계산 실패 — 모든 종목 β=1 로 둔다", exc_info=True)
+        pi, prior_info = _flat_prior(tickers, risk_free_rate, market)
 
     # AI views → BL posterior
     views_dict = {t: ai_views[t]["expected_return"] for t in tickers if t in ai_views}
@@ -1162,45 +1083,124 @@ def _run_pypfopt(
         # 수익률도 아니다. 어느 쪽인지는 `posterior_source` 가 말한다.
         ret_bl = pd.Series(pi, index=tickers, dtype=float)
         posterior_returns = {t: round(float(ret_bl[t]), 4) for t in tickers}
-        posterior_source = ("equilibrium_prior" if prior_info["method"] == "market_implied"
-                            else "historical_mean")
+        posterior_source = "equilibrium_prior"
         logger.warning("Black-Litterman 실패 — 사후 수익률을 사전분포(%s)로 대체",
                        posterior_source, exc_info=True)
 
+    from backend.services.portfolio_calculator import MIN_VOL_FOR_RATIO
+
+    S_t = S.reindex(index=tickers, columns=tickers)
+
+    def _perf(weights: dict, mu: pd.Series) -> tuple[float, float, Optional[float]]:
+        """**표시되는(반올림된) 비중**으로 기대수익·변동성·기대 샤프를 잰다.
+
+        모든 카드가 같은 μ(BL 사후)·같은 Σ 로 잰다 (운영자 요청 2026-12-02). 예전에는
+        '위험대비 수익 최대' 카드만 과거 평균으로 쟀고, 카드마다 솔버의 반올림 전
+        비중으로 쟀다 — 비중이 똑같이 70/30 인 두 카드의 기대수익이 26.5% / 19.4% 로
+        달랐다. 같은 비중이면 같은 숫자여야 비교가 된다.
+        """
+        wv = np.array([float(weights.get(t, 0.0)) for t in tickers])
+        mv = np.array([float(mu.get(t, 0.0)) for t in tickers])
+        r = float(wv @ mv)
+        v = float(np.sqrt(max(float(wv @ S_t.values @ wv), 0.0)))
+        sh = (r - risk_free_rate) / v if v > MIN_VOL_FOR_RATIO else None
+        return r, v, sh
+
+    def _clean(w: dict) -> dict[str, float]:
+        """미미한 비중을 버리고 재정규화. 각 값을 4자리로 반올림하면 합이 1에서
+        미세하게 벗어나므로(예: 1.0001), 잔차를 최대 비중 종목에 흡수시켜
+        표시되는 비중의 합이 정확히 1이 되도록 한다."""
+        raw = {t: float(wt) for t, wt in w.items() if wt > 1e-4}
+        total = sum(raw.values())
+        weights: dict[str, float] = {}
+        if total > 0:
+            weights = {t: round(wt / total, 4) for t, wt in raw.items()}
+            residual = round(1.0 - sum(weights.values()), 4)
+            if abs(residual) >= 1e-4:
+                top = max(weights, key=weights.get)
+                weights[top] = round(weights[top] + residual, 4)
+        return weights
+
+    def _solve(mu: pd.Series, cov: pd.DataFrame, method: str,
+               target: float | None = None) -> dict:
+        ef = EfficientFrontier(mu, cov, weight_bounds=effective_bounds)
+        if method == "max_sharpe":
+            ef.max_sharpe(risk_free_rate=risk_free_rate)
+        elif method == "min_volatility":
+            ef.min_volatility()
+        elif method == "efficient_return":
+            ef.efficient_return(target)
+        else:
+            raise ValueError(method)
+        return dict(ef.clean_weights())
+
+    def _max_sharpe_by_scan(mu: pd.Series, cov: pd.DataFrame) -> tuple[Optional[dict], str]:
+        """`max_sharpe` 가 수치적으로 실패할 때 — 효율적 투자선을 직접 훑어 샤프 최대점을 고른다.
+
+        pypfopt 의 최대 샤프는 변수 치환(Cornuejols–Tütüncü)으로 푸는데, 무위험이자율을
+        넘는 조합의 초과수익이 아주 작으면(예: 한 종목만 rf + 0.5%p) 솔버가 `user_limit`
+        으로 멈춘다 (실측 2026-12-02, 한국 5종목 · AI 뷰 약세). 그러면 그 카드가 통째로
+        '최적화 실패' 였다. 최소분산 ~ 상한 아래 최대수익 구간의 효율적 포트폴리오 중
+        샤프가 가장 큰 것을 쓴다 — 같은 문제의 답을 격자로 구한 것이다.
+
+        rf 를 넘는 조합이 **하나도 없으면** 샤프 최대화는 정의되지 않는다(음수 샤프를
+        키우려면 위험을 늘려야 한다 — 거꾸로 된 답). 그때는 최소 위험 비중을 쓰고
+        `"no_excess_return"` 으로 알린다.
+        """
+        mv = _solve(mu, cov, "min_volatility")
+        r_lo_ = float(sum(mv.get(t, 0.0) * float(mu[t]) for t in tickers))
+        r_hi_ = _max_return_under_bounds(mu.reindex(tickers), *effective_bounds)
+        best: tuple[float, Optional[dict]] = (-math.inf, None)
+        if r_hi_ is not None and r_hi_ > r_lo_ + 1e-4:
+            for tr in np.linspace(r_lo_, r_hi_ - 1e-4, 41):
+                if tr <= risk_free_rate:
+                    continue
+                try:
+                    w = _solve(mu, cov, "efficient_return", float(tr))
+                except Exception:
+                    continue
+                r, v, sh = _perf(w, mu)
+                if sh is not None and r > risk_free_rate and sh > best[0]:
+                    best = (sh, w)
+        if best[1] is not None:
+            return best[1], "frontier_scan"
+        return mv, "no_excess_return"
+
     def _opt(mu: pd.Series, cov: pd.DataFrame, method: str, target: float | None = None) -> dict | None:
+        if method == "efficient_return" and target is None:
+            return None
+        note: Optional[str] = None
         try:
-            ef = EfficientFrontier(mu, cov, weight_bounds=effective_bounds)
-            if method == "max_sharpe":
-                ef.max_sharpe(risk_free_rate=risk_free_rate)
-            elif method == "min_volatility":
-                ef.min_volatility()
-            elif method == "efficient_return":
-                if target is None:
-                    return None
-                ef.efficient_return(target)
+            try:
+                w = _solve(mu, cov, method, target)
+            except Exception:
+                if method != "max_sharpe":
+                    raise
+                logger.warning("최대 샤프 솔버 실패 — 효율적 투자선을 훑어 대신 구한다",
+                               exc_info=True)
+                w, note = _max_sharpe_by_scan(mu, cov)
+                if note == "no_excess_return":
+                    logger.warning("무위험이자율(%.2f%%)을 넘는 기대수익 조합이 없다 — "
+                                   "최소 위험 비중으로 대신한다", risk_free_rate * 100)
 
-            w = ef.clean_weights()
-            # 미미한 비중을 버리고 재정규화. 각 값을 4자리로 반올림하면 합이 1에서
-            # 미세하게 벗어나므로(예: 1.0001), 잔차를 최대 비중 종목에 흡수시켜
-            # 표시되는 비중의 합이 정확히 1이 되도록 한다.
-            raw = {t: float(wt) for t, wt in w.items() if wt > 1e-4}
-            total = sum(raw.values())
-            weights: dict[str, float] = {}
-            if total > 0:
-                weights = {t: round(wt / total, 4) for t, wt in raw.items()}
-                residual = round(1.0 - sum(weights.values()), 4)
-                if abs(residual) >= 1e-4:
-                    top = max(weights, key=weights.get)
-                    weights[top] = round(weights[top] + residual, 4)
-
-            r, v, sh = ef.portfolio_performance(risk_free_rate=risk_free_rate, verbose=False)
-            return {
+            weights = _clean(w)
+            if not weights:
+                return None
+            r, v, sh = _perf(weights, ret_bl)
+            out = {
                 "weights":         weights,
-                "expected_return": round(float(r), 4),
-                "volatility":      round(float(v), 4),
-                "sharpe_ratio":    round(float(sh), 4),
+                "expected_return": round(r, 4),
+                "volatility":      round(v, 4),
+                "sharpe_ratio":    round(sh, 4) if sh is not None else None,
             }
-        except Exception as ex:
+            if sh is None:
+                out["sharpe_reason"] = "no_volatility"
+            if note is not None:
+                # 화면이 '최소 위험으로 대신했다' 를 말할 근거. frontier_scan 은 같은 답을
+                # 다른 방법으로 구한 것이라 화면에 따로 말하지 않는다.
+                out["solver_note"] = note
+            return out
+        except Exception:
             logger.warning("최적화 실패 (%s) — 그 조합은 결과에서 빠진다", method,
                            exc_info=True)
             return None
@@ -1250,16 +1250,9 @@ def _run_pypfopt(
             # 성과 지표는 다른 카드와 동일 기준(BL 사후 mu + 동일 공분산)으로 계산해
             # 카드 간 비교가 성립하도록 한다. HRPOpt.portfolio_performance 는
             # 자체 수익률 평균을 쓰므로 잣대가 달라진다.
-            wv = np.array([weights.get(t, 0.0) for t in tickers])
-            mu_v = np.array([float(mu.get(t, 0.0)) for t in tickers])
-            exp_ret = float(wv @ mu_v)
-            vol = float(np.sqrt(wv @ S.values @ wv))
-            # 변동성이 0 이면 샤프가 **정의되지 않는다**(무한). `0.0` 은 화면에서
-            # "위험조정수익 없음" = 최악으로 읽히는데 실제로는 위험이 없다는
-            # 뜻이다 — sortino·calmar 와 같은 부호 뒤집힘이다.
-            from backend.services.portfolio_calculator import MIN_VOL_FOR_RATIO
-            sharpe = ((exp_ret - risk_free_rate) / vol
-                      if vol > MIN_VOL_FOR_RATIO else None)
+            # 변동성이 0 이면 샤프가 **정의되지 않는다**(무한) — None. `0.0` 은 화면에서
+            # "위험조정수익 없음" = 최악으로 읽힌다 (sortino·calmar 와 같은 규약).
+            exp_ret, vol, sharpe = _perf(weights, mu)
 
             return {
                 "weights":         weights,
@@ -1275,7 +1268,13 @@ def _run_pypfopt(
 
     # ── Step 1: max_sharpe 두 가지 ───────────────────────────────────────────
     bl_max_sharpe = _attach_ext(_opt(ret_bl,   S, "max_sharpe"))
+    # 비중은 과거 평균으로 정하고, 카드의 기대수익은 다른 카드와 같은 잣대(BL 사후)로 잰다.
+    # 과거 평균으로 잰 값은 `*_hist` 로 따로 싣는다 — 화면이 '과거 기준' 으로 덧붙인다.
     hist_sharpe   = _attach_ext(_opt(mu_hist,  S, "max_sharpe"))
+    if hist_sharpe is not None:
+        r_h, _v, sh_h = _perf(hist_sharpe["weights"], mu_hist)
+        hist_sharpe["expected_return_hist"] = round(r_h, 4)
+        hist_sharpe["sharpe_ratio_hist"] = round(sh_h, 4) if sh_h is not None else None
 
     # ── Step 2: HRP (헤지 방어) ───────────────────────────────────────────────
     # 기존 min_volatility 를 대체. 상관 클러스터 기반 배분이라 특정 종목 쏠림이 없고
@@ -1288,7 +1287,9 @@ def _run_pypfopt(
     r_mv = float(_mv["expected_return"]) if _mv else float(ret_bl.min())
 
     # ── Step 3: efficient_return (목표 수익률) ─────────────────────────────────
-    r_max = float(ret_bl.max())
+    # 닿을 수 있는 최대수익은 **비중 상한 아래에서** 구한다 (`_max_return_under_bounds`).
+    r_max_cap = _max_return_under_bounds(ret_bl.reindex(tickers), *effective_bounds)
+    r_max = r_max_cap if r_max_cap is not None else float(ret_bl.max())
     r_hi  = r_max - 1e-3
     r_lo  = r_mv  + 5e-3
     if r_lo >= r_hi:
@@ -1360,8 +1361,8 @@ def _run_pypfopt(
         # 어느 수익률 벡터로 만든 값인지 응답이 말한다. BL 이 실패하면
         # `posterior_returns` 가 과거 평균으로 바뀌는데 이름은 그대로였다.
         "posterior_source": posterior_source,
-        # BL 의 출발점 — 무엇으로(시총 비중 · 동일 비중 · 과거 평균) 만든 균형수익률인지,
-        # δ 는 어디서 왔는지. 화면이 '사후수익' 옆에 사전분포를 같이 보여 줘야 AI 뷰가
+        # BL 의 출발점 — CAPM 균형수익률(지수 대비 베타 · 장기 위험프리미엄)인지, 베타를
+        # 무엇 대비로 쟀는지. 화면이 '사후수익' 옆에 사전분포를 같이 보여 줘야 AI 뷰가
         # 얼마나 움직였는지 읽힌다 (ISSUES Q-24).
         "prior": prior_info,
         # `max_sharpe_hist` 는 사후 수익률이 아니라 **과거 평균**으로 최적화한다.
@@ -1432,33 +1433,22 @@ def _insufficient_data_sentence(valid: list[str], short: list[str], market: str)
 
 
 def _prior_notes(prior: dict, bench_label: str, market: str) -> list[str]:
-    """사전분포가 표준(시총 비중 + 기준 지수의 δ)에서 벗어난 이유 — 화면에 그대로 그린다.
+    """사전분포가 표준(기준 지수 대비 베타)에서 벗어난 이유 — 화면에 그대로 그린다.
 
     표준대로 계산됐으면 빈 목록이다. 문장으로 싣는 이유: 사용자가 결과를 읽는 데
     필요한 것은 '무엇이 달랐고 결과에 무슨 뜻인가' 이고, 이유 코드는 표시 계층이
     해석해야 하는데 그 해석이 화면마다 갈렸던 적이 있다 (`beta_reason`).
     """
     notes: list[str] = []
-    method = prior.get("method")
-    if method == "historical_mean":
-        notes.append("균형수익률을 계산하지 못해 과거 평균 수익률을 출발점으로 썼습니다 — "
-                     "과거 수익률이 높았던 종목에 비중이 쏠릴 수 있습니다.")
+    if prior.get("method") == "flat_premium":
+        notes.append("베타를 계산하지 못해 모든 종목의 균형수익률을 같은 값"
+                     "(무위험이자율 + 위험프리미엄)으로 두었습니다.")
         return notes
-    if prior.get("weights_source") == "equal_weight":
-        if prior.get("weights_reason") == "missing_market_cap":
-            missing = _display_names(list(prior.get("missing_market_cap") or []), market)
-            notes.append(f"시가총액을 구하지 못한 종목이 있어({', '.join(missing)}) "
-                         "균형수익률을 시가총액 대신 동일 비중으로 계산했습니다.")
-        else:
-            notes.append("통화가 다른 종목이 섞여 있어 시가총액을 한 기준으로 비교할 수 없어 "
-                         "균형수익률을 동일 비중으로 계산했습니다.")
-    if prior.get("risk_aversion_source") == "default":
-        why = {"no_benchmark": f"{bench_label} 시세가 없어",
-               "non_positive": f"분석 기간의 {bench_label} 수익률이 무위험이자율보다 낮아"}.get(
-                   prior.get("risk_aversion_reason") or "", f"{bench_label} 수익률로")
-        # 조사가 숫자 읽기에 따라 갈리지 않게 괄호 뒤의 '관례값' 에 붙인다.
-        notes.append(f"{why} 위험회피계수를 구하지 못해 관례값(δ = "
-                     f"{_DEFAULT_RISK_AVERSION:g})을 썼습니다.")
+    if prior.get("beta_source") == "basket":
+        why = (f"{bench_label} 시세가 없어" if prior.get("beta_reason") == "no_benchmark"
+               else f"{bench_label} 시세와 겹치는 거래일이 모자라")
+        notes.append(f"{why} 베타를 입력한 종목들의 동일 비중 묶음 대비로 계산했습니다 — "
+                     "종목 구성에 따라 균형수익률이 달라질 수 있습니다.")
     return notes
 
 
@@ -1567,33 +1557,16 @@ def run_ai_optimization(
                            bench_ticker, exc_info=True)
             return None
 
-    # BL 사전분포의 시가총액 (ISSUES Q-24). 펀더멘털을 받는 종목은 거기서 꺼내고,
-    # 저장된 뷰를 재사용하는 종목(펀더멘털을 안 받는다)만 여기서 같이 구한다.
-    stored_tickers = [t for t in tickers if t not in news_tickers]
-
-    def _caps_or_empty(ts: list[str], funds: dict) -> dict:
-        # 시총을 못 구하면 사전분포가 동일 비중으로 바뀌고 응답의 `prior.notes` 가 그렇다고
-        # 말한다 — 최적화 전체를 죽일 일이 아니다. 종목별 실패는 안에서 이미 로그로 남는다.
-        try:
-            return dict(_fetch_market_caps(ts, funds, market))
-        except Exception:
-            logger.warning("시가총액 수집 실패 (%s) — 균형수익률을 동일 비중으로 계산한다",
-                           ts, exc_info=True)
-            return {}
-
     with ThreadPoolExecutor(max_workers=5) as ex:
         f_prices    = ex.submit(_get_prices)
         # 전 종목이 저장된 뷰면 뉴스를 부르지 않는다 — 쓸 곳이 없는 Perplexity 호출이다.
         f_news      = ex.submit(_get_news) if news_tickers else None
         f_fund      = ex.submit(_get_fundamentals) if news_tickers else None
         f_benchmark = ex.submit(_get_benchmark)
-        f_caps      = (ex.submit(_caps_or_empty, stored_tickers, {})
-                       if stored_tickers else None)
         prices       = f_prices.result()
         news_ctx     = f_news.result() if f_news is not None else ""
         fundamentals = f_fund.result() if f_fund is not None else {}
         benchmark    = f_benchmark.result()
-        market_caps  = f_caps.result() if f_caps is not None else {}
 
     if prices.empty:
         raise ValueError("가격 데이터 조회 실패 — 종목 티커를 확인해주세요.")
@@ -1606,11 +1579,6 @@ def run_ai_optimization(
             valid, [t for t in tickers if t not in valid], market))
 
     prices = prices[valid].dropna()
-
-    # 펀더멘털에서 못 꺼낸 종목(펀더멘털 수집 실패 등)만 마저 구한다.
-    cap_missing = [t for t in valid if t not in market_caps]
-    if cap_missing:
-        market_caps.update(_caps_or_empty(cap_missing, fundamentals))
 
     # ② 가격 통계
     price_stats = _compute_price_stats(prices)
@@ -1671,7 +1639,7 @@ def run_ai_optimization(
     opt = _run_pypfopt(
         prices, ai_views, target_return, risk_free_rate, weight_bounds,
         benchmark=benchmark,
-        market_caps={t: market_caps[t] for t in valid if t in market_caps},
+        market=market,
     )
     prior = opt.get("prior")
     if isinstance(prior, dict):
@@ -1703,8 +1671,8 @@ def run_ai_optimization(
         # `posterior_returns` 가 과거 평균으로 바뀌는데 그 사실을 말하는 필드가
         # 여기서 잘려 나갔고, `max_sharpe_hist` 의 기대수익을 재현할 벡터도 없었다.
         "posterior_source":       opt["posterior_source"],
-        # BL 사전분포 — 시총 가중 균형수익률인지, 시총을 못 구해 동일 비중으로 바꿨는지,
-        # δ 를 어디서 얻었는지. `notes` 는 화면에 그대로 그리는 문장이다 (ISSUES Q-24).
+        # BL 사전분포 — CAPM 균형수익률과 베타의 기준. `notes` 는 화면에 그대로 그리는
+        # 문장이다 (ISSUES Q-24).
         "prior":                  prior,
         "historical_returns":     opt["historical_returns"],
         # 리스크 표 실현 지표의 실제 구간 — `data_period` 는 요청한 기간일 뿐이다.

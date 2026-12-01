@@ -26,6 +26,7 @@ import { priorSummary, posteriorNote, type BLPrior, type PosteriorSource } from 
 import { RISK_ROWS, riskValue, realizedWindowLabel, type RealizedWindow } from '@/lib/optimizerRisk'
 import { placePopover, fitLabel, frontierLayout, circledIndex } from '@/lib/optimizerLayout'
 import { useIsMobile } from '@/lib/useIsMobile'
+import { orderedWeights, sameWeightPeers } from '@/lib/optimizerWeights'
 
 // 서버 응답의 사전분포(ISSUES Q-24)·사후수익 출처. 공용 타입(types/index.ts)에는 아직
 // 없어 이 화면에서만 넓힌다. 이 필드 전에 세션에 저장된 결과에는 없을 수 있다.
@@ -37,6 +38,9 @@ type OptimizerResult = AIOptimizationResult & {
   /** 리스크 표 실현 지표를 계산한 일별 수익 구간. 옛 세션 결과에는 없다. */
   realized_window?: RealizedWindow | null
 }
+
+// 무위험이자율 — 요청에 실어 보내는 값과 화면 계산(프론티어 색·안내 문구)이 같은 값을 쓴다.
+const RISK_FREE = 0.04
 
 // ─── Module-level cache (SPA 내 페이지 이동 시에도 유지) ─────────────────────
 
@@ -57,8 +61,9 @@ const TOOLTIP_STYLE = {
 }
 
 // basis: 이 카드의 '기대수익'이 어느 기대수익률 벡터(mu)로 계산됐는지.
-// 카드마다 mu 가 다르므로(BL 사후 vs 과거 실적) 서로 다른 잣대의 수치를
-// 그대로 비교하면 안 된다 — 화면에 기준을 표시해 오해를 막는다.
+// 2026-12-02 부터 서버가 네 카드 모두 같은 잣대(BL 사후 + 같은 공분산)로 잰다 —
+// 비중이 같으면 기대수익·변동성도 같다. '위험대비 수익 최대' 는 비중만 과거 평균으로
+// 정하고, 과거 평균으로 잰 값은 카드 안에 '과거 기준' 으로 따로 적는다.
 const OPT_CARDS = [
   {
     key: 'black_litterman' as const,
@@ -66,18 +71,18 @@ const OPT_CARDS = [
     subtitle: 'Black-Litterman + AI 뷰',
     color: '#8b5cf6',
     basis: 'BL 사후',
-    // 출발점은 시가총액 가중 균형수익률이다 — 과거 수익률이 아니다 (ISSUES Q-24).
-    desc: '시가총액으로 역산한 균형수익률에서 출발해, AI 전망을 신뢰도만큼 베이즈 방식으로 반영해 계산한 비중',
+    // 출발점은 기준 지수 대비 CAPM 균형수익률이다 — 과거 수익률이 아니다 (ISSUES Q-24).
+    desc: '기준 지수 대비 베타로 계산한 균형수익률에서 출발해, AI 전망을 신뢰도만큼 베이즈 방식으로 반영해 계산한 비중',
   },
   {
     key: 'max_sharpe_hist' as const,
     title: '위험대비 수익 최대',
     subtitle: '과거 데이터 기반 Max Sharpe',
     color: '#3b82f6',
-    // '과거 실적' 이라고 쓰면 리스크 표의 '실현' 값과 같은 것으로 읽힌다. 이 카드의 기대수익은
-    // 종목별 과거 기하평균(mu_hist)을 비중으로 더한 사전 추정이고, 실현 수익과 다르다.
-    basis: '과거 평균',
-    desc: '과거 수익률 데이터로 샤프비율을 최대화하는 비중 (AI 뷰 미반영).',
+    // 비중은 과거 기하평균(mu_hist)으로 정하지만 기대수익은 다른 카드와 같은 BL 사후로 잰다.
+    // 과거 평균으로 잰 값은 `expected_return_hist` 로 와서 카드 안에 따로 적는다.
+    basis: 'BL 사후',
+    desc: '과거 수익률 데이터로 샤프비율을 최대화하는 비중 (AI 뷰 미반영). 기대수익은 다른 카드와 같은 기준으로 표시합니다.',
   },
   {
     key: 'hrp' as const,
@@ -110,7 +115,7 @@ const GLOSSARY: Record<string, string> = {
   '변동성': '수익률의 표준편차를 연간화한 수치입니다. 낮을수록 안정적이지만 기대수익도 제한됩니다.',
   '효율적 프론티어': '동일 위험에서 최대 수익, 동일 수익에서 최소 위험을 실현하는 포트폴리오 집합입니다. 이 선 위의 포트폴리오만 최적입니다.',
   'BL 사후수익률': '균형수익률(출발점)과 AI 전망을 Black-Litterman 방식으로 결합한 사후(posterior) 기대수익률입니다. 전망의 신뢰도가 높을수록 AI 예상수익 쪽으로, 낮을수록 균형수익률 쪽으로 갑니다.',
-  '균형수익률': '시가총액 비중의 시장 포트폴리오가 최적이 되도록 거꾸로 계산한 기대수익률(π = 무위험이자율 + δ·Σ·w)입니다. Black-Litterman 의 출발점이며, 과거 수익률을 그대로 쓰지 않으므로 최근 많이 오른 종목에 비중이 쏠리지 않습니다. δ 는 기준 지수의 초과수익 ÷ 분산입니다.',
+  '균형수익률': '시장 전체가 적정 가격이라고 볼 때 각 종목에 기대할 수 있는 수익률입니다. π = 무위험이자율 + 베타 × 장기 주식 위험프리미엄(미국 5.0% · 한국 5.5%). 베타는 기준 지수(S&P 500 · 코스피) 대비로 재고 1 쪽으로 조정합니다(0.67β + 0.33). Black-Litterman 의 출발점이며, 과거 수익률을 그대로 쓰지 않으므로 최근 많이 오른 종목에 비중이 쏠리지 않습니다.',
   // 리스크 표의 실현 지표 — 분석 기간 동안 그 비중을 그대로 들고 있었다면의 값 (lib/optimizerRisk.ts).
   '실현 수익률': '분석 기간 동안 이 비중을 그대로 들고 있었다면 얻었을 연환산 수익률(복리)입니다. 비중을 같은 기간 데이터로 정했으므로 표본 내 값이며, 미래 수익을 뜻하지 않습니다.',
   '실현 변동성': '분석 기간 동안 이 비중 포트폴리오의 일별 수익률 표준편차를 연환산한 값입니다.',
@@ -247,10 +252,14 @@ function SentimentBadge({ s }: { s: string }) {
   )
 }
 
-function WeightsBar({ weights, color }: { weights: { [t: string]: number }; color?: string }) {
+function WeightsBar({ weights, order, color }: {
+  weights: { [t: string]: number }
+  /** 입력 종목 순서 — 네 카드의 같은 칸이 같은 종목이 되게 고정한다 (lib/optimizerWeights). */
+  order: readonly string[]
+  color?: string
+}) {
   const names = useTickerNames()
-  const data = Object.entries(weights)
-    .sort(([, a], [, b]) => b - a)
+  const data = orderedWeights(weights, order)
     .map(([ticker, w]) => ({ ticker, w: +(w * 100).toFixed(1) }))
   const COLORS = ['#8b5cf6', '#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#06b6d4', '#ec4899', '#a78bfa']
   return (
@@ -287,12 +296,16 @@ function WeightsBar({ weights, color }: { weights: { [t: string]: number }; colo
 }
 
 function OptCard({
-  card, mode, targetReturn, effectiveTarget,
+  card, mode, targetReturn, effectiveTarget, order, samePeers,
 }: {
   card: typeof OPT_CARDS[number]
   mode: OptimizationMode | null
   targetReturn: number
   effectiveTarget?: number
+  /** 입력 종목 순서 — 막대·목록을 이 순서로 고정한다. */
+  order: readonly string[]
+  /** 비중이 같은 다른 카드의 제목. */
+  samePeers: string[]
 }) {
   const names = useTickerNames()
   const isMobile = useIsMobile()
@@ -355,7 +368,26 @@ function OptCard({
               </div>
             ))}
           </div>
-          {!isMobile && <WeightsBar weights={mode.weights} color={card.color} />}
+          {mode.expected_return_hist != null && (
+            <p className="text-[10px] text-[#64748b] leading-snug" data-testid="opt-card-hist-basis">
+              과거 평균 기준으로는 기대수익 {(mode.expected_return_hist * 100).toFixed(1)}%
+              {mode.sharpe_ratio_hist != null && ` · 샤프 ${mode.sharpe_ratio_hist.toFixed(2)}`}
+              <span className="text-[#4a5568]"> (지난 수익률이 이어진다고 가정한 값)</span>
+            </p>
+          )}
+          {mode.solver_note === 'no_excess_return' && (
+            <p className="text-[10px] text-[#fbbf24] bg-[#f59e0b]/10 rounded px-2 py-1 leading-snug" data-testid="opt-card-no-excess">
+              무위험이자율({(RISK_FREE * 100).toFixed(0)}%)보다 높은 기대수익을 내는 조합이 없어, 위험이 가장 낮은 비중으로 대신했습니다.
+            </p>
+          )}
+          {samePeers.length > 0 && (
+            <p className="text-[10px] text-[#94a3b8] bg-[#0b0f1a] rounded px-2 py-1 leading-snug" data-testid="opt-card-same-weights">
+              {samePeers.length >= OPT_CARDS.length - 1
+                ? '네 카드의 비중이 모두 같습니다 — 같은 비중이라 기대수익·변동성도 같습니다.'
+                : `${samePeers.join(' · ')} 카드와 비중이 같습니다 — 같은 비중이라 기대수익·변동성도 같습니다.`}
+            </p>
+          )}
+          {!isMobile && <WeightsBar weights={mode.weights} order={order} color={card.color} />}
           {!isMobile && (
             <button onClick={() => setExpanded(e => !e)}
               className="w-full flex items-center justify-between text-xs text-[#64748b] hover:text-[#94a3b8] transition-colors">
@@ -366,7 +398,7 @@ function OptCard({
           {showList && (
             <div className="space-y-1.5" data-testid="opt-card-weights">
               {isMobile && <p className="text-xs text-[#64748b]">종목별 비중</p>}
-              {Object.entries(mode.weights).sort(([, a], [, b]) => b - a).map(([ticker, w]) => (
+              {orderedWeights(mode.weights, order).map(([ticker, w]) => (
                 <div key={ticker} className="flex flex-nowrap items-center gap-2">
                   <span className="text-xs text-[#e2e8f0] w-28 md:w-20 truncate" title={ticker}>{displayTicker(ticker, names)}</span>
                   <div className="flex-1 h-1.5 bg-[#1e2d40] rounded-full overflow-hidden">
@@ -535,7 +567,6 @@ function FrontierChart({
   }, [frontier.length])
   if (!frontier.length) return null
 
-  const RISK_FREE = 0.04
   // 분모 하한. `> 0` 이면 **부동소수 잡음이 통과한다** — 운영에서 vol
   // 1.803e-15 가 `equal_weight_sharpe` 4.77e13 을 만들어 응답에 실렸다.
   // 여기서는 그 점이 색 정규화의 **최대값**이 되어 나머지 구간이 전부
@@ -855,9 +886,8 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
         </h3>
         <p className="text-[10px] text-[#4a5568] mt-1 leading-relaxed">
           BL 사후수익은 균형수익률에서 출발해 AI 예상수익 쪽으로 <b className="text-[#64748b]">신뢰도만큼</b> 움직인
-          값입니다. 포트폴리오 기대수익은 종목별 기대수익의 <b className="text-[#64748b]">비중가중평균</b>이므로
-          개별 종목 최댓값을 넘을 수 없습니다. 단, ‘위험대비 수익 최대’ 카드만 과거 평균 수익 기준이라
-          아래 BL 사후수익과 잣대가 다릅니다.
+          값입니다. 아래 네 카드의 기대수익은 모두 이 BL 사후수익의 <b className="text-[#64748b]">비중가중평균</b>이므로
+          개별 종목 최댓값을 넘을 수 없고, 비중이 같은 카드는 기대수익도 같습니다.
         </p>
       </div>
       {/* 휴대폰: 종목마다 카드 하나 (OPT-1). 9칸 표(최소 938px)를 293px 상자에 넣으면 종목·현재가·
@@ -1198,7 +1228,7 @@ export default function Optimizer() {
         tickers: body,
         // period 는 보내지 않는다 — 백엔드가 holding_period_years 로부터 자동 결정한다
         target_return: targetReturn / 100,
-        risk_free_rate: 0.04,
+        risk_free_rate: RISK_FREE,
         holding_period_years: holdingYears,
         weight_bounds: [0.0, 1.0],
       })
@@ -1496,7 +1526,7 @@ export default function Optimizer() {
               <span className="px-2 py-0.5 rounded bg-[#1e2d40] text-[#64748b] font-mono">
                 데이터 기간: {result.data_period}
               </span>
-              <span>· 투자기간 기반 자동 선택 · Ledoit-Wolf 공분산 · 위험대비 수익 최대 카드의 기대수익은 과거 기하평균</span>
+              <span>· 투자기간 기반 자동 선택 · Ledoit-Wolf 공분산 · 네 카드의 기대수익은 모두 BL 사후수익 기준</span>
               {result.weight_bounds?.[1] != null && result.weight_bounds[1] < 1 && (
                 <span>· 종목당 최대 {Math.round(result.weight_bounds[1] * 100)}%</span>
               )}
@@ -1513,15 +1543,21 @@ export default function Optimizer() {
 
           {/* 4 Opt Cards */}
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-            {OPT_CARDS.map(card => (
-              <OptCard
-                key={card.key}
-                card={card}
-                mode={result.optimizations[card.key]}
-                targetReturn={targetReturn / 100}
-                effectiveTarget={card.key === 'target_return' ? result.effective_target_return : undefined}
-              />
-            ))}
+            {(() => {
+              const peers = sameWeightPeers(result.optimizations, OPT_CARDS.map(c => c.key))
+              const titleOf = (k: string) => OPT_CARDS.find(c => c.key === k)?.title ?? k
+              return OPT_CARDS.map(card => (
+                <OptCard
+                  key={card.key}
+                  card={card}
+                  mode={result.optimizations[card.key]}
+                  targetReturn={targetReturn / 100}
+                  effectiveTarget={card.key === 'target_return' ? result.effective_target_return : undefined}
+                  order={result.tickers}
+                  samePeers={peers[card.key].map(titleOf)}
+                />
+              ))
+            })()}
           </div>
 
           {/* 리스크 지표 비교 */}

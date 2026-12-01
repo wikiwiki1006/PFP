@@ -57,7 +57,7 @@ export const RISK_ROWS: RiskRow[] = [
   // 보이고, 막대는 하루 −8% 를 끝으로 잡는다.
   { key: 'cvar_95', term: '일간 CVaR 95%', basis: '실현 · 1일', group: 'realized', good: 'low',
     fmt: v => `${(v * 100).toFixed(2)}%`, norm: v => clamp01(Math.abs(v) / 0.08) },
-  { key: 'sharpe_ratio', term: '기대 샤프', basis: '기대 · 카드별 기대수익', group: 'expected', good: 'high',
+  { key: 'sharpe_ratio', term: '기대 샤프', basis: '기대 · BL 사후수익', group: 'expected', good: 'high',
     fmt: v => v.toFixed(2), norm: v => clamp01(v / 3) },
 ]
 

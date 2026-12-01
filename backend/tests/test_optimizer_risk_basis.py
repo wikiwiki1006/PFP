@@ -80,8 +80,7 @@ def _prices(seed: int = 5, n: int = 300) -> pd.DataFrame:
 def test_every_card_carries_realized_metrics_on_one_window():
     prices = _prices()
     views = {t: {"expected_return": 0.10, "confidence": 0.5} for t in prices.columns}
-    out = po._run_pypfopt(prices, views, risk_free_rate=0.04,
-                          market_caps={t: 1e9 for t in prices.columns})
+    out = po._run_pypfopt(prices, views, risk_free_rate=0.04)
 
     win = out["realized_window"]
     assert win == {"start": "2025-01-03", "end": prices.index[-1].date().isoformat(),
@@ -114,7 +113,6 @@ def test_pipeline_response_carries_the_realized_window(monkeypatch):
     monkeypatch.setattr(po, "_fetch_prices", lambda t, period="1y": prices[t])
     monkeypatch.setattr(po, "_fetch_benchmark", lambda t, p: prices["AAA"])
     monkeypatch.setattr(po, "_gather_fundamentals", lambda t: {x: {} for x in t})
-    monkeypatch.setattr(po, "_fetch_market_caps", lambda t, f, m: {})
 
     def no_ai(*a, **kw):
         raise AssertionError("this test must not reach a paid AI call")

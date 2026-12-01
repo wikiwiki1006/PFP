@@ -36,7 +36,7 @@ def _prices(seed=3, n=300):
 def test_every_card_respects_the_cap_on_two_correlated_stocks():
     views = {"AAA": {"expected_return": 0.40, "confidence": 0.9},
              "BBB": {"expected_return": 0.00, "confidence": 0.9}}
-    out = po._run_pypfopt(_prices(), views, market_caps={"AAA": 1e9, "BBB": 1e9})
+    out = po._run_pypfopt(_prices(), views)
     assert out["weight_bounds"][1] == pytest.approx(0.7)
     for name, card in out["optimizations"].items():
         if not card:
