@@ -192,7 +192,10 @@ DB 를 채우는 쪽은 `services/price_source.refresh_prices` 다 (수집기·`
 **수집은 Cloud Scheduler 가 바깥에서 깨운다** (`/api/internal/collect-prices`, OIDC 검증,
 `SCHEDULER_SERVICE_ACCOUNT`·`SCHEDULER_AUDIENCE`). 미국 S&P500 과 한국 350종목을 20분 주기로,
 `max_tickers=120` 씩 나눠 받는다 — 한 번에 다 받다 타임아웃되면 아무것도 안 남는다.
-각 호출: 일봉 종가·거래량 → 매매신호 스캔 → 페어 사전계산.
+각 호출: 일봉 종가·거래량 → 매매신호 스캔 → 페어 사전계산 → **개인정보 보관 기한 정리**
+(만료 `analysis_cache` · 24시간 지난 `jobs` · 비로그인 IP `anon_rate_limit` · 탈퇴자의 창 지난 `deep_analysis_usage` ·
+Firebase 에 없는 고아 users 행(운영만, 5건 상한)). 이 정리는 `/privacy` 처리방침이 약속한 보관 기간의 근거다 —
+수집 경로를 바꾸거나 끄면 처리방침 문구도 같이 본다 (2026-12-02).
 
 **시장 시나리오 프리셋은 매주 갱신한다** (`services/scenario_presets.py`, 2026-12-01). Cloud Scheduler 잡 `pfp-refresh-scenario-presets`
 (월 00:00 KST) 가 `/api/internal/refresh-scenario-presets?market=ALL` 을 부른다 — Perplexity·네이버로 그 주 사건을 모아 Anthropic 이
