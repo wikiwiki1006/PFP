@@ -2077,7 +2077,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
         onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); submitTrade() } }}
         placeholder={mobile ? '0' : '수량'} min={0} step="any"
         className={mobile ? cn(SHEET_INPUT, 'font-mono')
-          : 'w-20 bg-[#0b1220] border border-[#1e2d40] text-sm font-mono text-[#e2e8f0] rounded px-2 py-1.5 placeholder-[#334155] focus:outline-none focus:border-[#10b981]'} />
+          : 'w-14 bg-[#0b1220] border border-[#1e2d40] text-sm font-mono text-[#e2e8f0] rounded px-2 py-1.5 placeholder-[#334155] focus:outline-none focus:border-[#10b981]'} />
     )
     return mobile ? (
       <>
@@ -2091,17 +2091,19 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
         </button>
       </>
     ) : (
-      <>
+      // 수량 라벨·입력·기록 단추를 한 덩어리로 — 줄이 넘어가도 라벨과 입력칸이 갈라지지 않는다.
+      <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
         {deskLabel('수량')}{qtyInput}
         {/* Submit — 누르는 동안 입력칸 포커스를 지킨다(onMouseDown). 보내기는 onClick (submitTrade 주석). */}
-        <button type="button" aria-label="거래 기록" title={form.type === 'SELL' ? '매도 기록' : '매수 기록'}
+        {/* 글자 단추 — '+' 아이콘만으로는 무엇을 하는지 몰랐고, 단계 입력 옆에서 줄이 넘어가 혼자 떨어졌다. */}
+        <button type="button" data-testid="trade-submit"
           onMouseDown={e => e.preventDefault()}
           onClick={submitTrade}
           disabled={!canSubmitTrade}
-          className="btn-primary px-3 py-1.5 text-sm">
-          <Plus className="w-4 h-4" />
+          className="btn-primary whitespace-nowrap px-3 py-1.5 text-sm">
+          {tradeMut.isPending ? '기록 중…' : form.type === 'SELL' ? '매도 기록' : '매수 기록'}
         </button>
-      </>
+      </span>
     )
   }
 
@@ -2126,14 +2128,16 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
     </>
   )
 
-  const renderTradeFields = (inMobilePopup = false) => inMobilePopup ? renderMobileTradeFields() : (
+  // trailing: 데스크탑 단계 줄 끝에 붙일 단추('취소'). 따로 기둥으로 두면 그만큼 줄이 좁아져
+  // 마지막 단계의 기록 단추가 혼자 다음 줄로 떨어졌다.
+  const renderTradeFields = (inMobilePopup = false, trailing?: React.ReactNode) => inMobilePopup ? renderMobileTradeFields() : (
     <>
       {tickerError && (
         <div className="text-[11px] text-[#ef4444] flex items-center gap-1">
           <X className="w-3 h-3" />{tickerError}
         </div>
       )}
-      <div className="flex items-center gap-2 flex-wrap" data-testid="trade-steps">
+      <div className="flex items-center gap-1.5 flex-wrap" data-testid="trade-steps">
         {/* BUY / SELL — 단계 밖, 늘 맨 앞 */}
         <select value={form.type} onChange={e => setForm(f => ({ ...f, type: e.target.value }))}
           aria-label="거래 유형"
@@ -2144,6 +2148,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
         {visibleSteps(tradeSteps).map(({ step, mode }) => mode === 'summary'
           ? tradeSummary(step, true)
           : <React.Fragment key={step}>{renderStepField(step, false)}</React.Fragment>)}
+        {trailing && <div className="ml-auto">{trailing}</div>}
       </div>
       {tradeActive === 'price' && (
         <CloseNote note={closeFill.note} loading={closeFill.loading} failed={closeFill.failed} />
@@ -2595,10 +2600,11 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           <div className="hidden md:block flex-shrink-0 border-t border-[#1e2d40] px-3 py-2 bg-[#060b14]">
             {/* 입력칸은 한 화면에만 그린다 — 숨은 쪽 입력칸의 종목 제안 목록이 기준 요소(0×0)를 잃는다. */}
             {showTradeModal && !isMobile ? (
-              <div className="flex items-start gap-2">
-                <div className="flex-1 min-w-0 space-y-2">{renderTradeFields()}</div>
-                <button type="button" data-testid="trade-cancel" onClick={closeTrade}
-                  className="btn-secondary flex-shrink-0 px-3 py-1.5 text-sm">취소</button>
+              <div className="space-y-2">
+                {renderTradeFields(false,
+                  <button type="button" data-testid="trade-cancel" onClick={closeTrade}
+                    aria-label="입력 취소" title="입력 취소"
+                    className="btn-secondary px-1.5 py-1.5"><X className="w-4 h-4" /></button>)}
               </div>
             ) : (
               <button type="button" data-testid="trade-open" onClick={openTrade}

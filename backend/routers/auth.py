@@ -567,6 +567,9 @@ def _naver_profile_to_token(access_token: str, register: bool):
     p = data.get("response") or {}
     if not p.get("id"):
         raise HTTPException(status_code=401, detail="네이버 프로필을 가져올 수 없습니다.")
+    # 네이버 개발자센터의 제공 항목(이름 등)이 실제로 오는지 확인하는 근거 — 값은 남기지 않고
+    # 항목 이름만. 기존 동의자는 항목을 새로 켜도 다시 동의하기 전까지 그 항목이 안 올 수 있다.
+    logger.info(f"네이버 프로필 제공 항목: {sorted(k for k, v in p.items() if v not in (None, ''))}")
 
     email = (p.get("email") or "").strip().lower() or None
     if not email:
