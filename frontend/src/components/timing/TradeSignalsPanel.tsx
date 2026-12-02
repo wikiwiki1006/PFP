@@ -370,7 +370,7 @@ export default function TradeSignalsPanel() {
                     유니버스를 스캔했다고 말한다(§1.1). 이름이 없으면 지어내지 않는다. */}
                 <div className="text-[10px] text-[#374151] pt-1">
                   {universeLabel ? `${universeLabel} ` : ''}
-                  {d.scanned}개 종목 · SMA 1차 필터 + MACD/RSI 스코어링
+                  {d.scanned}개 종목 · 이동평균·MACD·RSI·거래량 기준
                   {d.as_of ? ` · ${d.as_of} 종가 기준` : ''}
                   {/* 스캔이 마지막으로 끝난 세션보다 뒤처졌으면 밝힌다 (R-5). */}
                   {d.behind === true && (

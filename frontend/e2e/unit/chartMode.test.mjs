@@ -66,3 +66,59 @@ test('BollingerChart 는 이 판정을 쓴다', () => {
   assert.match(chart, /autoWeekly\(/)
   assert.doesNotMatch(chart, /span > 180/)
 })
+
+// ── 확대·축소로 봉 단위 바꾸기 (운영자 보고 2026-12-02: '자동' 에서 확대해도 일봉으로 안 바뀐다) ──
+
+test('주봉에서 충분히 확대하면 일봉, 일봉에서 많이 축소하면 주봉', () => {
+  // 주봉 칸 7px(하루 1.4px) → 20px(하루 4px) 로 확대: 일봉
+  assert.equal(M.zoomInterval(true, 7, 20), false)
+  // 일봉 칸 2.5px → 1.2px 로 축소: 주봉
+  assert.equal(M.zoomInterval(false, 2.5, 1.2), true)
+})
+
+test('두 기준 사이에서는 바뀌지 않는다 — 바꾼 직후 반대로 넘어가 깜빡이지 않게', () => {
+  // 주봉 → 일봉 은 하루 몫 3px 초과에서. 일봉으로 바꾼 뒤 그 폭(3.2px)에서 조금 축소해도(2px) 일봉 그대로
+  assert.equal(M.zoomInterval(true, 10, 16), false)          // 하루 3.2px → 일봉
+  assert.equal(M.zoomInterval(false, 3.2, 2.0), null)        // 1.5px 위라 그대로
+  // 일봉 → 주봉 은 1.4px 에서. 주봉 칸 7px(하루 1.4) 에서 조금 확대(12px, 하루 2.4)해도 주봉 그대로
+  assert.equal(M.zoomInterval(false, 2, 1.4), true)
+  assert.equal(M.zoomInterval(true, 7, 12), null)
+  assert.ok(M.ZOOM_TO_DAILY_PX > M.ZOOM_TO_WEEKLY_PX)
+})
+
+test('끌어서 옮기기(칸 폭 그대로)나 반대 방향은 단위를 바꾸지 않는다', () => {
+  assert.equal(M.zoomInterval(false, 1.2, 1.2), null)        // 일봉 1.2px 그대로 옮김 — 주봉으로 안 감
+  assert.equal(M.zoomInterval(true, 30, 30), null)           // 주봉 30px 그대로 옮김 — 일봉으로 안 감
+  assert.equal(M.zoomInterval(false, 1.0, 1.3), null)        // 일봉에서 확대 — 주봉으로 안 감
+  assert.equal(M.zoomInterval(true, 30, 25), null)           // 주봉에서 축소 — 일봉으로 안 감
+  assert.equal(M.zoomInterval(true, 0, 25), null)
+  assert.equal(M.zoomInterval(false, 2, NaN), null)
+})
+
+test('봉 단위를 바꿔도 보던 날짜 구간이 이어진다', () => {
+  // 일봉 2주(평일 10일) + 오른쪽 빈 칸 5일
+  const daily = ['2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19', '2026-11-20',
+                 '2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27']
+  const weekly = ['2026-11-09', '2026-11-16', '2026-11-23']
+  // 주봉 [1, 2] 와 빈 칸 1주 → 일봉 11-16 ~ 11-27, 빈 칸 5일
+  const span = M.spanOfRange(weekly, 1, 3, true)
+  assert.deepEqual(span, { from: '2026-11-16', to: '2026-11-27', extraDays: 5 })
+  assert.deepEqual(M.rangeOfSpan(daily, span, false), { from: -0.5, to: 14 })
+  // 일봉 11-18 ~ 11-25 → 주봉 11-16 주 ~ 11-23 주
+  const s2 = M.spanOfRange(daily, 2, 7, false)
+  assert.deepEqual(s2, { from: '2026-11-18', to: '2026-11-25', extraDays: 0 })
+  assert.deepEqual(M.rangeOfSpan(weekly, s2, true), { from: 0.5, to: 2.5 })
+  // 데이터 밖은 가장 가까운 봉으로
+  assert.deepEqual(M.rangeOfSpan(daily, { from: '2020-01-01', to: '2020-02-01', extraDays: 0 }, false), { from: -0.5, to: 0.5 })
+  assert.equal(M.spanOfRange([], 0, 1, false), null)
+})
+
+test('BollingerChart 는 확대·축소 판정을 차트에 연결한다 (자동 단추 없이 일봉/주봉 둘)', () => {
+  const chart = readFileSync(join(src, 'BollingerChart.tsx'), 'utf8')
+  const lwc = readFileSync(join(src, 'TechLwcChart.tsx'), 'utf8')
+  assert.match(chart, /onZoomInterval=\{switchInterval\}/)
+  assert.match(lwc, /zoomInterval\(/)
+  assert.match(lwc, /subscribeVisibleLogicalRangeChange/)
+  assert.doesNotMatch(chart, /'auto'/)
+  assert.doesNotMatch(chart, /익절선|손절선|label="우측 여백"|label="저항선 기간"/)
+})

@@ -4,13 +4,13 @@
  * 트레이딩 신호 › 매매신호 창의 종목 차트 — TradingView lightweight-charts (v5).
  *
  * 예전에는 recharts 로 그렸다(캔들을 Bar 의 shape 로 직접 그리는 방식). 컨트롤과
- * 상태(볼린저밴드·중앙선·저항선·이평선 켜고 끄기, TP/SL 선, 일봉/주봉, 우측 여백)는
- * BollingerChart.tsx 에 그대로 있고, 여기는 그리는 일만 한다.
+ * 상태(볼린저밴드·중앙선·저항선·이평선 켜고 끄기, 일봉/주봉)는 BollingerChart.tsx 에 있고,
+ * 여기는 그리는 일과 확대·축소 알림(onZoomInterval)만 한다.
  *
  *   · 볼린저밴드 채움은 없다 — lightweight-charts 에 두 선 사이 채우기가 없다.
  *     상·하단을 같은 색 선으로 그린다.
  *   · '우측 여백' 은 빈 날짜 행을 만드는 대신 timeScale 의 rightOffset(봉 수)로 준다.
- *   · 크로스는 캔들 위 원 표시(series markers), TP/SL 은 price line 이다.
+ *   · 크로스는 캔들 위 원 표시(series markers)다. (익절/손절 TP/SL 선은 2026-12 에 뺐다 — 운영자 요청)
  *   · 확대·이동은 차트가 스스로 한다(휠·드래그·핀치). 예전 모바일의 가로 스크롤
  *     래퍼(chart-hscroll)는 필요 없다.
  *
@@ -19,10 +19,11 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   createChart, createSeriesMarkers, CandlestickSeries, LineSeries, LineStyle, ColorType,
-  type IChartApi, type ISeriesApi, type IPriceLine, type ISeriesMarkersPluginApi,
-  type MouseEventParams, type Time,
+  type IChartApi, type ISeriesApi, type ISeriesMarkersPluginApi,
+  type LogicalRange, type MouseEventParams, type Time,
 } from 'lightweight-charts'
 import type { TechnicalChartPoint } from '@/types'
+import { zoomInterval } from './chartMode'
 import {
   formatAxisTicks, formatCompactPrice, formatCompactTicks, formatUnitPrice, positiveBottomMargin,
   seriesExtent, type PriceUnit,
@@ -46,8 +47,15 @@ type Props = {
   maColors: Record<string, string>
   maLabels: Record<string, string>
   crosses: Cross[]
-  tp: number | null                     // 켜져 있고 > 0 일 때만 값
-  sl: number | null
+  /** 지금 그리는 봉이 주봉인가 — 확대·축소 판정(zoomInterval)의 기준 단위. */
+  weekly: boolean
+  /** 사용자가 확대·축소해 봉 단위를 바꿔야 할 때 부른다. `range` 는 그 순간 보이던 논리 구간(지금 data 의 봉 번호). */
+  onZoomInterval?: (toWeekly: boolean, range: { from: number; to: number }) => void
+  /** 지금 보이는 논리 구간을 적어 둘 곳 — 부모가 일봉/주봉 단추를 누를 때 같은 기간을 이어 보이려고 읽는다. */
+  viewRef?: { current: { from: number; to: number } | null }
+  /** 있으면 처음(그리고 맞출 때) 이 논리 구간을 보인다 — 봉 단위를 바꾼 뒤 보던 기간을 그대로 잇는다.
+      initialBars·fitContent 보다 앞선다. */
+  targetRange?: { from: number; to: number } | null
   colors: { bg: string; text: string; grid: string; border: string; up: string; down: string }
   /** 좁은 화면(휴대폰). 커서 범례를 차트 위에 겹치지 않고 차트 **위 칸**에 12px 로 쓴다 —
       겹쳐 두면 360~412px 에서 세 줄로 접혀 가격 칸 위쪽(저항선·최고 캔들)을 덮었다 (모바일 검수 timing-06). */
@@ -91,8 +99,9 @@ const pts = (rows: TechnicalChartPoint[], key: keyof TechnicalChartPoint, gaps =
   })
 
 export default function TechLwcChart({
-  data, unit, height, rightOffset, overlays, maColors, maLabels, crosses, tp, sl, colors: K,
-  compact = false, initialBars = null, resetSignal = 0, fill = false, legendOneLine = false,
+  data, unit, height, rightOffset, overlays, maColors, maLabels, crosses, weekly, onZoomInterval, viewRef,
+  targetRange = null, colors: K, compact = false, initialBars = null, resetSignal = 0, fill = false,
+  legendOneLine = false,
 }: Props) {
   const hostRef   = useRef<HTMLDivElement>(null)
   const legendRef = useRef<HTMLDivElement>(null)
@@ -100,7 +109,13 @@ export default function TechLwcChart({
   const candleRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const lineRef   = useRef<Record<string, ISeriesApi<'Line'>>>({})
   const markerRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null)
-  const priceLinesRef = useRef<IPriceLine[]>([])
+  // 확대·축소 판정에 쓰는 최신 값 (차트 생성 effect 가 다시 돌지 않게 ref 로)
+  const weeklyRef = useRef(weekly)
+  weeklyRef.current = weekly
+  const onZoomRef = useRef(onZoomInterval)
+  onZoomRef.current = onZoomInterval
+  // 프로그램이 보이는 구간을 바꾸기 직전에 부른다 — 그 구간 변화는 확대·축소 판정에 넣지 않는다 (아래 생성 effect).
+  const programmatic = useRef<(() => void) | null>(null)
   const overlaysRef = useRef(overlays)
   const repaint = useRef<(() => void) | null>(null)
   const clearCross = useRef<(() => void) | null>(null)
@@ -250,6 +265,39 @@ export default function TechLwcChart({
     chart.subscribeClick(onTap)
     clearCross.current = () => { chart.clearCrosshairPosition(); last = data.length - 1; paint(last) }
 
+    // ── 확대·축소 → 일봉/주봉 ─────────────────────────────────────────────
+    // 사용자가 휠·끌기·두 손가락으로 구간을 바꾼 뒤 잠잠해지면(200ms) 봉 칸 폭으로 단위를 다시 정한다
+    // (chartMode.zoomInterval — 확대/축소 방향과 두 기준 사이 여유로 경계에서 깜빡이지 않는다).
+    // 프로그램이 바꾼 구간(처음 맞춤·기간 칩·단위를 바꾼 뒤 이어 보이기)은 판정하지 않고 기준 폭만 새로 잡는다 —
+    // 그러지 않으면 데스크탑 3년 일봉(하루 1.4px)이 단추를 누르자마자 주봉으로 되돌아간다.
+    const ts = chart.timeScale()
+    let user = false
+    let baseSpacing = 0
+    let zoomTimer: number | undefined
+    const spacingOf = (r: LogicalRange | null) => {
+      const w = ts.width()
+      return r && w > 0 && r.to > r.from ? w / (r.to - r.from) : 0
+    }
+    const onRange = (r: LogicalRange | null) => {
+      if (viewRef) viewRef.current = r ? { from: r.from, to: r.to } : null
+      if (!user) { const sp = spacingOf(r); if (sp > 0) baseSpacing = sp; return }
+      window.clearTimeout(zoomTimer)
+      zoomTimer = window.setTimeout(() => {
+        const cur = ts.getVisibleLogicalRange()
+        const sp = spacingOf(cur)
+        if (!cur || !(sp > 0)) return
+        const next = zoomInterval(weeklyRef.current, baseSpacing, sp)
+        baseSpacing = sp
+        if (next != null) onZoomRef.current?.(next, { from: cur.from, to: cur.to })
+      }, 200)
+    }
+    ts.subscribeVisibleLogicalRangeChange(onRange)
+    const onUser = () => { user = true }
+    host.addEventListener('wheel', onUser, { capture: true, passive: true })
+    host.addEventListener('pointerdown', onUser, { capture: true })
+    host.addEventListener('touchstart', onUser, { capture: true, passive: true })
+    programmatic.current = () => { user = false; window.clearTimeout(zoomTimer) }
+
     // 휴대폰: 폭이 바뀌면(회전·전체 화면 서랍 폭) 기간 칩의 구간을 다시 맞춘다. 라이브러리는 크기가
     // 바뀌어도 봉 간격을 유지해서, 세로→가로로 돌리면 '6개월' 칩이 켜진 채 약 12개월이 보였다
     // (모바일 검증 trading-signals r2). 키만 바뀌는 것(주소창 접힘)은 보이는 기간과 상관없어 건너뛴다.
@@ -271,14 +319,21 @@ export default function TechLwcChart({
     return () => {
       ro?.disconnect()
       window.clearTimeout(fitTimer)
+      window.clearTimeout(zoomTimer)
+      ts.unsubscribeVisibleLogicalRangeChange(onRange)
+      host.removeEventListener('wheel', onUser, { capture: true })
+      host.removeEventListener('pointerdown', onUser, { capture: true })
+      host.removeEventListener('touchstart', onUser, { capture: true })
+      programmatic.current = null
       chart.unsubscribeClick(onTap)
       clearCross.current = null
       chart.unsubscribeCrosshairMove(onMove)
       chart.remove()
       chartRef.current = null; candleRef.current = null; markerRef.current = null
-      lineRef.current = {}; priceLinesRef.current = []; repaint.current = null
+      lineRef.current = {}; repaint.current = null
     }
-    // overlays·crosses·tp/sl 은 아래 effect 들이 다룬다 — 차트를 새로 만들면 확대가 풀린다.
+    // overlays·crosses 는 아래 effect 들이 다룬다 — 차트를 새로 만들면 확대가 풀린다.
+    // viewRef 는 부모의 ref 객체라 바뀌지 않는다.
   }, [data, unit, rightOffset, K, maColors, maLabels, compact])
 
   // ── 범례 한 줄/여러 줄 ─────────────────────────────────────────────────
@@ -304,15 +359,19 @@ export default function TechLwcChart({
     repaint.current?.()
   }, [overlays, data, gen, initialBars])
 
-  // ── 보이는 구간: 기간 칩 · '맞춤' ─────────────────────────────────────
+  // ── 보이는 구간: 기간 칩 · '맞춤' · 봉 단위를 바꾼 뒤 이어 보기 ─────────
   // 차트를 새로 만들지 않고 보이는 범위만 바꾼다. '맞춤' 은 손가락으로 당긴 가격축도 자동으로 돌린다.
   // 같은 맞추기를 폭이 바뀔 때도 쓴다 (위 ResizeObserver).
+  const tFrom = targetRange?.from, tTo = targetRange?.to
   useEffect(() => {
     const fit = () => {
       const chart = chartRef.current
       if (!chart || !data.length) return
+      programmatic.current?.()
       const n = data.length
-      if (initialBars && initialBars > 0 && initialBars < n) {
+      if (tFrom != null && tTo != null) {
+        chart.timeScale().setVisibleLogicalRange({ from: tFrom, to: tTo })
+      } else if (initialBars && initialBars > 0 && initialBars < n) {
         chart.timeScale().setVisibleLogicalRange({ from: n - initialBars - 0.5, to: n - 1 + rightOffset + 0.5 })
       } else {
         chart.timeScale().fitContent()
@@ -322,7 +381,7 @@ export default function TechLwcChart({
     applyRange.current = fit
     fit()
     clearCross.current?.()
-  }, [initialBars, resetSignal, gen, data, rightOffset])
+  }, [initialBars, resetSignal, gen, data, rightOffset, tFrom, tTo])
 
   // ── 골든·데드크로스 표시 ────────────────────────────────────────────────
   useEffect(() => {
@@ -332,18 +391,6 @@ export default function TechLwcChart({
       color: c.type === 'golden' ? '#fbbf24' : '#a855f7', size: 1,
     })))
   }, [crosses, data, gen])
-
-  // ── TP / SL 선 ──────────────────────────────────────────────────────────
-  useEffect(() => {
-    const s = candleRef.current
-    if (!s) return
-    priceLinesRef.current.forEach(l => s.removePriceLine(l))
-    priceLinesRef.current = []
-    if (tp != null) priceLinesRef.current.push(s.createPriceLine({
-      price: tp, color: K.up, lineWidth: 2, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'TP' }))
-    if (sl != null) priceLinesRef.current.push(s.createPriceLine({
-      price: sl, color: K.down, lineWidth: 2, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'SL' }))
-  }, [tp, sl, data, K, gen])
 
   if (compact) {
     return (

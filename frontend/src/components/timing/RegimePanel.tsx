@@ -166,7 +166,7 @@ export default function RegimePanel({ holdings = {} }: RegimePanelProps) {
           )}
         </div>
         <p className="text-[10px] text-[#4a5568] mt-1.5 leading-relaxed">
-          기간 순변동 ÷ 일별 절대변동 합. 1에 가까울수록 한 방향으로 직진, 0에 가까울수록 제자리 등락.
+          가격이 한 방향으로 얼마나 곧게 움직였는지를 0~1 로 나타냅니다. 1에 가까울수록 한 방향으로 직진, 0에 가까울수록 제자리 등락.
           {d.threshold != null
             ? `임계값 ${d.threshold.toFixed(2)} 미만이면 횡보로 판정합니다.`
             : '판정 임계값을 서버에서 받지 못했습니다.'}
