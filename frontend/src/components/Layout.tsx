@@ -12,11 +12,12 @@ import { useEffect, useLayoutEffect, useRef } from 'react'
 import { startMotionObserver } from '@/lib/revealObserver'
 import { titleForPath } from '@/lib/seoRoutes'
 import { OPERATOR, PRIVACY_PATH, TERMS_PATH } from '@/lib/operator'
+import { AI_NOTICE } from './auth/signupConsent'
 
 const DEFAULT_TITLE = '줍줍(ZOOPZOOP) | 주식 포트폴리오 관리·수익률 분석'
 
 /** 앱 하단 공통 AI 사전고지 한 문장. */
-const AI_NOTICE = '이 서비스는 생성형 AI 를 활용해 분석·리포트를 만들며, AI 가 만든 결과물에는 그 사실을 표시합니다.'
+// AI 사전고지 문구는 가입 화면과 같은 상수 하나를 쓴다 (두 곳이 어긋나지 않게).
 
 // short 는 모바일 하단 탭에서 쓴다. 긴 이름은 탭 다섯 개가 나란히 놓이면
 // 줄바꿈되거나 잘려서 오히려 못 읽게 된다.
