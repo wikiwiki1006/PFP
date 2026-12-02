@@ -6,17 +6,22 @@
  * 로그인·가입 모두 **이메일 + 비밀번호**를 쓴다. 서버가 비밀번호를 대조한 뒤
  * Firebase Custom Token 을 내려주고, 프론트는 그걸로 세션을 연다.
  *
- * 소셜(구글·카카오)은 인증에 성공해도 그것만으로는 가입이 아니다. 서버에
+ * 소셜(구글·카카오·네이버)은 인증에 성공해도 그것만으로는 가입이 아니다. 서버에
  * 가입 여부를 물어, 로그인인데 미가입이면 세션을 닫고 안내한다. 가입이면
  * 그 자리에서 계정을 만들고 바로 로그인시킨다.
  *
- * 저장하는 정보는 이메일뿐이다. 비밀번호는 Firebase 가 관리하며 우리 DB 에
- * 남지 않는다.
+ * 저장하는 정보 — 가입 화면 고지(signupConsent.ts)에 적힌 그대로다: 이메일(카카오는 없을 수 있음)·
+ * 아이디·닉네임·가입 공급자·프로필 사진 주소(소셜)·로그인 시각·약관 동의 기록, 그리고 서비스를
+ * 쓰며 생기는 보유·거래·리포트·AI 이용 기록. 비밀번호는 Firebase 가 관리하며 우리 DB 에 남지 않는다
+ * (이메일 가입·로그인 때 서버를 거쳐 Firebase 로 전달만 된다). 나이는 2026-12-02 부터 받지 않는다.
+ *
+ * 가입 모드에는 필수 확인 두 개(만 14세 이상 · 이용약관 동의)가 있다. 둘 다 체크해야 이메일
+ * '가입하기' 와 구글·카카오·네이버 가입 버튼이 동작하고, 서버도 같은 값을 다시 검사한다.
  */
 import { useEffect, useRef, useState } from 'react'
 import {
   X, Mail, Lock, Loader2, AlertCircle, CheckCircle2, Check,
-  User as UserIcon, Cake,
+  User as UserIcon, ChevronDown,
 } from 'lucide-react'
 import {
   loginWithGoogle, loginWithCustomToken, authErrorMessage, setRememberMe, abortSignIn,
@@ -31,6 +36,10 @@ import {
   socialButtonState, isSocialPending, PROVIDERS_ERROR_TEXT,
   type ProvidersStatus, type SocialButtonState,
 } from './providerState'
+import {
+  AI_NOTICE, NOTICE_SUMMARY, NOTICE_DETAILS, AGE14_LABEL, TERMS_LABEL, CONSENT_REQUIRED_HINT,
+  PRIVACY_PATH, TERMS_PATH, consentReady, consentPayload, type SignupConsent,
+} from './signupConsent'
 
 type Mode = 'login' | 'signup' | 'reset'
 
@@ -70,9 +79,12 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
   const [mailReason, setMailReason] = useState('')
   const { start: startTour } = useTour()
   const [signedUpAs, setSignedUpAs] = useState<string | null>(null)
-  // 가입 완료 화면의 선택 입력
+  // 가입 완료 화면의 선택 입력 (닉네임만 — 나이는 2026-12-02 부터 받지 않는다)
   const [nickname, setNickname] = useState('')
-  const [age, setAge]           = useState('')
+  // 가입 모드의 필수 확인 두 개 (signupConsent.ts). 로그인 모드에는 없다.
+  const [consent, setConsent]   = useState<SignupConsent>({ age14: false, terms: false })
+  const [noticeOpen, setNoticeOpen] = useState(false)
+  const ready = consentReady(consent)
   // 로그인 상태 유지 — 끄면 탭을 닫는 순간 로그아웃된다(공용 PC 대비).
   const [remember, setRemember] = useState(true)
   const firstFieldRef = useRef<HTMLInputElement>(null)
@@ -85,6 +97,8 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
   useEffect(() => {
     if (!open) return
     setError(''); setNotice('')
+    // 필수 확인은 열 때마다 새로 받는다 — 지난번 체크가 다음 가입(다른 사람일 수 있다)에 남지 않게.
+    setConsent({ age14: false, terms: false }); setNoticeOpen(false)
     firstFieldRef.current?.focus()
   }, [open])
 
@@ -153,16 +167,12 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
   // 빈 문자열이라 truthy 검사로는 걸러진다.
   if (signedUpAs !== null) {
     const badNick = nickname.trim().length > 20 ? '닉네임은 20자 이하로 입력해 주세요.' : ''
-    const ageNum  = age.trim() ? Number(age) : null
-    const badAge  = ageNum !== null && (!Number.isInteger(ageNum) || ageNum < 1 || ageNum > 120)
-      ? '나이는 1~120 사이 숫자로 입력해 주세요.' : ''
 
     const finish = async (save: boolean) => {
       if (save) {
-        if (badNick || badAge) { setError(badNick || badAge); return }
+        if (badNick) { setError(badNick); return }
         const payload: Record<string, unknown> = {}
         if (nickname.trim()) payload.name = nickname.trim()
-        if (ageNum !== null) payload.age = ageNum
         if (Object.keys(payload).length) {
           setBusy('profile')
           try {
@@ -200,7 +210,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
           {/* 선택 입력 — 건너뛰어도 가입은 이미 끝난 상태다 */}
           <div className="mt-5 space-y-3 rounded-lg border border-[#1e2d40] bg-[#0d1526] p-4">
             <p className="text-[11px] text-[#4a5568]">
-              아래는 선택 입력입니다. 나중에 계정 설정에서 바꿀 수 있습니다.
+              닉네임은 선택 입력입니다. 나중에 계정 설정에서 바꿀 수 있습니다.
             </p>
             <div>
               <label className="mb-1 block text-[10px] font-bold uppercase tracking-wider text-[#4a5568]">
@@ -215,20 +225,8 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
                 autoComplete="nickname"
               />
             </div>
-            <div>
-              <label className="mb-1 block text-[10px] font-bold uppercase tracking-wider text-[#4a5568]">
-                나이
-              </label>
-              <Field
-                icon={<Cake size={15} />}
-                type="number"
-                placeholder="예: 32"
-                value={age}
-                onChange={setAge}
-              />
-            </div>
-            {(badNick || badAge) && (
-              <p className="text-[11px] text-[#ef4444]">{badNick || badAge}</p>
+            {badNick && (
+              <p className="text-[11px] text-[#ef4444]">{badNick}</p>
             )}
           </div>
 
@@ -293,12 +291,13 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
       if (mailState === 'taken') { setError(mailReason || '이미 가입된 이메일입니다.'); return }
       if (!pw.ok) { setError('비밀번호 조건을 모두 충족해 주세요.'); return }
       if (password !== confirm) { setError('비밀번호가 일치하지 않습니다.'); return }
+      if (!ready) { setError(CONSENT_REQUIRED_HINT); return }
 
       // 가입에 성공하면 서버가 Custom Token 을 주므로 그대로 로그인된다.
       return run('submit', async () => {
         try {
           const { data } = await api.post<{ custom_token: string; email: string }>(
-            '/api/auth/signup', { email: email.trim(), password })
+            '/api/auth/signup', { email: email.trim(), password, ...consentPayload(consent) })
           await setRememberMe(remember)
           const u = await loginWithCustomToken(data.custom_token)
           // 완료 창을 확인하기 전에 페이지가 다시 열려도 창·투어가 사라지지 않게 (Q-30).
@@ -363,8 +362,9 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
 
     {
       try {
+        // 가입 동의를 함께 보낸다 — 서버가 없으면 400 으로 막는다 (버튼은 체크 전엔 눌리지 않는다).
         const { data: reg } = await api.post<{ email: string | null; username?: string | null; name?: string | null }>(
-          '/api/auth/social/register')
+          '/api/auth/social/register', consentPayload(consent))
         // 완료 창을 확인하기 전에 페이지가 다시 열려도 창·투어가 사라지지 않게 (Q-30).
         if (auth.currentUser) markSignupWelcome(auth.currentUser.uid, reg.email)
         // 가입 전 /auth/me 가 403 이라 프로필이 비어 있다 — 지금 다시 받는다.
@@ -384,6 +384,12 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
       }
       return
     }
+  }
+
+  /** 가입 모드에서 필수 확인이 덜 됐으면 막고 안내한다. 버튼도 비활성이지만 키보드·경합 대비. */
+  const consentBlocked = (): boolean => {
+    if (mode === 'signup' && !ready) { setError(CONSENT_REQUIRED_HINT); return true }
+    return false
   }
 
   const googleAuth = () =>
@@ -410,6 +416,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
     }, false)
 
   const kakaoLogin = () => {
+    if (consentBlocked()) return
     if (!providers?.kakao) {
       setError(providers?.kakao_error || '카카오 로그인이 아직 설정되지 않았습니다.')
       return
@@ -443,6 +450,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
   }
 
   const naverLogin = () => {
+    if (consentBlocked()) return
     if (!providers?.naver) {
       setError('네이버 로그인이 아직 설정되지 않았습니다.')
       return
@@ -469,6 +477,8 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
   }
 
   const title = mode === 'signup' ? '회원가입' : mode === 'reset' ? '비밀번호 재설정' : '로그인'
+  // 가입 모드에서 필수 확인 전에는 소셜 가입 버튼도 누를 수 없다 (로그인 모드는 해당 없음).
+  const signupLocked = mode === 'signup' && !ready
 
   return (
     <div
@@ -481,7 +491,8 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
       aria-label={title}
     >
       <div
-        className="modal-panel w-full max-w-md rounded-lg border border-[#1e2d40] bg-[#060b14] shadow-2xl"
+        // 가입 고지를 펼치면 데스크톱에서도 화면보다 길어질 수 있다 — 패널 안에서 스크롤한다.
+        className="modal-panel max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto rounded-lg border border-[#1e2d40] bg-[#060b14] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 헤더 */}
@@ -642,14 +653,29 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
                 </div>
               )}
 
+              {/* 가입 고지 + 필수 확인 — 이메일 가입과 아래 소셜 가입 버튼에 함께 걸린다 */}
+              {mode === 'signup' && (
+                <SignupConsentBlock
+                  consent={consent}
+                  onChange={(c) => { setConsent(c); if (consentReady(c)) setError('') }}
+                  open={noticeOpen}
+                  onToggle={() => setNoticeOpen(o => !o)}
+                />
+              )}
+
               <button
                 type="submit"
-                disabled={!!busy}
+                disabled={!!busy || (mode === 'signup' && !ready)}
                 className="btn-primary w-full gap-2 px-4 py-2.5 text-sm"
               >
                 {(busy === 'submit' || busy === 'reset') && <Loader2 size={15} className="animate-spin" />}
                 {mode === 'signup' ? '가입하기' : '재설정 메일 보내기'}
               </button>
+              {mode === 'signup' && !ready && (
+                <p className="text-center text-[11px] text-[#7d8ca3]" data-testid="consent-hint">
+                  {CONSENT_REQUIRED_HINT}
+                </p>
+              )}
             </form>
           )}
 
@@ -664,7 +690,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
                   icon={<NaverIcon />}
                   state={socialButtonState(providersStatus, providers, 'naver')}
                   busy={busy === 'naver'}
-                  disabled={!!busy}
+                  disabled={!!busy || signupLocked}
                   onClick={naverLogin}
                 />
                 <SocialButton
@@ -672,7 +698,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
                   icon={<KakaoIcon />}
                   state={socialButtonState(providersStatus, providers, 'kakao')}
                   busy={busy === 'kakao'}
-                  disabled={!!busy}
+                  disabled={!!busy || signupLocked}
                   onClick={kakaoLogin}
                 />
               </div>
@@ -682,8 +708,8 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
                 icon={<GoogleIcon />}
                 state={socialButtonState(providersStatus, providers, 'google')}
                 busy={busy === 'google'}
-                disabled={!!busy}
-                onClick={() => providers?.google
+                disabled={!!busy || signupLocked}
+                onClick={() => consentBlocked() ? undefined : providers?.google
                   ? googleAuth()
                   : setError('Google 로그인이 아직 설정되지 않았습니다.')}
               />
@@ -719,6 +745,101 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
 }
 
 // ── 하위 컴포넌트 ──────────────────────────────────────────────────────────────
+
+/**
+ * 가입 고지(접기) + 필수 확인 두 개. 문구는 signupConsent.ts 한 곳에 있다.
+ * 접힌 상태: 요약 한 줄 + AI 사전고지 한 줄 + 정책 링크. '자세히' 를 누르면 항목별 내용을 펼친다 —
+ * 휴대폰에서 고지가 가입 폼을 덮지 않게.
+ */
+function SignupConsentBlock({
+  consent, onChange, open, onToggle,
+}: {
+  consent: SignupConsent
+  onChange: (c: SignupConsent) => void
+  open: boolean
+  onToggle: () => void
+}) {
+  const link = 'font-semibold text-[#cbd5e1] underline underline-offset-2 transition hover:text-[#f1f5f9]'
+  return (
+    <div className="space-y-2" data-testid="signup-consent">
+      <div className="rounded-md border border-[#1e2d40] px-3 py-2.5 text-[11px] leading-relaxed text-[#7d8ca3]">
+        <p>{NOTICE_SUMMARY}</p>
+        <p className="mt-1">{AI_NOTICE}</p>
+        {open && (
+          <dl className="mt-2 space-y-1.5 border-t border-[#1e2d40] pt-2" data-testid="signup-notice-details">
+            {NOTICE_DETAILS.map(([k, v]) => (
+              <div key={k}>
+                <dt className="font-semibold text-[#cbd5e1]">{k}</dt>
+                <dd>{v}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+        {/* 펼치기 단추는 문장 안이 아니라 이 줄 끝에 — 휴대폰은 단추 최소 높이(40px)가 문장 줄을 벌렸다 */}
+        <div className="mt-1.5 flex items-center justify-between gap-2">
+          <p>
+            <a href={PRIVACY_PATH} target="_blank" rel="noopener noreferrer" className={link}>개인정보 처리방침</a>
+            <span className="mx-1.5 text-[#374151]">·</span>
+            <a href={TERMS_PATH} target="_blank" rel="noopener noreferrer" className={link}>이용약관</a>
+          </p>
+          <button type="button" onClick={onToggle} aria-expanded={open}
+                  className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-[#7d8ca3] transition hover:text-[#e2e8f0]">
+            {open ? '접기' : '자세히'}
+            <ChevronDown size={12} className={`transition ${open ? 'rotate-180' : ''}`} />
+          </button>
+        </div>
+      </div>
+
+      <div className="flex flex-col">
+        <ConsentCheck
+          checked={consent.age14}
+          onChange={(v) => onChange({ ...consent, age14: v })}
+          label={AGE14_LABEL}
+          testId="consent-age14"
+        />
+        <ConsentCheck
+          checked={consent.terms}
+          onChange={(v) => onChange({ ...consent, terms: v })}
+          label={TERMS_LABEL}
+          testId="consent-terms"
+          extra={
+            <a href={TERMS_PATH} target="_blank" rel="noopener noreferrer"
+               className="ml-1 shrink-0 text-[11px] text-[#7d8ca3] underline underline-offset-2 transition hover:text-[#e2e8f0]">
+              보기
+            </a>
+          }
+        />
+      </div>
+    </div>
+  )
+}
+
+function ConsentCheck({
+  checked, onChange, label, extra, testId,
+}: {
+  checked: boolean
+  onChange: (v: boolean) => void
+  label: string
+  extra?: React.ReactNode
+  testId: string
+}) {
+  return (
+    // 휴대폰은 줄 높이를 40px 로 — 손가락으로 누르기 쉽게 (로그인 상태 유지 체크와 같은 규칙).
+    <div className="flex min-h-10 items-center sm:min-h-7">
+      <label className="flex cursor-pointer select-none items-center gap-2 text-xs text-[#cbd5e1] sm:gap-1.5">
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+          data-testid={testId}
+          className="h-5 w-5 accent-[#10b981] sm:h-3.5 sm:w-3.5"
+        />
+        {label}
+      </label>
+      {extra}
+    </div>
+  )
+}
 
 function Rule({ ok, text }: { ok: boolean; text: string }) {
   return (

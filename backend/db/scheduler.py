@@ -542,6 +542,9 @@ def _update_daily_prices(max_tickers: int | None = None, market: str = "US") -> 
 
     # 보관 기간(5년)을 넘긴 일봉 정리 — 하루 한 번만 실제로 돈다.
     _run_safe("purge_expired_prices", purge_expired_once_a_day)
+    # 만료된 사용자별 AI 피드백 캐시 정리 — 개인 데이터라 만료되면 지운다 (reports_repo 참고).
+    from backend.db.reports_repo import purge_expired_analysis
+    _run_safe("purge_expired_analysis", purge_expired_analysis)
 
     if market == "KR":
         # 한국 전체 상장목록을 미리 받아 둔다 — 없거나 7일이 지났을 때만 (그 밖에는 DB 조회 한 번).
