@@ -20,6 +20,10 @@ export default function UserMenu() {
   const [confirm, setConfirm] = useState<'logout' | 'withdraw' | null>(null)
   const [settings, setSettings] = useState(false)
   const [adminOpen, setAdminOpen] = useState(false)
+  // 탈퇴 진행 중 표시와 실패 안내. accountGone: 서버가 로그인 계정은 지웠다고 알린 실패(데이터 삭제만 지연)
+  // — 그때는 안내를 닫으면 로그아웃한다. 그 밖의 실패는 아무것도 지워지지 않았으므로 로그인 상태로 둔다.
+  const [withdrawing, setWithdrawing] = useState(false)
+  const [withdrawError, setWithdrawError] = useState<{ message: string; accountGone: boolean } | null>(null)
   const features = useFeatures()
   const ref = useRef<HTMLDivElement>(null)
 
@@ -33,12 +37,27 @@ export default function UserMenu() {
     return () => document.removeEventListener('mousedown', onDown)
   }, [open])
 
+  // 성공했을 때만 로그아웃한다. 예전에는 finally 로 로그아웃해, 서버가 탈퇴에 실패(503)해도
+  // 화면은 탈퇴된 것처럼 보였다 — 계정과 데이터가 그대로 남은 채로 (CLAUDE.md §2.3).
   const withdraw = async () => {
+    if (withdrawing) return
+    setWithdrawing(true)
     try {
       await api.delete('/api/auth/me')
-    } finally {
-      await logout()
+    } catch (e) {
+      const data = (e as { response?: { data?: { detail?: unknown; account_deleted?: unknown } } })
+        ?.response?.data
+      setWithdrawError({
+        message: typeof data?.detail === 'string'
+          ? data.detail
+          : '탈퇴 처리에 실패했습니다. 잠시 후 다시 시도해 주세요.',
+        accountGone: data?.account_deleted === true,
+      })
+      setWithdrawing(false)
+      return
     }
+    setWithdrawing(false)
+    await logout()
   }
 
   // 사용자가 정한 닉네임(name)이 최우선이다. username 은 이메일에서 자동 생성한
@@ -157,8 +176,25 @@ export default function UserMenu() {
         title="정말 탈퇴하시겠습니까?"
         message={'보유 종목, 거래 이력, 생성한 리포트가 모두 삭제됩니다.\n삭제된 데이터는 되돌릴 수 없습니다.'}
         confirmText="탈퇴하기"
-        onConfirm={() => { setConfirm(null); withdraw() }}
+        onConfirm={() => { setConfirm(null); void withdraw() }}
         onCancel={() => setConfirm(null)}
+      />
+      <ConfirmDialog
+        open={withdrawError !== null}
+        tone="danger"
+        alert
+        title={withdrawError?.accountGone ? '탈퇴가 끝나지 않았습니다' : '탈퇴하지 못했습니다'}
+        message={withdrawError?.message}
+        onConfirm={() => {
+          const gone = withdrawError?.accountGone
+          setWithdrawError(null)
+          if (gone) void logout()
+        }}
+        onCancel={() => {
+          const gone = withdrawError?.accountGone
+          setWithdrawError(null)
+          if (gone) void logout()
+        }}
       />
     </div>
   )

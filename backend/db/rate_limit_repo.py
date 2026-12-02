@@ -208,11 +208,12 @@ def _seconds_until_slot(cur, bucket: str, ip: Optional[str], window_seconds: int
 
 
 def _maybe_purge() -> None:
-    """24시간 지난 행을 지운다. 프로세스당 10분에 한 번만 실제로 돈다.
+    """요청이 들어오는 김에 하는 정리. 프로세스당 10분에 한 번만 실제로 돈다.
 
     창은 1시간이라 그보다 오래된 행은 판정에 쓰이지 않는다 — 지우지 않아도
-    틀리지는 않지만 테이블이 끝없이 자란다. 별도 스케줄러를 두지 않는 이유는
-    §5 와 같다: 프로세스 내 스케줄러는 돌지 않는다. 요청이 들어오는 김에 한다.
+    틀리지는 않지만 테이블이 끝없이 자란다. 이것만으로는 **비로그인 요청이 끊기면
+    정리도 멈춰** 처리방침의 '24시간 보관' 을 넘긴다. 그래서 수집기 주기
+    (db/scheduler._update_daily_prices → `purge_expired`)도 같은 정리를 부른다.
 
     실패해도 올리지 않는다 — 정리 실패가 방금 끝난 판정을 503 으로 바꾸면 안
     된다. 대신 로그에 남는다 (§1.3: `except: pass` 가 아니다).
@@ -223,16 +224,30 @@ def _maybe_purge() -> None:
         if now - _last_purge_at < _PURGE_INTERVAL_SEC:
             return
         _last_purge_at = now
+    purge_expired()
+
+
+def purge_expired(older_than_hours: int = _PURGE_OLDER_THAN_HOURS) -> Optional[int]:
+    """보관 기간(24시간)이 지난 IP 기록을 지운다. 지운 행 수, 실패면 None (경고 로그).
+
+    IP 주소는 개인정보다 — 처리방침이 '24시간' 이라고 적는다. 수집기(Cloud Scheduler 20분 주기)가
+    매번 부르므로 비로그인 트래픽이 없어도 최대 24시간 + 한 주기 안에 지워진다.
+    """
+    if not is_available():
+        logger.warning("anon_rate_limit 정리 건너뜀: DB 미연결 (다음 주기에 다시 시도)")
+        return None
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "DELETE FROM anon_rate_limit "
                     "WHERE hit_at < NOW() - (%s * INTERVAL '1 hour')",
-                    (_PURGE_OLDER_THAN_HOURS,),
+                    (older_than_hours,),
                 )
                 n = cur.rowcount
         if n:
             logger.info(f"anon_rate_limit 정리: {n}행 삭제")
+        return n
     except Exception as e:
         logger.warning(f"anon_rate_limit 정리 실패 (다음 주기에 다시 시도): {e}")
+        return None

@@ -378,21 +378,36 @@ class JobStore:
     # ── 청소 ────────────────────────────────────────────────────────────────
 
     def purge_stale(self, ttl_hours: int = _JOB_TTL_HOURS) -> int:
-        """오래된 잡 삭제. 지운 개수를 반환한다."""
-        db = _db()
-        if db is None:
-            return 0
-        get_conn, _ = db
-        try:
-            with get_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "DELETE FROM jobs WHERE created_at < NOW() - (%s * INTERVAL '1 hour')",
-                        (ttl_hours,),
-                    )
-                    n = cur.rowcount
-                conn.commit()
-            return n
-        except Exception as e:
-            logger.error(f"jobs 청소 실패: {e}")
-            return 0
+        """오래된 잡 삭제 (종류 무관 — 테이블 전체). 지운 개수, 실패·DB 없음이면 0 (로그는 남는다)."""
+        return purge_stale_jobs(ttl_hours) or 0
+
+
+def purge_stale_jobs(ttl_hours: int = _JOB_TTL_HOURS) -> Optional[int]:
+    """생성 후 `ttl_hours` 가 지난 잡을 지운다 (종류 무관). 지운 개수, 실패면 None.
+
+    잡 결과에는 요청자의 포트폴리오 분석이 담긴다 — 처리방침이 '생성 후 24시간' 이라고 적는다.
+    예전에는 기동 때(main.py) 한 번만 돌아, 인스턴스가 오래 살아 있으면 며칠씩 남았다.
+    수집기(db/scheduler._update_daily_prices, Cloud Scheduler 20분 주기)가 매번 부른다 —
+    라우터의 JobStore 인스턴스를 거치지 않도록 모듈 함수로 둔다(db → routers 순환 import 방지).
+    탈퇴한 사용자의 잡은 `users_repo.delete_user` 가 그 자리에서 지운다.
+    """
+    db = _db()
+    if db is None:
+        logger.warning("jobs 정리 건너뜀: DB 미연결 (다음 주기에 다시 시도)")
+        return None
+    get_conn, _ = db
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM jobs WHERE created_at < NOW() - (%s * INTERVAL '1 hour')",
+                    (ttl_hours,),
+                )
+                n = cur.rowcount
+            conn.commit()
+        if n:
+            logger.info(f"오래된 잡 {n}건 정리")
+        return n
+    except Exception as e:
+        logger.error(f"jobs 청소 실패: {e}")
+        return None

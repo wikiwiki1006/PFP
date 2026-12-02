@@ -189,20 +189,30 @@ def delete_user(uid: str) -> dict:
     공용 리서치 리포트(scope='shared')는 특정 개인의 것이 아니므로,
     작성자만 익명 처리하고 내용은 남긴다.
 
-    FK 가 없는 두 테이블은 여기서 **같은 트랜잭션으로** 지운다 (2026-12-02). 예전에는
-    탈퇴해도 남았다:
+    FK 가 없는 테이블은 여기서 **같은 트랜잭션으로** 지운다 (2026-12-02). 예전에는 탈퇴해도 남았다:
       · analysis_cache      — 사용자별 AI 포트폴리오 피드백(보유 종목에서 계산, 12일 TTL).
                               user_id 컬럼이 곧 uid 다 (routers/macro.py → reports_repo.save_analysis)
-      · deep_analysis_usage — AI 기능 이용 기록 (db/usage_repo)
-    한 트랜잭션이라 중간에 실패하면 전부 되돌아가고 호출자는 deleted=False 를 받는다.
-    jobs 의 이 사용자 행은 24시간 뒤 기동 정리(main.py → job_store.purge_stale)가 지운다.
+      · jobs                — 분석 잡의 상태·결과(브리핑·최적화 결과에 보유 분석이 담긴다).
+                              돌던 잡은 `update_if`(UPDATE 만)로 끝나므로 지운 행이 되살아나지 않는다.
+      · deep_analysis_usage — AI 기능 이용 기록 (db/usage_repo). **할당량 창(WINDOW_HOURS) 안의 행은
+                              남긴다.** 카카오·네이버 uid 는 고정(`kakao:<id>`)이라, 지우면 탈퇴→재가입으로
+                              '하루 1회' 심층 분석 한도를 바로 다시 쓸 수 있었다 (비용 안전장치가 열린다, §2.3).
+                              남은 행(uid·기능·시각뿐)은 창이 지나면 `usage_repo.purge_orphan_usage` 가 지운다.
+    한 트랜잭션이라 중간에 실패하면 전부 되돌아간다.
+
+    결과: `deleted` 는 users 행을 실제로 지웠는지. **실패면 `error` 키가 있다** — 호출자는
+    '행이 원래 없었다'(error 없음, deleted=False) 와 '지우지 못했다'(error 있음)를 이 키로 가른다.
     """
-    if not is_available() or not uid:
+    if not uid:
         return {"deleted": False}
+    if not is_available():
+        logger.error(f"delete_user({uid}) 실패: DB 미연결")
+        return {"deleted": False, "error": "DB 미연결"}
     if uid == ANONYMIZED_UID:
         # 탈퇴자들의 공용 리포트가 매달린 자리다. 지우면 그 리포트들이
         # CASCADE 로 함께 사라진다.
         return {"deleted": False, "error": "익명 사용자 행은 삭제할 수 없습니다."}
+    from backend.db.usage_repo import WINDOW_HOURS
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
@@ -213,15 +223,36 @@ def delete_user(uid: str) -> dict:
                 anonymized = cur.rowcount
                 cur.execute("DELETE FROM analysis_cache WHERE user_id=%s", (uid,))
                 cache_rows = cur.rowcount
-                cur.execute("DELETE FROM deep_analysis_usage WHERE user_id=%s", (uid,))
+                cur.execute("DELETE FROM jobs WHERE user_id=%s", (uid,))
+                job_rows = cur.rowcount
+                cur.execute(
+                    "DELETE FROM deep_analysis_usage WHERE user_id=%s "
+                    "AND used_at < NOW() - (%s * INTERVAL '1 hour')", (uid, WINDOW_HOURS),
+                )
                 usage_rows = cur.rowcount
                 cur.execute("DELETE FROM users WHERE id=%s", (uid,))
                 deleted = cur.rowcount > 0
         return {"deleted": deleted, "shared_reports_anonymized": anonymized,
-                "analysis_cache_deleted": cache_rows, "usage_rows_deleted": usage_rows}
+                "analysis_cache_deleted": cache_rows, "jobs_deleted": job_rows,
+                "usage_rows_deleted": usage_rows}
     except Exception as e:
         logger.error(f"delete_user({uid}) 실패: {e}")
         return {"deleted": False, "error": str(e)}
+
+
+def list_account_refs() -> list[tuple[str, Optional[str]]]:
+    """모든 users 행의 (uid, email). **읽지 못하면 예외** — 빈 목록은 '사용자 없음' 이다.
+
+    인증 저장소에 없는 행을 찾는 정리 작업(routers/auth.purge_orphan_user_rows)이 쓴다.
+    익명화 자리(ANONYMIZED_UID)는 사용자가 아니라 빼고 준다.
+    """
+    from backend.db import DBUnavailable
+    if not is_available():
+        raise DBUnavailable("DB 미연결 — 사용자 목록을 읽을 수 없다")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, email FROM users WHERE id <> %s ORDER BY id", (ANONYMIZED_UID,))
+            return [(r[0], r[1]) for r in cur.fetchall()]
 
 
 # ── 아이디(로그인 식별자) ─────────────────────────────────────────────────────

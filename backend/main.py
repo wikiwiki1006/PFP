@@ -259,8 +259,9 @@ def on_startup():
     _apply_schema()
 
     # 완료된 잡은 DB 에 계속 쌓인다. 폴링은 길어야 몇 분이면 끝나므로
-    # 하루 지난 것은 지운다. 기동 때 한 번이면 충분하다 — 인스턴스가 자주
-    # 교체되는 환경이라 별도 스케줄러보다 이쪽이 확실하다.
+    # 하루 지난 것은 지운다. 기동 때 한 번으로는 부족했다 — 인스턴스가 오래 살면 며칠씩 남아
+    # 처리방침의 '24시간' 을 넘겼다. 이제 수집기 주기(db/scheduler → job_store.purge_stale_jobs)가
+    # 주로 지우고, 여기서는 기동 직후 한 번 더 지운다.
     try:
         from backend.routers.reports import _store as _reports_store
         n = _reports_store.purge_stale()

@@ -6,7 +6,8 @@
 - 약관 버전은 프론트(signupConsent.ts)와 백엔드(auth.TERMS_VERSION)가 같은 값이어야 한다.
 - 나이는 받지 않는다 — /auth/me 응답·PATCH 본문·스키마에서 빠졌고 남은 값은 기동 때 비운다.
 - 탈퇴(users_repo.delete_user)는 FK 가 없는 analysis_cache(사용자별 AI 피드백)와
-  deep_analysis_usage(AI 이용 기록)를 같은 트랜잭션에서 지운다 — 실DB 로 잰다.
+  deep_analysis_usage(AI 이용 기록 — 할당량 창 밖의 행)를 같은 트랜잭션에서 지운다 — 실DB 로 잰다.
+  창 안의 이용 기록을 남기는 이유와 jobs 삭제는 test_withdrawal_and_purges.py 가 잰다.
 - analysis_cache 의 만료 행은 수집기가 지운다(reports_repo.purge_expired_analysis).
 """
 from __future__ import annotations
@@ -158,7 +159,8 @@ def test_social_register_takes_an_optional_json_body():
     finally:
         m.is_registered = orig
     assert r.status_code == 400
-    assert "만 14세" in r.json()["detail"]
+    # 본문이 없는 것은 옛 화면이다 — 없는 체크박스 대신 새로 고침을 안내한다.
+    assert r.json()["detail"] == auth_mod._OLD_SCREEN
 
 
 # ── 약관 버전: 프론트와 같은 값 ─────────────────────────────────────────────────
@@ -265,8 +267,9 @@ def test_withdrawal_removes_ai_feedback_and_usage_rows(consent_rows):
         assert users_repo.upsert_user(u, email=f"{u}@example.com") is True
         save_analysis("analyst_feedback", "US_2026-12-02", {"feedback": "x"}, user_id=u)
         with get_conn() as conn, conn.cursor() as cur:
-            cur.execute("INSERT INTO deep_analysis_usage (user_id, kind) VALUES (%s, 'equity_research')",
-                        (u,))
+            # 할당량 창(24시간) 밖의 기록 — 탈퇴 때 지워지는 쪽. 창 안의 기록은 남긴다(재가입 우회 방지).
+            cur.execute("INSERT INTO deep_analysis_usage (user_id, kind, used_at) "
+                        "VALUES (%s, 'equity_research', NOW() - INTERVAL '30 hours')", (u,))
     assert consent_rows("analysis_cache", uid) == 1, "전제: 피드백 캐시 행이 있다"
     assert consent_rows("deep_analysis_usage", uid) == 1, "전제: 이용 기록 행이 있다"
 
