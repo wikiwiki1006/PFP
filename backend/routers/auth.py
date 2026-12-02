@@ -100,10 +100,28 @@ def signup_status(user: dict = Depends(verified_user)):
         "username":   (row or {}).get("username"),
         # 아이디 자동 제안 — 가입 화면의 기본값으로 쓴다.
         "suggested_username": None if registered else _auto_username(
-            user.get("name") or (user.get("email") or "").split("@")[0], user["uid"]),
+            user.get("name") or "", user["uid"], (user.get("email") or "").split("@")[0]),
         "email":      user.get("email"),
         "provider":   user.get("provider"),
     }
+
+
+def _adopt_default_nickname(user: dict, row: dict) -> dict:
+    """예전에 가입한 구글·네이버 회원의 닉네임을 계정 이름으로 바꾼다 (2026-12-02 이전 가입분).
+
+    그때는 닉네임에 영문 아이디를 넣었다. 사용자가 닉네임을 **바꾼 적이 없을 때만**
+    (닉네임이 비었거나 아이디와 같을 때) 바꾼다 — 직접 정한 닉네임은 건드리지 않는다.
+    """
+    nickname = _default_nickname(user)
+    current = (row.get("name") or "").strip()
+    if not nickname or (current and current != (row.get("username") or "")):
+        return row
+    if current == nickname:
+        return row
+    if users_repo.update_profile(user["uid"], nickname):
+        return {**row, "name": nickname}
+    logger.warning(f"기본 닉네임 반영 실패 {user['uid']}")
+    return row
 
 
 @router.get("/me")
@@ -118,6 +136,7 @@ def get_me(user: dict = Depends(current_user)):
     row = users_repo.get_user(user["uid"]) or {}
     if row.get("disabled"):
         raise HTTPException(status_code=403, detail="비활성화된 계정입니다.")
+    row = _adopt_default_nickname(user, row)
     return {
         "uid":            user["uid"],
         "username":       row.get("username"),
@@ -134,6 +153,35 @@ def get_me(user: dict = Depends(current_user)):
 # 표시 이름 상한. 프론트(AccountSettings)의 maxLength 와 같은 값이어야 한다 —
 # 한쪽만 바꾸면 저장이 조용히 잘리거나 영문 원시 오류가 나간다.
 DISPLAY_NAME_MAX = 20
+
+# 가입할 때 공급자가 알려 준 이름을 기본 닉네임으로 쓰는 공급자 (운영자 결정 2026-12-02).
+# 카카오는 실명이 아니라 카카오 닉네임을 주므로 여기에 넣지 않았다.
+NAME_AS_NICKNAME_PROVIDERS = ("google.com", "naver")
+
+
+def _clean_display_name(raw: Optional[str]) -> Optional[str]:
+    """공급자가 준 이름을 표시 이름으로 다듬는다. 쓸 수 없으면 None.
+
+    공백을 하나로 접고 앞뒤를 자른 뒤, 닉네임 한도(DISPLAY_NAME_MAX)에 맞춰 자른다.
+    """
+    name = " ".join(str(raw or "").split())
+    return name[:DISPLAY_NAME_MAX].strip() or None
+
+
+def _social_provider(user: dict) -> Optional[str]:
+    """토큰의 실제 가입 공급자. 카카오·네이버는 Custom Token 이라 sign_in_provider 가
+    "custom" 이므로 uid 접두어에서 되살린다."""
+    for prefix in ("kakao", "naver"):
+        if str(user.get("uid") or "").startswith(f"{prefix}:"):
+            return prefix
+    return user.get("provider")
+
+
+def _default_nickname(user: dict) -> Optional[str]:
+    """이름을 기본 닉네임으로 쓰는 공급자면 그 이름, 아니면 None."""
+    if _social_provider(user) not in NAME_AS_NICKNAME_PROVIDERS:
+        return None
+    return _clean_display_name(user.get("name"))
 
 
 class ProfileUpdate(BaseModel):
@@ -236,16 +284,22 @@ def _provider_label(p: Optional[str]) -> str:
     }.get(p or "", "다른 방법")
 
 
-def _auto_username(seed: str, uid: str) -> Optional[str]:
+def _auto_username(seed: str, uid: str, *fallback_seeds: str) -> Optional[str]:
     """SNS 가입자에게 아이디를 자동으로 부여한다.
 
     구글·카카오로 가입하면 아이디를 입력할 기회가 없다. 그런데 아이디가 없으면
     화면에 표시할 이름도 없고, 나중에 아이디 로그인으로 전환할 수도 없다.
     닉네임·이메일 앞부분을 규칙에 맞게 다듬어 쓰고, 겹치면 뒤에 숫자를 붙인다.
+    씨앗을 차례로 보고 영문 4자 이상이 남는 첫 것을 쓴다 — 한글 이름(구글·네이버)은
+    다듬으면 비므로 그다음 씨앗(이메일 앞부분)으로 넘어간다.
     """
     import re
-    base = re.sub(r"[^a-z0-9_-]", "", (seed or "").lower())
-    base = re.sub(r"^[^a-z]+", "", base)[:14]
+    base = ""
+    for s in (seed, *fallback_seeds):
+        base = re.sub(r"[^a-z0-9_-]", "", (s or "").lower())
+        base = re.sub(r"^[^a-z]+", "", base)[:14]
+        if len(base) >= 4:
+            break
     if len(base) < 4:
         base = f"user{uid[:6].lower()}"
         base = re.sub(r"[^a-z0-9]", "", base)[:14]
@@ -281,8 +335,18 @@ def _issue_custom_token(uid: str, email: Optional[str], name: Optional[str],
         raise HTTPException(status_code=409, detail="이미 가입된 계정입니다. 로그인해 주세요.")
 
     try:
-        fb_auth.get_user(uid)
+        existing = fb_auth.get_user(uid)
     except Exception:
+        existing = None
+    if existing is not None:
+        # 이미 있는 Firebase 계정에 표시 이름이 비어 있으면 채운다 — ID 토큰의 name 은
+        # 이 값에서 나오고, 가입·로그인 때 기본 닉네임을 정하는 근거다.
+        if name and not getattr(existing, "display_name", None):
+            try:
+                fb_auth.update_user(uid, display_name=name)
+            except Exception as e:
+                logger.warning(f"표시 이름 채우기 실패 {uid}: {e}")
+    else:
         try:
             fb_auth.create_user(
                 uid=uid, email=email or None, display_name=name or None,
@@ -514,13 +578,14 @@ def _naver_profile_to_token(access_token: str, register: bool):
     if _is_reserved(email):
         raise HTTPException(status_code=400, detail="사용할 수 없는 이메일입니다.")
 
-    # 표시 이름은 **넘기지 않는다**. 네이버가 주는 것은 실명이라, 그대로 쓰면
-    # 사이트 곳곳에 본명이 노출된다. 이메일 가입과 똑같이 이메일 앞부분을
-    # 기본값으로 삼고(/auth/social/register 가 처리), 가입 완료 화면에서
-    # 사용자가 원하는 닉네임으로 바꿀 수 있게 한다.
+    # 네이버가 알려 준 이름을 기본 닉네임으로 쓴다 (운영자 결정 2026-12-02 — 예전에는
+    # 실명 노출을 피하려고 넘기지 않았다). 이름 제공은 네이버 개발자센터의 '이름'
+    # 동의 항목이 켜져 있고 사용자가 동의해야 오므로, 없으면 네이버 별명, 그것도
+    # 없으면 아이디로 내려간다. 가입 완료 창과 계정 설정에서 바꿀 수 있다.
     return _issue_custom_token(
-        uid=f"naver:{p['id']}", email=email, name=None, provider="naver",
-        photo=p.get("profile_image"), register=register,
+        uid=f"naver:{p['id']}", email=email,
+        name=_clean_display_name(p.get("name")) or _clean_display_name(p.get("nickname")),
+        provider="naver", photo=p.get("profile_image"), register=register,
     )
 
 
@@ -1081,22 +1146,22 @@ def social_register(user: dict = Depends(verified_user)):
     # 카카오·네이버는 Custom Token 으로 들어오므로 sign_in_provider 가 "custom" 이다.
     # 그대로 저장하면 나중에 "다른 방법으로 가입됨"이라는 모호한 안내가 나가므로,
     # uid 접두어에서 실제 공급자를 되살린다.
-    provider = user.get("provider")
-    for prefix in ("kakao", "naver"):
-        if user["uid"].startswith(f"{prefix}:"):
-            provider = prefix
-            break
+    provider = _social_provider(user)
 
-    display = _auto_username(user.get("name") or (email or "").split("@")[0], user["uid"])
+    display = _auto_username(user.get("name") or "", user["uid"], (email or "").split("@")[0])
+    # 구글·네이버는 계정 이름을 기본 닉네임으로 (운영자 결정 2026-12-02). 아이디(username)는
+    # 영문 규칙이라 한글 이름을 그대로 못 쓰므로 둘을 따로 둔다. 이름이 없으면 아이디.
+    nickname = _default_nickname(user) or display
     users_repo.upsert_user(
-        uid=user["uid"], email=email, name=display,
+        uid=user["uid"], email=email, name=nickname,
         provider=provider, email_verified=user.get("email_verified", False),
         photo_url=user.get("picture"), username=display,
     )
     if not users_repo.get_user(user["uid"]):
         raise HTTPException(status_code=409, detail="이미 가입된 이메일입니다.")
 
-    return {"uid": user["uid"], "email": email, "username": display, "registered": True}
+    return {"uid": user["uid"], "email": email, "username": display,
+            "name": nickname, "registered": True}
 
 
 class PasswordResetIn(BaseModel):

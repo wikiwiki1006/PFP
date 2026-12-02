@@ -363,7 +363,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
 
     {
       try {
-        const { data: reg } = await api.post<{ email: string | null; username?: string | null }>(
+        const { data: reg } = await api.post<{ email: string | null; username?: string | null; name?: string | null }>(
           '/api/auth/social/register')
         // 완료 창을 확인하기 전에 페이지가 다시 열려도 창·투어가 사라지지 않게 (Q-30).
         if (auth.currentUser) markSignupWelcome(auth.currentUser.uid, reg.email)
@@ -372,7 +372,9 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
         // 네이버·구글이 알려준 이름을 닉네임 칸에 미리 채워 둔다.
         // 대부분은 그대로 쓰면 되고, 바꾸고 싶으면 그 자리에서 고치면 된다 —
         // 빈 칸을 주고 다시 입력하게 하는 것보다 손이 덜 간다.
-        if (reg.username) setNickname(reg.username)
+        // 서버가 정한 기본 닉네임(name) — 구글·네이버는 계정 이름, 그 밖은 아이디.
+        const defaultNick = reg.name || reg.username
+        if (defaultNick) setNickname(defaultNick)
         setSignedUpAs(reg.email || '')
       } catch (e) {
         // 이미 다른 방법으로 쓰는 이메일 등 — 가입이 끝나지 않았다.
