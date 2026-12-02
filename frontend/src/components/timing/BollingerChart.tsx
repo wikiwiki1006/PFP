@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Maximize2, RotateCcw, SlidersHorizontal, X } from 'lucide-react'
@@ -14,10 +14,32 @@ import { stringDetail } from '@/components/serverError'
 import TechLwcChart, { type TechOverlays } from './TechLwcChart'
 import AsOfBadge from './AsOfBadge'
 import { useMarket } from '@/lib/useMarket'
+import InfoTip from '@/components/InfoTip'
 import { addMonths, paddingDates, weekMonday } from './calendarDays'
 import {
-  autoWeekly, barsSince, DEFAULT_MOBILE_RANGE, MOBILE_RANGES, rangeMonths, type MobileRange,
+  autoWeekly, barsSince, DEFAULT_MOBILE_RANGE, MOBILE_RANGES, rangeMonths, rangeOfSpan, spanOfRange,
+  type DateSpan, type MobileRange,
 } from './chartMode'
+
+// 저항선 기간·오른쪽 빈 칸은 고정값이다 — 입력칸은 2026-12 에 뺐다 (운영자 요청: 조작 옵션 정리).
+const RESIST_LOOKBACK = 55
+// 마지막 봉 오른쪽 빈 칸(일봉 수). 휴대폰은 10봉 — 30봉이면 6개월(~125봉) 화면의 1/5 이 빈 칸이었다.
+const RIGHT_PAD_DESKTOP = 30
+const RIGHT_PAD_MOBILE = 10
+
+const INTERVALS = [['daily', '일봉'], ['weekly', '주봉']] as const
+const INTERVAL_TITLE = '차트를 확대하면 일봉, 축소하면 주봉으로 저절로 바뀌어요'
+
+// Z 점수 풀이 (ⓘ). 계산 방법이 아니라 읽는 법만 쓴다.
+const Z_HELP = (
+  <>
+    지금 가격이 볼린저밴드 중앙선(최근 평균 가격)에서 얼마나 떨어져 있는지를 나타내요.
+    <span className="block mt-1.5">
+      0 이면 평균 근처, +2 이상이면 위쪽 밴드를 넘을 만큼 많이 오른 상태(과열 쪽), −2 이하면 아래쪽 밴드를
+      넘을 만큼 많이 내린 상태(침체 쪽)예요. +1 이상은 빨강, −1 이하는 초록으로 보여 줘요.
+    </span>
+  </>
+)
 
 // 휴대폰 차트 높이 — 화면 높이의 52% (300~560px). 고정 340px 은 412×839 에서 화면의 40% 라
 // 캔들이 납작했고, 운영자 지적("차트가 보기 어렵다")의 첫 원인이었다. 회전·주소창 접힘에 따라 다시 잰다.
@@ -171,27 +193,6 @@ function CB({ label, checked, onChange, color }: {
   )
 }
 
-// ── price input with toggle ───────────────────────────────────────────────────
-function PriceLine({ label, enabled, price, onToggle, onChange, color }: {
-  label: string; enabled: boolean; price: number; onToggle: () => void
-  onChange: (v: number) => void; color: string
-}) {
-  return (
-    <div className="flex items-center gap-1.5">
-      <CB label={label} checked={enabled} onChange={onToggle} color={enabled ? color : undefined} />
-      {enabled && (
-        <input
-          type="number" step="0.01" min={0} value={price || ''}
-          onChange={e => onChange(Number(e.target.value))}
-          placeholder="0.00"
-          className="w-20 bg-[#060b14] border rounded px-1.5 py-0.5 text-[11px] font-mono text-[#e2e8f0] focus:outline-none"
-          style={{ borderColor: color + '66' }}
-        />
-      )}
-    </div>
-  )
-}
-
 // ── 휴대폰용 컨트롤 ───────────────────────────────────────────────────────────
 // 데스크탑의 12px 체크박스·26px 숫자칸은 손가락으로 누르기 어렵다(옆 이평선이 눌린다).
 // 휴대폰은 40px 짜리 켜고 끄는 칩, 위에 이름을 단 꽉 찬 숫자칸으로 그린다.
@@ -251,33 +252,24 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
   // ── BB params (trigger API refetch when debounced) ────────────────────────
   const [bbPeriod,       setBBPeriod]       = useState(20)
   const [bbStd,          setBBStd]          = useState(2.0)
-  const [resistLookback, setResistLookback] = useState(55)
   const bbPeriodD  = useDebounced(bbPeriod)
   const bbStdD     = useDebounced(bbStd)
-  const resistD    = useDebounced(resistLookback)
 
   // ── display params ────────────────────────────────────────────────────────
-  // 휴대폰은 10봉 — 30봉이면 6개월(~125봉) 화면의 1/5 이 빈 칸이었다. 데스크탑은 그대로 30.
-  const [rightPad,    setRightPad]    = useState(() =>
-    isCompactTimingNow() ? 10 : 30)
-  const [weeklyMode,  setWeeklyMode]  = useState<'auto' | 'weekly' | 'daily'>('auto')
+  const [rightPad] = useState(() => isCompactTimingNow() ? RIGHT_PAD_MOBILE : RIGHT_PAD_DESKTOP)
 
   // ── overlay toggles ───────────────────────────────────────────────────────
   const [showBands,   setShowBands]   = useState(true)
   const [showMid,     setShowMid]     = useState(true)
   const [showResist,  setShowResist]  = useState(true)
   const [activeMAs,   setActiveMAs]   = useState({ ma5: false, ma30: true, ma60: true, ma120: false })
-  const [tpEnabled,   setTpEnabled]   = useState(false)
-  const [slEnabled,   setSlEnabled]   = useState(false)
-  const [tpPrice,     setTpPrice]     = useState(0)
-  const [slPrice,     setSlPrice]     = useState(0)
 
   // ── API call ──────────────────────────────────────────────────────────────
   // 키에 시장 (§2.1) — 요청에는 인터셉터가 지금 시장을 싣는다.
   const market = useMarket()
   const q = useQuery({
-    queryKey: ['timing-technical-chart', market, ticker, bbPeriodD, bbStdD, resistD],
-    queryFn:  () => getTechnicalChart(ticker, '3y', bbPeriodD, bbStdD, resistD),
+    queryKey: ['timing-technical-chart', market, ticker, bbPeriodD, bbStdD, RESIST_LOOKBACK],
+    queryFn:  () => getTechnicalChart(ticker, '3y', bbPeriodD, bbStdD, RESIST_LOOKBACK),
     staleTime: 600_000,
     enabled:  !!ticker,
     // 없는 종목(400)을 다시 불러 공급원 한도를 쓰지 않는다 (Q-12).
@@ -301,8 +293,17 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
   const names = useTickerNames()
   const [mobileRange, setMobileRange] = useState<MobileRange>(DEFAULT_MOBILE_RANGE)
   const [resetN,      setResetN]      = useState(0)
+  // 봉 단위 — null 이면 처음 판정(autoWeekly: 데스크탑은 받은 기간, 휴대폰은 기간 칩).
+  // 확대·축소(TechLwcChart → zoomInterval)나 일봉/주봉 단추로 바꾸면 { weekly, span } — span 은
+  // 바꾸기 직전에 보던 날짜 구간이라, 새 단위로 다시 그려도 같은 기간이 이어 보인다.
+  const [intervalSel, setIntervalSel] = useState<{ weekly: boolean; span: DateSpan | null } | null>(null)
+  const viewRef = useRef<{ from: number; to: number } | null>(null)
+  // 기간 칩·'맞춤' 은 처음 판정으로 돌린다 — 그 기간에 맞는 단위로 다시 맞춘다.
+  const resetView = () => { setIntervalSel(null); setResetN(n => n + 1) }
   // 기간 칩을 누르면 늘 그 기간으로 맞춘다 — 이미 켜진 칩을 다시 눌러도 (손가락으로 옮긴 뒤 돌아오기).
-  const pickRange = (v: MobileRange) => { setMobileRange(v); setResetN(n => n + 1) }
+  const pickRange = (v: MobileRange) => { setMobileRange(v); resetView() }
+  // 데이터가 바뀌면(BB 기간·σ 배수) 차트를 새로 맞추므로 단위도 처음 판정으로.
+  useEffect(() => { setIntervalSel(null) }, [q.data])
   const [full,        setFull]        = useState(false)    // 휴대폰 전체 화면 차트
   const [fullChips,   setFullChips]   = useState(false)    // 전체 화면의 지표 칩 펼침
   const mobileChartH = useViewportChartHeight(isMobile, landscape)
@@ -318,16 +319,15 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
     return () => window.removeEventListener('keydown', onKey)
   }, [full])
 
-  // ── weekly / daily mode ───────────────────────────────────────────────────
+  // ── weekly / daily ────────────────────────────────────────────────────────
   const isWeekly = useMemo(() => {
-    if (weeklyMode === 'weekly') return true
-    if (weeklyMode === 'daily')  return false
-    // auto: 데스크탑은 180일 넘으면 주봉, 휴대폰은 보이는 기간으로 — 3·6개월 일봉, 1·3년 주봉 (chartMode.ts)
+    if (intervalSel) return intervalSel.weekly
+    // 처음: 데스크탑은 180일 넘으면 주봉, 휴대폰은 보이는 기간으로 — 3·6개월 일봉, 1·3년 주봉 (chartMode.ts)
     const real = visible.filter(p => p.price != null)
     if (real.length < 2) return false
     if (isMobile && rangeFrom) return autoWeekly(rangeFrom, real[real.length - 1].date, true)
     return autoWeekly(real[0].date, real[real.length - 1].date, false)
-  }, [visible, weeklyMode, isMobile, rangeFrom])
+  }, [visible, intervalSel, isMobile, rangeFrom])
 
   // ── final display data (aggregate + right pad) ────────────────────────────
   const displayData = useMemo((): TechnicalChartPoint[] => {
@@ -343,6 +343,18 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
   // 빈 미래 날짜 행(addPadding)은 넘기지 않는다 — 여백은 rightOffset(봉 수)로 준다.
   const chartData = useMemo(() => displayData.filter(p => p.price != null), [displayData])
   const rightOffset = isWeekly ? Math.max(1, Math.ceil(rightPad / 5)) : rightPad
+  // 일봉 ↔ 주봉. `range` 는 차트가 알려 준 보이는 구간(확대·축소), 없으면(단추) 지금 보이는 구간.
+  // 같은 날짜 구간을 새 단위로 이어 보인다 — 기간을 바꾸지 않고 봉만 바꾼다.
+  const switchInterval = (toWeekly: boolean, range: { from: number; to: number } | null = null) => {
+    if (toWeekly === isWeekly) return
+    const r = range ?? viewRef.current
+    const span = r ? spanOfRange(chartData.map(p => p.date), r.from, r.to, isWeekly) : null
+    setIntervalSel({ weekly: toWeekly, span })
+  }
+  const targetRange = useMemo(() => intervalSel?.span
+    ? rangeOfSpan(chartData.map(p => p.date), intervalSel.span, isWeekly)
+    : null, [intervalSel, chartData, isWeekly])
+  const intervalValue = isWeekly ? 'weekly' : 'daily'
   // 휴대폰: 처음(그리고 '맞춤' 때) 보일 봉 수. 주봉의 날짜는 그 주 월요일이라 시작일이 든 주부터 센다.
   const initialBars = useMemo(() => {
     if (!rangeFrom) return null
@@ -411,8 +423,10 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
       maColors={MA_COLORS}
       maLabels={MA_LABELS}
       crosses={maCrosses}
-      tp={tpEnabled && tpPrice > 0 ? tpPrice : null}
-      sl={slEnabled && slPrice > 0 ? slPrice : null}
+      weekly={isWeekly}
+      onZoomInterval={switchInterval}
+      viewRef={viewRef}
+      targetRange={targetRange}
       colors={lwcColors}
       compact={isMobile}
       initialBars={initialBars}
@@ -440,7 +454,9 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
       {/* 그리기는 lightweight-charts (TechLwcChart.tsx). 2026-10 에 recharts 에서 바꿨다 —
           확대·이동은 차트가 스스로 하므로 예전 모바일 가로 스크롤 래퍼는 없다.
           휴대폰 전체 화면 중에는 아래 전체 화면 칸에만 그린다 (한 차트를 두 번 만들지 않게). */}
-      {q.data && chartData.length > 0 && !(isMobile && full) && renderChart(false)}
+      {q.data && chartData.length > 0 && !(isMobile && full) && (
+        <div data-testid="tech-chart" data-interval={intervalValue}>{renderChart(false)}</div>
+      )}
       {q.data && chartData.length > 0 && isMobile && full && (
         <div className="flex items-center justify-center text-[13px] text-[#64748b]" style={{ height: 80 }}>
           전체 화면으로 보는 중
@@ -470,14 +486,14 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
   // 차트가 보기 어렵고 조작하기 어렵다". 그래서
   //   · 차트 위 한 줄: 기간 칩(3개월·6개월·1년·3년) · 되돌리기(↺, 확대·이동을 처음으로) · 전체 화면
   //   · 차트: 화면 높이의 52%(아이폰 13 에서 첫 화면에 다 들어온다), 값은 손가락 밑 툴팁이 아니라 차트 위 고정 칸에 (톡 치면 그 봉)
-  //   · 차트 아래: 봉 단위 · 기준일 · 지표 켜고 끄기 칩, 그 아래 접힌 '차트 설정'(BB·저항선·여백·TP/SL)
+  //   · 차트 아래: 봉 단위 · 기준일 · 지표 켜고 끄기 칩, 그 아래 접힌 '차트 설정'(BB 기간·σ 배수)
   //   · 전체 화면: 화면을 꽉 채운 차트, 닫기(✕)·Esc 로 돌아온다
   // 한 손가락 가로 끌기 = 차트 이동, 세로 끌기 = 서랍 스크롤, 두 손가락 = 확대 (TechLwcChart).
   if (isMobile) {
-    const MODES = [['daily', '일봉'], ['auto', `자동·${isWeekly ? '주' : '일'}`], ['weekly', '주봉']] as const
     const RANGES = MOBILE_RANGES.map(([k, label]) => [k, label] as const)
+    const onInterval = (v: 'daily' | 'weekly') => switchInterval(v === 'weekly')
     const resetBtn = (
-      <button type="button" onClick={() => setResetN(n => n + 1)} aria-label="확대·이동 되돌리기"
+      <button type="button" onClick={resetView} aria-label="확대·이동 되돌리기"
         className="btn-secondary h-10 shrink-0 px-2.5 text-[13px]">
         <RotateCcw className="w-4 h-4" aria-hidden /><span>맞춤</span>
       </button>
@@ -500,7 +516,7 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
             위에 쌓으면 아이폰 13(664px)에서 차트 아래쪽이 첫 화면 밖으로 밀렸다. */}
         <div className="flex flex-nowrap items-center gap-2 mb-2">
           <Seg label="기간" items={RANGES} value={mobileRange} onChange={pickRange} />
-          <button type="button" onClick={() => setResetN(n => n + 1)} aria-label="확대·이동 되돌리기" title="처음 보기로 되돌리기"
+          <button type="button" onClick={resetView} aria-label="확대·이동 되돌리기" title="처음 보기로 되돌리기"
             className="btn-secondary w-11 h-10 shrink-0">
             <RotateCcw className="w-4 h-4" />
           </button>
@@ -514,13 +530,19 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
         {chartBody}
 
         <div className="mt-2 space-y-2">
-          <Seg label="봉 단위" items={MODES} value={weeklyMode} onChange={setWeeklyMode} />
-          {/* 기준일·Z 는 따로 한 줄 — 봉 단위 줄에 같이 두면 360px 에서 '자동·일' 이 옆 '주봉' 을 덮었다. */}
+          {/* 봉 단위는 확대·축소로 저절로 바뀐다 — 단추는 지금 단위를 보여 주고, 누르면 그 단위로 바꾼다. */}
+          <Seg label="봉 단위" items={INTERVALS} value={intervalValue} onChange={onInterval} />
+          {/* 기준일·Z 는 따로 한 줄 — 봉 단위 줄에 같이 두면 360px 에서 글자가 옆 단추를 덮었다. */}
           <div className="flex flex-nowrap items-center justify-end gap-2 text-[12px] leading-tight">
             <AsOfBadge data={q.data} />
             {q.isFetching
               ? <span className="text-[#94a3b8]">계산 중…</span>
-              : q.data && <span className="font-mono font-bold" style={{ color: zColor }}>Z {q.data.current_z.toFixed(2)}</span>}
+              : q.data && (
+                <span className="inline-flex items-center gap-2">
+                  <span className="font-mono font-bold" style={{ color: zColor }}>Z {q.data.current_z.toFixed(2)}</span>
+                  <InfoTip label="Z 점수 설명" title="Z 점수" testId="info-tech-z">{Z_HELP}</InfoTip>
+                </span>
+              )}
           </div>
           {chips}
         </div>
@@ -553,7 +575,7 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
               </div>
               {fullChips && !landscape && (
                 <div className="flex-shrink-0 pb-1.5 space-y-1.5">
-                  <div className="flex flex-nowrap"><Seg label="봉 단위" items={MODES} value={weeklyMode} onChange={setWeeklyMode} /></div>
+                  <div className="flex flex-nowrap"><Seg label="봉 단위" items={INTERVALS} value={intervalValue} onChange={onInterval} /></div>
                   {chips}
                 </div>
               )}
@@ -573,7 +595,7 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
                         <X className="w-4 h-4" />
                       </button>
                     </div>
-                    <div className="flex flex-nowrap"><Seg label="봉 단위" items={MODES} value={weeklyMode} onChange={setWeeklyMode} /></div>
+                    <div className="flex flex-nowrap"><Seg label="봉 단위" items={INTERVALS} value={intervalValue} onChange={onInterval} /></div>
                     {chips}
                   </aside>
                 )}
@@ -585,34 +607,14 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
 
         <details className="mt-3 border-t border-[#1e2d40] group">
           <summary className="h-11 flex items-center justify-between cursor-pointer select-none text-[13px] text-[#94a3b8] list-none [&::-webkit-details-marker]:hidden">
-            <span>차트 설정 <span className="text-[12px] text-[#64748b]">BB · 저항선 · 여백 · 익절/손절</span></span>
+            <span>차트 설정 <span className="text-[12px] text-[#64748b]">볼린저밴드 기간 · σ 배수</span></span>
             <span className="text-[#64748b] transition-transform group-open:rotate-180" aria-hidden>▾</span>
           </summary>
           <div className="pb-2 space-y-3">
             <div className="grid grid-cols-2 gap-2">
-              <NumField label="BB 기간"     value={bbPeriod}       min={5}   max={100} step={1}   onChange={setBBPeriod} />
-              <NumField label="σ 배수"      value={bbStd}          min={0.5} max={5}   step={0.1} onChange={setBBStd} />
-              <NumField label="저항선 기간" value={resistLookback} min={10}  max={200} step={5}   onChange={setResistLookback} />
-              <NumField label="우측 여백"   value={rightPad}       min={0}   max={90}  step={5}   onChange={setRightPad} />
+              <NumField label="BB 기간" value={bbPeriod} min={5}   max={100} step={1}   onChange={setBBPeriod} />
+              <NumField label="σ 배수"  value={bbStd}    min={0.5} max={5}   step={0.1} onChange={setBBStd} />
             </div>
-            {([
-              ['익절선 TP', tpEnabled, tpPrice, () => setTpEnabled(v => !v), setTpPrice, COLOR_UP],
-              ['손절선 SL', slEnabled, slPrice, () => setSlEnabled(v => !v), setSlPrice, COLOR_DOWN],
-            ] as const).map(([label, on, price, toggle, set, color]) => (
-              <div key={label} className="flex flex-nowrap items-center gap-2">
-                <Chip label={label} checked={on} onChange={toggle} color={color} />
-                {on && (
-                  <input
-                    type="number" inputMode="decimal" step="0.01" min={0} value={price || ''}
-                    onChange={e => set(Number(e.target.value))}
-                    onFocus={e => e.currentTarget.scrollIntoView({ block: 'center', behavior: 'smooth' })}
-                    placeholder="가격" aria-label={`${label} 가격`}
-                    className="flex-1 min-w-0 h-10 bg-[#060b14] border rounded px-2 font-mono text-[#e2e8f0] focus:outline-none"
-                    style={{ borderColor: color + '66' }}
-                  />
-                )}
-              </div>
-            ))}
           </div>
         </details>
       </div>
@@ -624,34 +626,34 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
       {/* ── controls ───────────────────────────────────────────────────── */}
       <div className="px-1 pb-2 space-y-2 border-b border-[#1e2d40] mb-3 text-[11px]">
 
-        {/* Row 1 — BB params */}
+        {/* Row 1 — BB params · 봉 단위 · 기준일 · Z */}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-          <NumInput label="BB 기간"    value={bbPeriod}       min={5}  max={100} step={1}   onChange={setBBPeriod} />
-          <NumInput label="σ 배수"     value={bbStd}          min={0.5} max={5}  step={0.1} onChange={setBBStd} />
-          <NumInput label="저항선 기간" value={resistLookback} min={10} max={200} step={5}   onChange={setResistLookback} />
-          <NumInput label="우측 여백"  value={rightPad}       min={0}  max={90}  step={5}   onChange={setRightPad} />
-          <div className="flex items-center gap-0">
-            {(['daily', 'auto', 'weekly'] as const).map(m => (
-              <button key={m} onClick={() => setWeeklyMode(m)}
+          <NumInput label="BB 기간" value={bbPeriod} min={5}   max={100} step={1}   onChange={setBBPeriod} />
+          <NumInput label="σ 배수"  value={bbStd}    min={0.5} max={5}   step={0.1} onChange={setBBStd} />
+          {/* 봉 단위는 확대·축소로 저절로 바뀐다 — 단추는 지금 단위를 보여 주고, 누르면 그 단위로 바꾼다. */}
+          <div className="flex items-center gap-0" role="group" aria-label="봉 단위" title={INTERVAL_TITLE}>
+            {INTERVALS.map(([m, text]) => (
+              <button key={m} type="button" onClick={() => switchInterval(m === 'weekly')}
+                aria-pressed={intervalValue === m} data-testid={`interval-${m}`}
                 className={`px-1.5 py-0.5 text-[10px] border transition-colors first:rounded-l last:rounded-r ${
-                  weeklyMode === m
+                  intervalValue === m
                     ? 'border-[#10b981] bg-[#10b981] text-[#0b0f1a] font-bold'
                     : 'border-[#2d3f56] text-[#94a3b8] hover:text-[#e2e8f0] hover:border-[#3d5270]'
                 }`}>
-                {m === 'daily' ? '일봉' : m === 'weekly' ? '주봉' : '자동'}
+                {text}
               </button>
             ))}
           </div>
-          {weeklyMode === 'auto' && (
-            <span className="text-[10px] text-[#374151]">({isWeekly ? '주봉' : '일봉'})</span>
-          )}
           {q.isFetching && <span className="text-[10px] text-[#94a3b8]">계산 중…</span>}
           {/* 차트가 며칠 종가까지인가 — 막 끝난 세션의 일봉이 아직 없으면 주황 (R-5). */}
           <span className="ml-auto flex items-center gap-2">
             <AsOfBadge data={q.data} />
-            <span className="font-mono font-bold" style={{ color: zColor }}>
-              {q.data && `Z ${q.data.current_z.toFixed(2)}`}
-            </span>
+            {q.data && (
+              <span className="inline-flex items-center gap-2">
+                <span className="font-mono font-bold" style={{ color: zColor }}>Z {q.data.current_z.toFixed(2)}</span>
+                <InfoTip label="Z 점수 설명" title="Z 점수" testId="info-tech-z">{Z_HELP}</InfoTip>
+              </span>
+            )}
           </span>
         </div>
 
@@ -668,14 +670,6 @@ export default function BollingerChart({ ticker, height = 420 }: BollingerChartP
               onChange={() => toggleMA(k)}
               color={activeMAs[k as keyof typeof activeMAs] ? MA_COLORS[k] : undefined} />
           ))}
-        </div>
-
-        {/* Row 3 — TP / SL */}
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-          <PriceLine label="익절선 TP" enabled={tpEnabled} price={tpPrice}
-            onToggle={() => setTpEnabled(v => !v)} onChange={setTpPrice} color={COLOR_UP} />
-          <PriceLine label="손절선 SL" enabled={slEnabled} price={slPrice}
-            onToggle={() => setSlEnabled(v => !v)} onChange={setSlPrice} color={COLOR_DOWN} />
         </div>
       </div>
 

@@ -29,9 +29,9 @@ export default function TimingEngine() {
       <div className="flex-shrink-0 flex items-center gap-2 p-5 pb-3">
         <div>
           <h1 className="text-base font-bold text-[#e2e8f0]">트레이딩 신호</h1>
-          <p className="hidden md:block text-[11px] text-[#4a5568]">종목의 추세·과열·침체 구간과 유사 종목 쌍을 기술적 지표로 계산해 보여 줍니다. 매매 권유가 아닙니다.</p>
+          <p className="hidden md:block text-[11px] text-[#4a5568]">종목이 상승·하락·횡보 중 어디인지, 이동평균·MACD·RSI·거래량으로 고른 매수·매도 후보와 기술 차트, 함께 움직이던 두 종목의 가격 차이가 벌어진 때를 보여 줍니다. 매매 권유가 아닙니다.</p>
           {/* 휴대폰은 한 줄로 — 두 줄 설명이 첫 화면의 세로 공간을 먹는다. '매매 권유 아님' 은 남긴다. */}
-          <p className="md:hidden text-[11px] text-[#4a5568]">기술적 지표 참고 정보 · 매매 권유 아님</p>
+          <p className="md:hidden text-[11px] text-[#4a5568]">추세 · 매매신호 · 페어 참고 정보 · 매매 권유 아님</p>
         </div>
       </div>
       {/* 이 박스(테두리+좌우 여백)가 안의 차트들 최대 폭을 깎아먹는다 — 모바일에서는

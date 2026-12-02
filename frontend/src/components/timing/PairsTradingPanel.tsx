@@ -24,6 +24,7 @@ import { useTickerSearch } from '@/lib/useTickerSearch'
 import { retryUnlessClientError } from '@/lib/queryRetry'
 import { stringDetail } from '@/components/serverError'
 import SuggestionList from '@/components/SuggestionList'
+import InfoTip from '@/components/InfoTip'
 
 // 주가 비교 차트와 스프레드 차트가 syncId 로 커서를 공유한다(아래 참조) — 어느
 // 쪽을 가리켜도 같은 날짜의 두 값을 한 번에 보여줘야 "동일 시점 비교"가 된다.
@@ -77,6 +78,19 @@ function PairsReadout({ row, tickerA, tickerB, unitA, unitB }: {
 interface PairsTradingPanelProps {
   holdings?: HoldingsMap
 }
+
+// 임계값 풀이 (ⓘ). 서버 계산식(롤링 창 길이 등)이 아니라 읽는 법만 쓴다.
+// 스프레드 = 두 종목 가격 비율이 최근 평균에서 벌어진 정도(%) — services/trading_signals.pairs_auto_detail.
+const THRESHOLD_HELP = (
+  <>
+    두 종목의 가격 비율이 최근 평균에서 몇 % 벌어졌는지(스프레드)를 보고, 그 차이가 이 값을 넘으면
+    '평소보다 많이 벌어졌다'고 표시해요.
+    <span className="block mt-1.5">
+      아래 스프레드 차트의 빨간 점선이 이 기준이고, 빨간 점은 기준을 넘어선 날이에요. 값을 낮추면 더 자주,
+      높이면 크게 벌어졌을 때만 표시돼요.
+    </span>
+  </>
+)
 
 export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelProps) {
   const market = useMarket()
@@ -220,8 +234,12 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
           <SuggestionList {...search.listProps} minWidth={240} />
         </div>
         <div className="w-24 sm:w-[120px]">
-          <label className="text-[11px] text-[#64748b] block mb-1">임계값 %</label>
+          <div className="flex items-center gap-2 mb-1">
+            <label htmlFor="pairs-threshold" className="text-[11px] text-[#64748b]">임계값 %</label>
+            <InfoTip label="임계값 설명" title="임계값" testId="info-pairs-threshold">{THRESHOLD_HELP}</InfoTip>
+          </div>
           <input
+            id="pairs-threshold"
             type="number"
             inputMode="decimal"
             value={thresholdInput}
@@ -443,8 +461,17 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
                 />
               </ComposedChart>
             </ResponsiveContainer>
-            <div className="text-[10px] text-[#374151] px-3 pb-2">
-              빨간 점 = 임계값 초과 순간 (지속 구간 아님)
+            {/* 빨간 점·점선 범례 — 점은 '넘어선 날'(넘어 있는 동안 매일이 아니라 넘어서는 첫날)만 찍힌다. */}
+            <div data-testid="pairs-breach-legend"
+              className="flex flex-wrap items-center gap-x-4 gap-y-1 px-1 md:px-3 pt-1 pb-2 text-[11px] text-[#64748b]">
+              <span className="inline-flex items-center gap-1.5">
+                <svg width="10" height="10" aria-hidden="true"><circle cx="5" cy="5" r="4" fill={COLOR_DOWN} /></svg>
+                스프레드가 ±{threshold}%를 넘어선 날 (넘어선 첫날만 표시)
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <svg width="16" height="10" aria-hidden="true"><line x1="0" y1="5" x2="16" y2="5" stroke={COLOR_DOWN} strokeWidth="1.5" strokeDasharray="4 2" /></svg>
+                임계값 ±{threshold}%
+              </span>
             </div>
           </div>
         </>
