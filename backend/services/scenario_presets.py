@@ -232,17 +232,18 @@ def _save(market: str, new_set: dict, old_latest: Optional[dict]) -> bool:
     return ok
 
 
-def current_presets(market: str, *, now: Optional[datetime] = None) -> dict:
-    """화면용 응답. 만든 세트가 있으면 그것, 없으면 `source: "default"` (프리셋은 화면 기본값).
+def served_set(market: str, *, now: Optional[datetime] = None, fresh: bool = False) -> Optional[dict]:
+    """화면에 보이는 세트 (최신, 깨졌으면 prev, `MAX_AGE_DAYS` 넘게 묵었으면 None).
 
-    최신 세트가 깨졌으면 prev 를 쓴다. 둘 다 `MAX_AGE_DAYS` 보다 오래됐으면 기본값.
-    `current` 는 이번 주에 만든 세트인가 — 이번 주 생성이 실패해 지난주 것을 보이는 중이면 False.
+    `fresh=True` 는 프로세스 응답 캐시를 건너뛰고 DB 를 읽는다 — 사전 생성(services/scenario_picks)이
+    다른 인스턴스가 방금 저장한 새 세트를 5분 늦게 보고 지난 세트의 리포트를 만들지 않게.
     """
     hit = None
-    with _read_lock:
-        c = _read_cache.get(market)
-        if c is not None and time.monotonic() - c[0] < _READ_CACHE_SECONDS:
-            hit = c
+    if not fresh:
+        with _read_lock:
+            c = _read_cache.get(market)
+            if c is not None and time.monotonic() - c[0] < _READ_CACHE_SECONDS:
+                hit = c
     if hit is not None:
         chosen = hit[1]
     else:
@@ -251,11 +252,21 @@ def current_presets(market: str, *, now: Optional[datetime] = None) -> dict:
         with _read_lock:
             _read_cache[market] = (time.monotonic(), chosen)
 
-    this_week = week_start(now)
     if chosen is not None:
         wk = date.fromisoformat(chosen["week_of"])
-        if (this_week - wk).days > MAX_AGE_DAYS:
+        if (week_start(now) - wk).days > MAX_AGE_DAYS:
             chosen = None
+    return chosen
+
+
+def current_presets(market: str, *, now: Optional[datetime] = None) -> dict:
+    """화면용 응답. 만든 세트가 있으면 그것, 없으면 `source: "default"` (프리셋은 화면 기본값).
+
+    최신 세트가 깨졌으면 prev 를 쓴다. 둘 다 `MAX_AGE_DAYS` 보다 오래됐으면 기본값.
+    `current` 는 이번 주에 만든 세트인가 — 이번 주 생성이 실패해 지난주 것을 보이는 중이면 False.
+    """
+    chosen = served_set(market, now=now)
+    this_week = week_start(now)
     if chosen is None:
         return {"market": market, "source": "default", "presets": None,
                 "week_of": None, "week_label": None, "generated_at": None, "current": False}

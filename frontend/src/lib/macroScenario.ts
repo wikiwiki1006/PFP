@@ -99,6 +99,81 @@ export function resolvePresets(
   return { presets, source: 'generated', weekNote }
 }
 
+// ── AI PICK (미리 만든 리포트) ────────────────────────────────────────────────
+//
+// 매주 만든 프리셋 8개마다 서버가 '전체' · '심층 분석' 리포트를 미리 만들어 둔다
+// (backend/services/scenario_picks.py). 화면은 GET /api/macro/picks 로 준비 상태를 읽고,
+// 준비된 것만 GET /api/macro/picks/{번호}/report 로 바로 연다. 준비 안 된 것은 '준비 중' —
+// 결과를 지어 보이지 않는다.
+
+export type PickMode = 'full' | 'deep'
+export type PickStatus = 'ready' | 'pending' | 'failed'
+
+export const PICK_MODES: ReadonlyArray<{ key: PickMode; label: string }> = [
+  { key: 'full', label: '전체' },
+  { key: 'deep', label: '심층 분석' },
+]
+
+/** GET /api/macro/picks 응답 — 프리셋 응답에 세트 id 와 준비 상태를 더한 것. */
+export interface PicksResponse extends WeeklyPresetsResponse {
+  set_id: string | null
+  /** 프리셋 순서대로 모드별 상태. 기본 프리셋(미리 만든 리포트 없음)이거나 상태를 못 읽었으면 null. */
+  reports: Array<Partial<Record<PickMode, PickStatus>>> | null
+  /** 준비 상태를 확인하지 못했다 (서버 DB). '준비 중' 과 다르다. */
+  status_error: boolean
+  /** 분석 대상 — 시장 대표 종목. */
+  tickers?: string[]
+}
+
+export interface ResolvedPicks extends ResolvedPresets {
+  setId: string | null
+  /** 모드별 상태. null = 미리 만든 리포트가 없는 세트(기본 프리셋) 또는 상태를 못 읽음. */
+  statuses: Array<Record<PickMode, PickStatus>> | null
+  statusError: boolean
+  tickers: string[]
+}
+
+/**
+ * 서버 응답 → AI PICK 화면. 프리셋 고르기는 `resolvePresets` 와 같다.
+ * 상태는 만든 세트일 때만 — 기본 8개에는 미리 만든 리포트가 없다. 모르는 값은 '준비 중' 으로
+ * 읽지 않고 버린다(응답 전체가 이상하면 statuses=null).
+ */
+export function resolvePicks(resp: PicksResponse | null | undefined, market: string): ResolvedPicks {
+  const base = resolvePresets(resp, market)
+  const none: ResolvedPicks = {
+    ...base, setId: null, statuses: null,
+    statusError: !!(resp && resp.market === market && resp.status_error), tickers: [],
+  }
+  if (!resp || base.source !== 'generated' || !resp.set_id) return none
+  const tickers = Array.isArray(resp.tickers) ? resp.tickers.filter(t => typeof t === 'string') : []
+  if (!Array.isArray(resp.reports) || resp.reports.length !== base.presets.length) {
+    return { ...none, setId: resp.set_id, tickers }
+  }
+  const ok = (v: unknown): v is PickStatus => v === 'ready' || v === 'pending' || v === 'failed'
+  const statuses: Array<Record<PickMode, PickStatus>> = []
+  for (const r of resp.reports) {
+    if (!r || !ok(r.full) || !ok(r.deep)) return { ...none, setId: resp.set_id, tickers }
+    statuses.push({ full: r.full, deep: r.deep })
+  }
+  return { ...base, setId: resp.set_id, statuses, statusError: false, tickers }
+}
+
+/** 모드 칩 아래 한 줄. */
+export function pickStatusLabel(s: PickStatus | null | undefined): string {
+  if (s === 'ready') return '바로 보기'
+  if (s === 'failed') return '이번 주는 준비하지 못했습니다'
+  if (s === 'pending') return '준비 중'
+  return '확인하지 못했습니다'
+}
+
+/** 8개 중 준비된 수 — 'AI PICK 리포트 12/16 준비됨' 같은 요약용. */
+export function readyCount(statuses: ResolvedPicks['statuses']): { ready: number; total: number } | null {
+  if (!statuses) return null
+  let ready = 0
+  for (const s of statuses) for (const m of PICK_MODES) if (s[m.key] === 'ready') ready++
+  return { ready, total: statuses.length * PICK_MODES.length }
+}
+
 // ── 매크로 링크 ──────────────────────────────────────────────────────────────
 
 export interface MacroLink {

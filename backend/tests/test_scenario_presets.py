@@ -361,6 +361,9 @@ def refresh_log(monkeypatch):
         log.append((market, force))
         return {"market": market, "status": "generated", "week_of": "2026-11-30"}
     monkeypatch.setattr(sp, "refresh", fake_refresh)
+    # 새 세트를 만들면 AI PICK 사전 생성이 이어진다 — 여기서는 부르지 않는다 (test_scenario_picks 가 본다).
+    from backend.services import scenario_picks
+    monkeypatch.setattr(scenario_picks, "pregenerate", lambda markets, **kw: {"status": "ok"})
     monkeypatch.setattr("backend.services.auth.ai_enabled_for", lambda user: True)
     return log
 
@@ -406,6 +409,8 @@ def test_internal_endpoint_respects_ai_switch(internal_client, refresh_log, monk
 def test_internal_endpoint_failure_is_500(internal_client, monkeypatch):
     monkeypatch.setattr("backend.services.auth.ai_enabled_for", lambda user: True)
     monkeypatch.setattr(sp, "refresh", lambda m, **kw: {"market": m, "status": "failed" if m == "KR" else "generated"})
+    from backend.services import scenario_picks
+    monkeypatch.setattr(scenario_picks, "pregenerate", lambda markets, **kw: {"status": "ok"})
     r = internal_client.post("/api/internal/refresh-scenario-presets",
                              headers={"Authorization": "Bearer good"})
     assert r.status_code == 500
