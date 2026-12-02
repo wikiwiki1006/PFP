@@ -296,8 +296,10 @@ export interface EarningsEvent {
   /** '2027-01-27'. 날짜를 아는 행에만 있다 (lib/eventDate.ts 가 시장 표기로 바꾼다). */
   earn_date_iso?: string | null
   div_date_iso?: string | null
-  /** null = 배당 정보 없음. 서버가 None 을 준다 (market_data:533,560). */
+  /** null = 모름 또는 배당 없음. 서버가 None 을 준다 (market_data.get_earnings_dividends). */
   div_yield: string | null
+  /** true = 배당을 주지 않는 것이 확인됐다(이력 없음·최근 1년여 배당 없음). 화면 '배당 없음'. */
+  no_dividend?: boolean
 }
 
 // Signals Types

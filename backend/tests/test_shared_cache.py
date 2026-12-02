@@ -578,7 +578,7 @@ def test_dividend_yield_price_failure_is_short_lived_fmp(fake_cc, monkeypatch):
     monkeypatch.setattr("backend.services.live_quotes.get_quotes", boom)
     row = md.get_earnings_dividends(["AAPL"])[0]
     assert row["div_yield"] is None and row["div_date"] != "-"
-    assert fake_cc.ttl["earn_div:v1:US:AAPL"] <= md._EARN_FAIL_TTL, fake_cc.ttl
+    assert fake_cc.ttl["earn_div:v2:US:AAPL"] <= md._EARN_FAIL_TTL, fake_cc.ttl
 
 
 def test_dividend_yield_price_failure_is_short_lived_kr(fake_cc, monkeypatch):
@@ -591,13 +591,13 @@ def test_dividend_yield_price_failure_is_short_lived_kr(fake_cc, monkeypatch):
     monkeypatch.setattr(md, "_live_price", lambda t: None)          # 현재가 조회 실패(로그는 남겼다)
     row = md.get_earnings_dividends(["005930.KS"])[0]
     assert row["div_yield"] is None
-    assert fake_cc.ttl["earn_div:v1:KR:005930.KS"] <= md._EARN_FAIL_TTL, fake_cc.ttl
+    assert fake_cc.ttl["earn_div:v2:KR:005930.KS"] <= md._EARN_FAIL_TTL, fake_cc.ttl
     # 현재가가 있으면 그대로 한 시간 (짧은 수명은 실패한 행에만)
     md._cache.clear()
     fake_cc.rows.clear()
     monkeypatch.setattr(md, "_live_price", lambda t: 183_100.0)
     md.get_earnings_dividends(["005930.KS"])
-    assert fake_cc.ttl["earn_div:v1:KR:005930.KS"] == 3600
+    assert fake_cc.ttl["earn_div:v2:KR:005930.KS"] == 3600
 
 
 def test_lease_held_by_another_batch_in_this_process_does_not_block(fake_cc):

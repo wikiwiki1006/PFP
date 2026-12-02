@@ -293,7 +293,8 @@ def test_earnings_and_dividends_from_fmp(fmp_on):
     row = _rows_for(fmp_on, earnings, dividends, price=342.56)
 
     assert row["earn_date"] == (t + timedelta(days=70)).strftime("%b %d")
-    assert row["div_date"] == past.strftime("%b %d"), "미래 배당락을 최근 배당일로 적었다"
+    # 선언된 다음 배당락일(45일 안)이 있으면 그것을 싣는다 (운영자 2026-12-02: 최근/예정 배당락일).
+    assert row["div_date"] == (t + timedelta(days=9)).strftime("%b %d")
     # 0.27 × 4 / 342.56 = 0.315% — 행의 yield(배당락일 주가 기준)를 쓰지 않는다.
     assert row["div_yield"] == "0.32%"
 
@@ -319,15 +320,19 @@ def test_dividend_yield_without_a_price_is_none(fmp_on, caplog):
 
 def test_no_dividend_history_is_none_not_zero(fmp_on):
     row = _rows_for(fmp_on, [], [])
-    assert row == {"ticker": "AAPL", "earn_date": "N/A", "div_date": "-", "div_yield": None}
+    # 조회는 성공했고 기록이 없다 — 수익률은 0% 가 아니라 None, '배당 없음' 은 따로 표시한다.
+    assert row == {"ticker": "AAPL", "earn_date": "N/A", "div_date": "-", "div_yield": None,
+                   "no_dividend": True}
 
 
-def test_a_stopped_dividend_has_a_date_but_no_current_yield(fmp_on):
-    """마지막 배당이 400일보다 오래됐으면 그 수익률을 지금의 배당수익률로 쓰지 않는다."""
+def test_a_stopped_dividend_has_no_date_and_no_current_yield(fmp_on):
+    """마지막 배당이 400일보다 오래됐으면 그 수익률도, 그 날짜도 '지금의' 값으로 싣지 않는다
+    (운영 실측 2026-12-02: 배당을 끊은 종목에 '배당락일 2008.12.29' 가 떴다)."""
     old = _today_et() - timedelta(days=800)
     row = _rows_for(fmp_on, [], [{"date": old.isoformat(), "dividend": 0.5, "yield": 3.1}])
-    assert row["div_date"] == old.strftime("%b %d")
+    assert row["div_date"] == "-" and "div_date_iso" not in row
     assert row["div_yield"] is None
+    assert row["no_dividend"] is True
 
 
 def test_an_fmp_failure_keeps_the_row_and_logs(fmp_on, caplog):
