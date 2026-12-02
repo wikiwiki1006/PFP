@@ -6,8 +6,12 @@
  *  · 버튼은 연한 배경 채움 대신 에메랄드 단색 바탕 + 흰 굵은 글씨. 모서리는 덜 둥글게(8px).
  *  · 같은 모양이 오래 이어지지 않게 장면을 자주 넘긴다 — 흰 장면 / 검은 장면 / 가로 넘김.
  *  · 데스크톱은 장면을 고정(pin)하고 스크롤로 넘긴다 (landing.ts, GSAP ScrollTrigger).
- *    휴대폰·낮은 화면·움직임 줄이기 설정에서는 세로로 이어 붙인 정적 배치다 — 아래
+ *    낮은 화면·움직임 줄이기 설정에서는 세로로 이어 붙인 정적 배치다 — 아래
  *    @media 의 조건과 landing.ts 의 matchMedia 조건은 같은 식이어야 한다.
+ *  · 휴대폰(세로 620px 이상, 움직임 줄이기 꺼짐)은 정적 배치 위에 .m-motion 을 얹는다 — 기기가
+ *    장면 위쪽에 붙어(sticky) 글을 따라 화면이 바뀌고, 브리핑 카드는 쌓이고, '다른 점'은 세로 스크롤로
+ *    가로로 흐른다. 고정(pin) 대신 sticky 라 주소창 높이가 바뀌어도 튀지 않는다. 조건은 landing.html
+ *    머리의 인라인 스크립트와 landing.ts 의 MOTION_QUERY 가 같은 식이다.
  */
 
 :root {
@@ -169,13 +173,6 @@ ul, ol { padding: 0; list-style: none; }
 .device__base::before { content: ''; position: absolute; left: 50%; top: 0; width: 16%; height: 6px; transform: translateX(-50%); background: #8f8f97; border-radius: 0 0 8px 8px; }
 .device--laptop .device__base { opacity: 1; }
 
-/* ── 숫자 띠 ─────────────────────────────────────────────────── */
-.facts { background: var(--bg); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
-.facts__list { max-width: var(--wrap); margin: 0 auto; padding: 64px var(--gutter); display: grid; grid-template-columns: repeat(4, 1fr); gap: 28px; }
-.facts__list li { display: flex; flex-direction: column; gap: 10px; }
-.facts__list strong { font-size: clamp(56px, 6vw, 84px); line-height: .95; font-weight: 850; letter-spacing: -0.05em; font-variant-numeric: tabular-nums; }
-.facts__list span { font-size: 15.5px; color: var(--ink-3); line-height: 1.5; }
-
 /* ── 전날 브리핑 (검은 장면, 카드가 쌓인다) ──────────────────── */
 .brief { background: var(--night); color: #fff; }
 .brief__inner { max-width: var(--wrap); margin: 0 auto; padding: var(--nav-h) var(--gutter) 0; min-height: 100vh; display: grid; grid-template-columns: .9fr 1.1fr; gap: 56px; align-items: center; }
@@ -208,6 +205,7 @@ ul, ol { padding: 0; list-style: none; }
 .why__no { font-size: 15px; font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; }
 .why__card h3 { margin-top: auto; padding-top: 70px; font-size: 24px; line-height: 1.35; font-weight: 800; }
 .why__card p { margin-top: 14px; font-size: 15.5px; color: rgba(255, 255, 255, .62); }
+.why__bar { display: none; }
 
 /* ── 마무리 · 바닥글 ──────────────────────────────────────────── */
 .closing { padding: 150px var(--gutter); text-align: center; }
@@ -226,7 +224,7 @@ ul, ol { padding: 0; list-style: none; }
 .js [data-reveal] { opacity: 0; transform: translateY(30px); }
 
 /* ── 고정 장면을 쓰지 않는 배치: 좁은 화면 · 낮은 높이 · 움직임 줄이기 ──
- * landing.ts 의 STATIC_QUERY 와 같은 조건이다. 한쪽만 고치면 글과 기기가 어긋난다. */
+ * landing.ts 의 DESKTOP_QUERY 는 이 조건의 정확한 반대다. 한쪽만 고치면 글과 기기가 어긋난다. */
 @media (max-width: 899px), (max-height: 619px), (prefers-reduced-motion: reduce) {
   :root { --gutter: 20px; --nav-h: 58px; }
   .scene__inner, .scene--flip .scene__inner { display: block; height: auto; min-height: 0; padding-top: 0; }
@@ -242,9 +240,8 @@ ul, ol { padding: 0; list-style: none; }
   .shot--phone img { width: 100%; height: 100%; object-fit: cover; object-position: top; border-radius: 32px; }
   .shot--laptop { width: 100%; padding: 8px; border-radius: 10px; background: #0c0c0e; position: relative; margin-bottom: 14px; }
   .shot--laptop img { border-radius: 4px; width: 100%; aspect-ratio: 1440 / 900; object-fit: cover; object-position: top; }
-  .shot--laptop::after { content: ''; position: absolute; left: -6%; right: -6%; bottom: -12px; height: 12px; background: linear-gradient(#d4d4d8, #a1a1aa); border-radius: 0 0 10px 10px; }
+  .shot--laptop::after { content: ''; position: absolute; left: -12px; right: -12px; bottom: -12px; height: 12px; background: linear-gradient(#d4d4d8, #a1a1aa); border-radius: 0 0 10px 10px; }
 
-  .facts__list { grid-template-columns: 1fr 1fr; gap: 34px 18px; padding: 56px var(--gutter); }
   .brief__inner { grid-template-columns: 1fr; min-height: 0; padding: 96px var(--gutter); gap: 36px; }
   .brief__stack { height: auto; display: grid; gap: 14px; }
   .sheet { position: static; }
@@ -267,3 +264,75 @@ ul, ol { padding: 0; list-style: none; }
 @media (prefers-reduced-motion: reduce) {
   .js [data-reveal] { opacity: 1; transform: none; }
 }
+
+/* ── 휴대폰 움직임 배치 (.m-motion) ─────────────────────────────
+ * 조건: (max-width: 899px) and (min-height: 620px) and (prefers-reduced-motion: no-preference).
+ * 위의 정적 배치를 바탕으로 덮어쓴다. 스크립트가 클래스를 붙이고 떼므로 조건이 바뀌면 정적 배치로 돌아간다. */
+.m-motion {
+  --stage-h: clamp(250px, 42vh, 380px);
+  --stage-h: clamp(250px, 42svh, 380px);         /* 주소창이 접혀도 변하지 않는 높이 — 장면이 튀지 않게 */
+  --stage-top: calc(var(--nav-h) + env(safe-area-inset-top));
+  --ph: calc(var(--stage-h) - 40px);            /* 휴대폰 모양 높이 */
+  --pw: calc(var(--ph) * .462);                 /* 390 : 844 */
+  --lw: min(calc(100vw - 2 * var(--gutter) - 20px), calc((var(--stage-h) - 52px) * 1.6));
+  --lh: calc(var(--lw) * .624);                 /* 노트북 모양 (660 : 412) */
+}
+.m-motion .scene__inner, .m-motion .scene--flip .scene__inner { display: flex; flex-direction: column; }
+.m-motion .scene__copy { display: contents; }
+.m-motion .panel { order: 2; padding-top: 88px; }
+.m-motion .panel:first-child { order: 0; padding-top: 72px; }
+.m-motion .panel--hero:first-child { padding-top: calc(var(--nav-h) + 44px); }
+/* 기기가 붙은 뒤 첫 화면을 잠깐 보여 줄 빈 자리 — 짧은 고정처럼 보인다 */
+.m-motion .panel:nth-child(2) { padding-top: calc(88px + 10svh); }
+.m-motion .scene--hero .panel:nth-child(2) { padding-top: calc(88px + 15svh); }
+.m-motion .panel .shot { display: none; }
+.m-motion .methods { overflow-x: clip; }        /* 옆에서 밀려 들어오는 행이 화면 폭을 넓히지 않게 */
+.m-motion .scene__device {
+  display: flex; order: 1; position: sticky; top: var(--stage-top); z-index: 2;
+  height: var(--stage-h); margin: 28px calc(-1 * var(--gutter)) 0; padding: 0 var(--gutter);
+  background: var(--bg); perspective: 1200px; overflow-x: clip;
+}
+.m-motion .scene__device::after {      /* 아래로 지나가는 글이 기기 밑에서 부드럽게 사라진다 */
+  content: ''; position: absolute; left: 0; right: 0; top: 100%; height: 34px; pointer-events: none;
+  background: linear-gradient(var(--bg), rgba(255, 255, 255, 0));
+}
+.m-motion .device__frame {
+  --m: 0;                                        /* 0 = 휴대폰, 1 = 노트북 — landing.ts 가 움직인다 */
+  --fw: calc(var(--pw) + (var(--lw) - var(--pw)) * var(--m));
+  --fh: calc(var(--ph) + (var(--lh) - var(--ph)) * var(--m));
+  --fr: calc(24px - 14px * var(--m));
+  --fp: calc(6px + 2px * var(--m));
+  --bar: calc(17px * (1 - var(--m)));
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .07), 0 26px 50px -24px rgba(0, 0, 0, .38), 0 12px 24px -16px rgba(0, 0, 0, .26);
+}
+.m-motion .device--laptop .device__frame { --m: 1; }
+.m-motion .device__status { padding: 2px 12px 0 16px; font-size: 8.5px; }
+.m-motion .device__status i { width: 13px; height: 7px; border-width: 1px; border-radius: 2px; box-shadow: inset 9px 0 0 var(--ink), inset 0 0 0 1px #fff; }
+.m-motion .device__island { top: 8px; width: 40px; height: 12px; }
+.m-motion .device__base { width: 108%; height: 11px; border-radius: 0 0 9px 9px; }
+.m-motion .scene__dots {
+  display: flex; position: absolute; left: 50%; right: auto; top: auto; bottom: 6px;
+  flex-direction: row; gap: 6px; transform: translateX(-50%);
+}
+.m-motion .scene__dots li { width: 5px; height: 5px; transition: width .35s var(--ease), background-color .35s; }
+.m-motion .scene__dots li.is-active { width: 18px; height: 5px; }
+
+/* 전날 브리핑: 카드가 위에 붙으며 한 장씩 덮인다 */
+.m-motion .brief__stack { display: block; }
+.m-motion .sheet { position: sticky; top: calc(var(--stage-top) + 22px); }
+.m-motion .sheet:nth-child(2) { top: calc(var(--stage-top) + 38px); }
+.m-motion .sheet:nth-child(3) { top: calc(var(--stage-top) + 54px); }
+.m-motion .sheet + .sheet { margin-top: 30svh; }   /* 간격은 뒤 카드 위에 둔다 — 앞 카드 아래 여백은 sticky 가 일찍 풀리게 만든다 */
+
+/* 다른 점: 화면에 붙은 채 세로 스크롤만큼 가로로 흐른다 (--why-dist 는 landing.ts 가 잰다) */
+.m-motion .why { overflow: visible; height: calc(100vh + var(--why-dist, 0px)); height: calc(100svh + var(--why-dist, 0px)); }
+.m-motion .why__sticky {
+  position: sticky; top: 0; height: 100vh; height: 100svh; overflow: hidden;
+  display: flex; flex-direction: column; justify-content: center; padding-top: var(--stage-top);
+}
+.m-motion .why__head { padding: 0 var(--gutter) 28px; }
+.m-motion .why__viewport { overflow: visible; scroll-snap-type: none; padding-bottom: 0; }
+.m-motion .why__card { min-height: 280px; transform-origin: 50% 100%; }
+.m-motion .why__card h3 { padding-top: 48px; }
+.m-motion .why__bar { display: block; margin: 26px var(--gutter) 0; height: 2px; background: rgba(255, 255, 255, .14); }
+.m-motion .why__bar span { display: block; height: 100%; background: var(--accent); transform-origin: 0 50%; transform: scaleX(0); }
