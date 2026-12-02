@@ -1,0 +1,153 @@
+/*
+ * pages/policies/policy.css — 개인정보 처리방침·이용약관 문서 화면.
+ *
+ * 앱 색은 Tailwind 임의값 클래스 + 생성된 light-theme.css 로 바뀌는데, 그 생성기는 이미 쓰인
+ * 클래스만 훑는다. 문서 화면은 본문 요소(표·목록·제목)가 많아 클래스로 하나하나 칠하기보다
+ * 이 파일에서 `.policy` 아래 요소 선택자로 다크(기본)·라이트 두 벌을 직접 적는다.
+ * 색은 앱과 같은 값이다 (다크 #e2e8f0/#cbd5e1/#94a3b8/#1e2d40 · 라이트 #111827/#334155/#5b6a80/#dfe5ee).
+ */
+
+.policy {
+  --p-ink: #e2e8f0;
+  --p-body: #cbd5e1;
+  --p-muted: #94a3b8;
+  --p-line: #1e2d40;
+  --p-head-bg: #0d1526;
+  --p-accent: #10b981;
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 28px 20px 48px;
+  color: var(--p-body);
+  font-size: 14px;
+  line-height: 1.75;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+[data-theme="light"] .policy {
+  --p-ink: #111827;
+  --p-body: #334155;
+  --p-muted: #5b6a80;
+  --p-line: #dfe5ee;
+  --p-head-bg: #f1f4f9;
+  --p-accent: #047857;
+}
+
+.policy h1 {
+  margin: 0;
+  font-size: 24px;
+  line-height: 1.35;
+  font-weight: 800;
+  color: var(--p-ink);
+  letter-spacing: -0.01em;
+}
+.policy .policy-meta {
+  margin-top: 6px;
+  font-size: 12.5px;
+  color: var(--p-muted);
+}
+.policy .policy-intro { margin-top: 16px; }
+
+/* 목차 — 테두리 한 줄, 바탕 채움 없음 */
+.policy nav.policy-toc {
+  margin-top: 22px;
+  padding: 14px 16px;
+  border: 1px solid var(--p-line);
+  border-radius: 6px;
+}
+.policy nav.policy-toc > p {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--p-muted);
+  letter-spacing: 0.04em;
+}
+.policy nav.policy-toc ol {
+  margin: 0;
+  padding-left: 0;
+  list-style: none;
+  columns: 2;
+  column-gap: 24px;
+  font-size: 13px;
+}
+.policy nav.policy-toc li { break-inside: avoid; margin: 0; padding: 2px 0; }
+.policy nav.policy-toc a { color: var(--p-body); text-decoration: none; }
+.policy nav.policy-toc a:hover { color: var(--p-accent); text-decoration: underline; }
+@media (max-width: 560px) {
+  .policy nav.policy-toc ol { columns: 1; }
+  .policy { padding: 20px 16px 40px; }
+  .policy h1 { font-size: 21px; }
+}
+
+.policy section {
+  margin-top: 34px;
+  scroll-margin-top: 16px;
+}
+.policy h2 {
+  margin: 0 0 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--p-line);
+  font-size: 17px;
+  font-weight: 750;
+  color: var(--p-ink);
+}
+.policy h3 {
+  margin: 18px 0 6px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--p-ink);
+}
+.policy p { margin: 8px 0; }
+.policy ul, .policy ol.policy-list { margin: 8px 0; padding-left: 20px; }
+.policy ul { list-style: disc; }
+.policy ol.policy-list { list-style: decimal; }
+.policy li { margin: 3px 0; }
+.policy strong { color: var(--p-ink); font-weight: 700; }
+.policy a { color: var(--p-accent); text-decoration: underline; text-underline-offset: 2px; }
+.policy .policy-note { font-size: 12.5px; color: var(--p-muted); }
+
+/* 표 — 휴대폰에서는 표만 가로로 밀린다 (페이지 전체가 밀리지 않게) */
+.policy .policy-table {
+  margin: 10px 0;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--p-line);
+  border-radius: 6px;
+}
+.policy table {
+  width: 100%;
+  min-width: 560px;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.policy .policy-table.is-narrow table { min-width: 0; }
+.policy th, .policy td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--p-line);
+  text-align: left;
+  vertical-align: top;
+}
+.policy tr:last-child td { border-bottom: 0; }
+.policy th {
+  background: var(--p-head-bg);
+  color: var(--p-ink);
+  font-weight: 700;
+  white-space: nowrap;
+}
+.policy td:first-child { color: var(--p-ink); font-weight: 600; }
+
+/* 인용(면책 문구 등) — 왼쪽 선 하나 */
+.policy blockquote {
+  margin: 10px 0;
+  padding: 2px 0 2px 12px;
+  border-left: 2px solid var(--p-accent);
+  color: var(--p-body);
+}
+
+.policy .policy-foot {
+  margin-top: 40px;
+  padding-top: 12px;
+  border-top: 1px solid var(--p-line);
+  font-size: 12.5px;
+  color: var(--p-muted);
+}

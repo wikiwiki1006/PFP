@@ -219,6 +219,10 @@ ul, ol { padding: 0; list-style: none; }
 .footer__brand img { width: 22px; height: 22px; object-fit: contain; }
 .footer__legal { margin-top: 16px; font-size: 13px; line-height: 1.7; color: var(--ink-3); max-width: 760px; }
 .footer__copy { margin-top: 12px; font-size: 13px; color: #a1a1aa; }
+.footer__links { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; }
+.footer__links a { color: var(--ink-3); transition: color .2s; }
+.footer__links a:hover { color: var(--accent-ink); text-decoration: underline; }
+.footer__links a.footer__privacy { color: var(--ink); font-weight: 750; }
 
 /* ── 등장 효과 — 스크립트가 붙은 뒤(.js)에만 숨긴다 ────────────── */
 .js [data-reveal] { opacity: 0; transform: translateY(30px); }

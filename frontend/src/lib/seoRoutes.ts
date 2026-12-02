@@ -46,6 +46,16 @@ export const ROUTE_META: RouteMeta[] = [
     title: 'AI 주식·산업 리서치 리포트 | 줍줍 ZOOPZOOP',
     description: '재무·밸류에이션·최근 뉴스를 모아 종목과 산업 리포트를 만들고 PDF로 내려받을 수 있어요. AI가 만든 내용에는 AI 생성물이라고 표시해요.',
   },
+  {
+    path: '/privacy',
+    title: '개인정보 처리방침 | 줍줍 ZOOPZOOP',
+    description: '줍줍(ZOOPZOOP)이 처리하는 개인정보 항목, 보유 기간, 처리 위탁과 국외 이전, 생성형 AI 활용, 이용자의 권리와 행사 방법을 안내합니다.',
+  },
+  {
+    path: '/terms',
+    title: '이용약관 | 줍줍 ZOOPZOOP',
+    description: '줍줍(ZOOPZOOP) 서비스 이용 조건, 회원가입, 생성형 AI 활용 고지, 투자 판단 책임, 탈퇴와 분쟁 해결을 정한 이용약관입니다.',
+  },
 ]
 
 /** 경로의 제목. 모르는 경로면 null (호출자가 기본 제목을 쓴다). */
