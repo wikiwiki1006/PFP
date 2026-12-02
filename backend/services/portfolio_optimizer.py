@@ -1492,17 +1492,19 @@ def _prior_notes(prior: dict, bench_label: str, market: str) -> list[str]:
     표준대로 계산됐으면 빈 목록이다. 문장으로 싣는 이유: 사용자가 결과를 읽는 데
     필요한 것은 '무엇이 달랐고 결과에 무슨 뜻인가' 이고, 이유 코드는 표시 계층이
     해석해야 하는데 그 해석이 화면마다 갈렸던 적이 있다 (`beta_reason`).
+
+    문장은 결과를 읽는 데 필요한 뜻만 담는다 — 계산식(무위험이자율 + 위험프리미엄,
+    동일 비중 바구니 대비 베타 등)은 적지 않는다 (운영자 요청 2026-12-02).
     """
     notes: list[str] = []
     if prior.get("method") == "flat_premium":
-        notes.append("베타를 계산하지 못해 모든 종목의 균형수익률을 같은 값"
-                     "(무위험이자율 + 위험프리미엄)으로 두었습니다.")
+        notes.append("베타를 계산하지 못해 모든 종목의 균형수익률을 같은 값으로 두었습니다.")
         return notes
     if prior.get("beta_source") == "basket":
         why = (f"{bench_label} 시세가 없어" if prior.get("beta_reason") == "no_benchmark"
                else f"{bench_label} 시세와 겹치는 거래일이 모자라")
-        notes.append(f"{why} 베타를 입력한 종목들의 동일 비중 묶음 대비로 계산했습니다 — "
-                     "종목 구성에 따라 균형수익률이 달라질 수 있습니다.")
+        notes.append(f"{why} 균형수익률을 지수 대신 입력한 종목 묶음과 비교해 잡았습니다 — "
+                     "함께 넣은 종목에 따라 값이 달라질 수 있습니다.")
     return notes
 
 

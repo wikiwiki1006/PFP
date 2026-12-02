@@ -26,7 +26,7 @@ export interface RiskRow {
   key: RiskKey
   /** 지표 이름 — 용어 설명(GLOSSARY) 의 키이기도 하다. */
   term: string
-  /** 이름 아래 작게 적는 계산 기준. */
+  /** 이름 아래 작게 적는 기준 — 실현(지난 성과)인지 기대(예상치)인지와 단위만. 계산식은 적지 않는다. */
   basis: string
   group: RiskGroup
   good: 'high' | 'low'
@@ -39,25 +39,25 @@ const clamp01 = (v: number) => Math.max(0, Math.min(1, v))
 const pct1 = (v: number) => `${(v * 100).toFixed(1)}%`
 
 export const RISK_ROWS: RiskRow[] = [
-  { key: 'realized_return', term: '실현 수익률', basis: '실현 · 연환산', group: 'realized', good: 'high',
+  { key: 'realized_return', term: '실현 수익률', basis: '실현 · 1년 기준', group: 'realized', good: 'high',
     fmt: pct1, norm: v => clamp01((v + 0.2) / 0.6) },
-  { key: 'realized_volatility', term: '실현 변동성', basis: '실현 · 연환산', group: 'realized', good: 'low',
+  { key: 'realized_volatility', term: '실현 변동성', basis: '실현 · 1년 기준', group: 'realized', good: 'low',
     fmt: pct1, norm: v => clamp01(v / 0.6) },
-  { key: 'realized_sharpe_ratio', term: '실현 샤프', basis: '실현 · 연환산', group: 'realized', good: 'high',
+  { key: 'realized_sharpe_ratio', term: '실현 샤프', basis: '실현 · 1년 기준', group: 'realized', good: 'high',
     fmt: v => v.toFixed(2), norm: v => clamp01(v / 3) },
-  { key: 'sortino_ratio', term: '소르티노', basis: '실현 · 연환산', group: 'realized', good: 'high',
+  { key: 'sortino_ratio', term: '소르티노', basis: '실현 · 1년 기준', group: 'realized', good: 'high',
     fmt: v => v.toFixed(2), norm: v => clamp01(v / 3) },
-  { key: 'calmar_ratio', term: '칼마비율', basis: '실현 · 연환산', group: 'realized', good: 'high',
+  { key: 'calmar_ratio', term: '칼마비율', basis: '실현 · 1년 기준', group: 'realized', good: 'high',
     fmt: v => v.toFixed(2), norm: v => clamp01(v / 2) },
-  { key: 'max_drawdown', term: '최대낙폭', basis: '실현 · 기간 전체', group: 'realized', good: 'low',
+  { key: 'max_drawdown', term: '최대낙폭', basis: '실현 · 분석 기간 중', group: 'realized', good: 'low',
     fmt: pct1, norm: v => clamp01(Math.abs(v) / 0.5) },
-  { key: 'beta', term: '베타', basis: '실현 · 일별', group: 'realized', good: 'low',
+  { key: 'beta', term: '베타', basis: '실현', group: 'realized', good: 'low',
     fmt: v => v.toFixed(2), norm: v => clamp01(Math.abs(v) / 2) },
   // 1일 기준 값이다 (서버 `cvar_95`). 일간 꼬리 손실은 보통 −2%~−7% 라 소수 둘째 자리까지
   // 보이고, 막대는 하루 −8% 를 끝으로 잡는다.
-  { key: 'cvar_95', term: '일간 CVaR 95%', basis: '실현 · 1일', group: 'realized', good: 'low',
+  { key: 'cvar_95', term: '일간 CVaR 95%', basis: '실현 · 하루 기준', group: 'realized', good: 'low',
     fmt: v => `${(v * 100).toFixed(2)}%`, norm: v => clamp01(Math.abs(v) / 0.08) },
-  { key: 'sharpe_ratio', term: '기대 샤프', basis: '기대 · BL 사후수익', group: 'expected', good: 'high',
+  { key: 'sharpe_ratio', term: '기대 샤프', basis: '기대 · 예상치', group: 'expected', good: 'high',
     fmt: v => v.toFixed(2), norm: v => clamp01(v / 3) },
 ]
 

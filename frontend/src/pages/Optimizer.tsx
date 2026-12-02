@@ -82,10 +82,13 @@ const TOOLTIP_STYLE = {
   fontSize: '11px',
 }
 
-// basis: 이 카드의 '기대수익'이 어느 기대수익률 벡터(mu)로 계산됐는지.
-// 2026-12-02 부터 서버가 네 카드 모두 같은 잣대(BL 사후 + 같은 공분산)로 잰다 —
-// 비중이 같으면 기대수익·변동성도 같다. '위험대비 수익 최대' 는 비중만 과거 평균으로
-// 정하고, 과거 평균으로 잰 값은 카드 안에 '과거 기준' 으로 따로 적는다.
+// 2026-12-02 부터 서버가 네 카드의 기대수익·변동성을 모두 같은 잣대(BL 사후 + 같은 공분산)로
+// 잰다 — 비중이 같으면 숫자도 같다. 잣대가 하나라 카드·표에 'BL 사후' 를 따로 적지 않는다.
+// '위험대비 수익 최대' 는 비중만 과거 평균으로 정하고, 과거 평균으로 잰 값은 카드 안에 따로 적는다.
+//
+// desc·용어 풀이(GLOSSARY)는 **지표가 무슨 뜻이고 어떻게 읽는지만** 적는다 — 이 사이트의 계산식·
+// 파라미터(균형수익률 식, 위험프리미엄 값, 공분산 추정법, 솔버 이름 등)는 적지 않는다
+// (운영자 요청 2026-12-02). 계산 근거는 코드 주석과 CLAUDE.md §2.9 에 있다.
 const OPT_CARDS = [
   {
     key: 'black_litterman' as const,
@@ -93,9 +96,7 @@ const OPT_CARDS = [
     subtitle: 'Black-Litterman + AI 뷰',
     color: '#8b5cf6',
     text: 'text-[#8b5cf6]',
-    basis: 'BL 사후',
-    // 출발점은 기준 지수 대비 CAPM 균형수익률이다 — 과거 수익률이 아니다 (ISSUES Q-24).
-    desc: '기준 지수 대비 베타로 계산한 균형수익률에서 출발해, AI 전망을 신뢰도만큼 베이즈 방식으로 반영해 계산한 비중',
+    desc: '시장 평균 수준의 기대수익에 AI 전망을 더해 정한 비중입니다. AI 가 확신하는 전망일수록 더 크게 반영됩니다.',
   },
   {
     key: 'max_sharpe_hist' as const,
@@ -105,8 +106,7 @@ const OPT_CARDS = [
     text: 'text-[#3b82f6]',
     // 비중은 과거 기하평균(mu_hist)으로 정하지만 기대수익은 다른 카드와 같은 BL 사후로 잰다.
     // 과거 평균으로 잰 값은 `expected_return_hist` 로 와서 카드 안에 따로 적는다.
-    basis: 'BL 사후',
-    desc: '과거 수익률 데이터로 샤프비율을 최대화하는 비중 (AI 뷰 미반영). 기대수익은 다른 카드와 같은 기준으로 표시합니다.',
+    desc: '지난 수익률 흐름이 이어진다고 볼 때 위험 대비 수익이 가장 좋은 비중입니다 (AI 전망 미반영). 기대수익은 다른 카드와 같은 기준입니다.',
   },
   {
     key: 'hrp' as const,
@@ -114,8 +114,7 @@ const OPT_CARDS = [
     subtitle: 'HRP · 계층적 리스크 패리티',
     color: '#10b981',
     text: 'text-[#10b981]',
-    basis: 'BL 사후',
-    desc: '상관관계로 자산을 군집화한 뒤 클러스터 간·내부로 리스크를 나눠 배분합니다. 비슷한 성격의 종목에 비중이 쏠리지 않아 자연스러운 헤지가 됩니다.',
+    desc: '비슷하게 움직이는 종목끼리 묶어 위험을 고르게 나눈 비중입니다. 한쪽 성격의 종목에 쏠리지 않아 하락에 덜 흔들립니다.',
   },
   {
     key: 'target_return' as const,
@@ -123,8 +122,7 @@ const OPT_CARDS = [
     subtitle: 'Efficient Return (최소 위험)',
     color: '#f59e0b',
     text: 'text-[#f59e0b]',
-    basis: 'BL 사후',
-    desc: '목표 수익률에 대응하는 최소 위험 비중. 해당 비중일 때의 예상 변동성·샤프비율입니다.',
+    desc: '설정한 목표 수익률을 내면서 위험(변동성)이 가장 작은 비중입니다.',
   },
 ]
 
@@ -146,29 +144,29 @@ const TICKER_HINT: Record<Market, string> = {
 }
 
 const GLOSSARY: Record<string, string> = {
-  '샤프비율': '(기대수익률 - 무위험이자율) / 변동성. 위험 한 단위당 초과수익입니다. 높을수록 효율적입니다.',
-  '변동성': '수익률의 표준편차를 연간화한 수치입니다. 낮을수록 안정적이지만 기대수익도 제한됩니다.',
-  '효율적 프론티어': '동일 위험에서 최대 수익, 동일 수익에서 최소 위험을 실현하는 포트폴리오 집합입니다. 이 선 위의 포트폴리오만 최적입니다.',
-  'BL 사후수익률': '균형수익률(출발점)과 AI 전망을 Black-Litterman 방식으로 결합한 사후(posterior) 기대수익률입니다. 전망의 신뢰도가 높을수록 AI 예상수익 쪽으로, 낮을수록 균형수익률 쪽으로 갑니다.',
-  '균형수익률': '시장 전체가 적정 가격이라고 볼 때 각 종목에 기대할 수 있는 수익률입니다. π = 무위험이자율(미 국채 3년 · 한국 국고채 3년) + 베타 × 장기 주식 위험프리미엄(미국 5.0% · 한국 5.5%). 베타는 기준 지수(S&P 500 · 코스피) 대비로 재고 1 쪽으로 조정합니다(0.67β + 0.33). Black-Litterman 의 출발점이며, 과거 수익률을 그대로 쓰지 않으므로 최근 많이 오른 종목에 비중이 쏠리지 않습니다.',
+  '샤프비율': '위험을 한 단위 감수할 때 예금 같은 무위험 이자보다 얼마나 더 버는지를 나타냅니다. 높을수록 효율적입니다.',
+  '변동성': '가격이 1년 동안 위아래로 얼마나 출렁이는지를 나타냅니다. 낮을수록 안정적이지만 기대수익도 낮아지기 쉽습니다.',
+  '효율적 프론티어': '같은 위험에서 수익이 가장 높고, 같은 수익에서 위험이 가장 낮은 비중들을 이은 선입니다. 선에 가까울수록 효율적인 조합입니다.',
+  'BL 사후수익률': '균형수익률(출발점)에 AI 전망을 더해 다시 잡은 종목별 기대수익률입니다. AI 전망의 신뢰도가 높을수록 AI 예상수익에, 낮을수록 균형수익률에 가깝습니다.',
+  '균형수익률': '시장 전체가 적정 가격이라고 볼 때 각 종목에 기대할 수 있는 장기 수익률입니다. 시장보다 크게 움직이는 종목일수록 높게 잡힙니다. AI 뷰 반영 비중의 출발점이며, 최근 많이 오른 종목에 비중이 쏠리지 않게 해 줍니다.',
   // 리스크 표의 실현 지표 — 분석 기간 동안 그 비중을 그대로 들고 있었다면의 값 (lib/optimizerRisk.ts).
-  '실현 수익률': '분석 기간 동안 이 비중을 그대로 들고 있었다면 얻었을 연환산 수익률(복리)입니다. 비중을 같은 기간 데이터로 정했으므로 표본 내 값이며, 미래 수익을 뜻하지 않습니다.',
-  '실현 변동성': '분석 기간 동안 이 비중 포트폴리오의 일별 수익률 표준편차를 연환산한 값입니다.',
-  '실현 샤프': '(실현 연환산 수익률 − 무위험이자율) / 실현 변동성. 소르티노·칼마와 같은 기간·같은 수익률로 계산합니다.',
-  '기대 샤프': '(카드의 기대수익률 − 무위험이자율) / 예상 변동성(Ledoit-Wolf 공분산). 카드 위에 적힌 기대 샤프와 같은 사전 추정치이며, 위 실현 지표와는 잣대가 다릅니다.',
-  '소르티노': '(실현 연환산 수익률 − 무위험이자율) / 하방편차. 샤프와 달리 손실 방향의 변동만 위험으로 봅니다. 1 이상이면 양호합니다.',
-  '최대낙폭': 'MDD (Max Drawdown). 분석 기간 중 최고점 대비 최대 손실폭입니다. 과거 최악 시나리오의 하락 크기를 보여줍니다.',
-  '칼마비율': '실현 연환산 수익률 / |MDD|. 같은 기간의 낙폭 위험 대비 수익입니다. 0.5 이상이면 양호, 1 이상이면 우수합니다.',
+  '실현 수익률': '분석 기간 동안 이 비중을 그대로 들고 있었다면 얻었을 1년 기준 수익률입니다. 지나간 기간의 결과라 미래 수익을 뜻하지 않습니다.',
+  '실현 변동성': '분석 기간 동안 이 비중으로 들고 있었을 때 가격이 얼마나 출렁였는지(1년 기준)입니다. 낮을수록 안정적이었습니다.',
+  '실현 샤프': '분석 기간 동안 감수한 위험에 비해 얼마나 벌었는지입니다. 높을수록 효율적이었습니다.',
+  '기대 샤프': '카드의 기대수익과 예상 변동성으로 본 앞으로의 위험 대비 수익입니다. 예상치라 위의 실현 지표(지난 성과)와 나란히 비교하지 않습니다.',
+  '소르티노': '샤프비율과 비슷하지만 손실 쪽 흔들림만 위험으로 봅니다. 하락을 적게 겪으면서 벌었을수록 높고, 1 이상이면 양호합니다.',
+  '최대낙폭': 'MDD (Max Drawdown). 분석 기간 중 고점에서 가장 크게 떨어졌던 폭입니다. 과거 최악의 하락이 어느 정도였는지 보여 줍니다.',
+  '칼마비율': '최대낙폭에 비해 얼마나 벌었는지입니다. 큰 하락을 견딘 만큼 보상이 있었는지 보여 주며, 0.5 이상이면 양호, 1 이상이면 우수합니다.',
   // 벤치마크를 문구에 박지 않는다. 이 화면의 베타는 아직 SPY 고정이지만
   // (portfolio_optimizer:895 가 하드코딩), 포트폴리오 화면의 베타는 이미
   // 시장별 지수로 계산된다. 같은 단어가 화면마다 다른 기준을 가리키는
   // 상태라, 문구가 특정 지수를 단정하면 둘 중 하나는 거짓이 된다.
   '베타': '시장 지수 대비 민감도. 1이면 지수와 동일하게 움직이며, 1 초과면 더 크게 반응합니다.',
-  'HRP': '계층적 리스크 패리티(Hierarchical Risk Parity). 상관계수 거리로 자산을 계층 군집화한 뒤, 클러스터 간에는 분산에 반비례하게, 클러스터 내부에서는 다시 같은 방식으로 비중을 나눕니다. 공분산 역행렬을 쓰지 않아 종목이 많아도 안정적이며, 상관 높은 자산군에 비중이 쏠리는 현상을 막습니다.',
+  'HRP': '계층적 리스크 패리티(Hierarchical Risk Parity). 비슷하게 움직이는 종목끼리 묶은 뒤 묶음 사이와 묶음 안에서 위험을 고르게 나누는 방식입니다. 서로 닮은 종목에 비중이 쏠리는 것을 막아 줍니다.',
   // 하루 기준이다 (backend portfolio_optimizer._compute_extended_metrics). 예전 설명은 '평균
   // 연손실' 이었고 서버도 일간 꼬리 평균에 √252 를 곱해 롱 온리에 −141.9% 같은 불가능한 값이
   // 떴다 (QA 2026-11-25). 단위를 이름과 설명 둘 다에 적는다.
-  '일간 CVaR 95%': '조건부 VaR(기대 손실). 과거 일 수익률 중 가장 나빴던 5% 날들의 하루 평균 손실입니다. 하루 기준이라 −100% 아래로 내려가지 않으며, 절댓값이 클수록 극단적 하락일의 손실이 큽니다.',
+  '일간 CVaR 95%': '조건부 VaR(기대 손실). 가장 나빴던 5% 날들에 하루 평균 얼마나 잃었는지입니다. 하루 기준이며, 절댓값이 클수록 급락하는 날의 손실이 큽니다.',
 }
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
@@ -389,7 +387,7 @@ function OptCard({
               숫자 세 개는 90px 칸에 충분히 들어가고 1열이면 카드 높이가 세 배가 된다 (OPT-10). */}
           <div className="grid grid-cols-[repeat(3,minmax(0,1fr))] gap-2">
             {[
-              { label: `기대수익 · ${card.basis}`, value: `${(mode.expected_return * 100).toFixed(1)}%`,
+              { label: '기대수익', value: `${(mode.expected_return * 100).toFixed(1)}%`,
                 tone: mode.expected_return >= 0 ? 'text-[#10b981]' : 'text-[#ef4444]' },
               { label: '변동성',   value: `${(mode.volatility * 100).toFixed(1)}%`,      tone: 'text-[#ef4444]' },
               // 변동성이 0 이면 샤프는 정의되지 않는다. `?? 0` 으로 메우면
@@ -401,7 +399,7 @@ function OptCard({
                 tone: mode.sharpe_ratio != null ? card.text : 'text-[#64748b]' },
             ].map(({ label, value, tone }) => (
               <div key={label} className="bg-[#0b0f1a] rounded p-2 text-center flex flex-col justify-between">
-                {/* 줄바꿈 허용(낱말 단위) — nowrap 이면 '기대수익 · BL 사후' 가 칸 밖으로 넘쳤다. */}
+                {/* 줄바꿈 허용(낱말 단위) — nowrap 이면 긴 라벨('기대수익 · BL 사후')이 칸 밖으로 넘쳤다. */}
                 <p className="metric-label text-[9px] mb-0.5 break-keep leading-tight">{label}</p>
                 <p className={cn('text-sm font-mono font-bold', tone)}><CountUp text={value} /></p>
               </div>
@@ -461,6 +459,9 @@ function OptCard({
 
 // ─── Risk Metrics Comparison Grid ─────────────────────────────────────────────
 
+const REALIZED_GROUP = '실현 — 분석 기간 동안의 지난 성과'
+const EXPECTED_GROUP = '기대 — 앞으로의 예상치 (실현 값과 나란히 비교하지 않음)'
+
 function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations'] }) {
   const cols = OPT_CARDS.map(c => ({ ...c, mode: modes[c.key] }))
   // 지표 정의·기준은 lib/optimizerRisk.ts 한 곳 — 위 묶음은 전부 실현(같은 기간), 아래는 기대.
@@ -480,12 +481,9 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
       </td>
       {cols.map(c => {
         const val = riskValue(c.mode, m.key)
-        // 기대 샤프는 카드마다 기대수익 벡터가 다르다 — 칸마다 출처를 적는다.
-        const sub = m.group === 'expected' ? c.basis : null
+        // 네 카드의 기대 샤프는 같은 잣대(BL 사후)라 칸마다 출처를 적지 않는다 (2026-12-02).
         if (val == null) return (
-          <td key={c.key} className="py-2 px-3 text-center text-[#4a5568]">
-            —{sub && <span className="block text-[9px] mt-0.5">{sub}</span>}
-          </td>
+          <td key={c.key} className="py-2 px-3 text-center text-[#4a5568]">—</td>
         )
         const n = m.norm(val)
         const color = barColor(m.good, n)
@@ -496,7 +494,6 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
               <div className="w-full h-1 bg-[#1e2d40] rounded-full overflow-hidden">
                 <div data-grow="x" className="h-full rounded-full" style={{ width: `${n * 100}%`, backgroundColor: color }} />
               </div>
-              {sub && <span className="text-[9px] text-[#4a5568]">{sub}</span>}
             </div>
           </td>
         )
@@ -521,7 +518,6 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
       <div className="grid grid-cols-2 gap-x-3 gap-y-2.5 mt-2">
         {cols.map(c => {
           const val = riskValue(c.mode, m.key)
-          const sub = m.group === 'expected' ? c.basis : null
           const n = val == null ? 0 : m.norm(val)
           const color = val == null ? '#4a5568' : barColor(m.good, n)
           return (
@@ -529,7 +525,6 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
               <p className={cn('text-[10px] font-semibold break-keep leading-tight', c.text)}>{c.title}</p>
               <p className="text-sm font-mono font-bold mt-0.5" style={{ color }}>
                 {val == null ? '—' : <CountUp text={m.fmt(val)} />}
-                {sub && <span className="ml-1 text-[10px] font-sans font-normal text-[#4a5568]">{sub}</span>}
               </p>
               {val != null && (
                 <div className="w-full h-1 bg-[#1e2d40] rounded-full overflow-hidden mt-1">
@@ -550,9 +545,9 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
   return (
     <>
     <div className="md:hidden space-y-2" data-testid="risk-blocks">
-      {groupLabel('실현 (표본 내) — 같은 기간 · 같은 일별 수익')}
+      {groupLabel(REALIZED_GROUP)}
       {realized.map(renderBlock)}
-      {groupLabel('기대 (사전 추정) — 실현 값과 잣대가 다르다')}
+      {groupLabel(EXPECTED_GROUP)}
       {expected.map(renderBlock)}
     </div>
     <div className="hidden md:block overflow-x-auto">
@@ -568,9 +563,9 @@ function RiskMetricsGrid({ modes }: { modes: AIOptimizationResult['optimizations
           </tr>
         </thead>
         <tbody>
-          {groupHeader('실현 (표본 내) — 같은 기간 · 같은 일별 수익')}
+          {groupHeader(REALIZED_GROUP)}
           {realized.map(renderRow)}
-          {groupHeader('기대 (사전 추정) — 실현 값과 잣대가 다르다')}
+          {groupHeader(EXPECTED_GROUP)}
           {expected.map(renderRow)}
         </tbody>
       </table>
@@ -686,7 +681,7 @@ function FrontierChart({
     <div>
       <div className="flex items-start justify-between mb-3 gap-4">
         <h3 className="text-xs font-semibold text-[#64748b] uppercase tracking-wider">
-          <GlossaryTip term="효율적 프론티어" /> (BL 기반)
+          <GlossaryTip term="효율적 프론티어" />
         </h3>
         <div className="flex items-center gap-3 text-[10px] text-[#64748b] shrink-0">
           <span className="flex items-center gap-1">
@@ -896,6 +891,9 @@ function RetCell({ v }: { v: number | null | undefined }) {
   )
 }
 
+/** 균형수익률 칸의 설명 — 무엇의 출발점인지만 (계산식은 적지 않는다, 운영자 요청 2026-12-02). */
+const PRIOR_TITLE = 'AI 뷰 반영 비중의 출발점 — 시장 평균 수준의 기대수익'
+
 /** AI 가 답하지 않아 과거 수익률로 채운 행의 설명. 이 값들은 AI 판단이 아니다. */
 const FALLBACK_NOTE = 'AI 분석 불가 — 과거 1년 수익률로 만든 대체 값입니다 (AI 판단이 아닙니다).'
 
@@ -925,9 +923,8 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
           AI 분석 뷰 (<GlossaryTip term="균형수익률" /> + AI 전망 → <GlossaryTip term="BL 사후수익률" />)
         </h3>
         <p className="text-[10px] text-[#4a5568] mt-1 leading-relaxed">
-          BL 사후수익은 균형수익률에서 출발해 AI 예상수익 쪽으로 <b className="text-[#64748b]">신뢰도만큼</b> 움직인
-          값입니다. 아래 네 카드의 기대수익은 모두 이 BL 사후수익의 <b className="text-[#64748b]">비중가중평균</b>이므로
-          개별 종목 최댓값을 넘을 수 없고, 비중이 같은 카드는 기대수익도 같습니다.
+          BL 사후수익은 균형수익률에 AI 전망을 <b className="text-[#64748b]">신뢰도만큼</b> 더한 종목별 기대수익입니다.
+          아래 네 카드의 기대수익은 모두 이 값을 바탕으로 하므로 카드끼리 나란히 비교할 수 있습니다.
         </p>
       </div>
       {/* 휴대폰: 종목마다 카드 하나 (OPT-1). 9칸 표(최소 938px)를 293px 상자에 넣으면 종목·현재가·
@@ -995,7 +992,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                 {kv('균형수익률', <span className="font-mono text-[#94a3b8]">
                   {typeof prior === 'number' && Number.isFinite(prior)
                     ? `${prior >= 0 ? '+' : ''}${(prior * 100).toFixed(1)}%` : '—'}
-                </span>, 'BL 의 출발점 — 시가총액 비중으로 역산한 균형수익률')}
+                </span>, PRIOR_TITLE)}
                 {kv('BL 사후수익', <span className={cn('font-mono font-semibold',
                   post == null ? 'text-[#64748b]' : post >= 0 ? 'text-[#10b981]' : 'text-[#ef4444]')}>
                   {post != null ? `${post >= 0 ? '+' : ''}${(post * 100).toFixed(1)}%` : '—'}
@@ -1086,7 +1083,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                     ) : '—'}
                   </td>
                   <td className="py-2 px-3 font-mono text-[#94a3b8]"
-                    title="BL 의 출발점 — 시가총액 비중으로 역산한 균형수익률">
+                    title={PRIOR_TITLE}>
                     {typeof prior === 'number' && Number.isFinite(prior)
                       ? `${prior >= 0 ? '+' : ''}${(prior * 100).toFixed(1)}%` : '—'}
                   </td>
@@ -1126,19 +1123,20 @@ function PriorBanner({ prior, posteriorSource }: {
   prior: BLPrior | null | undefined
   posteriorSource: PosteriorSource | undefined
 }) {
+  // 표준(기준 지수 대비 균형수익률)이면 그리지 않는다 — 출발점의 뜻은 'AI 분석 뷰' 표의 '균형수익률' ⓘ 가
+  // 말하고, 계산식은 화면에 적지 않는다 (운영자 요청 2026-12-02). 표준과 달랐을 때만 그 사실을 알린다.
   const summary = priorSummary(prior)
   const postNote = posteriorNote(posteriorSource)
-  if (!summary && !postNote) return null
   const notes = prior?.notes ?? []
-  const warn = !!summary?.fallback || !!postNote
+  const odd = summary?.fallback ? summary : null
+  if (!odd && !postNote && notes.length === 0) return null
   return (
     <div data-testid="bl-prior"
-      className={cn('note px-3 py-2 text-[10px] leading-relaxed', warn ? 'note-warn' : 'text-[#94a3b8]')}>
-      {summary && (
+      className="note note-warn px-3 py-2 text-[10px] leading-relaxed">
+      {odd && (
         <p>
-          <span className="text-[#94a3b8] font-medium">AI 뷰 반영(BL) 출발점:</span>{' '}
-          <GlossaryTip term="균형수익률" /> — {summary.label}
-          {summary.detail && <span className="font-mono ml-1">({summary.detail})</span>}
+          <span className="text-[#94a3b8] font-medium">AI 뷰 반영 비중의 출발점:</span>{' '}
+          {odd.label}
         </p>
       )}
       {notes.map((n, i) => <p key={i}>{n}</p>)}
@@ -1367,7 +1365,7 @@ export default function Optimizer() {
         <div>
           <h1 className="text-xl font-bold text-[#e2e8f0]">포트폴리오 최적화</h1>
           <p className="text-xs text-[#64748b] mt-0.5">
-            분석할 종목을 2개 이상 직접 입력하면 지수 대비 균형수익률·AI 전망·과거 수익률·변동성으로 모델별 비중을 계산해 보여 줍니다.
+            분석할 종목을 2개 이상 입력하면 AI 전망과 과거 가격 흐름을 바탕으로 방식별 비중을 계산해 보여 줍니다.
             계산 결과이며 투자 권유가 아닙니다.
           </p>
         </div>
@@ -1561,7 +1559,7 @@ export default function Optimizer() {
               <span className="badge badge-muted font-mono text-[10px]">
                 데이터 기간: {result.data_period}
               </span>
-              <span>· 투자기간 기반 자동 선택 · Ledoit-Wolf 공분산 · 네 카드의 기대수익은 모두 BL 사후수익 기준</span>
+              <span>· 투자 기간에 맞춰 자동 선택</span>
               <span data-testid="opt-risk-free" className={cn(result.risk_free?.source === 'fallback' && 'text-[#f59e0b]')}>
                 · 무위험이자율 {(resultRf * 100).toFixed(2)}%
                 {result.risk_free && result.risk_free.source !== 'request' && (
@@ -1616,15 +1614,16 @@ export default function Optimizer() {
             <h3 className="text-xs font-semibold text-[#64748b] uppercase tracking-wider mb-2">
               최적화 방식별 리스크 지표 비교
             </h3>
-            {/* 무엇으로 계산했는지 표 위에 말한다 — 예전 표는 샤프만 기대수익, 소르티노·칼마는
-                실현 수익이었는데 '역사 데이터 기반' 한 줄로 묶여 있었다. */}
+            {/* 어떻게 읽는지를 표 위에 말한다 — 예전 표는 샤프만 기대수익, 소르티노·칼마는
+                실현 수익이었는데 '역사 데이터 기반' 한 줄로 묶여 있었다. 계산식은 적지 않는다
+                (운영자 요청 2026-12-02 — 의미만). */}
             <p className="text-[10px] text-[#4a5568] leading-relaxed mb-4">
-              실현 지표: 각 카드의 비중을 분석 기간
+              실현 지표는 각 카드의 비중을 분석 기간
               {realizedWindowLabel(result.realized_window)
                 ? ` (${realizedWindowLabel(result.realized_window)})`
-                : ''} 내내 그대로 들고 있었다고 가정한 일별 수익으로 계산한 <b className="text-[#64748b]">표본 내</b> 값입니다.
-              비중을 같은 기간 데이터로 정했으므로 미래 성과가 아니며, 특히 ‘위험대비 수익 최대’ 카드는 이 기간 수익률로 직접 최적화해 유리하게 나옵니다.
-              기대 샤프는 카드 위의 기대 샤프와 같은 사전 추정치(카드의 기대수익 ÷ 예상 변동성)라 실현 지표와 나란히 비교하지 않습니다.
+                : ''} 내내 들고 있었다면 어땠을지 보여 주는 <b className="text-[#64748b]">지난 성과</b>입니다.
+              미래 성과가 아니며, 특히 ‘위험대비 수익 최대’ 카드는 이 기간 흐름에 맞춘 비중이라 유리하게 나옵니다.
+              기대 샤프는 앞으로의 예상치라 실현 지표와 나란히 비교하지 않습니다.
             </p>
             <RiskMetricsGrid modes={result.optimizations} />
           </div>
