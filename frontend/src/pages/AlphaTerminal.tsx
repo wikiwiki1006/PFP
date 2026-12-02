@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react'
+import React, { useState, useMemo, useRef, useEffect, useCallback, useLayoutEffect } from 'react'
 import { useQuery, useMutation, useQueryClient, type UseQueryOptions } from '@tanstack/react-query'
 import {
   AreaChart, Area, PieChart, Pie, Cell, Sector,
@@ -20,7 +20,7 @@ import {
   autoDetectSectors,
 } from '@/api'
 import { cn } from '@/lib/utils'
-import { periodReturn, periodBasisText, firstFinite, rebasePct } from '@/lib/periodReturn'
+import { periodReturn, firstFinite, rebasePct } from '@/lib/periodReturn'
 import TickerDetailModal from '@/components/TickerDetailModal'
 import InfoTip from '@/components/InfoTip'
 import CountUp from '@/components/motion/CountUp'
@@ -45,7 +45,7 @@ import {
   demoMetrics, demoHoldingsDetail, demoHoldingsRaw, demoSectorWeights,
   demoEquityCurve, demoAnalystFeedback, demoNews, demoEarnings,
 } from '@/lib/demoData'
-import { formatPrice, formatMoney, formatIndex,
+import { formatPrice, formatMoney, formatIndex, formatCompact,
          MARKETS, marketSymbol, type Market } from '@/lib/market'
 import { macroRows, macroMissingNote, macroSourceLabel, macroMatchesMarket } from '@/lib/macroRows'
 import { formatEventDate } from '@/lib/eventDate'
@@ -107,6 +107,11 @@ const fp = (v: number | null | undefined, d = 2, sign = true) => {
   return sign ? `${n >= 0 ? '+' : ''}${n.toFixed(d)}%` : `${n.toFixed(d)}%`
 }
 
+/** 실적/배당 탭의 배당수익률 칸. 배당을 안 주는 것이 확인된 종목은 '배당 없음',
+ *  모르면 '—'. 둘 다 0.00% 로 적지 않는다 (운영 실측 2026-12-02: 대한전선 0.00%). */
+const divYieldText = (e: { div_yield: string | null; no_dividend?: boolean }) =>
+  e.div_yield ?? (e.no_dividend ? '배당 없음' : NA)
+
 // 계산에만 쓴다 (곱셈·비교·합계). **표시나 색 결정에 쓰지 말 것** — null 이 0 이
 // 되므로, 색에 쓰면 계산 불가가 초록으로 칠해진다. 색은 chgColor 를 쓴다.
 const fv = (v: number | null | undefined) => isNA(v) ? 0 : (v as number)
@@ -137,6 +142,13 @@ const fmtRealized = (v: number | null | undefined) => {
   const n = v as number
   const sign = n > 0 ? '+' : n < 0 ? '-' : ''
   return sign + formatPrice(Math.abs(n))
+}
+/** 휴대폰 한 줄 지표 칸에 안 들어갈 때만 쓰는 축약 (+₩1,235만 / +$1.23M). 부호 규칙은 위와 같다. */
+const fmtRealizedCompact = (v: number | null | undefined) => {
+  if (isNA(v)) return NA
+  const n = v as number
+  const sign = n > 0 ? '+' : n < 0 ? '-' : ''
+  return sign + formatCompact(Math.abs(n))
 }
 
 /** 실현손익 칸의 툴팁. **'—' 가 왜 '—' 인지** 를 여기서 말한다. */
@@ -377,20 +389,67 @@ const AUTO_SECTOR_RETRY_MS = 4_000
 // (휴대폰 6열 격자의 col-span 도 뺀다). 순서(order-first)는 휴대폰과 같다: 총 자산·실현 손익이 맨 앞.
 const phoneCls = (c?: string) => c?.split(/\s+/).filter(t => !t.startsWith('md:') && !t.startsWith('col-span-')).join(' ')
 // 두 수익률의 쉬운 말 풀이 — (i) 단추가 연다 (운영자 결정 2026-12-02).
+// 계산 방식(시간가중·평가액 ÷ 원가 같은 식)은 쓰지 않는다 — 무슨 뜻이고 어떻게 읽는지만 (운영자 지시 2026-12-02).
 const HOLDING_RETURN_HELP =
-  '지금 가지고 있는 주식이 산 가격(평단가)보다 얼마나 올랐는지예요. 현금은 빼고 계산하고, ' +
-  "이미 팔아서 확정한 손익은 '실현 손익'에 따로 보여 드려요. 언제 샀는지와 상관없이 평단가만 기준으로 해요."
+  '지금 가지고 있는 주식이 산 가격(평단가)보다 얼마나 올랐는지예요. 현금은 빼고 보고, ' +
+  "이미 팔아서 확정한 손익은 '실현 손익'에 따로 보여 드려요."
 const TOTAL_RETURN_HELP =
-  '현금까지 포함한 내 계좌 전체가 선택한 기간 동안 얼마나 불었는지예요. 입금·출금한 돈은 수익으로 치지 않고 ' +
-  '빼서 계산해요. 그래서 S&P 500·코스피 같은 지수와 나란히 비교할 수 있어요 (시간가중수익률, TWRR).'
+  '현금까지 포함한 내 계좌 전체가 선택한 기간 동안 얼마나 불었는지예요. 입금·출금한 돈은 수익으로 치지 않아요. ' +
+  '그래서 S&P 500·코스피 같은 지수와 나란히 비교할 수 있어요.'
 // 띠 여백: 1440×900 에서 8칸 합(약 1,250px)이 띠 폭(1,042px)을 넘어 베타·변동성이 띠 안 가로 스크롤
 // 뒤로 잘렸다. 1800px 미만은 좌우 여백 12px · 라벨 자간 wider 로 줄여 1440 에서 다 들어가게 하고,
 // 그보다 넓은 화면은 예전(24px · widest) 그대로 (2026-12-02).
 // info: 라벨 옆 (i) 설명 단추(components/InfoTip) — 기준이 헷갈리는 칸만. title 툴팁은 휴대폰에서
 // 안 보인다. 단추는 음수 여백으로 누름 칸만 넓히고 라벨 줄의 폭·높이는 아이콘 크기만큼만 쓴다.
-function Pill({ label, value, color, title, info, className, phone = false }: {
-  label: string; value: string; color?: string; title?: string; info?: React.ReactNode; className?: string; phone?: boolean
+// fit: 휴대폰 첫 줄(총 자산 · 실현 손익 · 1DAY 세 칸, 칸당 약 98px)에서 값이 칸보다 길면 글자를
+// 줄인다(15px → 최소 11px). 그래도 안 들어가면 `compact`(축약 금액)로 바꾼다. 말줄임·줄바꿈은 하지 않는다.
+const FIT_MAX_PX = 15
+const FIT_MIN_PX = 11
+let fitCanvas: HTMLCanvasElement | null = null
+function useFitText(text: string, compact: string | undefined, enabled: boolean) {
+  const ref = useRef<HTMLDivElement>(null)
+  const [fit, setFit] = useState<{ px: number; useCompact: boolean } | null>(null)
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!enabled || !el) { setFit(null); return }
+    const measure = () => {
+      const avail = el.clientWidth
+      if (!avail) return
+      const cs = getComputedStyle(el)
+      fitCanvas ??= document.createElement('canvas')
+      const ctx = fitCanvas.getContext('2d')
+      if (!ctx) return
+      const widthAt = (t: string, px: number) => {
+        ctx.font = `${cs.fontWeight} ${px}px ${cs.fontFamily}`
+        return ctx.measureText(t).width
+      }
+      const fitPx = (t: string) => {
+        const w = widthAt(t, FIT_MAX_PX)
+        return w <= avail ? FIT_MAX_PX : Math.floor((FIT_MAX_PX * avail / w) * 2) / 2
+      }
+      let px = fitPx(text)
+      let useCompact = false
+      if (px < FIT_MIN_PX && compact && compact !== text) {
+        useCompact = true
+        px = fitPx(compact)
+      }
+      setFit({ px: Math.max(FIT_MIN_PX, px), useCompact })
+    }
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    document.fonts?.ready.then(measure).catch(() => { /* 글꼴 대기 실패 — 처음 잰 값 그대로 */ })
+    return () => ro.disconnect()
+  }, [text, compact, enabled])
+  return { ref, fit: enabled ? fit : null }
+}
+
+function Pill({ label, value, compactValue, color, title, info, className, phone = false, fit = false }: {
+  label: string; value: string; compactValue?: string; color?: string; title?: string; info?: React.ReactNode
+  className?: string; phone?: boolean; fit?: boolean
 }) {
+  const { ref: valueRef, fit: fitted } = useFitText(value, compactValue, fit)
+  const shown = fitted?.useCompact && compactValue ? compactValue : value
   return (
     <div data-reveal className={cn(
       'min-w-0 rounded-md border border-[#1e2d40] bg-[#0b1220] px-2.5 py-1.5 text-left',
@@ -407,13 +466,16 @@ function Pill({ label, value, color, title, info, className, phone = false }: {
       </div>
       {/* 색 미지정(중립) 값은 인라인 style 대신 클래스로 — 라이트모드에서 light-theme.css 가
           text-[#e2e8f0] 를 검정으로 재정의해야 흰 배경에서 읽힌다. 인라인 style 은 그 재정의가 닿지 않는다. */}
-      <div
-        className={`text-[15px]${phone ? '' : ' md:text-[22px]'} font-mono font-bold mt-0.5 tabular-nums whitespace-nowrap${color ? '' : ' text-[#e2e8f0]'}`}
-        style={color ? { color } : undefined}
-      ><CountUp text={value} /></div>
+      <div ref={valueRef}
+        className={`text-[15px]${phone ? '' : ' md:text-[22px]'} font-mono font-bold mt-0.5 tabular-nums whitespace-nowrap${fit ? ' overflow-hidden' : ''}${color ? '' : ' text-[#e2e8f0]'}`}
+        style={{ ...(color ? { color } : {}), ...(fitted ? { fontSize: `${fitted.px}px` } : {}) }}
+        title={shown !== value ? value : undefined}
+      ><CountUp text={shown} /></div>
     </div>
   )
 }
+
+const TRADE_OPEN_LABEL = '종목 추가 매수/매도'
 
 // ── 휴대폰 입력 화면 ─────────────────────────────────────────────────────────
 // 매수/매도·매도·입출금·거래 수정을 휴대폰에서는 **화면 전체**로 연다 (md 이상은 각자 인라인).
@@ -750,8 +812,6 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
   const portPct  = periodReturn(displayData, 'port')
   const benchPct = periodReturn(displayData, 'benchmark_pct')
   const nqPct    = periodReturn(displayData, 'nasdaq')
-  // 헤더 아래 기준 문구 — 시작일(위 portPct 와 같은 첫 유효점) · 현금 포함 · 입출금 제외.
-  const periodBasis = periodBasisText(displayData, 'port', zoomDomain != null)
 
   const BM_BTNS: { key: BenchmarkMode; label: string; color: string }[] = [
     { key: 'benchmark', label: benchLabel, color: mk.bench },
@@ -980,14 +1040,14 @@ function EquityCurve({ curveQ }: { curveQ: any }) {
         <div className="flex flex-col gap-1.5 md:flex-row md:items-center md:gap-4 md:flex-wrap">
           {/* 예전 제목 '포트폴리오 수익률' 은 위 지표 칸의 '누적 수익'(평단가 대비, 주식만)과 같은 것으로
               읽혔다 (+4.35% 대 +48.75% — 운영자 보고 2026-12-02). 이 값은 보이는 구간의 시간가중수익률
-              (TWRR)이고 현금을 포함한다 — 제목을 '총자산 수익률' 로 하고, 기준은 옆 문구와 (i) 풀이로 밝힌다. */}
+              (TWRR)이고 현금을 포함한다 — 제목을 '총자산 수익률' 로 하고, 뜻은 (i) 풀이로 밝힌다.
+              제목 옆 기준 문구('2024-11-25부터 · 현금 포함 · 입출금 제외')는 운영자 요청으로 뺐다 (2026-12-02). */}
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0"
-            title="현금을 포함한 계좌 전체의 선택 기간 수익률 (시간가중, 입출금 제외). 위 '보유 종목 수익'(보유 주식의 평단가 대비)과 기준이 다르다.">
+            title="현금을 포함한 계좌 전체가 선택한 기간 동안 얼마나 불었는지예요. 위 '보유 종목 수익'과 뜻이 달라요.">
             <span className="inline-flex items-center gap-1">
               <span className="text-[11px] text-[#10b981] font-bold tracking-normal md:tracking-[3px] uppercase whitespace-nowrap">총자산 수익률</span>
               <InfoTip label="총자산 수익률 설명" title="총자산 수익률" testId="info-total-return">{TOTAL_RETURN_HELP}</InfoTip>
             </span>
-            <span data-testid="equity-period-basis" className="text-[10px] md:text-[11px] text-[#64748b] whitespace-nowrap">{periodBasis}</span>
           </div>
           <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-x-3 gap-y-1 md:flex md:items-center md:gap-4 md:flex-wrap">
           <div className="flex flex-nowrap items-center gap-2 whitespace-nowrap">
@@ -1504,7 +1564,9 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
   // 목록이 기준 요소를 잃는다. 그래서 칸마다 따로 둔다.
   const tickerInputRef = useRef<HTMLInputElement>(null)
   const tickerInputRefMobile = useRef<HTMLInputElement>(null)
-  // 모바일 전용 — "추가 매수/매도" 팝업 표시 여부
+  // '종목 추가 매수/매도' 입력 열림 — 데스크탑은 패널 아래 입력 바, 휴대폰은 전체 화면 입력.
+  // 예전에는 데스크탑 입력 바가 늘 펼쳐져 있었다. 이제 두 화면 모두 버튼을 눌러야 단계 입력이
+  // 시작되고, 취소·기록 완료 뒤에는 버튼으로 돌아간다 (운영자 요청 2026-12-02).
   const [showTradeModal, setShowTradeModal] = useState(false)
 
   // ── History edit state ─────────────────────────────────────────────────
@@ -1557,6 +1619,17 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
       else setTickerError(`거래 실패: ${msg}`)
     },
   })
+  /** 단계 입력을 처음 상태로 — 취소·기록 완료 뒤 다시 열면 종목 단계부터. */
+  const clearTradeForm = () => {
+    setForm(f => ({ ...f, ticker: '', q: 0, price: 0, date: marketToday(tradeMarket) }))
+    setTickerText('')
+    setSuggestions([]); setShowSug(false)
+    setCurrentPrice(null)
+    setTickerError('')
+    resetTradeSteps()
+  }
+  const openTrade = () => { clearTradeForm(); setTradeStepMoved(true); setShowTradeModal(true) }
+  const closeTrade = () => { setShowTradeModal(false); clearTradeForm() }
   const sellMut = useMutation({
     mutationFn: ({ ticker, q, price, date }: any) => postTrade({ ticker, type: 'SELL', q, price, date }),
     onSuccess: () => { setSellTicker(null); _invalidateAll() },
@@ -2111,14 +2184,15 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
         )}
       </div>
 
-        {/* 휴대폰 전용 — 상시 노출 거래 입력 바 대신 버튼 + 입력 화면. 데스크탑의 입력 바처럼
-            등록된 포트폴리오가 있을 때만 (비어 있으면 가운데 '등록하기' 로 유도한다). */}
+        {/* 휴대폰 전용 — 버튼 + 전체 화면 입력. 등록된 포트폴리오가 있을 때만 (비어 있으면 가운데
+            '등록하기' 로 유도한다). 데스크탑 버튼은 보유 표 아래 입력 바 자리에 있다. */}
         {isAuthed && !isEmptyPortfolio && (
           <div className="md:hidden px-3 pb-2.5 pt-2">
             <button
-              onClick={() => setShowTradeModal(true)}
+              data-testid="trade-open-mobile"
+              onClick={openTrade}
               className="btn-primary h-10 w-full [align-items:center] text-[13px]">
-              <Plus className="w-4 h-4" />추가 매수/매도
+              <Plus className="w-4 h-4" />{TRADE_OPEN_LABEL}
             </button>
           </div>
         )}
@@ -2516,17 +2590,29 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           </div>
 
 
-          {/* 거래 입력 폼 — 데스크탑에서만 상시 노출. 모바일은 화면을 계속 차지하면
-              효율이 떨어져서 "추가 매수/매도" 버튼 + 팝업(아래)으로 뺐다. */}
-          <div className="hidden md:block flex-shrink-0 border-t border-[#1e2d40] px-3 py-2 bg-[#060b14] space-y-2">
-            {renderTradeFields()}
+          {/* 거래 입력 — 데스크탑. 버튼을 누르면 그 자리에 단계 입력(종목 → 거래일 → 단가 → 수량)이 열린다.
+              휴대폰은 위쪽 버튼 + 전체 화면 입력(아래 MobileSheet). */}
+          <div className="hidden md:block flex-shrink-0 border-t border-[#1e2d40] px-3 py-2 bg-[#060b14]">
+            {/* 입력칸은 한 화면에만 그린다 — 숨은 쪽 입력칸의 종목 제안 목록이 기준 요소(0×0)를 잃는다. */}
+            {showTradeModal && !isMobile ? (
+              <div className="flex items-start gap-2">
+                <div className="flex-1 min-w-0 space-y-2">{renderTradeFields()}</div>
+                <button type="button" data-testid="trade-cancel" onClick={closeTrade}
+                  className="btn-secondary flex-shrink-0 px-3 py-1.5 text-sm">취소</button>
+              </div>
+            ) : (
+              <button type="button" data-testid="trade-open" onClick={openTrade}
+                className="btn-primary gap-1 px-3 py-1.5 text-[12px]">
+                <Plus className="w-3.5 h-3.5" />{TRADE_OPEN_LABEL}
+              </button>
+            )}
           </div>
         </>
       )}
 
-      {/* 휴대폰 전용 매수/매도 화면 — 상단 "추가 매수/매도" 버튼으로 연다 */}
-      {showTradeModal && (
-        <MobileSheet label="추가 매수/매도" title="추가 매수/매도" onClose={() => setShowTradeModal(false)}>
+      {/* 휴대폰 전용 매수/매도 화면 — 상단 '종목 추가 매수/매도' 버튼으로 연다 */}
+      {showTradeModal && isMobile && (
+        <MobileSheet label={TRADE_OPEN_LABEL} title={TRADE_OPEN_LABEL} onClose={closeTrade}>
           {renderTradeFields(true)}
         </MobileSheet>
       )}
@@ -3954,18 +4040,22 @@ export default function AlphaTerminal() {
             <LockedPreview silent>
             {/* 휴대폰은 6열 격자 — 옆으로 밀지 않는다. grid-cols-[…] 로 쓴다 — mobile.css 가 grid-cols-6 을
                 2열(380px 이하 1열)로 바꾼다. 가로 휴대폰은 4열 두 줄 — 6열 세 줄은 키 390px 화면의 절반(210px)을 먹었다. */}
-            {/* 휴대폰(767px 이하): 처음에는 총 자산 · 실현 손익 · 1DAY 세 칸만 — 나머지 다섯 칸(1WEEK · 1MONTH ·
+            {/* 휴대폰(767px 이하): 처음에는 총 자산 · 실현 손익 · 1DAY 세 칸만, **한 줄에** (운영자 요청 2026-12-02 —
+                예전 두 줄). 칸이 약 98px 이라 긴 금액은 글자를 줄이고, 그래도 안 들어가면 축약 금액으로 (Pill fit).
+                나머지 다섯 칸(1WEEK · 1MONTH ·
                 보유 종목 수익 · 베타 · 변동성)은 아래 '상세보기' 로 펼친다 (운영자 요청 2026-12-02: 지표 칸이 첫 화면을
                 너무 많이 먹었다). 펼침은 grid-template-rows 0fr↔1fr 전환(높이)과 불투명도로 움직인다.
                 데스크탑(md 이상)과 가로 휴대폰(shortWide)은 예전 그대로 한 줄 — 감싼 상자들이 display:contents 가 되고
                 칸 순서는 md:order-N 이 예전 순서(총 자산·1DAY·1WEEK·1MONTH·보유 종목 수익·실현 손익·베타·변동성)로 놓는다. */}
             <div className={cn('w-full px-3 py-2.5', shortWide ? 'grid grid-cols-[repeat(4,minmax(0,1fr))] gap-1.5'
               : 'flex flex-col gap-1.5 md:flex-row md:w-auto md:items-stretch md:gap-0 md:p-0')}>
-              {/* 총 자산은 축약하지 않는다. formatCompact 는 ₩1,235만 / $1.23M 처럼
+              {/* 총 자산은 되도록 축약하지 않는다. formatCompact 는 ₩1,235만 / $1.23M 처럼
                   끊어 원·센트 단위가 사라지는데, 내 자산 총액은 반올림된 값이
-                  아니라 실제 금액으로 보여야 한다. */}
-              <div className={shortWide ? 'contents' : 'grid grid-cols-[repeat(6,minmax(0,1fr))] gap-1.5 md:contents'}>
-              <Pill phone={shortWide} label="총 자산" value={formatPrice(m.total_equity)} className="col-span-3 md:order-1" />
+                  아니라 실제 금액으로 보여야 한다. 휴대폰 한 줄 세 칸에서 글자를 최소(11px)로
+                  줄여도 안 들어갈 때만 축약하고, 원래 금액은 값의 title 로 남긴다. */}
+              <div className={shortWide ? 'contents' : 'grid grid-cols-[repeat(3,minmax(0,1fr))] gap-1.5 md:contents'}>
+              <Pill phone={shortWide} fit={narrow && !shortWide} label="총 자산" value={formatPrice(m.total_equity)}
+                    compactValue={formatCompact(m.total_equity)} className="md:order-1" />
               {/* 값은 **금액**이다. 옆 칸들이 전부 포트폴리오 기준 비율인데
                   realized_pnl_pct 의 분모는 '매도된 주식의 취득원가' 라, 나란히
                   놓으면 읽는 사람이 같은 기준으로 비교한다. 금액에는 그 혼동이
@@ -3973,11 +4063,11 @@ export default function AlphaTerminal() {
 
                   0 과 '—' 를 색으로도 가른다: chgColor 가 0 을 회색으로 주므로
                   "안 팔았다" 가 초록으로 칠해지지 않는다. */}
-              <Pill phone={shortWide} label="실현 손익" className="col-span-3 md:order-6"
-                    value={fmtRealized(m.realized_pnl)}
+              <Pill phone={shortWide} fit={narrow && !shortWide} label="실현 손익" className="md:order-6"
+                    value={fmtRealized(m.realized_pnl)} compactValue={fmtRealizedCompact(m.realized_pnl)}
                     color={chgColor(m.realized_pnl)}
                     title={realizedTitle(m)} />
-              <Pill phone={shortWide} className="col-span-6 md:order-2"
+              <Pill phone={shortWide} fit={narrow && !shortWide} className="md:order-2"
                 label={m.market_open ? '1Day · LIVE' : m.as_of ? `1Day (${m.as_of.slice(5).replace('-', '/')})` : '1Day'}
                 value={fp(m.today_change_pct)}
                 color={chgColor(m.today_change_pct)} />
@@ -3992,16 +4082,16 @@ export default function AlphaTerminal() {
               {/* 기간은 **거래일 수**다 (portfolio_calculator `_perf(5)`·`_perf(21)`). 차트의 '1M' 은
                   달력 한 달이라 둘이 다른 값을 낸다 — 기준을 마우스를 올리면 밝힌다 (QA 2026-11-30). */}
               <Pill phone={shortWide} label="1Week"        value={fp(m.perf_1w)}   color={chgColor(m.perf_1w)} className="col-span-2 md:order-3"
-                    title="최근 5거래일 수익률 (시간가중, 입출금 제외)" />
+                    title="최근 1주(5거래일) 동안의 계좌 수익률이에요. 입출금은 수익으로 치지 않아요." />
               <Pill phone={shortWide} label="1Month"       value={fp(m.perf_1m)}   color={chgColor(m.perf_1m)} className="col-span-2 md:order-4"
-                    title="최근 21거래일 수익률 (시간가중, 입출금 제외) — 차트의 1M(달력 한 달)과 기준이 다르다" />
+                    title="최근 한 달(21거래일) 동안의 계좌 수익률이에요. 입출금은 수익으로 치지 않아요." />
               {/* 예전 라벨 '누적 수익' 은 차트 머리의 총자산 수익률(시간가중, 현금 포함)과 같은 것으로 읽혔다
                   (+48.75% 대 +4.35% — 운영자 보고 2026-12-02). 이 칸은 **지금 보유한 주식의 평단가 대비**
                   수익률이다 (stock_value / total_cost − 1): 현금·실현 손익을 빼고, 언제 샀는지와 무관하다.
                   기준은 (i) 풀이로 밝힌다 — 휴대폰에는 마우스 올림(title)이 없다. */}
               <Pill phone={shortWide} label="보유 종목 수익"  value={fp(m.total_return_pct)}  color={chgColor(m.total_return_pct)} className="col-span-2 md:order-5"
                     info={<InfoTip label="보유 종목 수익 설명" title="보유 종목 수익" testId="info-holding-return">{HOLDING_RETURN_HELP}</InfoTip>}
-                    title="지금 보유한 주식의 평단가 대비 수익률 (주식 평가액 ÷ 취득원가 − 1). 현금은 빼고, 매도로 확정한 손익은 옆의 '실현 손익' 에 있다. 차트의 '총자산 수익률'(현금 포함 · 시간가중)과 기준이 다르다." />
+                    title="지금 가지고 있는 주식이 평단가보다 얼마나 올랐는지예요. 팔아서 확정한 손익은 '실현 손익'에 있어요." />
               {/* 라벨은 '베타' 만 쓴다 — 괄호 출처는 사용자 요청으로 뺐다. 서버가
                   시장별 벤치마크로 계산한다는 사실(^GSPC / ^KS11)은 사라지면 안
                   되므로 마우스를 올렸을 때 제목으로 밝힌다. */}
@@ -4177,9 +4267,9 @@ export default function AlphaTerminal() {
                         </div>
                         <div className="min-w-0">
                           <dt className="text-[12px] text-[#64748b] whitespace-nowrap">배당수익률</dt>
-                          {/* null 은 '—' — 배당 없음과 조회 실패를 0 으로 섞지 않는다 (표의 같은 자리 주석). */}
-                          <dd className="text-[13px] font-mono font-bold whitespace-nowrap"
-                            style={{ color: e.div_yield == null ? '#64748b' : '#10b981' }}>{e.div_yield ?? '—'}</dd>
+                          {/* 배당 없음은 글로, 모름은 '—' — 둘 다 0.00% 로 적지 않는다 (표의 같은 자리 주석). */}
+                          <dd className={cn('text-[13px] whitespace-nowrap', e.div_yield != null && 'font-mono font-bold')}
+                            style={{ color: e.div_yield == null ? '#64748b' : '#10b981' }}>{divYieldText(e)}</dd>
                         </div>
                       </dl>
                     </li>
@@ -4203,9 +4293,9 @@ export default function AlphaTerminal() {
                         {/* null 이면 React 가 아무것도 안 그려 칸이 빈다 —
                             '배당 없음'인지 '조회 실패'인지 구분되지 않는다.
                             그리고 초록은 값이 있을 때만 의미가 있다. */}
-                        <td className="py-2.5 px-3 text-sm font-mono font-bold"
+                        <td className={cn('py-2.5 px-3 text-sm', e.div_yield != null && 'font-mono font-bold')}
                             style={{ color: e.div_yield == null ? '#64748b' : '#10b981' }}>
-                          {e.div_yield ?? '—'}
+                          {divYieldText(e)}
                         </td>
                       </tr>
                     ))}

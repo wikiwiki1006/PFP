@@ -1321,12 +1321,21 @@ _EARN_FAIL_TTL = 120     # 한 칸이라도 조회가 실패한 행은 2분만 �
 
 
 def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
-    """종목별 다음 실적일·마지막 배당일·배당수익률.
+    """종목별 다음 실적일·배당락일·배당수익률.
 
     `earn_date`·`div_date` 는 옛 모양("Jan 27" — 연도 없음, 영어 월)을 그대로 둔다(다른
     호출부 호환). 날짜를 **아는 행에만** `earn_date_iso`·`div_date_iso`("2027-01-27")가
     붙는다 — 화면은 이것을 시장 표기로 바꿔 그린다 (QA 2026-11-30: 한국 화면에 'Jan 27').
     모르는 날짜에 키를 만들지 않는 것은 실패 행의 모양을 예전과 같게 두려는 것이다.
+
+    배당락일은 선언된 다음 배당락일(오늘 뒤 `_DIV_UPCOMING_MAX_DAYS` 안) → 최근 배당락일
+    (`_DIV_DATE_MAX_AGE_DAYS` 안) 순이다 (`_pick_div_date`). 그보다 오래된 배당락일은 싣지
+    않는다 — 2008년 뒤로 배당이 없는 대한전선이 '배당락일 2008.12.29 · 0.00%' 로 나갔다
+    (운영 실측 2026-12-02, 야후 `dividends` 의 마지막 행이 그대로 실렸다).
+
+    배당을 주지 않는 것이 확인된 종목은 `no_dividend: True` 가 붙고 `div_yield` 는 None 이다 —
+    화면은 '배당 없음' 으로 적는다. 0.00% 로 적지 않는다 ('모름' 과 화면에서 구별되지 않던
+    0.00% 를 운영자가 위장으로 봤다). 키는 확인된 행에만 붙는다.
 
     캐시는 **종목 단위**의 공용 캐시(DB)다 (services/shared_cache). 예전 키는 '이 사용자의
     보유 종목 조합' 이라 같은 종목을 조합마다·인스턴스마다 FMP 두 번(실적·배당)씩 다시 받았다.
@@ -1341,8 +1350,10 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
         earn_date = "N/A"
         div_date  = "-"
         div_yield = None
+        no_dividend = False
         iso: dict = {}           # earn_date_iso / div_date_iso — 아는 것만 (_with_iso)
         failed = False
+        cal_ex = None            # 야후 calendar 의 'Ex-Dividend Date' (선언된 다음 배당락일일 수 있다)
         try:
             tk = yf.Ticker(t)
             try:
@@ -1352,6 +1363,8 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
                     if isinstance(ed, list) and ed:
                         earn_date = ed[0].strftime("%b %d")
                         iso["earn_date_iso"] = ed[0].strftime("%Y-%m-%d")
+                if isinstance(cal, dict):
+                    cal_ex = _as_date(cal.get("Ex-Dividend Date"))
             except Exception as e:
                 # 실패하면 "N/A" 가 나가는데 그건 "실적 일정 없음" 과 같은 모양이다
                 # (ISSUES C). 값은 그대로 두되 종목별로 남긴다 — debug 는 운영에서
@@ -1360,16 +1373,19 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
                 failed = True
             try:
                 divs = tk.dividends
-                if len(divs) > 0:
-                    div_date = divs.index[-1].strftime("%b %d")
-                    iso["div_date_iso"] = divs.index[-1].strftime("%Y-%m-%d")
-                if _is_kr_listed(t):
+                kr = _is_kr_listed(t)
+                today = _kr_today() if kr else _us_today()
+                paid = _div_dates(divs)
+                picked = _pick_div_date([d for d in paid if d <= today],
+                                        [d for d in (*paid, cal_ex) if d is not None and d > today],
+                                        today)
+                if kr:
                     # 한국 종목은 야후 dividendYield 를 쓰지 않는다 (ISSUES D-1). 야후가
                     # 일회성 특별배당을 분기 배당처럼 ×4 로 연환산한다 — 삼성전자 10.05%
                     # (dividendRate 18,404 = 특별배당 4,601 × 4). 최근 12개월 실지급 합을
                     # 현재가로 나눈다 (약 5,913 / 183,100 ≈ 3.2%). 종목 상세와 같은 함수다.
                     # 이력이 비면 현재가를 물으러 가지 않는다 — 어차피 '모름' 이다.
-                    has_divs = divs is not None and bool((pd.Series(divs).dropna() > 0).any())
+                    has_divs = bool(paid)
                     y = None
                     if has_divs:
                         px = _live_price(t)
@@ -1377,25 +1393,38 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
                             # 배당 이력은 있는데 현재가를 못 받았다 (레이트리밋 등 일시적) —
                             # '모름' 을 공용 캐시에 한 시간 남기지 않게 실패한 행으로 표시한다.
                             failed = True
-                        y = ttm_dividend_yield(divs, px, today=_kr_today())
-                    div_yield = None if y is None else f"{y:.2f}%"
-                    return {"ticker": t, "earn_date": earn_date, "div_date": div_date,
-                            "div_yield": div_yield, **iso, "_failed": failed}
-                # yfinance 의 dividendYield 는 **이미 퍼센트**다 (AAPL 0.34 = 0.34%).
-                # 예전에는 `dy * 100 if dy < 0.10 else dy` 로 추측했는데, 그건
-                # 지금 우연히 맞을 뿐이다 — 실제로 0.05% 를 주는 종목이 오면
-                # 5% 로 부풀린다. 값의 크기로 단위를 추측하지 않는다.
-                #
-                # 주의: 같은 info dict 안에서도 필드마다 단위가 다르다.
-                # payoutRatio·profitMargins·returnOnEquity 는 여전히 분수다.
-                # 이 수정을 그쪽에 일괄 적용하면 100 분의 1이 된다.
-                dy = (tk.info or {}).get("dividendYield")
-                if dy is None:
-                    # '무배당' 과 '모름' 은 다르다. 0% 로 적으면 배당주를
-                    # 무배당으로 오해해 후보에서 빼게 된다.
-                    div_yield = None
+                        y = ttm_dividend_yield(divs, px, today=today)
+                    if (has_divs and y == 0) or (not has_divs and divs is not None):
+                        # 12개월 실지급 0 이거나 이력이 비었다 — 배당을 멈췄거나 원래 안 주는 종목,
+                        # 또는 야후가 이력을 빠뜨렸거나 배당락일이 밀린 것이다. 네이버(직전 결산
+                        # 배당수익률)와 맞춰 본다 — 종목 상세·리포트와 같은 규칙.
+                        y = _kr_reconcile_zero(t, y, no_payment_history=not has_divs)
+                    if y == 0:
+                        no_dividend = True
+                    elif y is not None:
+                        div_yield = f"{y:.2f}%"
                 else:
-                    div_yield = f"{float(dy):.2f}%"
+                    # yfinance 의 dividendYield 는 **이미 퍼센트**다 (AAPL 0.34 = 0.34%).
+                    # 예전에는 `dy * 100 if dy < 0.10 else dy` 로 추측했는데, 그건
+                    # 지금 우연히 맞을 뿐이다 — 실제로 0.05% 를 주는 종목이 오면
+                    # 5% 로 부풀린다. 값의 크기로 단위를 추측하지 않는다.
+                    #
+                    # 주의: 같은 info dict 안에서도 필드마다 단위가 다르다.
+                    # payoutRatio·profitMargins·returnOnEquity 는 여전히 분수다.
+                    # 이 수정을 그쪽에 일괄 적용하면 100 분의 1이 된다.
+                    dy = (tk.info or {}).get("dividendYield")
+                    stopped = bool(paid) and picked is None and \
+                        (today - paid[-1]).days > _DIV_DATE_MAX_AGE_DAYS
+                    if stopped and (dy is None or _is_zero_num(dy)):
+                        # 이력은 있는데 마지막 배당락이 1년 넘게 전이고 야후도 수익률을 주지 않는다.
+                        no_dividend = True
+                    elif dy is not None:
+                        div_yield = f"{float(dy):.2f}%"
+                    # dy 가 None 이면 '모름' 이다. '무배당' 과 '모름' 은 다르다 — 0% 로 적으면
+                    # 배당주를 무배당으로 오해해 후보에서 빼게 된다.
+                if picked is not None and not no_dividend:
+                    div_date = picked.strftime("%b %d")
+                    iso["div_date_iso"] = picked.isoformat()
             except Exception as e:
                 _logger.warning("배당 조회 실패 (%s) — 배당일·배당수익률이 비어 나간다: %s", t, e)
                 failed = True
@@ -1403,13 +1432,16 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
             # yf.Ticker(t) 자체가 터진 경우 (레이트리밋이면 이쪽). 행은 유지한다.
             _logger.warning("종목 객체 생성 실패 (%s) — 실적·배당이 전부 비어 나간다: %s", t, e)
             failed = True
-        return {"ticker": t, "earn_date": earn_date, "div_date": div_date, "div_yield": div_yield,
-                **iso, "_failed": failed}
+        row = {"ticker": t, "earn_date": earn_date, "div_date": div_date, "div_yield": div_yield,
+               **iso, "_failed": failed}
+        if no_dividend:
+            row["no_dividend"] = True
+        return row
 
     def _key(t: str) -> str:
-        # 키를 올리지 않는다: `*_iso` 는 **더해진** 필드라 옛 행(없음)도 그대로 읽히고, 화면은
-        # 없으면 옛 문자열로 그린다 (lib/eventDate.ts) — 캐시가 도는 한 시간 안에 새 모양이 된다.
-        return f"earn_div:v1:{shared_cache.ticker_market(t)}:{t}"
+        # v2 (2026-12-02): 오래된 배당락일·0.00% 를 싣던 v1 행이 남지 않게 올렸다 (`no_dividend`).
+        # 키에 시장이 들어간다 (§2.1).
+        return f"earn_div:v2:{shared_cache.ticker_market(t)}:{t}"
 
     if not tickers:
         return []
@@ -1426,6 +1458,95 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
             row = {"ticker": t, "earn_date": "N/A", "div_date": "-", "div_yield": None}
         out.append({k: v for k, v in row.items() if k != "_failed"})
     return out
+
+
+# 배당락일 표시 범위 (`_pick_div_date`).
+#   최근: 오늘부터 1년 + 120일 안의 지난 배당락일만 싣는다. 연 1회 배당은 기준일이 해마다 같지
+#         않다 — 배당기준일 제도 개편(2023~)으로 12월 말에서 2~3월로 옮긴 회사가 많아 간격이
+#         1년을 넘는다 (LG화학 457일). 유예는 ttm_dividend_yield 의 연 1회 유예와 같다.
+#   예정: 선언된 다음 배당락일은 오늘 뒤 45일 안만. 배당 선언은 보통 배당락 1~4주 전이라
+#         더 먼 날짜는 선언이 아니라 출처의 추정일 수 있다.
+_DIV_DATE_MAX_AGE_DAYS = 365 + 120
+_DIV_UPCOMING_MAX_DAYS = 45
+
+
+def _as_date(v):
+    """date·datetime·Timestamp·'YYYY-MM-DD' → date. 모르면 None."""
+    from datetime import date as _date
+    if v is None:
+        return None
+    try:
+        if isinstance(v, datetime):
+            return v.date()
+        if isinstance(v, _date):
+            return v
+        ts = pd.Timestamp(v)
+        return None if pd.isna(ts) else ts.date()
+    except (TypeError, ValueError):
+        return None
+
+
+def _div_dates(divs) -> list:
+    """배당 이력(배당락일 → 주당 배당)에서 실제 지급(> 0)이 있었던 날짜(거래소 현지 날짜) 오름차순."""
+    if divs is None:
+        return []
+    d = pd.Series(divs).dropna()
+    d = d[pd.to_numeric(d, errors="coerce") > 0]
+    if d.empty:
+        return []
+    idx = pd.DatetimeIndex(pd.to_datetime(d.index))
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)          # 거래소 현지 날짜 그대로
+    return sorted({ts.date() for ts in idx})
+
+
+def _pick_div_date(past: list, upcoming: list, today):
+    """표에 실을 배당락일 — 선언된 다음 배당락일 → 최근 배당락일 → None(화면 '—').
+
+    `_DIV_DATE_MAX_AGE_DAYS` 보다 오래된 배당락일은 '배당락일' 이 아니라 옛 기록이다.
+    """
+    nxt = [d for d in upcoming if d is not None and today < d <= today + timedelta(days=_DIV_UPCOMING_MAX_DAYS)]
+    if nxt:
+        return min(nxt)
+    last = [d for d in past if d is not None and d <= today]
+    if last and (today - max(last)).days <= _DIV_DATE_MAX_AGE_DAYS:
+        return max(last)
+    return None
+
+
+def _is_zero_num(x) -> bool:
+    try:
+        return float(x) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _us_today():
+    from backend.services.market_calendar import now_et
+    return now_et().date()
+
+
+def _kr_reconcile_zero(t: str, ttm_pct, *, no_payment_history: bool):
+    """한국 종목의 12개월 실지급이 0 이거나 이력이 비었을 때 네이버와 맞춰 본다.
+
+      0.0   배당 없음이 확인됐다 (실지급 0 이고 네이버도 양수가 아님 / 이력이 비었고 네이버가
+            주식으로 응답했는데 배당수익률이 없다)
+      양수  네이버 배당수익률 — 배당락일이 밀렸거나 야후가 이력을 빠뜨렸다
+      None  확인할 수 없다 (네이버 실패·ETF 등) — 화면 '—'
+    """
+    from backend.services.kr_valuation import fetch_naver_valuation, reconcile_kr_dividend_yield
+    try:
+        nav = fetch_naver_valuation(t)
+    except Exception as e:       # fetch_naver_valuation 은 실패를 None 으로 준다 — 그 밖의 사고만
+        _logger.warning("네이버 배당수익률 확인 실패 (%s): %s", t, e)
+        nav = None
+    # ETF 는 네이버가 PER·EPS·BPS 를 주지 않는다 — '배당 없음' 확인에 쓰지 않는다
+    # (kr_valuation.apply_kr_valuation 과 같은 판정).
+    is_stock = nav is not None and any(nav.get(f) is not None
+                                       for f in ("trailingEps", "bookValue", "trailingPE"))
+    return reconcile_kr_dividend_yield(
+        t, ttm_pct, nav.get("dividendYieldPct") if nav is not None else None,
+        no_payment_history=no_payment_history, naver_ok=is_stock)
 
 
 # 마지막 배당락이 이보다 오래됐으면 '지금의 배당수익률' 을 만들지 않는다 —
@@ -1493,11 +1614,12 @@ def _earnings_dividends_fmp(t: str, sym: str) -> dict:
     """get_earnings_dividends 의 FMP 경로. 출력 모양은 yfinance 경로와 같다.
 
     earn_date  `earnings` 중 아직 실적이 안 나온(epsActual 이 null) 오늘 이후 첫 날짜
-    div_date   `dividends` 중 오늘 이전(포함) 마지막 배당락일 — 선언만 된 미래
-               배당락은 제외 (yfinance `dividends` 도 지난 것만 줬다)
+    div_date   선언된 다음 배당락일(45일 안) → 오늘 이전(포함) 마지막 배당락일(1년+120일 안)
+               (`_pick_div_date`). 그보다 오래된 배당락일은 싣지 않는다.
     div_yield  현재가 기준 연간 배당수익률, "0.30%" = 0.30% (_fmp_dividend_yield).
-               배당 이력이 없거나 마지막 배당이 400일보다 오래됐거나 계산할 수
-               없으면 None — 0% 로 적지 않는다 ('무배당' 과 '모름' 은 다르다).
+               계산할 수 없으면 None — 0% 로 적지 않는다 ('무배당' 과 '모름' 은 다르다).
+    no_dividend  조회는 성공했는데 배당 이력이 없거나 마지막 배당이 400일보다 오래됐다 —
+               True 일 때만 키가 붙는다 (화면 '배당 없음'). div_yield·div_date 는 비운다.
     실패는 종목별로 로그를 남기고 그 칸만 비운다 (행은 유지).
     """
     from datetime import date as _date
@@ -1505,6 +1627,7 @@ def _earnings_dividends_fmp(t: str, sym: str) -> dict:
     from backend.services.market_calendar import now_et
     today = now_et().date()
     earn_date, div_date, div_yield = "N/A", "-", None
+    no_dividend = False
     iso: dict = {}
     failed = False
 
@@ -1533,11 +1656,15 @@ def _earnings_dividends_fmp(t: str, sym: str) -> dict:
                 rows.append((_date.fromisoformat(str(r.get("date", ""))[:10]), r))
             except ValueError:
                 continue
-        past = [d for d, _ in rows if d <= today]
-        if past:
-            div_date = max(past).strftime("%b %d")
-            iso["div_date_iso"] = max(past).isoformat()
-        if rows:
+        if not rows or (today - max(d for d, _ in rows)).days > _DIV_YIELD_MAX_AGE_DAYS:
+            # 조회는 성공했다 — 배당 기록이 없거나 마지막 배당이 400일보다 오래됐다.
+            no_dividend = True
+        else:
+            picked = _pick_div_date([d for d, _ in rows if d <= today],
+                                    [d for d, _ in rows if d > today], today)
+            if picked is not None:
+                div_date = picked.strftime("%b %d")
+                iso["div_date_iso"] = picked.isoformat()
             div_yield, price_missing = _fmp_dividend_yield(t, rows, today)
             if price_missing:
                 failed = True       # 현재가만 일시적으로 못 받았다 — 짧게만 캐시한다
@@ -1545,8 +1672,11 @@ def _earnings_dividends_fmp(t: str, sym: str) -> dict:
         _logger.warning("배당 조회 실패 (%s, FMP) — 배당일·배당수익률이 비어 나간다: %s", t, e)
         failed = True
 
-    return {"ticker": t, "earn_date": earn_date, "div_date": div_date, "div_yield": div_yield,
-            **iso, "_failed": failed}
+    row = {"ticker": t, "earn_date": earn_date, "div_date": div_date, "div_yield": div_yield,
+           **iso, "_failed": failed}
+    if no_dividend:
+        row["no_dividend"] = True
+    return row
 
 
 # ── 한국 배당수익률: 최근 12개월 실지급 ÷ 현재가 (ISSUES D-1) ──────────────────────
