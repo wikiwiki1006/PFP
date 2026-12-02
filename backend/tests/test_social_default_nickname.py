@@ -21,12 +21,12 @@ def repo(monkeypatch):
     monkeypatch.setattr(users_repo, "username_taken", lambda u: False)
 
     def upsert_user(uid, email=None, name=None, provider=None, email_verified=False,
-                    photo_url=None, username=None):
+                    photo_url=None, username=None, **_consent):
         rows[uid] = {"id": uid, "email": email, "name": name, "provider": provider,
                      "username": username}
         return True
 
-    def update_profile(uid, name=None, age=None, clear_age=False, default_market=None):
+    def update_profile(uid, name=None, default_market=None):
         rows[uid]["name"] = name
         return True
 
@@ -37,9 +37,13 @@ def repo(monkeypatch):
     return rows
 
 
+# 가입 동의(2026-12-02) — social_register 는 이게 없으면 400 이다 (test_signup_consent.py).
+CONSENT = auth_mod.ConsentIn(age14=True, terms_version=auth_mod.TERMS_VERSION)
+
+
 def test_google_signup_uses_account_name_as_nickname(repo):
     out = auth_mod.social_register({"uid": "g123456789", "email": "kimzz@example.com",
-                                    "name": "김줍줍", "provider": "google.com"})
+                                    "name": "김줍줍", "provider": "google.com"}, CONSENT)
     assert out["name"] == "김줍줍"
     # 한글 이름은 아이디 규칙(영문)에 안 맞으므로 아이디는 이메일 앞부분에서 만든다
     assert out["username"] == "kimzz"
@@ -48,18 +52,18 @@ def test_google_signup_uses_account_name_as_nickname(repo):
 
 def test_naver_signup_uses_name_and_falls_back_to_username(repo):
     out = auth_mod.social_register({"uid": "naver:abc123", "email": "lee@naver.com",
-                                    "name": "이네이버", "provider": "custom"})
+                                    "name": "이네이버", "provider": "custom"}, CONSENT)
     assert out["name"] == "이네이버"
     assert repo["naver:abc123"]["provider"] == "naver"
 
     out2 = auth_mod.social_register({"uid": "naver:noname", "email": "park@naver.com",
-                                     "provider": "custom"})
+                                     "provider": "custom"}, CONSENT)
     assert out2["name"] == out2["username"]
 
 
 def test_kakao_signup_keeps_username_as_nickname(repo):
     out = auth_mod.social_register({"uid": "kakao:42", "email": None,
-                                    "name": "카카오별명", "provider": "custom"})
+                                    "name": "카카오별명", "provider": "custom"}, CONSENT)
     assert out["name"] == out["username"]
 
 

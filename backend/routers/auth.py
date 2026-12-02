@@ -145,7 +145,6 @@ def get_me(user: dict = Depends(current_user)):
         "provider":       row.get("provider") or user.get("provider"),
         "email_verified": user.get("email_verified", False),
         "photo_url":      row.get("photo_url"),
-        "age":            row.get("age"),
         "created_at":     row.get("created_at"),
     }
 
@@ -188,17 +187,15 @@ class ProfileUpdate(BaseModel):
     # 길이 검사는 아래에서 한국어 문구로 처리한다. 여기서 막으면 Pydantic 이
     # 영어 원시 오류를 그대로 내보낸다.
     name: Optional[str] = Field(default=None, max_length=200)
-    # 선택 입력. 보내지 않으면 그대로 두고, clear_age 로 지운다.
-    # 범위 검사는 아래에서 한국어로 처리한다 — Field 로 막으면 영문 원시 오류가 나간다.
-    age: Optional[int] = None
-    clear_age: bool = False
     # 로그인 후 처음 열릴 시장 ('US' | 'KR')
     default_market: Optional[str] = None
+    # 나이(age · clear_age)는 2026-12-02 에 뺐다 — 쓰는 곳이 없는 개인정보였다(schema.py).
+    # 옛 화면이 보내도 Pydantic 이 모르는 필드로 버린다(저장하지 않는다).
 
 
 @router.patch("/me")
 def patch_me(body: ProfileUpdate, user: dict = Depends(current_user)):
-    """표시 이름·나이·기본 시장 변경. 이메일은 로그인 식별자라 여기서 바꾸지 않는다."""
+    """닉네임·기본 시장 변경. 이메일은 로그인 식별자라 여기서 바꾸지 않는다."""
     name = body.name.strip() if body.name is not None else None
     if name is not None:
         if not name:
@@ -206,15 +203,11 @@ def patch_me(body: ProfileUpdate, user: dict = Depends(current_user)):
         if len(name) > DISPLAY_NAME_MAX:
             raise HTTPException(status_code=400,
                                 detail=f"표시 이름은 {DISPLAY_NAME_MAX}자 이하로 입력해 주세요.")
-    if body.age is not None and not (1 <= body.age <= 120):
-        raise HTTPException(status_code=400, detail="나이는 1~120 사이로 입력해 주세요.")
     if body.default_market is not None and body.default_market not in ("US", "KR"):
         raise HTTPException(status_code=400, detail="시장 값이 올바르지 않습니다.")
-    if (name is None and body.age is None and not body.clear_age
-            and body.default_market is None):
+    if name is None and body.default_market is None:
         raise HTTPException(status_code=400, detail="변경할 내용이 없습니다.")
-    if not users_repo.update_profile(user["uid"], name, body.age, body.clear_age,
-                                     body.default_market):
+    if not users_repo.update_profile(user["uid"], name, default_market=body.default_market):
         raise HTTPException(status_code=400, detail="저장하지 못했습니다.")
     return users_repo.get_user(user["uid"])
 
@@ -253,6 +246,8 @@ def delete_me(user: dict = Depends(current_user)):
 
     result = users_repo.delete_user(uid)
     forget_registration(uid)
+    # 실패 사유(DB 예외 문자열)는 delete_user 가 로그로 남겼다 — 응답에는 싣지 않는다 (§2.3).
+    result.pop("error", None)
     result["firebase_deleted"] = True
 
     if not result.get("deleted"):
@@ -271,9 +266,58 @@ class OAuthTokenIn(BaseModel):
     signup: bool = False
 
 
-class SocialRegisterIn(BaseModel):
-    """소셜 로그인으로 Firebase 인증까지 끝난 사용자가 아이디를 정해 가입을 마친다."""
-    username: str = Field(min_length=1, max_length=100)
+# ── 가입 동의 (2026-12-02) ─────────────────────────────────────────────────────
+# 가입 화면의 필수 확인 두 개 — '만 14세 이상입니다' · '이용약관에 동의합니다'. 화면에서만 막으면
+# 우회할 수 있으므로 가입을 끝내는 두 경로(/signup · /social/register)가 다시 검사한다.
+# 카카오·네이버·구글은 공급자 인증(custom token 발급) 뒤 /social/register 를 거쳐야 users 행이
+# 생기므로 거기서 막히면 가입이 안 된다 — 프론트는 실패하면 방금 만든 인증 계정을 지운다
+# (AuthModal.afterSocialAuth → discardSignIn). 기존 가입자의 로그인은 이 검사를 지나지 않는다.
+#
+# 약관 버전은 프론트 `components/auth/signupConsent.ts` 의 TERMS_VERSION 과 같아야 한다
+# (backend/tests/test_signup_consent.py 가 대조한다). 약관을 고치면 둘을 같이 올린다 —
+# 옛 화면이 옛 버전을 보내면 새로 고침을 안내한다.
+# '개인정보 수집 동의' 체크박스는 두지 않는다: 계정 운영에 필요한 정보는 계약 이행 근거로
+# 처리하고(개인정보 보호법 제15조①4호) 가입 화면 고지·처리방침으로 알린다.
+TERMS_VERSION = "2026-12-02"
+
+
+class ConsentIn(BaseModel):
+    """가입 동의. 값 검사는 `_require_consent` 가 한국어로 한다 — Field 제약은 영문 원시 오류를 낸다."""
+    age14: bool = False
+    terms_version: Optional[str] = None
+
+
+def _require_consent(age14: bool, terms_version: Optional[str]) -> None:
+    """필수 확인이 빠졌으면 400. 통과하면 아무것도 돌려주지 않는다."""
+    if not age14:
+        raise HTTPException(status_code=400,
+                            detail="만 14세 이상만 가입할 수 있습니다. 확인란에 체크해 주세요.")
+    version = (terms_version or "").strip()
+    if not version:
+        raise HTTPException(status_code=400, detail="이용약관에 동의해야 가입할 수 있습니다.")
+    if version != TERMS_VERSION:
+        raise HTTPException(
+            status_code=400,
+            detail="이용약관이 바뀌었습니다. 페이지를 새로 고친 뒤 다시 동의해 주세요.",
+        )
+
+
+def _mask_email(email: Optional[str]) -> str:
+    """로그용 이메일 가림 — 'kimzz@example.com' → 'k***@e***.com'.
+
+    로그(Cloud Logging)에는 이메일 원문을 남기지 않는다 — 보관 기간 동안 그대로 남는 개인정보다.
+    uid 가 있는 자리는 uid 를 쓰고, 이메일밖에 없는 자리(가입 전 조회)만 이 가림을 쓴다.
+    """
+    e = (email or "").strip()
+    if not e:
+        return "(없음)"
+    local, at, domain = e.rpartition("@")
+    if not at:
+        return f"{e[:1]}***"
+    host, dot, tld = domain.rpartition(".")
+    if not dot:
+        host, tld = domain, ""
+    return f"{local[:1]}***@{host[:1]}***{dot}{tld}"
 
 
 def _provider_label(p: Optional[str]) -> str:
@@ -748,6 +792,9 @@ class SignupRequest(BaseModel):
     # 형식 검사는 credentials 모듈이 맡고, 여기서는 과도한 입력만 막는다.
     email:    str = Field(min_length=1, max_length=320)
     password: str = Field(min_length=1, max_length=200)
+    # 가입 동의 — 검사는 _require_consent (ConsentIn 과 같은 두 값)
+    age14:         bool = False
+    terms_version: Optional[str] = None
 
 
 # ── 관리자 예약 계정 ────────────────────────────────────────────────────────────
@@ -902,7 +949,7 @@ def _fb_user_by_email(email: str):
         return None
     except Exception as e:
         logger.error("인증 계정 조회 실패 (%s) — '없음' 으로 취급하지 않는다: %s",
-                     email, e, exc_info=True)
+                     _mask_email(email), e, exc_info=True)
         raise _AuthLookupUnavailable(str(e)) from e
 
 
@@ -940,13 +987,13 @@ def _reconcile_account(email: str) -> Optional[dict]:
             # 로컬(에뮬레이터 포함)에서는 인증 저장소의 '없음' 이 DB 행을 지울
             # 근거가 못 된다 — _may_delete_orphan_db_row 참고. 지우지 않고 막는다.
             logger.warning(
-                "인증 저장소에 없는 DB 행이지만 지우지 않는다 (%s, 로컬이거나 예약 주소). "
-                "에뮬레이터를 다시 띄웠다면 ./seed-test-user.sh 를 실행하세요.", email)
+                "인증 저장소에 없는 DB 행이지만 지우지 않는다 (uid=%s, 로컬이거나 예약 주소). "
+                "에뮬레이터를 다시 띄웠다면 ./seed-test-user.sh 를 실행하세요.", row["uid"])
             raise HTTPException(
                 status_code=409,
                 detail="이미 가입된 이메일입니다. 기존 계정으로 로그인해 주세요.",
             )
-        logger.warning(f"인증 계정 없는 DB 행 정리: {email}")
+        logger.warning(f"인증 계정 없는 DB 행 정리: uid={row['uid']}")
         users_repo.delete_user(row["uid"])
         forget_registration(row["uid"])
         return None
@@ -960,7 +1007,7 @@ def _reconcile_account(email: str) -> Optional[dict]:
         # 정리는 DB 와 인증이 짝을 이루는 운영에서만 한다.
         if not _IS_MANAGED_RUNTIME and not _LOCAL_MAY_DELETE_AUTH:
             logger.warning(
-                f"로컬 실행이라 인증 계정을 지우지 않는다: {email} (운영 계정일 수 있음). "
+                f"로컬 실행이라 인증 계정을 지우지 않는다: uid={fb_user.uid} (운영 계정일 수 있음). "
                 f"이 계정을 정말 지우려면 LOCAL_ALLOW_AUTH_DELETE=true 로 실행하거나, "
                 f"에뮬레이터(FIREBASE_AUTH_EMULATOR_HOST)를 쓰세요."
             )
@@ -970,12 +1017,12 @@ def _reconcile_account(email: str) -> Optional[dict]:
                        "로컬 개발에서는 다른 이메일로 가입하거나 인증 에뮬레이터를 사용해 주세요.",
             )
 
-        logger.warning(f"가입 기록 없는 인증 계정 정리: {email}")
+        logger.warning(f"가입 기록 없는 인증 계정 정리: uid={fb_user.uid}")
         try:
             from firebase_admin import auth as fb_auth
             fb_auth.delete_user(fb_user.uid)
         except Exception as e:
-            logger.error(f"고아 인증 계정 삭제 실패 {email}: {e}")
+            logger.error(f"고아 인증 계정 삭제 실패 uid={fb_user.uid}: {e}")
             # 지우지 못했으면 가입도 못 한다 — 조용히 넘어가면 원인 모를 실패가 된다.
             raise HTTPException(
                 status_code=503,
@@ -995,6 +1042,8 @@ def signup(body: SignupRequest):
     for ok, reason in (validate_email(body.email), validate_password(body.password)):
         if not ok:
             raise HTTPException(status_code=400, detail=reason)
+    # 무엇이든 만들거나 지우기(_reconcile_account) 전에 필수 확인부터 본다.
+    _require_consent(body.age14, body.terms_version)
 
     email = body.email.strip().lower()
     # 관리자 계정은 회원가입으로 만들 수 없다 — 시드 스크립트로만 생성된다.
@@ -1019,12 +1068,13 @@ def signup(body: SignupRequest):
     except Exception as e:
         if "EMAIL_EXISTS" in str(e).upper() or "ALREADY_EXISTS" in str(e).upper():
             raise HTTPException(status_code=409, detail="이미 가입된 이메일입니다.")
-        logger.error(f"가입 실패 ({email}): {e}")
+        logger.error(f"가입 실패 ({_mask_email(email)}): {e}")
         raise HTTPException(status_code=400, detail="가입에 실패했습니다. 입력값을 확인해 주세요.")
 
     display = _auto_username(email.split("@")[0], user.uid)
     users_repo.upsert_user(uid=user.uid, email=email, name=display,
-                           provider="password", email_verified=False, username=display)
+                           provider="password", email_verified=False, username=display,
+                           terms_version=TERMS_VERSION, age14_confirmed=True)
     if not users_repo.get_user(user.uid):
         # 저장이 실패하면 로그인할 수 없는 반쪽 계정이 남는다 — 되돌린다.
         try:
@@ -1093,16 +1143,16 @@ def login(body: LoginRequest):
             # 에뮬레이터가 재시작돼 비어 있는 동안 로그인하면 행과 보유가 지워진다.
             # 사용자에게는 '가입되지 않은 계정' 이 아니라 사실을 알린다.
             logger.warning(
-                "인증 저장소에 계정이 없어 로그인 불가, DB 행은 보존 (%s). "
+                "인증 저장소에 계정이 없어 로그인 불가, DB 행은 보존 (uid=%s). "
                 "로컬이라면 인증 에뮬레이터가 비어 있는지 확인하고 "
-                "./seed-test-user.sh 를 실행하세요.", email)
+                "./seed-test-user.sh 를 실행하세요.", account["uid"])
             raise HTTPException(
                 status_code=503,
                 detail="인증 저장소에서 이 계정을 찾을 수 없습니다. "
                        "로컬 개발 중이라면 ./seed-test-user.sh 로 계정을 다시 등록하세요.",
             )
         if fb_user is None:
-            logger.warning(f"인증 계정 없는 DB 행 정리(로그인 시도): {email}")
+            logger.warning(f"인증 계정 없는 DB 행 정리(로그인 시도): uid={account['uid']}")
             users_repo.delete_user(account["uid"])
             forget_registration(account["uid"])
             raise HTTPException(
@@ -1119,15 +1169,20 @@ def login(body: LoginRequest):
 
 
 @router.post("/social/register")
-def social_register(user: dict = Depends(verified_user)):
-    """구글·카카오 인증을 마친 계정의 가입 완료 처리.
+def social_register(user: dict = Depends(verified_user), body: Optional[ConsentIn] = None):
+    """구글·카카오·네이버 인증을 마친 계정의 가입 완료 처리.
 
     Firebase 인증만으로는 가입이 아니다. 여기서 users 행을 만들어야 비로소
     서비스에 접근할 수 있다. 표시용 이름은 이메일에서 자동으로 만든다 —
     가입 단계를 늘리지 않기 위해서다.
+
+    본문에 가입 동의(`{"age14": true, "terms_version": "<버전>"}`)가 있어야 한다. 본문이 없으면
+    (옛 화면) 동의가 없는 것으로 보고 400 — 한국어 문구를 위해 본문을 선택으로 받고 직접 검사한다.
     """
     if is_registered(user["uid"]):
         raise HTTPException(status_code=409, detail="이미 가입된 계정입니다. 로그인해 주세요.")
+    consent = body or ConsentIn()
+    _require_consent(consent.age14, consent.terms_version)
 
     email = (user.get("email") or "").strip().lower() or None
 
@@ -1159,6 +1214,7 @@ def social_register(user: dict = Depends(verified_user)):
         uid=user["uid"], email=email, name=nickname,
         provider=provider, email_verified=user.get("email_verified", False),
         photo_url=user.get("picture"), username=display,
+        terms_version=TERMS_VERSION, age14_confirmed=True,
     )
     if not users_repo.get_user(user["uid"]):
         raise HTTPException(status_code=409, detail="이미 가입된 이메일입니다.")

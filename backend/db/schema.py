@@ -32,8 +32,12 @@ logger = logging.getLogger(__name__)
 
 _DDL = """
 -- 사용자 테이블
---   id = Firebase UID. 비밀번호는 저장하지 않는다 (Firebase Auth 가 관리).
---   최소 식별 정보만 보관: 이메일 + 표시이름. 그 외 개인정보는 수집하지 않는다.
+--   id = Firebase UID. 비밀번호는 저장하지 않는다 (Firebase Auth 가 관리 — 이메일 가입·로그인 때
+--   서버를 거쳐 Firebase 로 전달만 된다).
+--   보관하는 개인정보: 이메일(카카오는 없을 수 있음) · 닉네임(name) · 아이디(username) · 가입 공급자
+--   · 이메일 인증 여부 · 프로필 사진 주소(소셜 가입, 메뉴 아바타) · 가입·마지막 로그인 시각 · 기본 시장
+--   · 약관 동의 기록 · 만 14세 확인 시각. 가입 화면 고지(AuthModal)·개인정보 처리방침과 같아야 한다 —
+--   컬럼을 늘리면 그 둘도 고친다.
 CREATE TABLE IF NOT EXISTS users (
     id          TEXT PRIMARY KEY,
     name        TEXT,
@@ -46,9 +50,22 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_url     TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS disabled      BOOLEAN DEFAULT FALSE;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS username      TEXT;
--- 닉네임·나이는 가입 후 선택 입력이다. 필수로 두면 가입 단계가 길어지고,
--- 나이는 없어도 서비스가 동작하므로 NULL 을 허용한다.
+-- 나이: 2026-12-02 부터 받지 않는다. 가입 완료 창에서 선택 입력으로 받았지만 쓰는 곳이 한 군데도
+-- 없었다 — 쓰지 않는 개인정보는 받지 않는다(최소 수집, 개인정보 보호법 제16조). 이미 받은 값은
+-- 기동 때마다 비운다(멱등 — 두 번째부터는 0행).
+-- 컬럼을 DROP 하지 않는 이유: 병렬 작업 창들과 배포 중의 옛 인스턴스가 같은 DB 를 쓰는데, 옛 코드의
+-- users_repo.get_user 는 `SELECT ..., age` 를 한다. 컬럼이 사라지면 그 조회가 예외 → None 이 되어
+-- 옛 코드 쪽 로그인 화면이 프로필을 잃는다. 모든 창·배포가 이 커밋 뒤로 넘어간 다음에 DROP 해도 된다.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS age           SMALLINT;
+UPDATE users SET age = NULL WHERE age IS NOT NULL;
+-- 가입 동의 기록 (2026-12-02). 가입 경로(routers/auth 의 signup · social/register)만 채운다.
+--   terms_version      동의한 이용약관 버전 (routers/auth.TERMS_VERSION 과 같은 형식, 예 '2026-12-02')
+--   terms_agreed_at    그 동의 시각
+--   age14_confirmed_at '만 14세 이상입니다' 확인 시각
+-- 이 날 전에 가입한 계정은 셋 다 NULL 이다 — 동의 기록이 없다는 사실 그대로다.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_version      TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_agreed_at    TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS age14_confirmed_at TIMESTAMPTZ;
 -- 관리자 권한. 일반 가입 경로로는 절대 설정되지 않고, 시드 스크립트로만 부여한다.
 -- 권한을 토큰(Firebase custom claims)이 아니라 DB 에 두는 이유는, 토큰은 갱신 전까지
 -- 옛 값을 들고 있어 권한 회수가 즉시 반영되지 않기 때문이다.
@@ -332,7 +349,9 @@ CREATE INDEX IF NOT EXISTS idx_reports_shared_lookup
     ON reports(report_type, subject_key, created_at DESC)
     WHERE scope = 'shared';
 
--- AI 분석 결과 캐시 (사용자별)
+-- AI 분석 결과 캐시 (사용자별 — 지금은 AI 포트폴리오 피드백, routers/macro.py)
+--   보유 종목에서 계산한 내용이라 개인 데이터다. users FK 가 없어 탈퇴 때는 users_repo.delete_user 가
+--   같은 트랜잭션으로 지우고, 만료 행은 수집기가 reports_repo.purge_expired_analysis 로 지운다.
 CREATE TABLE IF NOT EXISTS analysis_cache (
     id              SERIAL PRIMARY KEY,
     user_id         TEXT NOT NULL DEFAULT 'default',

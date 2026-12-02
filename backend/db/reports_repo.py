@@ -291,3 +291,29 @@ def get_analysis(
     except Exception as e:
         logger.error(f"DB get_analysis 실패: {e}")
     return None
+
+
+def purge_expired_analysis() -> Optional[int]:
+    """만료된 analysis_cache 행을 지운다. 지운 행 수, 실패면 None.
+
+    이 테이블은 사용자별 AI 포트폴리오 피드백(보유 종목에서 계산)이라 개인 데이터다. 읽기는
+    `expires_at > NOW()` 로 거르기만 해서, 만료된 행이 지워지지 않고 계속 쌓였다 (2026-12-02 확인).
+    목적이 끝난 개인정보는 지체 없이 파기한다 — 만료 즉시 지운다(유예 없음: 만료 행은 어떤 읽기도
+    쓰지 않는다). 만료 없는 행(expires_at IS NULL)은 `<` 비교가 거짓이라 남는다.
+
+    수집기(db/scheduler._update_daily_prices)가 매 호출 부른다. 실패는 올리지 않는다 — 정리 실패가
+    시세 수집을 멈추면 안 된다. 대신 경고 로그를 남기고 다음 주기에 다시 한다.
+    """
+    if not is_available():
+        return None
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM analysis_cache WHERE expires_at < NOW()")
+                n = cur.rowcount
+        if n:
+            logger.info("만료된 analysis_cache %d행을 지웠다", n)
+        return n
+    except Exception as e:
+        logger.warning(f"analysis_cache 만료 행 정리 실패 (다음 주기에 다시 시도): {e}")
+        return None
