@@ -178,3 +178,35 @@ def next_available_at(user_id: str, hours: int = WINDOW_HOURS) -> Optional[str]:
     except Exception as e:
         logger.error(f"deep_analysis_usage 조회 실패: {e}")
         return None
+
+
+def purge_orphan_usage(hours: int = WINDOW_HOURS) -> Optional[int]:
+    """탈퇴한 사용자(users 에 없는 uid)의 이용 기록 중 할당량 창이 지난 행을 지운다. 지운 행 수, 실패면 None.
+
+    탈퇴(`users_repo.delete_user`)는 창 안의 행을 일부러 남긴다 — 고정 uid(카카오·네이버)가
+    탈퇴→재가입으로 하루 1회 한도를 우회하지 못하게. 그 행은 창이 지나면 판정에 쓰이지 않으므로
+    여기서 지운다(처리방침: 탈퇴 후 최대 24시간 보관). 재가입해 users 행이 다시 생긴 uid 의 행은
+    그 사용자의 기록이라 건드리지 않는다.
+
+    수집기(db/scheduler._update_daily_prices)가 매 호출 부른다. 실패는 올리지 않는다 — 정리 실패가
+    시세 수집을 멈추면 안 된다. 경고를 남기고 다음 주기에 다시 한다.
+    """
+    if not is_available():
+        logger.warning("deep_analysis_usage 정리 건너뜀: DB 미연결 (다음 주기에 다시 시도)")
+        return None
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """DELETE FROM deep_analysis_usage d
+                       WHERE d.used_at < NOW() - (%s * INTERVAL '1 hour')
+                         AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = d.user_id)""",
+                    (hours,),
+                )
+                n = cur.rowcount
+        if n:
+            logger.info("탈퇴 사용자의 지난 AI 이용 기록 %d행을 지웠다", n)
+        return n
+    except Exception as e:
+        logger.warning(f"deep_analysis_usage 정리 실패 (다음 주기에 다시 시도): {e}")
+        return None

@@ -141,8 +141,9 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
     setMailState('checking')
     const id = setTimeout(async () => {
       try {
-        const { data } = await api.get<{ available: boolean; reason: string }>(
-          '/api/auth/email-available', { params: { email: email.trim() } })
+        // 본문(POST)으로 보낸다 — 쿼리(?email=)는 서버 요청 로그에 주소째로 남는다.
+        const { data } = await api.post<{ available: boolean; reason: string }>(
+          '/api/auth/email-available', { email: email.trim() })
         setMailState(data.available ? 'ok' : 'taken')
         setMailReason(data.reason)
       } catch { setMailState('idle') }
@@ -660,6 +661,9 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
                   onChange={(c) => { setConsent(c); if (consentReady(c)) setError('') }}
                   open={noticeOpen}
                   onToggle={() => setNoticeOpen(o => !o)}
+                  // 가입이 진행되는 동안(소셜 팝업 포함)은 바꿀 수 없다 — 버튼을 누른 순간의 값이
+                  // 서버로 가므로, 그 사이 해제한 체크가 화면과 저장 기록을 어긋나게 했다.
+                  disabled={!!busy}
                 />
               )}
 
@@ -752,12 +756,13 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
  * 휴대폰에서 고지가 가입 폼을 덮지 않게.
  */
 function SignupConsentBlock({
-  consent, onChange, open, onToggle,
+  consent, onChange, open, onToggle, disabled = false,
 }: {
   consent: SignupConsent
   onChange: (c: SignupConsent) => void
   open: boolean
   onToggle: () => void
+  disabled?: boolean
 }) {
   const link = 'font-semibold text-[#cbd5e1] underline underline-offset-2 transition hover:text-[#f1f5f9]'
   return (
@@ -796,12 +801,14 @@ function SignupConsentBlock({
           onChange={(v) => onChange({ ...consent, age14: v })}
           label={AGE14_LABEL}
           testId="consent-age14"
+          disabled={disabled}
         />
         <ConsentCheck
           checked={consent.terms}
           onChange={(v) => onChange({ ...consent, terms: v })}
           label={TERMS_LABEL}
           testId="consent-terms"
+          disabled={disabled}
           extra={
             <a href={TERMS_PATH} target="_blank" rel="noopener noreferrer"
                className="ml-1 shrink-0 text-[11px] text-[#7d8ca3] underline underline-offset-2 transition hover:text-[#e2e8f0]">
@@ -815,21 +822,24 @@ function SignupConsentBlock({
 }
 
 function ConsentCheck({
-  checked, onChange, label, extra, testId,
+  checked, onChange, label, extra, testId, disabled = false,
 }: {
   checked: boolean
   onChange: (v: boolean) => void
   label: string
   extra?: React.ReactNode
   testId: string
+  disabled?: boolean
 }) {
   return (
     // 휴대폰은 줄 높이를 40px 로 — 손가락으로 누르기 쉽게 (로그인 상태 유지 체크와 같은 규칙).
     <div className="flex min-h-10 items-center sm:min-h-7">
-      <label className="flex cursor-pointer select-none items-center gap-2 text-xs text-[#cbd5e1] sm:gap-1.5">
+      <label className={`flex select-none items-center gap-2 text-xs text-[#cbd5e1] sm:gap-1.5 ${
+        disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}>
         <input
           type="checkbox"
           checked={checked}
+          disabled={disabled}
           onChange={(e) => onChange(e.target.checked)}
           data-testid={testId}
           className="h-5 w-5 accent-[#10b981] sm:h-3.5 sm:w-3.5"

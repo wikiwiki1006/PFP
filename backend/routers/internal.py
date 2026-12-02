@@ -96,6 +96,15 @@ def collect_prices(
         raise HTTPException(status_code=500, detail="수집 중 오류가 발생했습니다.")
 
     logger.info(f"[{mkt}] 가격 수집 결과: {result}")
+
+    # 탈퇴 중 DB 삭제가 실패해 남은 users 행(인증 계정은 이미 없음)을 찾아 지운다 — 운영에서만,
+    # 프로세스당 한 시간에 한 번. 수집 결과와 무관하므로 실패해도 응답을 바꾸지 않는다(함수가 로그를 남긴다).
+    # db/scheduler 가 아니라 여기서 부르는 이유: 판정 규칙(_may_delete_orphan_db_row·예약 주소)이 라우터에 있다.
+    try:
+        from backend.routers.auth import purge_orphan_user_rows
+        purge_orphan_user_rows()
+    except Exception as e:
+        logger.warning(f"고아 users 행 정리 실패 (다음 주기에 다시): {e}")
     return {**result, "market": mkt}
 
 

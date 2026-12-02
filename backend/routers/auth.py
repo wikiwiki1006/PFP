@@ -26,6 +26,7 @@ from typing import Optional
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from backend.db import users_repo
@@ -212,6 +213,19 @@ def patch_me(body: ProfileUpdate, user: dict = Depends(current_user)):
     return users_repo.get_user(user["uid"])
 
 
+# 탈퇴 중 DB 삭제를 다시 시도하기 전 기다리는 시간(초). 시도는 이 길이 + 1 번이다 —
+# 풀의 순간 고갈·연결 재수립처럼 1~2초면 풀리는 실패를 넘긴다. 요청 스레드에서 자므로 짧게.
+_WITHDRAW_DB_RETRY_DELAYS = (0.5, 1.5)
+
+_WITHDRAW_FAILED = "탈퇴 처리에 실패했습니다. 잠시 후 다시 시도해 주세요."
+# 인증 계정은 지웠는데 DB 행을 못 지운 경우. 로그인은 이미 불가능하다 — 사용자가 다시 시도할
+# 방법은 없으므로(토큰이 더는 검증되지 않는다) 무엇이 일어나는지만 알린다.
+_WITHDRAW_DATA_PENDING = (
+    "로그인 계정은 삭제했지만, 일시적인 오류로 저장된 데이터를 아직 지우지 못했습니다. "
+    "남은 데이터는 자동으로 다시 삭제하며, 그래도 남으면 운영자가 확인해 삭제합니다."
+)
+
+
 @router.delete("/me")
 def delete_me(user: dict = Depends(current_user)):
     """회원 탈퇴 — DB 개인 데이터 + Firebase 계정 모두 삭제.
@@ -220,8 +234,24 @@ def delete_me(user: dict = Depends(current_user)):
     거기부터 없애야 중간에 실패해도 "탈퇴했는데 로그인은 되는" 상태가 생기지 않는다.
     인증 계정을 못 지우면 아무것도 지우지 않고 실패로 끝낸다 — 개인 데이터만
     날아가고 계정 껍데기가 남는 것이 가장 나쁜 결과이기 때문이다.
+
+    그 순서의 대가는 '인증 계정은 지웠는데 DB 삭제가 실패' 하는 반대쪽 틈이다. 예전에는 그때도
+    200 을 줬고 화면은 로그아웃만 했다 — 사용자는 다 지워졌다고 믿는데 보유·거래 기록이 남았다(§2.3).
+    이제 틈을 세 겹으로 좁힌다.
+      ① 인증 계정을 지우기 **전에** DB 를 읽어 본다. 지금 DB 가 죽어 있으면 아무것도 지우지 않고 503.
+      ② 인증 계정을 지운 뒤 DB 삭제가 실패하면 짧게 다시 시도한다(`_WITHDRAW_DB_RETRY_DELAYS`).
+      ③ 그래도 실패하면 logger.error + 503(`account_deleted: true`) 으로 사실대로 알린다. 남은 행은
+         수집기 주기의 `purge_orphan_user_rows` 가 '인증 저장소에 없는 uid' 로 찾아 지운다 —
+         이메일이 없는 카카오 계정은 재가입 정리(_reconcile_account, 이메일 기준)로는 못 찾는다.
     """
     uid = user["uid"]
+
+    # ① 인증 계정을 지운 뒤에야 DB 가 죽어 있다는 걸 알면 되돌릴 수 없다. 먼저 본다.
+    try:
+        users_repo.user_exists(uid)
+    except Exception as e:
+        raise hidden_http_error(logger, f"탈퇴 전 DB 확인 uid={uid}", e,
+                                status_code=503, message=_WITHDRAW_FAILED)
 
     if not init_firebase():
         raise HTTPException(status_code=503, detail="인증 서버를 사용할 수 없습니다.")
@@ -239,22 +269,100 @@ def delete_me(user: dict = Depends(current_user)):
         # 둔 채 아래에서 개인 데이터만 지웠다 — 이 함수 docstring 이 '가장 나쁜
         # 결과' 라고 부르는 바로 그 상태다.
         logger.error(f"Firebase 계정 삭제 실패 {uid}: {e}")
-        raise HTTPException(
-            status_code=503,
-            detail="탈퇴 처리에 실패했습니다. 잠시 후 다시 시도해 주세요.",
-        )
+        raise HTTPException(status_code=503, detail=_WITHDRAW_FAILED)
 
+    # ② 짧게 다시 시도한다. 'error' 가 없는 deleted=False 는 행이 원래 없었다는 뜻(성공)이다.
     result = users_repo.delete_user(uid)
+    for delay in _WITHDRAW_DB_RETRY_DELAYS:
+        if "error" not in result:
+            break
+        logger.warning(f"탈퇴: DB 삭제 실패, {delay}초 뒤 다시 시도 uid={uid}")
+        time.sleep(delay)
+        result = users_repo.delete_user(uid)
     forget_registration(uid)
-    # 실패 사유(DB 예외 문자열)는 delete_user 가 로그로 남겼다 — 응답에는 싣지 않는다 (§2.3).
-    result.pop("error", None)
-    result["firebase_deleted"] = True
 
-    if not result.get("deleted"):
-        # 인증 계정은 이미 사라져 로그인은 불가능하다. 남은 행은 다음 가입 때
-        # _reconcile_account 가 치우므로 탈퇴 자체는 성공으로 본다.
-        logger.warning(f"탈퇴: 인증 계정은 삭제됐으나 DB 행이 남음 uid={uid}")
+    if "error" in result:
+        # ③ 실패 사유(DB 예외 문자열)는 delete_user 가 로그로 남겼다 — 응답에는 싣지 않는다 (§2.3).
+        logger.error(f"탈퇴: 인증 계정은 삭제됐으나 DB 행 삭제 실패 — 정리 작업이 다시 지운다 uid={uid}")
+        return JSONResponse(status_code=503, content={
+            "detail": _WITHDRAW_DATA_PENDING, "account_deleted": True,
+        })
+
+    result["firebase_deleted"] = True
     return result
+
+
+# 인증 저장소에 없는 users 행 정리 — 프로세스당 이 간격에 한 번만 실제로 돈다(수집기는 20분마다,
+# 시장별로 부른다). 한 번에 지울 수 있는 상한을 넘으면 아무것도 지우지 않는다(아래 docstring).
+_ORPHAN_SWEEP_INTERVAL_SEC = 3600
+_ORPHAN_SWEEP_MAX_DELETE = 5
+_orphan_sweep_last = -float("inf")
+
+
+def purge_orphan_user_rows(*, force: bool = False) -> Optional[int]:
+    """Firebase 인증 계정이 없는 users 행을 지운다. 지운 수, 건너뛰었거나 실패면 None.
+
+    탈퇴(`delete_me`)는 인증 계정을 먼저 지운다. 그 뒤 DB 삭제가 실패하면 행(과 CASCADE 로 보유·
+    거래·리포트, 그리고 AI 피드백·잡)이 남는데, 로그인할 수 없으니 사용자가 다시 지울 방법이 없다.
+    이메일이 있는 계정은 같은 이메일로 재가입할 때 `_reconcile_account` 가 치우지만 이메일이 없는
+    카카오 계정은 그 길도 없다. 그래서 수집기(routers/internal.collect_prices)가 주기적으로 찾는다.
+
+    지우는 일이라 **닫힌 쪽**으로 둔다.
+      · `_may_delete_orphan_db_row` 와 같은 조건 — 운영(인증과 DB 가 짝)에서만, 예약 주소는 제외.
+        로컬·에뮬레이터의 '없음' 은 근거가 못 된다(그 함수 docstring).
+      · '없음' 은 Firebase 가 `get_users` 의 not_found 로 **답한** uid 만. 조회가 실패하면 아무것도
+        지우지 않는다.
+      · 한 번에 `_ORPHAN_SWEEP_MAX_DELETE` 를 넘게 '없음' 이 나오면 설정 오류(다른 프로젝트를 보고
+        있다 등)일 수 있다 — 하나도 지우지 않고 logger.error 로 운영자를 부른다.
+    """
+    global _orphan_sweep_last
+    if not _may_delete_orphan_db_row(""):
+        return None                                  # 로컬 — 조용히 건너뛴다 (정상)
+    now = time.monotonic()
+    if not force and now - _orphan_sweep_last < _ORPHAN_SWEEP_INTERVAL_SEC:
+        return None
+    _orphan_sweep_last = now
+
+    try:
+        rows = users_repo.list_account_refs()
+    except Exception as e:
+        logger.warning(f"고아 users 행 정리 건너뜀: 사용자 목록을 읽지 못했다 (다음 주기에 다시): {e}")
+        return None
+    candidates = sorted(uid for uid, email in rows if not _is_reserved(email or ""))
+    if not candidates:
+        return 0
+    if not init_firebase():
+        logger.warning("고아 users 행 정리 건너뜀: Firebase Admin 초기화 실패")
+        return None
+    from firebase_admin import auth as fb_auth
+
+    missing: list[str] = []
+    try:
+        for i in range(0, len(candidates), 100):                 # get_users 한 번에 100개까지
+            res = fb_auth.get_users([fb_auth.UidIdentifier(u) for u in candidates[i:i + 100]])
+            missing += [ident.uid for ident in res.not_found]
+    except Exception as e:
+        logger.warning(f"고아 users 행 정리 건너뜀: 인증 계정 조회 실패 — '없음' 으로 읽지 않는다: {e}")
+        return None
+    if not missing:
+        return 0
+    if len(missing) > _ORPHAN_SWEEP_MAX_DELETE:
+        logger.error(
+            f"고아 users 행 정리 중단: 인증 계정이 없는 행이 {len(missing)}개 — 상한 "
+            f"{_ORPHAN_SWEEP_MAX_DELETE} 을 넘어 설정 오류일 수 있어 지우지 않는다. 직접 확인이 필요하다.")
+        return None
+
+    n = 0
+    for uid in missing:
+        out = users_repo.delete_user(uid)
+        forget_registration(uid)
+        if "error" in out:
+            logger.warning(f"고아 users 행 삭제 실패 (다음 주기에 다시) uid={uid}")
+            continue
+        if out.get("deleted"):
+            n += 1
+            logger.warning(f"인증 계정 없는 users 행 정리(탈퇴 잔해): uid={uid}")
+    return n
 
 
 # ── Naver / Kakao — Custom Token 발급 ─────────────────────────────────────────
@@ -287,8 +395,19 @@ class ConsentIn(BaseModel):
     terms_version: Optional[str] = None
 
 
-def _require_consent(age14: bool, terms_version: Optional[str]) -> None:
-    """필수 확인이 빠졌으면 400. 통과하면 아무것도 돌려주지 않는다."""
+# 동의 필드가 **아예 없는** 요청 — 동의 화면이 생기기 전에 열어 둔 옛 화면(배포 전 탭)이 보낸다.
+# 그 화면에는 체크박스가 없으므로 '확인란에 체크' 를 안내하면 사용자는 없는 칸을 찾는다.
+_OLD_SCREEN = "가입 화면이 바뀌었습니다. 페이지를 새로 고친 뒤 필수 항목에 체크해 주세요."
+
+
+def _require_consent(age14: bool, terms_version: Optional[str], *, fields_sent: bool = True) -> None:
+    """필수 확인이 빠졌으면 400. 통과하면 아무것도 돌려주지 않는다.
+
+    `fields_sent=False` 는 요청에 동의 필드가 하나도 없었다는 뜻이다(옛 화면) — 새로 고침을 안내한다.
+    새 화면은 체크하지 않았어도 `age14` 키를 늘 보낸다(signupConsent.consentPayload).
+    """
+    if not fields_sent:
+        raise HTTPException(status_code=400, detail=_OLD_SCREEN)
     if not age14:
         raise HTTPException(status_code=400,
                             detail="만 14세 이상만 가입할 수 있습니다. 확인란에 체크해 주세요.")
@@ -897,14 +1016,22 @@ def _may_delete_orphan_db_row(email: str) -> bool:
     return _IS_MANAGED_RUNTIME
 
 
-@router.get("/email-available")
-def email_available(email: str):
+class EmailCheckIn(BaseModel):
+    email: str = Field(default="", max_length=320)
+
+
+@router.post("/email-available")
+def email_available(body: EmailCheckIn):
     """이메일 사용 가능 여부 — 가입 폼의 중복 확인용.
+
+    **본문(POST)으로 받는다.** GET 쿼리(`?email=`)였을 때는 입력한 이메일이 요청 주소째로 Cloud Run
+    요청 로그(30일 보관)에 남았다 — 가입을 끝내지 않은 사람의 주소까지. 요청 로그는 본문을 남기지 않는다.
 
     가입 여부를 알려주는 것은 이메일 존재 여부를 노출하는 일이기도 하다.
     다만 가입 폼에서는 어차피 시도하면 알 수 있고, 안내가 없으면 사용자가
     원인을 모른 채 막히므로 여기서는 알려준다.
     """
+    email = body.email
     if _is_reserved(email):
         return {"available": False, "reason": "사용할 수 없는 이메일입니다."}
     ok, reason = validate_email(email)
@@ -1043,7 +1170,8 @@ def signup(body: SignupRequest):
         if not ok:
             raise HTTPException(status_code=400, detail=reason)
     # 무엇이든 만들거나 지우기(_reconcile_account) 전에 필수 확인부터 본다.
-    _require_consent(body.age14, body.terms_version)
+    _require_consent(body.age14, body.terms_version,
+                     fields_sent=bool({"age14", "terms_version"} & body.model_fields_set))
 
     email = body.email.strip().lower()
     # 관리자 계정은 회원가입으로 만들 수 없다 — 시드 스크립트로만 생성된다.
@@ -1176,13 +1304,15 @@ def social_register(user: dict = Depends(verified_user), body: Optional[ConsentI
     서비스에 접근할 수 있다. 표시용 이름은 이메일에서 자동으로 만든다 —
     가입 단계를 늘리지 않기 위해서다.
 
-    본문에 가입 동의(`{"age14": true, "terms_version": "<버전>"}`)가 있어야 한다. 본문이 없으면
-    (옛 화면) 동의가 없는 것으로 보고 400 — 한국어 문구를 위해 본문을 선택으로 받고 직접 검사한다.
+    본문에 가입 동의(`{"age14": true, "terms_version": "<버전>"}`)가 있어야 한다. 본문이 없거나 동의
+    필드가 없으면(옛 화면) 새로 고침을 안내하는 400 — 한국어 문구를 위해 본문을 선택으로 받고 직접 검사한다.
     """
     if is_registered(user["uid"]):
         raise HTTPException(status_code=409, detail="이미 가입된 계정입니다. 로그인해 주세요.")
     consent = body or ConsentIn()
-    _require_consent(consent.age14, consent.terms_version)
+    _require_consent(consent.age14, consent.terms_version,
+                     fields_sent=bool(body is not None and
+                                      {"age14", "terms_version"} & body.model_fields_set))
 
     email = (user.get("email") or "").strip().lower() or None
 

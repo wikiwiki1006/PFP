@@ -168,7 +168,9 @@ def test_the_guards_stay_closed_when_the_database_is_not_configured(monkeypatch)
     assert users_repo.set_admin("anyone", True) is False
     assert users_repo.username_taken("anything") is True
     assert users_repo.touch_login("anyone") is False
-    assert users_repo.delete_user("anyone") == {"deleted": False}
+    # 못 지운 것은 error 키로 알린다 — '원래 없던 행'(error 없음)과 구별해야 탈퇴가 실패를 숨기지 않는다.
+    out = users_repo.delete_user("anyone")
+    assert out["deleted"] is False and "error" in out
 
     # `find_by_email` 만 **값이 아니라 예외**로 닫는다. 이 함수에서는 None 이
     # "그런 계정 없음" 이고, 호출부가 그 답을 근거로 인증 계정을 지운다 —

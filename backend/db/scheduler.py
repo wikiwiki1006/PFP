@@ -545,6 +545,15 @@ def _update_daily_prices(max_tickers: int | None = None, market: str = "US") -> 
     # 만료된 사용자별 AI 피드백 캐시 정리 — 개인 데이터라 만료되면 지운다 (reports_repo 참고).
     from backend.db.reports_repo import purge_expired_analysis
     _run_safe("purge_expired_analysis", purge_expired_analysis)
+    # 보관 기간이 정해진 개인정보 정리 — 처리방침의 기간이 '요청이 올 때' 나 '기동 때' 가 아니라
+    # 이 주기(Cloud Scheduler 20분)로 지켜진다. 각 함수가 실패를 경고로 남기고 None 을 준다.
+    #   · 분석 잡(생성 후 24시간) · 비로그인 IP 기록(24시간) · 탈퇴자의 지난 AI 이용 기록(할당량 창 뒤)
+    from backend.services.job_store import purge_stale_jobs
+    from backend.db.rate_limit_repo import purge_expired as purge_anon_rate_limit
+    from backend.db.usage_repo import purge_orphan_usage
+    _run_safe("purge_stale_jobs", purge_stale_jobs)
+    _run_safe("purge_anon_rate_limit", purge_anon_rate_limit)
+    _run_safe("purge_orphan_usage", purge_orphan_usage)
 
     if market == "KR":
         # 한국 전체 상장목록을 미리 받아 둔다 — 없거나 7일이 지났을 때만 (그 밖에는 DB 조회 한 번).
