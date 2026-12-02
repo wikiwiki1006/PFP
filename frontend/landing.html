@@ -30,7 +30,8 @@
     <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" />
     <link rel="preload" as="image" href="/landing/m-portfolio.webp" type="image/webp" />
-    <script>document.documentElement.classList.add('js')</script>
+    <!-- 첫 그림 전에 배치를 정한다 — 휴대폰 움직임 배치(.m-motion)의 조건은 landing.ts 의 MOTION_QUERY 와 같다 -->
+    <script>(function(d){d.classList.add('js');try{if(matchMedia('(max-width: 899px) and (min-height: 620px) and (prefers-reduced-motion: no-preference)').matches)d.classList.add('m-motion')}catch(e){}})(document.documentElement)</script>
     <link rel="stylesheet" href="/src/landing/landing.css" />
 
     <script type="application/ld+json">
@@ -84,7 +85,7 @@
               <p class="lead">내 계좌가 시장보다 잘하고 있는지, 섹터가 한쪽으로 쏠리진 않았는지, 금리가 바뀌면 무엇이 흔들리는지. 투자하면서 생기는 질문에 근거 있는 답을 드려요.</p>
               <div class="cta-row">
                 <a class="btn btn--dark btn--lg" href="/terminal">시작하기</a>
-                <a class="link-arrow" href="#facts">무엇을 할 수 있나요</a>
+                <a class="link-arrow" href="#p1" data-jump>무엇을 할 수 있나요</a>
               </div>
               <figure class="shot shot--phone"><img src="/landing/m-portfolio.webp" alt="줍줍 포트폴리오 화면 — 총 자산, 기간별 수익률, 지수 비교 차트" width="390" height="844" /></figure>
             </article>
@@ -142,16 +143,6 @@
           </div>
         </div>
         <ol class="scene__dots" aria-hidden="true"><li></li><li></li><li></li><li></li></ol>
-      </section>
-
-      <!-- ═══ 숫자 띠 ═══════════════════════════════════════════════════════ -->
-      <section id="facts" class="facts" aria-label="줍줍 한눈에 보기">
-        <ul class="facts__list">
-          <li data-reveal><strong data-count="9">9</strong><span>명의 AI 분석가가<br />시장 시나리오를 나눠 맡아요</span></li>
-          <li data-reveal><strong data-count="4">4</strong><span>가지 방식으로<br />포트폴리오 비중을 비교해요</span></li>
-          <li data-reveal><strong data-count="8">8</strong><span>개의 시나리오를<br />매주 월요일 새로 준비해요</span></li>
-          <li data-reveal><strong data-count="20">20</strong><span>분마다 S&amp;P 500과<br />한국 대표 350종목을 살펴요</span></li>
-        </ul>
       </section>
 
       <!-- ═══ 장면 2: 전날 브리핑 — 카드가 한 장씩 쌓인다 ═══════════════════════ -->
@@ -378,6 +369,7 @@
 
       <!-- ═══ 다른 점 — 가로로 넘긴다 ═══════════════════════════════════════ -->
       <section id="why" class="why" data-why aria-labelledby="why-title">
+        <div class="why__sticky">
         <div class="why__head">
           <p class="kicker kicker--light">다른 점</p>
           <h2 id="why-title">정말 필요한 것만<br />깊게 만들었어요</h2>
@@ -415,6 +407,8 @@
               <p>달러와 원을 한 저울에 올리지 않아요. 지수·통화·변동성 지수·금리·거래 시간까지 시장별로 따로 계산하고 표시해요.</p>
             </li>
           </ol>
+        </div>
+        <div class="why__bar" aria-hidden="true"><span data-why-bar></span></div>
         </div>
       </section>
 
