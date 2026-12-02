@@ -12,6 +12,8 @@ import TimingEngine from './pages/TimingEngine'
 import LensReport from './pages/LensReport'
 import KakaoCallback from './pages/KakaoCallback'
 import NaverCallback from './pages/NaverCallback'
+import Privacy from './pages/policies/Privacy'
+import Terms from './pages/policies/Terms'
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -54,6 +56,10 @@ export default function App() {
 
               {/* 공개 시장 데이터 */}
               <Route path="timing" element={<TimingEngine />} />
+
+              {/* 정책 문서 — 로그인 없이 열린다 (개인정보 보호법 시행령 제31조②: 홈페이지에 계속 게재) */}
+              <Route path="privacy" element={<Privacy />} />
+              <Route path="terms" element={<Terms />} />
             </Route>
           </Routes>
         <TourOverlay />

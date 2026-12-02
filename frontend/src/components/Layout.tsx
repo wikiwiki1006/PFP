@@ -11,8 +11,12 @@ import RouteErrorBoundary from './RouteErrorBoundary'
 import { useEffect, useLayoutEffect, useRef } from 'react'
 import { startMotionObserver } from '@/lib/revealObserver'
 import { titleForPath } from '@/lib/seoRoutes'
+import { OPERATOR, PRIVACY_PATH, TERMS_PATH } from '@/lib/operator'
 
 const DEFAULT_TITLE = '줍줍(ZOOPZOOP) | 주식 포트폴리오 관리·수익률 분석'
+
+/** 앱 하단 공통 AI 사전고지 한 문장. */
+const AI_NOTICE = '이 서비스는 생성형 AI 를 활용해 분석·리포트를 만들며, AI 가 만든 결과물에는 그 사실을 표시합니다.'
 
 // short 는 모바일 하단 탭에서 쓴다. 긴 이름은 탭 다섯 개가 나란히 놓이면
 // 줄바꿈되거나 잘려서 오히려 못 읽게 된다.
@@ -154,6 +158,17 @@ export default function Layout() {
               (Disclaimer.tsx 참고). */}
           <div className="border-t border-[#1e2d40] bg-[#060b14] px-3 py-3">
             <Disclaimer />
+            {/* AI 사전고지 (AI 기본법 제31조①, 시행령 제23조①2호: 화면 표시). DISCLAIMER_TEXT 는
+                백엔드 사본(disclaimer.py)과 글자 단위로 같아야 해서 거기에 붙이지 않고 따로 한 줄로 둔다. */}
+            <p className="mt-1 text-[10px] leading-relaxed text-[#475569]">{AI_NOTICE}</p>
+            {/* 정책 링크 — '개인정보 처리방침' 은 굵게·밝게 다른 링크와 구별한다 (표준 개인정보 보호지침 제20조①). */}
+            <nav aria-label="정책·문의" className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+              <Link to={PRIVACY_PATH} className="font-bold text-[#e2e8f0] hover:text-[#10b981]">개인정보 처리방침</Link>
+              <Link to={TERMS_PATH} className="text-[#94a3b8] hover:text-[#10b981]">이용약관</Link>
+              <a href={`mailto:${OPERATOR.email}`} className="text-[#94a3b8] hover:text-[#10b981]">
+                문의 {OPERATOR.email}
+              </a>
+            </nav>
           </div>
         </main>
 

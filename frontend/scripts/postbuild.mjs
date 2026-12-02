@@ -12,6 +12,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ROUTE_META, SITE_URL } from '../src/lib/seoRoutes.ts'
+import { OPERATOR, PRIVACY_PATH, TERMS_PATH } from '../src/lib/operator.ts'
 
 const dist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist')
 const read = (f) => fs.readFileSync(path.join(dist, f), 'utf8')
@@ -22,6 +23,13 @@ const app = read('index.html')
 const landing = read('landing.html')
 if (!app.includes('id="root"')) fail('index.html 이 앱 셸이 아니다 (id="root" 없음)')
 if (!landing.includes('id="hero-title"')) fail('landing.html 이 소개 페이지가 아니다')
+// 소개 페이지는 정적 HTML 이라 운영자 이메일을 손으로 적었다 — operator.ts 와 어긋나면 막는다.
+// 처리방침 링크가 빠져도 막는다 (개인정보 보호법 시행령 제31조②: 홈페이지에 계속 게재).
+if (!landing.includes(`mailto:${OPERATOR.email}`)) fail(`landing.html 푸터의 문의 이메일이 operator.ts(${OPERATOR.email})와 다르다`)
+for (const p of [PRIVACY_PATH, TERMS_PATH]) {
+  if (!landing.includes(`href="${p}"`)) fail(`landing.html 푸터에 ${p} 링크가 없다`)
+  if (!ROUTE_META.some((r) => r.path === p)) fail(`seoRoutes.ts 에 ${p} 가 없다 — 직접 주소로 열 때의 제목·설명이 빠진다`)
+}
 
 write('app.html', app)
 write('index.html', landing)

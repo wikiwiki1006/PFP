@@ -429,6 +429,13 @@
           <span>ZOOPZOOP · 줍줍</span>
         </div>
         <p class="footer__legal">본 서비스 운영자는 금융투자업자가 아니며 개별적인 투자 상담과 자금운용이 불가능합니다. 제공 정보는 매매 권유가 아닌 투자 참고 자료이며, 투자 시 원금 손실이 발생할 수 있고 그 손실은 투자자에게 귀속됩니다. AI가 작성한 분석에는 AI 생성물임을 표시합니다.</p>
+        <!-- 정책 링크 — '개인정보 처리방침' 은 굵게 구별한다 (표준 개인정보 보호지침 제20조①).
+             문의 이메일은 src/lib/operator.ts 의 OPERATOR.email 과 같아야 한다 (scripts/postbuild.mjs 가 검사). -->
+        <nav class="footer__links" aria-label="정책·문의">
+          <a class="footer__privacy" href="/privacy">개인정보 처리방침</a>
+          <a href="/terms">이용약관</a>
+          <a href="mailto:wikiwiki041006@gmail.com">문의 wikiwiki041006@gmail.com</a>
+        </nav>
         <p class="footer__copy">© 2026 ZOOPZOOP</p>
       </div>
     </footer>
