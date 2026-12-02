@@ -242,9 +242,9 @@ function quantBasis(q: TickerDetailQuant) {
     note: `— ${used.length}/${total} 팩터 (${names})`,
     // 버린 뒷부분을 툴팁에 남기지 않는다. 틀린 주장이라서 뺀 것이지 자리가
     // 없어서 뺀 것이 아니다. 대신 왜 빠졌는지를 적는다.
-    title: `${missing} 는 이 종목에서 구할 수 없어 점수에서 제외했습니다`
-         + ` (남은 팩터로 가중치를 다시 맞춤).`
-         + ` 팩터 집합이 다른 종목끼리는 점수를 직접 비교할 수 없습니다.`,
+    // 가중치를 어떻게 다시 맞췄는지는 적지 않는다 — 읽는 데 필요한 뜻만 (운영자 요청 2026-12-02).
+    title: `${missing} 는 이 종목에서 구할 수 없어 나머지 항목으로만 점수를 냈습니다.`
+         + ` 그래서 다른 종목의 점수와 그대로 비교하기는 어렵습니다.`,
   }
 }
 
@@ -1188,10 +1188,10 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                   {/* 실제로 쓴 거래일 수를 같이 적는다 — 기간 버튼이 바꾸지만 기간과 같지는
                       않다(서버가 최근 1년까지만 쓴다). 그래서 기간 이름이 아니라 히스토그램의
                       표본 수(응답 그대로)를 적는다 — 규칙을 여기서 베끼면 서버와 갈린다. */}
-                  95% VaR (Historical{(() => {
+                  95% VaR{(() => {
                     const n = data.var.return_dist.reduce((a, d) => a + d.count, 0)
-                    return n > 0 ? ` · 최근 ${n}거래일` : ''
-                  })()})
+                    return n > 0 ? ` (최근 ${n}거래일)` : ''
+                  })()}
                 </div>
                 <VarChart dist={data.var.return_dist} var95={data.var.var95} tickSize={T.varTick} textSize={T.row} />
                 {/* 화면 시장의 말로 — 한국 화면에 영어 경고가 나왔다 (QA 2026-11-30) */}
