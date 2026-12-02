@@ -261,6 +261,48 @@ def get_scenario_presets(market: str = Depends(market_param)):
     return scenario_presets.current_presets(market)
 
 
+@router.get("/picks")
+def get_scenario_picks(market: str = Depends(market_param)):
+    """AI PICK — 이번 주 프리셋 8개 + 각 '전체'·'심층 분석' 리포트의 준비 상태 (services/scenario_picks).
+
+    /presets 처럼 로그인 없이 읽는다 — 공용 데이터이고 DB 를 읽을 뿐 외부 호출이 없다.
+    `reports[i][mode]` 는 ready · pending · failed. 기본 프리셋이면 `reports: null`(미리 만든 리포트 없음),
+    상태를 읽지 못했으면 `status_error: true` + `reports: null`.
+    """
+    from backend.services import scenario_picks
+    return scenario_picks.picks_view(market)
+
+
+@router.get("/picks/{idx}/report")
+def get_scenario_pick_report(
+    idx: int,
+    mode: str = "full",
+    set_id: Optional[str] = None,
+    market: str = Depends(market_param),
+):
+    """AI PICK 리포트 하나 (미리 만든 것만 — 여기서 만들지 않는다). 로그인 없이 읽는다.
+
+    `set_id` 는 목록(/picks)에서 받은 세트 — 그 사이 세트가 바뀌었으면 404 로 알린다
+    (다른 시나리오의 리포트를 옛 제목 밑에 보이지 않게).
+    """
+    from backend.services import scenario_picks
+    if mode not in scenario_picks.PICK_MODES:
+        raise HTTPException(status_code=400, detail="모드는 '전체' 또는 '심층 분석' 이어야 합니다.")
+    try:
+        return scenario_picks.get_report(market, idx, mode, sid=set_id)
+    except scenario_picks.PickNotFound as e:
+        detail = {
+            "set_changed": "이번 주 시나리오가 새로 바뀌었습니다. 화면을 새로고침해 주세요.",
+            "no_set": "이번 주 AI PICK 리포트가 아직 없습니다.",
+        }.get(e.reason, "아직 준비 중인 리포트입니다. 잠시 후 다시 확인해 주세요.")
+        raise HTTPException(status_code=404, detail=detail)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="없는 시나리오 번호입니다.")
+    except RuntimeError as e:
+        log_hidden(logger, f"AI PICK 리포트 조회 ({market}, #{idx}, {mode})", e)
+        raise HTTPException(status_code=503, detail="리포트를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
+
+
 @router.get("/modes")
 def list_modes():
     """사용 가능한 분석 모드 + 모델 목록."""

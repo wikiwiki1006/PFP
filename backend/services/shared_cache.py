@@ -228,6 +228,7 @@ OTHER_CACHE_PREFIXES = [
     "naver_valuation",     # services/kr_valuation — get_common
     "ai_view",             # db/ai_view_cache — `expires_at > NOW()` 로만 읽는다
     "scenario_presets",    # services/scenario_presets — get_common_entries (주간 프리셋, 70일)
+    "scenario_pick_report",  # services/scenario_picks — get_common · `expires_at > NOW()` (AI PICK 리포트, 21일)
 ]
 _PURGE_EVERY = 6 * 3600
 # -inf: 첫 쓰기에서 바로 한 번 돈다. 0.0 이면 monotonic 이 6시간을 넘을 때까지 안 돈다 —

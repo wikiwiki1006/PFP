@@ -160,7 +160,80 @@ def refresh_scenario_presets(
             results.append({"market": mk, "status": "failed"})
 
     logger.info(f"시나리오 프리셋 갱신 결과: {results}")
+
+    # 새 세트를 만든 시장은 남은 시간으로 AI PICK 리포트를 바로 만들기 시작한다 — 나머지는
+    # pregen-scenario-reports 가 잇는다. 이 단계의 실패는 프리셋 갱신의 결과를 바꾸지 않는다.
+    fresh = [r["market"] for r in results if r.get("status") == "generated"]
+    pregen = None
+    if fresh:
+        pregen_deadline = deadline - _PRESET_BUDGET_SECONDS + _PREGEN_BUDGET_SECONDS
+        try:
+            pregen = _run_pregen(fresh, pregen_deadline)
+        except Exception as e:
+            logger.error(f"프리셋 갱신 뒤 AI PICK 사전 생성 실패 ({fresh}): {e}", exc_info=True)
+            pregen = {"status": "error"}
+
     ok = all(r.get("status") in ("generated", "skipped", "busy") for r in results)
     if not ok:
         raise HTTPException(status_code=500, detail="일부 시장의 프리셋을 만들지 못했습니다.")
-    return {"status": "ok", "results": results}
+    return {"status": "ok", "results": results, "pregen": pregen}
+
+
+# ── AI PICK 리포트 사전 생성 ─────────────────────────────────────────────────
+
+# 한 호출의 시간 예산. Cloud Run 요청 한도 600초 · 스케줄러 attempt-deadline(540초 권장)보다 짧게.
+# 한 건을 시작하기 전에 남은 시간이 그 모드의 어림보다 짧으면 시작하지 않으므로, 실제 응답은 대개 이보다 이르다.
+_PREGEN_BUDGET_SECONDS = 500
+
+
+def _run_pregen(markets: list[str], deadline: float) -> dict:
+    import time as _time
+
+    from backend.services import scenario_picks
+    t0 = _time.monotonic()
+    out = scenario_picks.pregenerate(markets, deadline=deadline)
+    # 비용이 큰 경로다 — 몇 개를 몇 초에 만들었는지 남긴다.
+    logger.info(
+        f"AI PICK 사전 생성 {markets}: 생성 {out.get('generated')} · 실패 {out.get('failed')} · "
+        f"끊김 {out.get('interrupted')} · 남음 {out.get('remaining')} · {_time.monotonic() - t0:.0f}초 "
+        f"· {out.get('markets')}")
+    return out
+
+
+@router.post("/pregen-scenario-reports")
+def pregen_scenario_reports(
+    market: str = Query(default="ALL", description="ALL · US · KR"),
+    authorization: Optional[str] = Header(default=None),
+):
+    """이번 주 시나리오 프리셋 8개 × '전체'·'심층 분석' 리포트를 미리 만든다 (AI PICK, Cloud Scheduler).
+
+    **증분이다.** 한 호출은 아직 없는 리포트 중 시간 예산(_PREGEN_BUDGET_SECONDS) 안에서 몇 개만
+    만들고 `remaining` 을 답한다. 스케줄러가 월요일 새벽에 여러 번 부르면 다 채워진다. 다 있으면
+    아무것도 부르지 않는다 (DB 한 번).
+
+    관리자 스위치 `ai_enabled` 가 꺼져 있으면 아무것도 만들지 않고 200 `ai_disabled`.
+    준비 상태를 읽지 못하면(DB) 500 — 모르는 채로 만들면 같은 것을 두 번 만들 수 있다.
+    리포트 하나가 실패해도 200 이다 (실패 수가 응답·로그에) — 다음 호출이 다시 만든다.
+    """
+    _verify_scheduler(authorization)
+
+    import time as _time
+
+    from backend.services.auth import ai_enabled_for
+    from backend.services.markets import normalize
+
+    m = (market or "ALL").strip().upper()
+    markets = ["US", "KR"] if m == "ALL" else [normalize(m)]
+
+    if not ai_enabled_for(None):
+        logger.info("AI PICK 사전 생성 건너뜀 — 관리자 스위치 ai_enabled 꺼짐")
+        return {"status": "ai_disabled", "generated": 0, "remaining": None}
+
+    try:
+        out = _run_pregen(markets, _time.monotonic() + _PREGEN_BUDGET_SECONDS)
+    except Exception as e:
+        logger.error(f"AI PICK 사전 생성 실패 ({markets}): {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="사전 생성 중 오류가 발생했습니다.")
+    if out.get("status") == "db_unavailable":
+        raise HTTPException(status_code=500, detail="DB 를 읽지 못해 만들지 않았습니다.")
+    return out

@@ -1,10 +1,11 @@
-import { useState, useEffect, useRef, useMemo, type KeyboardEvent } from 'react'
+import { useState, useEffect, useRef, useMemo, type KeyboardEvent, type ReactNode } from 'react'
 import { useQuery, useMutation } from '@tanstack/react-query'
-import { Play, ChevronDown, ChevronRight, Download, History, X, Square, Lock } from 'lucide-react'
+import { Play, ChevronDown, ChevronRight, Download, History, X, Square, Lock, PenLine } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import { MARKDOWN_PLUGINS } from '@/lib/markdown'
 import { REPORT_MD_COMPONENTS } from '@/lib/MarkdownTable'
 import LoadingSpinner, { ErrorMessage } from '@/components/LoadingSpinner'
+import InfoTip from '@/components/InfoTip'
 import SuggestionList from '@/components/SuggestionList'
 import { FinancialTips } from '@/components/FinancialTips'
 import { api, getMacroModes, startMacroAnalysis, getMacroJob, cancelMacroJob, getMacroReportHistory, getMacroReportFile, getHoldings, searchTickers } from '@/api'
@@ -19,8 +20,9 @@ import { stringDetail } from '@/components/serverError'
 import { DISCLAIMER_TEXT, AI_LABEL_SCENARIO, AiGeneratedNote } from '@/components/Disclaimer'
 import { MARKETS, type Market } from '@/lib/market'
 import {
-  parseScenarioTickers, resolvePresets, currentToken, replaceCurrentToken, holdingsToInput,
-  type WeeklyPresetsResponse,
+  parseScenarioTickers, resolvePicks, currentToken, replaceCurrentToken, holdingsToInput,
+  PICK_MODES, pickStatusLabel, readyCount,
+  type PicksResponse, type PickMode,
 } from '@/lib/macroScenario'
 import { moveHighlight, pickOnEnter, selectionLabel, type Suggestion } from '@/lib/suggestions'
 import { MACRO_MODE_LABELS, macroModeLabel, prettyReportName, pdfFileName, localDateStamp } from '@/lib/reportHistory'
@@ -66,11 +68,40 @@ const MODE_DESCRIPTIONS: Record<string, string> = {
 }
 
 // 프리셋은 시장마다 다르다. 매주 월요일 00:00 KST 에 서버가 그 주 사건으로 8개씩 만들고
-// (backend/services/scenario_presets.py), 화면은 GET /api/macro/presets 로 읽는다. 만든 세트가
-// 없으면 lib/macroScenario.ts 의 기본 8개다. 한국 화면에 "Fed 긴축 충격" "부채 한도 위기" 가
-// 그대로 나왔던 적이 있다 (ISSUES Q-26, CLAUDE.md §2.1) — 조회 키에 시장을 넣는다.
-const getScenarioPresets = async (): Promise<WeeklyPresetsResponse> =>
-  (await api.get('/api/macro/presets')).data
+// (backend/services/scenario_presets.py), 그 8개마다 '전체'·'심층 분석' 리포트를 미리 만든다
+// (backend/services/scenario_picks.py — AI PICK). 화면은 GET /api/macro/picks 로 8개와 준비 상태를
+// 읽는다. 만든 세트가 없으면 lib/macroScenario.ts 의 기본 8개다 (미리 만든 리포트 없음).
+// 한국 화면에 "Fed 긴축 충격" 이 그대로 나왔던 적이 있다 (ISSUES Q-26, CLAUDE.md §2.1) —
+// 조회 키에 시장을 넣는다 (요청의 market 은 api 인터셉터가 붙인다).
+const getScenarioPicks = async (): Promise<PicksResponse> =>
+  (await api.get('/api/macro/picks')).data
+
+interface PickReport {
+  market: string
+  set_id: string
+  idx: number
+  mode: PickMode
+  mode_label: string
+  title: string | null
+  basis: string | null
+  week_of: string | null
+  generated_at: string | null
+  tickers: string[]
+  result: MacroAnalysisResult
+}
+
+const getPickReport = async (idx: number, mode: PickMode, setId: string): Promise<PickReport> =>
+  (await api.get(`/api/macro/picks/${idx}/report`, { params: { mode, set_id: setId } })).data
+
+// AI PICK 에서 고른 시나리오·모드 (시장별 sessionStorage — 새로고침해도 같은 리포트).
+const SK_PICK_IDX  = 'macro_pick_idx'
+const SK_PICK_MODE = 'macro_pick_mode'
+const readPickIdx = (): number | null => {
+  const v = marketSession.get(SK_PICK_IDX)
+  const n = v == null ? NaN : Number(v)
+  return Number.isInteger(n) && n >= 0 ? n : null
+}
+const readPickMode = (): PickMode => (marketSession.get(SK_PICK_MODE) === 'deep' ? 'deep' : 'full')
 
 // Agent 8 은 JSON 원문 대신 ImpactTable 표로 렌더링
 const IMPACT_AGENT_ID  = 8
@@ -477,6 +508,78 @@ function buildPdfHtml(
   </body></html>`
 }
 
+// ── 결과 보기 (직접 작성 · AI PICK 공용) ─────────────────────────────────────
+
+function ScenarioResultView({
+  result, eventLabel = '분석 이벤트', extra, onPdf, pdfBusy, testId,
+}: {
+  result: MacroAnalysisResult
+  eventLabel?: string
+  /** 이벤트 칸 아래 한 줄 (AI PICK: 분석 대상 종목). */
+  extra?: ReactNode
+  onPdf?: () => void
+  pdfBusy?: boolean
+  testId?: string
+}) {
+  return (
+    <div className="space-y-4" data-testid={testId}>
+      <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3">
+        <div className="flex items-start justify-between gap-2 mb-1.5">
+          <div className="text-[10px] text-[#4a5568] font-bold tracking-wider">{eventLabel}</div>
+          {onPdf && (
+            <button
+              onClick={onPdf}
+              disabled={pdfBusy}
+              className="btn-secondary px-2.5 py-1 text-[11px] -mt-0.5 max-md:!items-center max-md:!min-h-[36px]"
+            >
+              {pdfBusy
+                ? <span className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />
+                : <Download className="w-3.5 h-3.5" />
+              }
+              PDF
+            </button>
+          )}
+        </div>
+        <p className="text-sm text-[#cbd5e1] leading-relaxed">{result.event}</p>
+        {extra}
+      </div>
+
+      {result.agents && result.agents.length > 0 && (
+        <div>
+          <div className="text-[10px] text-[#4a5568] font-bold tracking-wider mb-2">
+            에이전트 분석 ({result.agents.length}개)
+          </div>
+          <div className="space-y-1.5">
+            {result.agents.map((agent, i) => (
+              <AgentCard
+                key={agent.id ?? i}
+                agent={agent}
+                index={i}
+                tickerImpacts={result.ticker_impacts}
+                verdictCards={result.verdict_cards}
+                legacyImpact={isLegacyScenario(result)}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 결과의 맨 끝 — 에이전트 분석은 전부 LLM 이 쓴다. */}
+      <AiGeneratedNote text={AI_LABEL_SCENARIO} className="pt-2 border-t border-[#1e2d40]" />
+    </div>
+  )
+}
+
+// 설명 문구 — 무엇을 보여 주는지·어떻게 읽는지만 (계산·생성 방식은 적지 않는다).
+const AI_PICK_HELP =
+  '이번 주 시장에서 주목받는 사건을 바탕으로 고른 시나리오 8개입니다. ' +
+  '시나리오마다 리포트를 미리 만들어 두어, 고르면 기다리지 않고 바로 볼 수 있습니다. ' +
+  '‘전체’는 모든 분석 항목을, ‘심층 분석’은 같은 항목을 더 자세히 다룹니다. ' +
+  '종목별 영향은 시장 대표 종목 기준입니다. 실제로 일어난 일이 아니라 가정한 상황입니다.'
+const CUSTOM_HELP =
+  '아직 일어나지 않은 상황을 직접 적으면, 그 상황이 시장과 입력한 종목에 어떤 영향을 줄지 분석합니다. ' +
+  '분석 모드는 다룰 항목의 범위이고, 분석 등급은 같은 항목을 얼마나 자세히 볼지입니다.'
+
 // ── 메인 페이지 ───────────────────────────────────────────────────────────────
 
 export default function MacroScenario() {
@@ -523,13 +626,18 @@ export default function MacroScenario() {
   const [cancelState, setCancelState] = useState<CancelOutcome | null>(null)
 
   const modesQ    = useQuery({ queryKey: ['macro-modes', pageMarket], queryFn: getMacroModes })
-  // 이번 주 프리셋. 못 받으면(오류·로딩 중) 기본 8개를 그린다 — 프리셋은 입력 도우미라
-  // 화면을 막지 않는다. 오류는 작은 문구로 알린다 (조용히 기본값으로 바꾸지 않는다, §2.3).
-  const presetsQ  = useQuery({
-    queryKey: ['macro-presets', pageMarket],
-    queryFn:  getScenarioPresets,
-    staleTime: 10 * 60_000,
+  // AI PICK — 이번 주 프리셋 8개 + 미리 만든 리포트의 준비 상태. 못 받으면(오류·로딩 중) 기본 8개를
+  // 그린다. 오류는 작은 문구로 알린다 (조용히 기본값으로 바꾸지 않는다, §2.3). 준비 중인 리포트가
+  // 있으면 5분마다 다시 본다 — 월요일 새벽에 차례로 채워진다.
+  const picksQ  = useQuery({
+    queryKey: ['macro-picks', pageMarket],
+    queryFn:  getScenarioPicks,
+    staleTime: 60_000,
     retry: 1,
+    refetchInterval: q => {
+      const d = q.state.data as PicksResponse | undefined
+      return d?.reports?.some(r => r.full === 'pending' || r.deep === 'pending') ? 5 * 60_000 : false
+    },
   })
   // 분석 대상은 아래 `tickersRaw` 에 적은 종목이다. '포트폴리오에서 불러오기' 로 보유 종목을
   // 채울 수 있다 (운영자 결정 2026-11-30 — 보유 종목을 입력으로 쓰는 분석 허용).
@@ -566,17 +674,46 @@ export default function MacroScenario() {
     [tickersRaw, pageMarket, parseNames],
   )
   const tickerList = parsedTickers.tickers
-  const presetView = resolvePresets(presetsQ.data, pageMarket)
-  const presets = presetView.presets
-  const chosenPreset = presets.find(p => p.event === event) ?? null
-  // 고른 프리셋의 자세한 문장·근거는 칸 아래에 펼친다 — 같은 프리셋을 다시 누르면 접는다.
-  // 펼침 여부는 '고른 프리셋' 에서 파생한다: 입력란을 고쳐 프리셋과 달라지면 저절로 닫힌다.
-  const [presetCollapsed, setPresetCollapsed] = useState(false)
-  const presetDetail = chosenPreset && !presetCollapsed ? chosenPreset : null
-  const onPresetClick = (p: { event: string }) => {
-    if (p.event === event) { setPresetCollapsed(c => !c); return }
-    setEvent(p.event)
-    setPresetCollapsed(false)
+  const pickView = resolvePicks(picksQ.data, pageMarket)
+  const presets = pickView.presets
+  const pickReady = readyCount(pickView.statuses)
+
+  // ── AI PICK 고르기 ──
+  // 카드를 누르면 아래에 현재상황과 모드(전체·심층 분석)를 펼치고, 준비된 모드면 리포트를 바로 연다.
+  // 같은 카드를 다시 누르면 접는다. 시장마다 따로 기억한다 (§2.1).
+  const [pickIdx, setPickIdx] = useState<number | null>(readPickIdx)
+  const [pickMode, setPickMode] = useState<PickMode>(readPickMode)
+  useEffect(() => { setPickIdx(readPickIdx()); setPickMode(readPickMode()) }, [pageMarket])
+  const choosePick = (i: number) => {
+    const next = pickIdx === i ? null : i
+    setPickIdx(next)
+    if (next == null) marketSession.remove(SK_PICK_IDX)
+    else marketSession.set(SK_PICK_IDX, String(next))
+  }
+  const choosePickMode = (m: PickMode) => {
+    setPickMode(m)
+    marketSession.set(SK_PICK_MODE, m)
+  }
+  const pick = pickIdx != null && pickIdx < presets.length ? presets[pickIdx] : null
+  const pickStatus = pick && pickView.statuses ? pickView.statuses[pickIdx!][pickMode] : null
+  const pickReportQ = useQuery({
+    queryKey: ['macro-pick-report', pageMarket, pickView.setId, pickIdx, pickMode],
+    queryFn:  () => getPickReport(pickIdx!, pickMode, pickView.setId!),
+    enabled:  pickStatus === 'ready' && !!pickView.setId,
+    staleTime: Infinity,
+    retry: 1,
+  })
+  // 늦게 온 이전 시장·이전 선택의 응답은 그리지 않는다.
+  const pickReport = pickStatus === 'ready' && pickReportQ.data
+    && pickReportQ.data.market === pageMarket && pickReportQ.data.idx === pickIdx
+    && pickReportQ.data.mode === pickMode
+    ? pickReportQ.data : null
+
+  // '이 시나리오로 직접 분석하기' — 문장을 아래 직접 작성 칸에 넣고 그쪽으로 옮긴다.
+  const customRef = useRef<HTMLDivElement>(null)
+  const fillCustom = (text: string) => {
+    setEvent(text)
+    customRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
   // ── 분석 대상 칸의 자동완성 ──
@@ -830,8 +967,8 @@ export default function MacroScenario() {
   }
 
   // PDF 다운로드 — 결과 데이터로 라이트모드 HTML을 직접 빌드 후 캡처
-  const downloadPDF = async () => {
-    if (!displayResult) return
+  const downloadPDF = async (target: MacroAnalysisResult | null) => {
+    if (!target) return
     setPdfBusy(true)
     try {
       const [jspdfMod, h2cMod] = await Promise.all([import('jspdf'), import('html2canvas')])
@@ -840,7 +977,7 @@ export default function MacroScenario() {
 
       const dateStr = new Date().toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric' })
       const htmlContent = buildPdfHtml(
-        displayResult, dateStr,
+        target, dateStr,
         t => displayTicker(t, pageNames),
         pageMarket === 'KR' ? '종목' : '티커',
         pageMarket,
@@ -942,12 +1079,168 @@ export default function MacroScenario() {
       )}
 
       {/* 헤더 */}
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <h1 className="text-base font-bold text-[#e2e8f0]">매크로 시나리오 분석</h1>
-          <p className="text-[11px] text-[#4a5568]">발생하지 않았거나 발생할 시나리오를 입력하면 시뮬레이션 결과를 제공합니다.</p>
+      <div>
+        <h1 className="text-base font-bold text-[#e2e8f0]">매크로 시나리오 분석</h1>
+        <p className="text-[11px] text-[#4a5568]">이번 주 주요 시나리오의 리포트를 바로 보거나, 직접 시나리오를 적어 분석할 수 있습니다.</p>
+      </div>
+
+      {/* ── (a) AI PICK · 이번 주 주요 예상 시나리오 ── */}
+      <section data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3" data-testid="ai-pick"
+        data-preset-source={pickView.source}>
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 mb-2.5">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="badge badge-up text-[10px] tracking-wider">AI PICK</span>
+            <h2 className="text-sm font-bold text-[#e2e8f0] whitespace-nowrap">이번 주 주요 예상 시나리오</h2>
+            <InfoTip label="AI PICK 설명" title="AI PICK" testId="info-ai-pick">{AI_PICK_HELP}</InfoTip>
+          </div>
+          <div data-testid="preset-week" className="text-[10px] text-[#64748b]"
+            title={picksQ.data?.generated_at ? `시나리오 생성 ${picksQ.data.generated_at}` : undefined}>
+            {pickView.source === 'generated'
+              ? [picksQ.data?.week_label, picksQ.data && !picksQ.data.current ? '이번 주 갱신 전' : null,
+                 pickReady ? `리포트 ${pickReady.ready}/${pickReady.total} 준비됨` : null,
+                ].filter(Boolean).join(' · ')
+              : '기본 시나리오'}
+          </div>
         </div>
-        <div className="flex items-center gap-2">
+        {picksQ.isError && (
+          <div className="text-[10px] text-[#64748b] mb-2">이번 주 시나리오를 불러오지 못해 기본 시나리오를 보여 줍니다.</div>
+        )}
+        {/* 칸에는 제목과 리포트 준비 상태만. 고르면 현재상황·모드를 아래에 펼친다.
+            고른 칸은 채움색 없이 실선 테두리·굵은 글씨로만 표시한다. */}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+          {presets.map((p, i) => {
+            const selected = pickIdx === i
+            const st = pickView.statuses?.[i]
+            const stText = !st ? null
+              : st.full === 'ready' && st.deep === 'ready' ? '리포트 준비됨'
+              : st.full === 'ready' ? '전체만 준비됨'
+              : st.deep === 'ready' ? '심층 분석만 준비됨'
+              : st.full === 'failed' && st.deep === 'failed' ? '준비하지 못함'
+              : '준비 중'
+            return (
+              <button key={`${i}-${p.label}`} type="button" onClick={() => choosePick(i)}
+                title={p.description}
+                aria-pressed={selected}
+                aria-expanded={selected}
+                aria-controls="pick-detail"
+                data-testid="preset-chip"
+                className={cn(
+                  'min-w-0 text-left px-2.5 py-2 rounded-md border transition-colors text-xs leading-snug break-keep [overflow-wrap:anywhere]',
+                  selected
+                    ? 'border-[#f1f5f9] text-[#f1f5f9] font-bold'
+                    : 'border-[#1e2d40] text-[#94a3b8] font-medium hover:border-[#3d5270] hover:text-[#e2e8f0]'
+                )}>
+                <span className="block">{p.label}</span>
+                {stText && (
+                  <span data-testid="pick-card-status"
+                    className={cn('block mt-1 text-[10px] font-medium',
+                      stText === '리포트 준비됨' ? 'text-[#10b981]' : 'text-[#64748b]')}>
+                    {stText}
+                  </span>
+                )}
+              </button>
+            )
+          })}
+        </div>
+
+        <div id="pick-detail" data-testid="pick-detail" aria-live="polite">
+          {pick && (
+            <div className="mt-3 pt-3 border-t border-[#1e2d40] space-y-3">
+              <div className="space-y-1.5">
+                <div className="text-xs font-semibold text-[#10b981]">{pick.label}</div>
+                {/* 현재상황 — 매주 만든 시나리오는 근거 사건, 기본 시나리오는 짧은 설명. */}
+                {(pick.basis || pick.description) && (
+                  <div className="text-[11px] leading-relaxed">
+                    <span className="font-semibold text-[#94a3b8]">현재상황</span>
+                    <p data-testid="preset-basis" className="mt-0.5 text-[#cbd5e1]">{pick.basis || pick.description}</p>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-end justify-between gap-2">
+                {pickView.statuses ? (
+                  <div>
+                    <div className="text-[10px] text-[#4a5568] font-bold tracking-wider mb-1.5">리포트</div>
+                    <div className="option-row grid grid-cols-2 gap-2 md:flex" role="radiogroup" aria-label="리포트 모드">
+                      {PICK_MODES.map(m => {
+                        const s = pickView.statuses![pickIdx!][m.key]
+                        return (
+                          <button key={m.key} type="button" role="radio" aria-checked={pickMode === m.key}
+                            onClick={() => choosePickMode(m.key)} data-testid={`pick-mode-${m.key}`}
+                            data-status={s}
+                            className={cn(
+                              'chip flex-col !items-start px-3 py-1.5 text-left min-w-[96px] max-md:!min-h-[40px]',
+                              pickMode === m.key && 'chip-on',
+                            )}>
+                            <div className="text-[11px] font-bold whitespace-nowrap">{m.label}</div>
+                            <div className={cn('text-[10px] mt-0.5 leading-tight whitespace-nowrap',
+                              pickMode === m.key ? 'text-[#03130c]' : s === 'ready' ? 'text-[#10b981]' : 'text-[#64748b]')}>
+                              {pickStatusLabel(s)}
+                            </div>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <p data-testid="pick-unavailable" className="text-[11px] text-[#94a3b8]">
+                    {pickView.statusError
+                      ? '리포트 준비 상태를 확인하지 못했습니다. 잠시 후 다시 확인해 주세요.'
+                      : '이 시나리오는 미리 만든 리포트가 없습니다. 직접 분석해 볼 수 있습니다.'}
+                  </p>
+                )}
+                <button type="button" onClick={() => fillCustom(pick.event)} disabled={isRunning}
+                  data-testid="pick-to-custom"
+                  className="text-[11px] text-[#10b981] hover:text-[#34d399] inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 min-h-[40px] md:min-h-0">
+                  <PenLine className="w-3 h-3" />
+                  이 시나리오로 직접 분석하기
+                </button>
+              </div>
+
+              {pickStatus === 'pending' && (
+                <div data-testid="pick-pending" className="note px-3 py-2 text-[11px]">
+                  이 리포트는 아직 준비 중입니다. 준비되면 여기서 바로 볼 수 있습니다.
+                </div>
+              )}
+              {pickStatus === 'failed' && (
+                <div data-testid="pick-failed" className="note note-warn px-3 py-2 text-[11px]">
+                  이번 주에는 이 리포트를 준비하지 못했습니다. ‘이 시나리오로 직접 분석하기’로 분석해 볼 수 있습니다.
+                </div>
+              )}
+              {pickStatus === 'ready' && pickReportQ.isLoading && (
+                <div className="flex items-center gap-2 text-[11px] text-[#64748b] py-2"><LoadingSpinner size="sm" /> 리포트를 불러오는 중...</div>
+              )}
+              {pickStatus === 'ready' && pickReportQ.isError && (
+                <ErrorMessage message={stringDetail(pickReportQ.error) || '리포트를 불러오지 못했습니다.'}
+                  retry={() => { void picksQ.refetch(); void pickReportQ.refetch() }} />
+              )}
+              {pickReport && (
+                <ScenarioResultView
+                  testId="pick-report"
+                  result={pickReport.result}
+                  eventLabel={`시나리오 · ${pickReport.mode_label}`}
+                  onPdf={() => downloadPDF(pickReport.result)}
+                  pdfBusy={pdfBusy}
+                  extra={pickReport.tickers.length > 0 && (
+                    <p className="mt-2 text-[10px] text-[#64748b] leading-relaxed">
+                      종목별 영향 대상(시장 대표 종목): {pickReport.tickers.map(t => displayTicker(t, pageNames)).join(', ')}
+                    </p>
+                  )}
+                />
+              )}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* ── (b) 직접 시나리오 작성하기 ── */}
+      <section ref={customRef} data-reveal data-testid="custom-scenario"
+        className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 space-y-3 scroll-mt-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <h2 className="text-sm font-bold text-[#e2e8f0] whitespace-nowrap">직접 시나리오 작성하기</h2>
+            <InfoTip label="직접 시나리오 작성 설명" title="직접 시나리오 작성" testId="info-custom-scenario">{CUSTOM_HELP}</InfoTip>
+          </div>
           <button
             onClick={() => requireLogin(() => setShowHist(true))}
             disabled={isRunning}
@@ -957,86 +1250,11 @@ export default function MacroScenario() {
             {isAuthed ? <History className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
             과거 레포트
           </button>
-          {displayResult && !isRunning && (
-            <button
-              onClick={downloadPDF}
-              disabled={pdfBusy}
-              className="btn-secondary px-2.5 py-1.5 text-[11px] max-md:!items-center max-md:!min-h-[40px]"
-            >
-              {pdfBusy
-                ? <span className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />
-                : <Download className="w-3.5 h-3.5" />
-              }
-              PDF
-            </button>
-          )}
         </div>
-      </div>
-
-      {/* 프리셋 시나리오 */}
-      <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3" data-testid="scenario-presets"
-        data-preset-source={presetView.source}>
-        <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 mb-2">
-          <div className="text-[10px] text-[#4a5568] font-bold tracking-wider">프리셋 시나리오</div>
-          {/* 매주 만든 세트면 '12월 1주차 주요 예상 시나리오', 기본 8개면 주차 없이. */}
-          <div data-testid="preset-week" className="text-[10px] text-[#64748b]"
-            title={presetView.weekNote && presetsQ.data?.generated_at ? `생성 ${presetsQ.data.generated_at}` : undefined}>
-            {presetView.weekNote ?? '주요 예상 시나리오'}
-          </div>
-          {presetsQ.isError && (
-            <div className="text-[10px] text-[#64748b]">이번 주 프리셋을 불러오지 못해 기본 프리셋을 보여 줍니다.</div>
-          )}
-        </div>
-        {/* 칸에는 제목만. 고르면 자세한 문장·근거를 아래에 펼친다 (운영자 요청 2026-12-02).
-            고른 칸은 채움색 없이 실선 테두리·굵은 글씨로만 표시한다. */}
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-          {presets.map(p => {
-            const selected = event === p.event
-            return (
-              <button key={p.label} type="button" onClick={() => onPresetClick(p)} disabled={isRunning}
-                title={p.description}
-                aria-pressed={selected}
-                aria-expanded={selected && !presetCollapsed}
-                aria-controls="preset-detail"
-                data-testid="preset-chip"
-                className={cn(
-                  'min-w-0 text-left px-2.5 py-2 rounded-md border transition-colors text-xs leading-snug break-keep [overflow-wrap:anywhere] disabled:opacity-40 disabled:cursor-not-allowed',
-                  // 고른 칸은 바탕칠 대신 밝은 실선 테두리 + 굵은 글씨
-                  selected
-                    ? 'border-[#f1f5f9] text-[#f1f5f9] font-bold'
-                    : 'border-[#1e2d40] text-[#94a3b8] font-medium hover:border-[#3d5270] hover:text-[#e2e8f0]'
-                )}>
-                {p.label}
-              </button>
-            )
-          })}
-        </div>
-        <div id="preset-detail" data-testid="preset-detail" aria-live="polite">
-          {presetDetail && (
-            <div className="mt-2.5 pt-2.5 border-t border-[#1e2d40] space-y-1.5">
-              <div className="text-xs font-semibold text-[#10b981]">{presetDetail.label}</div>
-              {/* 프롬프트 문장은 여기 다시 적지 않는다 — 고르면 아래 입력칸에 그대로 들어가 두 번 보였다
-                  (운영자 요청 2026-12-02). 여기에는 '현재상황' 한 줄만: 매주 만든 프리셋은 근거 사건(basis),
-                  근거가 없는 기본 프리셋은 짧은 설명으로 채워 칸이 비지 않게 한다. */}
-              {(presetDetail.basis || presetDetail.description) && (
-                <div className="text-[11px] leading-relaxed">
-                  <span className="font-semibold text-[#94a3b8]">현재상황</span>
-                  <p data-testid="preset-basis" className="mt-0.5 text-[#cbd5e1]">
-                    {presetDetail.basis || presetDetail.description}
-                  </p>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* 이벤트 입력 */}
-      <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3 space-y-3">
         <textarea
           value={event} onChange={e => setEvent(e.target.value)} rows={3}
           readOnly={isRunning}
-          placeholder="매크로 이벤트를 직접 입력하거나 위 프리셋을 선택하세요..."
+          placeholder="아직 일어나지 않은 상황을 직접 적어 보세요. 위 시나리오에서 ‘이 시나리오로 직접 분석하기’를 눌러 채울 수도 있습니다."
           className={cn(
             'w-full bg-[#0b0f1a] border border-[#1e2d40] rounded px-3 py-2 text-sm text-[#e2e8f0] focus:outline-none focus:border-[#10b981] resize-none placeholder-[#374151]',
             isRunning && 'opacity-50 cursor-not-allowed',
@@ -1189,7 +1407,7 @@ export default function MacroScenario() {
             {cancelNote(cancelState, '분석')}
           </div>
         )}
-      </div>
+      </section>
 
       {/* 진행 바 + 금융 용어 캐러셀 (분석 중이고 아직 결과 없을 때만) */}
       {isRunning && !displayResult && (
@@ -1199,38 +1417,14 @@ export default function MacroScenario() {
         </div>
       )}
 
-      {/* 결과 — displayResult가 세팅되는 즉시 표시 */}
-      {displayResult && (
-        <div className="space-y-4">
-
-          <div data-reveal className="bg-[#060b14] border border-[#1e2d40] rounded-lg p-3">
-            <div className="text-[10px] text-[#4a5568] font-bold tracking-wider mb-1.5">분석 이벤트</div>
-            <p className="text-sm text-[#cbd5e1] leading-relaxed">{displayResult.event}</p>
-          </div>
-
-          {displayResult.agents && displayResult.agents.length > 0 && (
-            <div>
-              <div className="text-[10px] text-[#4a5568] font-bold tracking-wider mb-2">
-                에이전트 분석 ({displayResult.agents.length}개)
-              </div>
-              <div className="space-y-1.5">
-                {displayResult.agents.map((agent, i) => (
-                  <AgentCard
-                    key={agent.id ?? i}
-                    agent={agent}
-                    index={i}
-                    tickerImpacts={displayResult.ticker_impacts}
-                    verdictCards={displayResult.verdict_cards}
-                    legacyImpact={isLegacyScenario(displayResult)}
-                  />
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* 결과의 맨 끝 — 에이전트 분석은 전부 LLM 이 쓴다. */}
-          <AiGeneratedNote text={AI_LABEL_SCENARIO} className="pt-2 border-t border-[#1e2d40]" />
-        </div>
+      {/* 직접 작성한 시나리오의 결과 — displayResult가 세팅되는 즉시 표시 */}
+      {displayResult && !isRunning && (
+        <ScenarioResultView
+          testId="custom-report"
+          result={displayResult}
+          onPdf={() => downloadPDF(displayResult)}
+          pdfBusy={pdfBusy}
+        />
       )}
 
       <style>{`
