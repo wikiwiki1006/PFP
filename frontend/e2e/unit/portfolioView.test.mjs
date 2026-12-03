@@ -17,17 +17,15 @@ describe('거래 유형 한글 (P-17)', () => {
   test('코드 → 이름', () => {
     assert.equal(V.tradeTypeLabel('ADD'), '매수')
     assert.equal(V.tradeTypeLabel('SOLD'), '매도')
-    assert.equal(V.tradeTypeLabel('DEPOSIT'), '입금')
-    assert.equal(V.tradeTypeLabel('WITHDRAW'), '출금')
     assert.equal(V.tradeTypeLabel('ADJUST'), '정정')
     assert.equal(V.tradeTypeLabel('UPDATE'), '수량 정정')
-    // 모르는 코드는 지어내지 않는다
+    // 모르는 코드는 지어내지 않는다 — 입금·출금도 이제 모르는 코드다 (현금 개념 삭제 2026-12-03)
     assert.equal(V.tradeTypeLabel('FOO'), 'FOO')
+    assert.equal(V.tradeTypeLabel('DEPOSIT'), 'DEPOSIT')
   })
   test('정정은 손익 색(초록·빨강)이 아니다', () => {
     assert.notEqual(V.tradeTypeColor('ADJUST'), '#10b981')
     assert.notEqual(V.tradeTypeColor('ADJUST'), '#ef4444')
-    assert.notEqual(V.tradeTypeColor('DEPOSIT'), V.tradeTypeColor('SOLD'))
   })
 })
 
@@ -99,22 +97,22 @@ describe('보유 표 정렬 (P-17)', () => {
 })
 
 describe("'기록에서 지우기' 확인 문구 (P-16)", () => {
-  test('돌려받는 현금 · 사라지는 실현손익 · 거래 건수 · 매도 안내', () => {
+  test('사라지는 실현손익 · 거래 건수 · 매도 안내 — 현금 줄은 없다', () => {
     const m = V.deletePreviewMessage(
-      { ticker: 'SPY', cash_restored: 3480, realized_pnl_removed: 653.33, trades_removed: 3 }, 'US')
-    assert.match(m, /현금으로 돌려받는 금액 \$3,480\.00/)
+      { ticker: 'SPY', realized_pnl_removed: 653.33, trades_removed: 3 }, 'US')
     assert.match(m, /함께 사라지는 실현손익 \+\$653\.33/)
     assert.match(m, /지워지는 거래 3건/)
     assert.match(m, /매도/)
+    assert.doesNotMatch(m, /현금/)
   })
-  test('실현손익 계산 불가는 — , 음수 현금은 "빠지는 금액"', () => {
+  test('실현손익 계산 불가는 — (0 으로 위장하지 않는다)', () => {
     const m = V.deletePreviewMessage(
-      { ticker: '005930.KS', cash_restored: -200000, realized_pnl_removed: null, trades_removed: 2 }, 'KR')
-    assert.match(m, /현금에서 빠지는 금액 ₩200,000/)
+      { ticker: '005930.KS', realized_pnl_removed: null, trades_removed: 2 }, 'KR')
     assert.match(m, /실현손익 — \(계산 불가\)/)
   })
   test('미리보기를 못 받았으면 그 사실을 말한다', () => {
     assert.match(V.deletePreviewMessage(null, 'US', true), /미리 계산하지 못했습니다/)
+    assert.doesNotMatch(V.deletePreviewMessage(null, 'US', true), /현금/)
   })
 })
 

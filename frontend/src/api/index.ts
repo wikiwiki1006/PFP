@@ -2,7 +2,7 @@ import axios from 'axios'
 import { getIdToken } from '@/lib/firebase'
 import { getMarket } from '@/lib/market'
 import type {
-  PortfolioMetrics, EquityCurvePoint, HoldingsMap, HoldingDetail, HoldingDeletePreview,
+  PortfolioMetrics, EquityCurve, PeriodReturns, PeriodInterval, HoldingsMap, HoldingDetail, HoldingDeletePreview,
   SectorWeights, Trade, TradeForm, MarketSnapshot, SectorData,
   MacroData, NewsItem, EarningsEvent,
   MarketRegime,
@@ -11,7 +11,6 @@ import type {
   SignalScanResult, SignalScoreResult, TechnicalChartResult, PairsAutoResult,
   TickerDetail, AIOptimizationResult,
 } from '@/types'
-import type { CashFlowTrade } from '@/lib/portfolioInput'
 import type { CloseOnAnswer } from '@/lib/tradeEntry'
 
 // 개발(로컬+LAN): VITE_API_URL 미설정 → undefined → axios 상대경로 → Vite proxy가 /api/* 를 localhost:8000 으로 중계
@@ -80,19 +79,21 @@ export function isAuthError(err: unknown): boolean {
 export const getPortfolioMetrics = async (): Promise<PortfolioMetrics> =>
   (await api.get('/api/portfolio/metrics')).data
 
-export const getEquityCurve = async (): Promise<EquityCurvePoint[]> =>
+/** 종목 수익률 선 그래프 — 그날 보유 종목 평가손익률(%) 과 거래 목록 (포트폴리오 v2). */
+export const getEquityCurve = async (): Promise<EquityCurve> =>
   (await api.get('/api/portfolio/equity-curve')).data
 
+/** 기간별 수익 막대 — 기간마다 보유 종목 시간가중 수익률과 같은 기간 벤치마크 (포트폴리오 v2). */
+export const getPeriodReturns = async (interval: PeriodInterval): Promise<PeriodReturns> =>
+  (await api.get('/api/portfolio/period-returns', { params: { interval } })).data
+
 export interface SetupHolding { ticker: string; q: number; price: number; date: string }
-export interface SetupResult {
-  ok: boolean; holdings: number; invested: number; cash: number
-  seed_deposit: number; first_date: string
-}
-/** 포트폴리오 최초 등록 / 새로 등록. replace=true 면 기존 정보를 지운다. */
+/** 포트폴리오 최초 등록 / 새로 등록. replace=true 면 기존 정보를 지운다.
+ *  현금은 받지 않는다 (2026-12-03 현금 개념 삭제 — 서버 스키마에서도 뺐다). 화면은 응답 본문을 쓰지 않는다. */
 export const setupPortfolio = async (
-  holdings: SetupHolding[], cash: number, replace = false,
-): Promise<SetupResult> =>
-  (await api.post('/api/portfolio/setup', { holdings, cash, replace })).data
+  holdings: SetupHolding[], replace = false,
+): Promise<{ ok: boolean }> =>
+  (await api.post('/api/portfolio/setup', { holdings, replace })).data
 
 export const getHoldings = async (): Promise<HoldingsMap> =>
   (await api.get('/api/portfolio/holdings')).data
@@ -106,20 +107,9 @@ export const getSectorWeights = async (): Promise<SectorWeights> =>
 export const getTrades = async (): Promise<Trade[]> =>
   (await api.get('/api/portfolio/trades')).data
 
-/** `initial_deposit_adjusted` — 최초 입금보다 이른 매수를 넣었을 때 서버가 최초 입금을
- *  그 날짜로 당기고 금액을 늘렸으면 그 결과 (routers/portfolio.py `_add_trade_locked`). */
-export const postTrade = async (trade: TradeForm): Promise<{
-  ok: boolean; record: Trade
-  initial_deposit_adjusted?: { date: string; q: number; previous_date: string; previous_q: number } | null
-}> =>
+/** 매수·매도 기록. 현금이 없으므로 매수는 언제든 기록된다 — 서버는 '보유보다 많이 팔기' 만 막는다. */
+export const postTrade = async (trade: TradeForm): Promise<{ ok: boolean; record: Trade }> =>
   (await api.post('/api/portfolio/trades', trade)).data
-
-/** 현금 입금·출금 — **금액**을 거래 1건으로 보낸다 (`lib/portfolioInput.cashFlowTrade`).
- *  예전에는 '화면 잔고 ± 금액' 을 목표 잔고로 `PUT /holdings/CASH` 에 보냈고, 서버는 자기
- *  잔고와의 차이를 기록했다. 화면 잔고가 낡았으면(다른 기기에서 매도) $500 입금이
- *  $3,000 출금으로 남았다. 잔고 검사(현금 ≥ 0)는 서버의 원장 재생이 한다. */
-export const postCashFlow = async (flow: CashFlowTrade): Promise<{ ok: boolean; record: Trade }> =>
-  (await api.post('/api/portfolio/trades', flow)).data
 
 // 보유 ✎ 정정(PUT /holdings/{ticker})은 화면에서 뺐다 (운영자 결정 2026-11-30) — 고치는 자리는
 // 거래 내역뿐이다 (updateTrade). 서버 엔드포인트는 남아 있다 (옛 클라이언트·스크립트 호환).
@@ -130,7 +120,7 @@ export const addHolding = async (ticker: string, body: { q: number; avg: number;
 export const deleteHolding = async (ticker: string): Promise<void> =>
   { await api.delete(`/api/portfolio/holdings/${ticker}`) }
 
-/** 보유를 '기록에서 지우기' 전에 돌려받는 현금·사라지는 실현손익·지워지는 거래 수 (ISSUES P-16). */
+/** 보유를 '기록에서 지우기' 전에 사라지는 실현손익·지워지는 거래 수 (ISSUES P-16). */
 export const getHoldingDeletePreview = async (ticker: string): Promise<HoldingDeletePreview> =>
   (await api.get(`/api/portfolio/holdings/${ticker}/delete-preview`)).data
 

@@ -35,15 +35,16 @@ export function marketToday(market: Market, now: Date = new Date()): string {
 
 // ── 금액 반올림 ───────────────────────────────────────────────────────────────
 //
-// 등록 마법사의 '최초 입금액' 미리보기가 $15,075.63 인데 서버는 $15,075.62 로
-// 기록했다 (ISSUES P-15). 15,075.625 를 브라우저(`toLocaleString`)는 올리고
+// 등록 마법사의 금액 미리보기가 $15,075.63 인데 서버는 $15,075.62 로
+// 기록했다 (ISSUES P-15 — 그때는 '최초 입금액' 이었다. 현금은 2026-12-03 에 없앴다).
+// 15,075.625 를 브라우저(`toLocaleString`)는 올리고
 // 파이썬 `round` 는 짝수로 내린다. 둘을 맞추려면 **같은 규칙을 같은 값에** 써야
 // 한다 — 규칙은 사사오입(ROUND_HALF_UP, 0 에서 먼 쪽), 값은 사용자가 친 십진수다.
 //
 // 부동소수로 곱하고 더하면 값 자체가 십진수에서 벗어난다 (0.1 + 0.2). 그래서
 // 각 수를 **가장 짧은 십진 표기**(JS `String(x)` = 파이썬 `str(x)`)로 읽어 정수
 // 연산으로 곱하고 더한 뒤 반올림한다. 파이썬으로는
-//     sum(Decimal(str(q)) * Decimal(str(p)) …) + Decimal(str(cash))
+//     sum(Decimal(str(q)) * Decimal(str(p)) …)
 //     .quantize(Decimal('0.01'), ROUND_HALF_UP)
 // 과 같은 값이다 (node·파이썬 대조는 e2e/unit/portfolioInput.test.mjs 주석).
 
@@ -93,16 +94,13 @@ export function roundMoney(x: number, market: Market): number {
   return roundDec(dec(x), moneyDigits(market))
 }
 
-/** Σ(수량 × 단가) + 현금 을 십진수로 계산해 그 시장 자리로 사사오입.
- *  서버의 최초 입금액(`seed_deposit`)과 같은 값을 만든다. */
+/** Σ(수량 × 단가) 를 십진수로 계산해 그 시장 자리로 사사오입 — 등록 마법사의 '매수금 합계'. */
 export function moneyTotal(
   rows: readonly { q: number; price: number }[],
-  cash: number,
   market: Market,
 ): number {
   let acc: Dec = { n: 0n, s: 0 }
   for (const r of rows) acc = add(acc, mul(dec(r.q), dec(r.price)))
-  acc = add(acc, dec(cash || 0))
   return roundDec(acc, moneyDigits(market))
 }
 
@@ -124,7 +122,8 @@ export function parseWholeWon(raw: string): number {
 // ── 원화 입력: 소수점 뒤는 버린다 (ISSUES P-15) ──────────────────────────────
 //
 // 사고: 원화 칸에 "245000.5" 를 치면 ₩2,450,005 — 열 배 — 가 경고 없이 들어갔다 (실측,
-// 마법사 단가·현금 · 거래 단가 · 입출금 · ✎ 평단가 전부). 점을 막거나(onKeyDown) 지우기만
+// 마법사 단가·현금 · 거래 단가 · 입출금 · ✎ 평단가 전부 — 현금 칸들은 2026-12-03 에 없앴다).
+// 점을 막거나(onKeyDown) 지우기만
 // 하면 **점이 사라진 칸에** 뒤의 '5' 가 정수부 끝에 붙는다. 키를 막는 것만으로는 부족하다:
 // 모바일 가상 키보드와 한글 IME 는 keydown 의 key 를 'Unidentified'/'Process' 로 주므로
 // 점이 그대로 input 이벤트로 들어온다.
@@ -228,7 +227,7 @@ function placeWonHint() {
   if (!hintFor.isConnected || document.activeElement !== hintFor) { hideWonHint(hintFor); return }
   const r = hintFor.getBoundingClientRect()
   const h = hintBox.offsetHeight || 24
-  // 아래가 모자라면(하단 거래 바·현금 줄) 칸 위로 띄운다.
+  // 아래가 모자라면(하단 거래 바) 칸 위로 띄운다.
   const below = r.bottom + 4 + h <= window.innerHeight
   hintBox.style.left = `${Math.max(4, Math.min(r.left, window.innerWidth - hintBox.offsetWidth - 4))}px`
   hintBox.style.top = `${below ? r.bottom + 4 : Math.max(4, r.top - h - 4)}px`
@@ -476,26 +475,6 @@ export function priceLookupOutcome<T>(
     if (miss) return { message: miss.message, keepTicker: false, choices: miss.choices }
   }
   return { ...fail, choices: null }
-}
-
-// ── 현금 입출금 ──────────────────────────────────────────────────────────────
-
-/** 현금 입금·출금 거래 — `POST /api/portfolio/trades` 의 몸체. */
-export interface CashFlowTrade {
-  ticker: 'CASH'
-  type: 'DEPOSIT' | 'WITHDRAW'
-  q: number
-  date: string
-}
-
-/** 사용자가 친 **금액** 그대로 거래 한 건으로. 목표 잔고를 만들지 않는다.
- *
- *  예전에는 `화면 잔고 ± 금액` 을 `PUT /holdings/CASH` 의 새 잔고로 보냈다. 서버는 자기
- *  잔고와의 차이를 입금/출금으로 적는데, 화면 잔고는 5분 캐시라 다른 기기에서 매도한 뒤면
- *  낡아 있다 — 화면 $1,000 · 서버 $4,500 에서 $500 입금이 **$3,000 출금**으로 남았다
- *  (2026-11-25 검토). 잔고가 모자란지는 서버의 원장 재생이 본다 (그 시점 현금 ≥ 0). */
-export function cashFlowTrade(kind: 'deposit' | 'withdraw', amount: number, date: string): CashFlowTrade {
-  return { ticker: 'CASH', type: kind === 'withdraw' ? 'WITHDRAW' : 'DEPOSIT', q: amount, date }
 }
 
 /** 등록을 막는 이유 목록. 비어 있으면 보낼 수 있다.

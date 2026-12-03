@@ -3,14 +3,12 @@
  * ────────────────────────────────────
  * 포트폴리오 최초 등록 마법사.
  *
- * 사용자는 "지금 이만큼 갖고 있다"를 입력하지만, 내부 장부는 거래의 누적으로
- * 잔고를 만든다. 그 간극은 서버(/api/portfolio/setup)가 메운다 — 최초 매수일에
- * (매수금 합계 + 현금)을 입금한 것으로 기록해, 매수 시점마다 현금이 모자라
- * 잔고가 음수가 되는 일을 막는다.
+ * 사용자는 "지금 이만큼 갖고 있다"를 입력하고, 서버(/api/portfolio/setup)가 종목마다
+ * 그 매수일에 매수 거래를 기록한다. 등록 전용 경로로 **한 번에** 보낸다 — 한 줄씩
+ * 일반 매매 경로(POST /trades)로 보내면 중간에 실패했을 때 반쪽 등록이 남는다.
  *
- * 그래서 이 화면은 순서를 강제한다: 종목을 먼저 받고, 그 다음 현금을 받는다.
- * 종목 입력 단계에서는 현금이 아직 0이지만 매수를 허용해야 하므로, 일반 매매
- * 경로(POST /trades)를 쓰지 않고 등록 전용 경로로 한 번에 보낸다.
+ * 현금 단계는 없다 (2026-12-03 운영자 결정 — 현금 개념 삭제). 예전에는 2단계에서 현금
+ * 잔고를 받아 '최초 입금' 으로 기록했다. 이제 종목만 받고 바로 등록한다.
  *
  * 종목 한 줄은 **단계식**으로 받는다 (2026-12-02 운영자 요청, 규칙은 lib/tradeEntry.ts):
  *   종목 → 매수일 → 매수 단가 → 수량. 한 번에 한 칸만 열리고, 끝난 단계는 위에 짧은 요약 줄로
@@ -25,7 +23,7 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { X, Plus, Trash2, Loader2, AlertTriangle, ArrowRight, Check, Merge, Pencil } from 'lucide-react'
+import { X, Plus, Trash2, Loader2, AlertTriangle, Check, Merge, Pencil } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { marketSymbol, MARKETS, getMarket, setMarket, type Market } from '@/lib/market'
 import { useMarket } from '@/lib/useMarket'
@@ -121,7 +119,7 @@ const rowDone = (r: Row, today: string) => {
 const NO_SUGGESTIONS: Suggestion[] = []
 
 // 시장 선택 단계. 등록 절차의 일부가 아니라 그 앞에 오는 선택이라 음수로 둔다 —
-// 이렇게 하면 진행 표시(1·2단계)와 하단 버튼의 `step > 0` 조건을 손대지 않아도 된다.
+// 하단 버튼의 `step > 0` 조건이 시장 선택·삭제 확인을 빼고 종목 단계(1)만 가리킨다.
 const MARKET_STEP = -1
 
 /** 금액 표기 — 입력란 라벨에 통화를 명시해 원화로 오해하지 않게 한다. */
@@ -150,7 +148,6 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
   // 종목을 다 넣은 뒤에 시장을 바꾸면 그 입력이 전부 다른 시장 것이 된다.
   const [step, setStep]   = useState(replace ? 0 : MARKET_STEP)
   const [rows, setRows]   = useState<Row[]>(() => [emptyRow(market)])
-  const [cash, setCash]   = useState('')
   const [busy, setBusy]   = useState(false)
   const [error, setError] = useState('')
   const [sug, setSug]     = useState<{ i: number; list: Suggestion[] }>({ i: -1, list: [] })
@@ -180,16 +177,20 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
   if (!open) return null
 
   const today    = marketToday(market)
-  const cashNum  = parseFloat(cash) || 0
   // 보내는 행 = 빈 행을 뺀 전부. 덜 채운 행·확인 안 된 행은 아래 blockers 가 막는다.
   const filled   = rows.filter(r => !isBlankRow(r))
   const blockers = setupBlockers(rows)
   const dups     = duplicateTickers(rows)
-  const canNext  = blockers.length === 0 && dups.length === 0
+  // 못 보내는 이유 하나 (버튼 옆·위에 보인다). 현금이 없으니 종목이 하나도 없으면 등록할 것이 없다.
+  const reasons  = [
+    ...blockers,
+    ...dups.map(d => `${d.label}: 같은 종목이 여러 줄에 있습니다`),
+    ...(filled.length === 0 ? ['종목을 하나 이상 입력해 주세요'] : []),
+  ]
+  const canSubmit = reasons.length === 0
   // 미리보기 금액은 **서버와 같은 반올림**(십진 사사오입)으로 만든다 — 예전에는
   // $15,075.63 이라 보여 주고 $15,075.62 로 기록했다 (ISSUES P-15).
-  const invested = moneyTotal(filled, 0, market)
-  const seedTotal = moneyTotal(filled, cashNum, market)
+  const invested = moneyTotal(filled, market)
 
   const setRow = (i: number, patch: Partial<Row>) =>
     setRows(rs => rs.map((r, k) => (k === i ? { ...r, ...patch } : r)))
@@ -351,10 +352,10 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
         ticker: r.ticker.trim().toUpperCase(),
         q: Number(r.q), price: Number(r.price), date: r.date,
       }))
-      await setupPortfolio(payload, cashNum, withReplace)
+      await setupPortfolio(payload, withReplace)
       onDone()
     } catch (e) {
-      // 보유·현금은 비었는데 옛 거래 기록이 남아 있는 경우 (ISSUES P-6). 예전에는 처음
+      // 보유는 비었는데 옛 거래 기록이 남아 있는 경우 (ISSUES P-6). 예전에는 처음
       // 등록처럼 그대로 진행돼 옛 거래 28건 위에 새 등록이 얹혔다. 지울지 묻는다.
       if (!withReplace && setupConflictCode(e) === 'history_exists') {
         setReplaceAsk(conflictDetail(e) ?? '이 시장에 이전 거래 기록이 남아 있습니다.')
@@ -380,7 +381,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
           `${replaceAsk ?? ''}\n\n` +
           `새로 등록하면 이 시장(${MARKETS[market].label})의 이전 거래 기록이 모두 지워지고 ` +
           '지금 입력한 내용으로 다시 시작합니다. 지운 기록은 되돌릴 수 없습니다.\n' +
-          '이전 기록을 이어서 쓰려면 취소하고 거래 내역에서 매수·입금을 추가하세요.'
+          '이전 기록을 이어서 쓰려면 취소하고 거래 내역에서 매수를 추가하세요.'
         }
         confirmText="지우고 등록"
         onConfirm={() => { setReplaceAsk(null); void submit(true) }}
@@ -397,12 +398,10 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
             <h2 className="text-lg font-semibold text-[#e2e8f0]">
               {replace ? '포트폴리오 새로 등록' : '포트폴리오 등록'}
             </h2>
-            {/* 단계 표시줄이 바로 아래 있으면(1·2단계) 휴대폰에서는 같은 말을 두 번 하지 않는다 */}
-            <p className={cn('mt-0.5 text-xs text-[#4a5568]', step > 0 && 'hidden sm:block [@media(max-height:480px)]:block')}>
+            <p className="mt-0.5 text-xs text-[#4a5568]">
               {step === MARKET_STEP ? '시장 선택'
                 : step === 0 ? '기존 정보 삭제 확인'
-                : step === 1 ? '1단계 · 보유 종목'
-                : '2단계 · 현금 잔고'}
+                : `보유 종목 · ${MARKETS[market].label}`}
             </p>
           </div>
           <button onClick={onClose} aria-label="닫기"
@@ -410,37 +409,6 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
             <X size={18} />
           </button>
         </div>
-
-        {/* 진행 표시 — 몇 단계 중 어디인지 보이지 않으면 사용자는 끝이 안 보인다고 느낀다.
-            0단계(삭제 확인)는 등록 절차가 아니라 경고라 세지 않는다. */}
-        {step > 0 && (
-          <div className="flex flex-shrink-0 items-center gap-2 border-b border-[#1e2d40] px-6 py-3 [@media(max-height:480px)]:hidden">
-            {([[1, '보유 종목'], [2, '현금 잔고']] as const).map(([n, label]) => {
-              const done = step > n
-              const now  = step === n
-              return (
-                <div key={n} className="flex flex-1 items-center gap-2">
-                  <div className={cn(
-                    'flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full text-[11px] font-bold transition-colors',
-                    done ? 'bg-[#10b981] text-white'
-                      : now ? 'bg-[#10b981] text-[#0b0f1a]'
-                      : 'border border-[#2d3f56] text-[#4a5568]',
-                  )}>
-                    {done ? <Check size={13} /> : n}
-                  </div>
-                  <span className={cn('text-[11px] whitespace-nowrap',
-                    now ? 'font-bold text-[#e2e8f0]' : done ? 'font-medium text-[#cbd5e1]' : 'font-medium text-[#4a5568]')}>
-                    {label}
-                  </span>
-                  {n === 1 && (
-                    <div className={cn('h-px flex-1 transition-colors',
-                      step > 1 ? 'bg-[#10b981]' : 'bg-[#1e2d40]')} />
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        )}
 
         <div className="flex-1 overflow-y-auto px-6 py-5">
           {/* ── 0단계: 덮어쓰기 경고 ── */}
@@ -509,7 +477,6 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
               <p className="text-xs leading-relaxed text-[#7d8ca3]">
                 현재 보유 중인 종목을 하나씩 입력해 주세요 — 종목, <span className="text-[#e2e8f0]">매수일</span>,
                 <span className="text-[#e2e8f0]"> 매수 단가({curLabel})</span>, 수량 순서입니다. 단가는 매수일 종가로 채워지며 고칠 수 있습니다.
-                <br />없으면 비워 두고 다음으로 넘어가도 됩니다.
               </p>
 
               {/* 종목 한 건 = 카드 하나. 카드 안은 단계식(종목 → 매수일 → 매수 단가 → 수량) — 한 칸씩
@@ -564,51 +531,6 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
                 <span className="text-[#7d8ca3]">매수금 합계 ({curLabel})</span>
                 <span className="font-mono font-bold text-[#e2e8f0]">{money(invested)}</span>
               </div>
-            </div>
-          )}
-
-          {/* ── 2단계: 현금 ── */}
-          {step === 2 && (
-            <div className="space-y-4">
-              <p className="text-xs leading-relaxed text-[#7d8ca3]">
-                현재 계좌에 남아 있는 <span className="text-[#e2e8f0]">현금 잔고({curLabel})</span>를 입력해 주세요.
-              </p>
-
-              <div>
-                <label className="mb-1.5 block text-[10px] font-bold uppercase tracking-wider text-[#4a5568]">
-                  현금 잔고 ({curLabel})
-                </label>
-                <div className="relative">
-                  <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-[#4a5568]">{marketSymbol(market)}</span>
-                  <input
-                    {...amountInputProps(cash, n => setCash(String(n)), market)} autoFocus
-                    placeholder={market === 'KR' ? '0' : '0.00'}
-                    className="w-full rounded-lg border border-[#1e2d40] bg-[#0d1526] py-3 pl-7 pr-3 font-mono text-lg text-[#e2e8f0] outline-none focus:border-[#10b981]"
-                  />
-                </div>
-              </div>
-
-              {/* 등록 후 장부가 어떻게 기록되는지 미리 보여준다 —
-                  "왜 입금 기록이 생기지?" 라는 의문을 남기지 않기 위해서다. */}
-              <div className="space-y-1.5 rounded-lg border border-[#1e2d40] bg-[#0d1526] px-4 py-3 text-sm">
-                <div className="flex justify-between">
-                  <span className="text-[#7d8ca3]">보유 종목 매수금</span>
-                  <span className="font-mono text-[#cbd5e1]">{money(invested)}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[#7d8ca3]">현금 잔고</span>
-                  <span className="font-mono text-[#cbd5e1]">{money(moneyTotal([], cashNum, market))}</span>
-                </div>
-                <div className="mt-1 flex justify-between border-t border-[#1e2d40] pt-2">
-                  <span className="font-medium text-[#e2e8f0]">최초 입금액으로 기록</span>
-                  {/* 서버가 기록하는 값과 같은 반올림 (ISSUES P-15) */}
-                  <span className="font-mono font-bold text-[#10b981]">{money(seedTotal)}</span>
-                </div>
-                <p className="pt-1 text-[11px] leading-relaxed text-[#4a5568]">
-                  가장 이른 매수일에 이 금액을 입금한 것으로 기록해, 그래프와 수익률이
-                  그 시점부터 계산됩니다.
-                </p>
-              </div>
 
               {error && (
                 <div className="note note-err px-3 py-2 text-xs">
@@ -617,52 +539,48 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
               )}
             </div>
           )}
+
         </div>
 
-        {/* 하단 버튼.
-            휴대폰: 못 넘어가는 이유를 한 줄 전체로 먼저 보이고(잘라내지 않는다), 그 아래
-            [취소 | 다음] 을 한 줄에 둔다. 넓은 화면은 예전처럼 좌우 끝 (모바일 검수 shell-07). */}
+        {/* 하단 버튼 — 종목 단계(1)에서 바로 등록한다 (현금 단계가 없어졌다).
+            휴대폰: 못 보내는 이유를 한 줄 전체로 먼저 보이고(잘라내지 않는다), 그 아래
+            [취소 | 등록 완료] 를 한 줄에 둔다. 넓은 화면은 예전처럼 좌우 끝 (모바일 검수 shell-07).
+            '종목을 하나 이상' 은 오류가 아니라 안내라 회색, 입력 문제는 주황. */}
         {step > 0 && (
           <div className="flex-shrink-0 border-t border-[#1e2d40] px-6 py-4 [@media(max-height:480px)]:py-2">
-            {step === 1 && !canNext && (
-              <p className="mb-2 break-keep text-[11px] leading-relaxed text-[#f59e0b] sm:hidden">
-                {blockers[0] ?? `${dups[0]?.label}: 같은 종목이 여러 줄에 있습니다`}
-                {blockers.length + dups.length > 1 ? ` 외 ${blockers.length + dups.length - 1}건` : ''}
+            {!canSubmit && (
+              <p className={cn('mb-2 break-keep text-[11px] leading-relaxed sm:hidden',
+                blockers.length + dups.length ? 'text-[#f59e0b]' : 'text-[#64748b]')}>
+                {reasons[0]}
+                {reasons.length > 1 ? ` 외 ${reasons.length - 1}건` : ''}
               </p>
             )}
             <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-2 sm:flex sm:justify-between">
             <button
-              onClick={() => (step === 1 ? onClose() : setStep(1))}
+              onClick={onClose}
               className="btn-secondary h-11 whitespace-nowrap px-5 text-sm sm:h-auto sm:px-4 sm:py-2">
-              {step === 1 ? '취소' : '이전'}
+              취소
             </button>
 
-            {step === 1 ? (
-              <div className="flex min-w-0 items-center gap-3">
-                {/* 왜 못 넘어가는지 버튼 옆에 말한다 — 비활성 버튼만 있으면 이유를 모른다. */}
-                {!canNext && (
-                  <span className="hidden min-w-0 truncate text-[11px] text-[#f59e0b] sm:inline"
-                        title={[...blockers, ...dups.map(d => `${d.label}: 같은 종목이 여러 줄`)].join('\n')}>
-                    {blockers[0] ?? `${dups[0]?.label}: 같은 종목이 여러 줄에 있습니다`}
-                    {blockers.length + dups.length > 1 ? ` 외 ${blockers.length + dups.length - 1}건` : ''}
-                  </span>
-                )}
-                <button
-                  onClick={() => { setError(''); setStep(2) }}
-                  disabled={!canNext}
-                  className="btn-primary h-11 w-full flex-shrink-0 whitespace-nowrap px-5 text-sm sm:h-auto sm:w-auto sm:py-2">
-                  다음 <ArrowRight size={15} />
-                </button>
-              </div>
-            ) : (
+            <div className="flex min-w-0 items-center gap-3">
+              {/* 왜 못 보내는지 버튼 옆에 말한다 — 비활성 버튼만 있으면 이유를 모른다. */}
+              {!canSubmit && (
+                <span className={cn('hidden min-w-0 truncate text-[11px] sm:inline',
+                        blockers.length + dups.length ? 'text-[#f59e0b]' : 'text-[#64748b]')}
+                      title={reasons.join('\n')}>
+                  {reasons[0]}
+                  {reasons.length > 1 ? ` 외 ${reasons.length - 1}건` : ''}
+                </span>
+              )}
               <button
+                data-testid="setup-submit"
                 onClick={() => { void submit() }}
-                disabled={busy || (filled.length === 0 && cashNum <= 0)}
-                className="btn-primary h-11 w-full whitespace-nowrap px-5 text-sm sm:h-auto sm:w-auto sm:py-2">
+                disabled={busy || !canSubmit}
+                className="btn-primary h-11 w-full flex-shrink-0 whitespace-nowrap px-5 text-sm sm:h-auto sm:w-auto sm:py-2">
                 {busy ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />}
                 포트폴리오 등록 완료
               </button>
-            )}
+            </div>
             </div>
           </div>
         )}
@@ -747,7 +665,7 @@ function HoldingSteps(p: HoldingStepsProps) {
           <span className="flex min-w-0 flex-1 flex-col">
             <span className="flex min-w-0 items-baseline justify-between gap-2">
               <span className={cn('truncate text-sm font-semibold text-[#e2e8f0]', market !== 'KR' && 'font-mono')}>{label}</span>
-              <span className="flex-shrink-0 font-mono text-sm text-[#cbd5e1]">{money(moneyTotal([row], 0, market), market)}</span>
+              <span className="flex-shrink-0 font-mono text-sm text-[#cbd5e1]">{money(moneyTotal([row], market), market)}</span>
             </span>
             <span className="truncate font-mono text-[11px] text-[#7d8ca3]">
               {row.q}주 × {money(row.price, market)} · {row.date}
@@ -903,7 +821,7 @@ function HoldingSteps(p: HoldingStepsProps) {
         : <div key={step} data-testid={`step-field-${step}`} className="space-y-2">{field(step)}</div>))}
       {active === 'qty' && steps.valid.qty && !steps.confirmed.qty && (
         <p className="pl-1 text-[11px] text-[#64748b]">
-          매수금 {money(moneyTotal([row], 0, market), market)}
+          매수금 {money(moneyTotal([row], market), market)}
         </p>
       )}
     </div>

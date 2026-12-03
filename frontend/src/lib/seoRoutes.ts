@@ -24,7 +24,7 @@ export const ROUTE_META: RouteMeta[] = [
   {
     path: '/terminal',
     title: '포트폴리오 — 수익률·위험 지표 한눈에 | 줍줍 ZOOPZOOP',
-    description: '거래 기록으로 보유 수량·현금·평단가를 계산하고, 시간가중수익률(TWRR)·베타·변동성과 S&P 500·코스피 대비 성과를 보여 주는 주식 포트폴리오 화면이에요.',
+    description: '거래 기록으로 보유 수량·평단가·실현 손익을 계산하고, 보유 종목 수익률 추이와 기간별 S&P 500·코스피 대비 성과·베타를 보여 주는 주식 포트폴리오 화면이에요.',
   },
   {
     path: '/macro',

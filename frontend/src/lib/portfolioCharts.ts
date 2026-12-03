@@ -1,0 +1,307 @@
+/**
+ * lib/portfolioCharts.ts
+ * ──────────────────────
+ * 포트폴리오 화면의 두 그래프(종목 수익률 선 · 기간별 수익 막대)가 쓰는 순수 규칙
+ * (포트폴리오 v2, 운영자 결정 2026-12-03 — 현금 개념 삭제).
+ *
+ *   종목 수익률   그날 보유 종목의 평가손익률(%). 거래한 날에 세로 점선, 그 근처에 마우스를
+ *                 올리면(휴대폰은 톡) 그날 거래 목록 — 매도는 실현 수익률·수익금까지.
+ *   기간별 수익   기간마다 내 보유 종목 수익률 막대 + 같은 기간 벤치마크 막대 둘.
+ *
+ * 화면(React·차트 라이브러리)과 떼어 둔 이유: 거래 묶기·툴팁 줄·막대 행·페이지 같은 규칙을
+ * node 로 잰다 (e2e/unit/portfolioCharts.test.mjs). 여기서는 `@/` 별칭 값 import 를 쓰지 않는다.
+ *
+ * 값이 없으면 null 그대로 둔다 — 0 은 '보합' 이라는 단정이다 (CLAUDE.md §2.3). 화면은 '—'.
+ */
+import { formatMoney, formatPrice, type Market } from './market'
+import { fmtQty, moneyMarketOf } from './portfolioView'
+import type {
+  EquityCurvePoint, EquityCurveTrade, PeriodInterval, PeriodReturns,
+} from '../types'
+
+// ── 공통: 부호 · 퍼센트 ──────────────────────────────────────────────────────
+
+/** 값의 방향 — 색을 고르는 근거. 'na' 는 모름(null·NaN)이고 'flat' 은 정확히 0 이다. */
+export type Tone = 'up' | 'down' | 'flat' | 'na'
+
+export function toneOf(v: number | null | undefined): Tone {
+  if (v == null || !Number.isFinite(v)) return 'na'
+  return v > 0 ? 'up' : v < 0 ? 'down' : 'flat'
+}
+
+/** '+1.23%' · '-0.50%' · '0.00%' · '—'. */
+export function pctText(v: number | null | undefined, digits = 2): string {
+  if (v == null || !Number.isFinite(v)) return '—'
+  return `${v > 0 ? '+' : ''}${v.toFixed(digits)}%`
+}
+
+/** 부호를 통화기호 **앞**에 둔 금액 (`+$160.00` · `-₩3,000`). 0 은 부호 없이. */
+export function signedPrice(v: number | null | undefined, market: Market): string {
+  if (v == null || !Number.isFinite(v)) return '—'
+  const sign = v > 0 ? '+' : v < 0 ? '-' : ''
+  return sign + formatPrice(Math.abs(v), market)
+}
+
+/** 색 — 사이트 규칙 (상승 초록 · 하락 빨강 · 0·모름 회색). 라이트 테마는 한 단계 진하게
+ *  (light-theme.css 가 #10b981 → #059669 · #ef4444 → #dc2626 로 바꾸는 것과 같다).
+ *  SVG·캔버스 색은 그 CSS 치환을 받지 못해 여기서 직접 고른다. */
+export function toneColor(t: Tone, theme: 'light' | 'dark'): string {
+  if (t === 'up') return theme === 'light' ? '#059669' : '#10b981'
+  if (t === 'down') return theme === 'light' ? '#dc2626' : '#ef4444'
+  return theme === 'light' ? '#64748b' : '#94a3b8'
+}
+
+/** 벤치마크 막대 색 — 내 막대(초록·빨강)보다 덜 눈에 띄는 무채색 두 단계. 첫 지수(S&P 500·코스피)는
+ *  진한 회색, 두 번째(NASDAQ·코스닥)는 옅은 회색. 막대·범례·툴팁 점이 같은 값을 쓴다.
+ *  (예전 선 그래프의 비교 지수 선과 같은 생각 — 2026-12 운영자 요청 '시장은 무채색'.) */
+export function benchBarColors(theme: 'light' | 'dark'): { b0: string; b1: string } {
+  return theme === 'light'
+    ? { b0: '#64748b', b1: '#b6c2d2' }
+    : { b0: '#94a3b8', b1: '#475569' }
+}
+
+// ── 종목 수익률: 기간 칩 ─────────────────────────────────────────────────────
+
+export type CurveRange = '1M' | '3M' | '1Y' | 'ALL'
+
+export const CURVE_RANGES: { key: CurveRange; label: string; title: string }[] = [
+  { key: '1M', label: '1M', title: '최근 1개월' },
+  { key: '3M', label: '3M', title: '최근 3개월' },
+  { key: '1Y', label: '1Y', title: '최근 1년' },
+  { key: 'ALL', label: '전체', title: '첫 거래일부터' },
+]
+
+/** 'YYYY-MM-DD' 에서 달력으로 n 달 / n 년 앞. 말일 넘침은 그 달 말일로 (3/31 의 1달 앞 = 2/28).
+ *  날짜는 **시장 현지 날짜 문자열**로 받는다 — UTC 로 자르면 경계가 하루 어긋난다 (P-12). */
+export function shiftDate(day: string, months: number): string {
+  const [y, m, d] = day.slice(0, 10).split('-').map(Number)
+  const total = y * 12 + (m - 1) - months
+  const ny = Math.floor(total / 12), nm = total % 12
+  const last = new Date(Date.UTC(ny, nm + 1, 0)).getUTCDate()
+  const dd = Math.min(d, last)
+  return `${String(ny).padStart(4, '0')}-${String(nm + 1).padStart(2, '0')}-${String(dd).padStart(2, '0')}`
+}
+
+/** 기간 칩의 시작일. 전체는 null. */
+export function rangeStart(range: CurveRange, today: string): string | null {
+  if (range === '1M') return shiftDate(today, 1)
+  if (range === '3M') return shiftDate(today, 3)
+  if (range === '1Y') return shiftDate(today, 12)
+  return null
+}
+
+export function sliceByRange<T extends { date: string }>(points: readonly T[], range: CurveRange, today: string): T[] {
+  const from = rangeStart(range, today)
+  return from == null ? points.slice() : points.filter(p => p.date >= from)
+}
+
+/** 그릴 값이 있는 점이 하나라도 있는가 — 없으면 그래프 대신 안내. */
+export const hasCurveValue = (points: readonly EquityCurvePoint[]): boolean =>
+  points.some(p => p.return_pct != null && Number.isFinite(p.return_pct))
+
+/** 보이는 구간의 마지막 값이 있는 점 (헤더에 쓴다). 없으면 null. */
+export function lastValuePoint(points: readonly EquityCurvePoint[]): EquityCurvePoint | null {
+  for (let i = points.length - 1; i >= 0; i--) {
+    const v = points[i].return_pct
+    if (v != null && Number.isFinite(v)) return points[i]
+  }
+  return null
+}
+
+// ── 종목 수익률: 거래한 날 ───────────────────────────────────────────────────
+
+/** 날짜 → 그날 거래 (서버 순서 그대로). */
+export function tradesByDate(trades: readonly EquityCurveTrade[]): Map<string, EquityCurveTrade[]> {
+  const m = new Map<string, EquityCurveTrade[]>()
+  for (const t of trades) {
+    const day = t.date.slice(0, 10)
+    const list = m.get(day)
+    if (list) list.push(t)
+    else m.set(day, [t])
+  }
+  return m
+}
+
+/** 그날 표식의 종류 — 매수만 · 매도만 · 둘 다. */
+export function tradeDayKind(list: readonly EquityCurveTrade[]): 'buy' | 'sell' | 'both' {
+  const b = list.some(t => t.side === 'BUY'), s = list.some(t => t.side === 'SELL')
+  return b && s ? 'both' : s ? 'sell' : 'buy'
+}
+
+/** 커서 x 에서 가장 가까운 거래일 — `tolerance` 픽셀 안에 있을 때만. 점선 '근처' 의 판정.
+ *  같은 거리면 앞(이른) 날을 고른다. 좌표를 모르는 날(화면 밖)은 null 로 들어온다. */
+export function nearestTradeDay(
+  cursorX: number,
+  days: readonly { date: string; x: number | null }[],
+  tolerance: number,
+): string | null {
+  let best: string | null = null
+  let bestD = Infinity
+  for (const d of days) {
+    if (d.x == null || !Number.isFinite(d.x)) continue
+    const dist = Math.abs(d.x - cursorX)
+    if (dist <= tolerance && dist < bestD) { best = d.date; bestD = dist }
+  }
+  return best
+}
+
+/** 툴팁의 거래 한 줄. 통화는 **티커**가 정한다 (§2.4) — 한국 화면에서 미국 종목도 달러. */
+export interface TradeLine {
+  side: 'BUY' | 'SELL'
+  /** '매수' · '매도' */
+  sideLabel: string
+  name: string
+  /** '3주 × $231.40' */
+  qtyPrice: string
+  /** '$694.20' */
+  amount: string
+  /** 매도만 — '+20.00% · +$160.00'. 계산 불가면 '실현 손익 —'. 매수는 null. */
+  realized: { text: string; tone: Tone } | null
+}
+
+/** 종목 이름 규칙 — 보유 표와 같다: 한국은 이름(코드만으로는 회사를 알 수 없다), 미국은 티커. */
+export function tradeName(t: EquityCurveTrade, market: Market, nameOf: (ticker: string) => string): string {
+  if (market === 'KR') return t.name && t.name !== t.ticker ? t.name : nameOf(t.ticker)
+  return t.ticker
+}
+
+export function tradeLines(
+  list: readonly EquityCurveTrade[],
+  market: Market,
+  nameOf: (ticker: string) => string,
+): TradeLine[] {
+  return list.map(t => {
+    const mk = moneyMarketOf(t.ticker, market)
+    const sell = t.side === 'SELL'
+    let realized: TradeLine['realized'] = null
+    if (sell) {
+      const hasPct = t.realized_pct != null && Number.isFinite(t.realized_pct)
+      const hasPnl = t.realized_pnl != null && Number.isFinite(t.realized_pnl)
+      realized = hasPct || hasPnl
+        ? {
+            text: [hasPct ? pctText(t.realized_pct) : null, hasPnl ? signedPrice(t.realized_pnl, mk) : null]
+              .filter(Boolean).join(' · '),
+            tone: toneOf(hasPnl ? t.realized_pnl : t.realized_pct),
+          }
+        : { text: '실현 손익 —', tone: 'na' }
+    }
+    return {
+      side: t.side,
+      sideLabel: sell ? '매도' : '매수',
+      name: tradeName(t, market, nameOf),
+      qtyPrice: `${fmtQty(t.qty)}주 × ${formatPrice(t.price, mk)}`,
+      amount: formatPrice(t.amount, mk),
+      realized,
+    }
+  })
+}
+
+/** 툴팁 머리 — 그날의 보유 종목 수익률과 평가액·매입원가 (포트폴리오 시장 통화). */
+export function curvePointSummary(p: EquityCurvePoint, market: Market): {
+  date: string; pct: string; tone: Tone; value: string | null; cost: string | null
+} {
+  return {
+    date: p.date,
+    pct: pctText(p.return_pct),
+    tone: toneOf(p.return_pct),
+    value: p.market_value != null && Number.isFinite(p.market_value) ? formatMoney(p.market_value, market) : null,
+    cost: p.cost_basis != null && Number.isFinite(p.cost_basis) ? formatMoney(p.cost_basis, market) : null,
+  }
+}
+
+// ── 기간별 수익 ──────────────────────────────────────────────────────────────
+
+export const PERIOD_INTERVALS: { key: PeriodInterval; label: string }[] = [
+  { key: '1w', label: '1주' },
+  { key: '1m', label: '1달' },
+  { key: '3m', label: '3달' },
+  { key: '6m', label: '6달' },
+]
+
+/** 막대 묶음 한 칸. `b0`·`b1` 은 응답 `benchmarks` 의 순서 — 이름은 그 배열에서 읽는다
+ *  (시장마다 다르다: 미국 S&P 500·NASDAQ, 한국 코스피·코스닥 — 화면이 지어내지 않는다). */
+export interface PeriodBarRow {
+  key: string
+  label: string
+  start: string
+  end: string
+  partial: boolean
+  mine: number | null
+  b0: number | null
+  b1: number | null
+}
+
+const finiteOrNull = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) ? v : null
+
+export function periodBarRows(resp: PeriodReturns | null | undefined): PeriodBarRow[] {
+  if (!resp) return []
+  const [s0, s1] = resp.benchmarks.map(b => b.symbol)
+  // 열쇠에 순번을 넣는다 — 가로축 칸·막대 색 칸을 이 값으로 찾는데, 날짜가 겹치는 응답이 와도
+  // 칸이 섞이지 않게 (같은 열쇠면 축 글자가 전부 첫 칸의 이름이 된다).
+  return resp.periods.map((p, i) => ({
+    key: `${i}|${p.start}~${p.end}`,
+    label: p.label,
+    start: p.start,
+    end: p.end,
+    partial: !!p.partial,
+    mine: finiteOrNull(p.portfolio_pct),
+    b0: s0 == null ? null : finiteOrNull(p.benchmarks?.[s0]),
+    b1: s1 == null ? null : finiteOrNull(p.benchmarks?.[s1]),
+  }))
+}
+
+/** 한 화면에 보일 막대 묶음 — 맨 끝(최근)이 0쪽. 묶음이 많으면 '이전' 으로 넘긴다.
+ *  마지막(가장 오래된) 쪽은 덜 차더라도 맨 앞에서 끊는다 — 같은 기간이 두 쪽에 겹치지 않게. */
+export function periodPage(total: number, pageSize: number, page: number): {
+  from: number; to: number; pages: number; page: number
+} {
+  const size = Math.max(1, Math.floor(pageSize))
+  const pages = Math.max(1, Math.ceil(total / size))
+  const p = Math.min(Math.max(0, Math.floor(page)), pages - 1)
+  const to = Math.max(0, total - p * size)
+  const from = Math.max(0, to - size)
+  return { from, to, pages, page: p }
+}
+
+/** 세로축 — 범위와 눈금. 0 을 반드시 넣고(막대는 0 에서 자란다) 눈금은 0 을 지나는 고른 간격
+ *  (1·2·2.5·5 × 10ⁿ %p). 위아래로 한 칸 이하의 여유. 값이 없으면 ±1%. */
+export function barScale(rows: readonly Pick<PeriodBarRow, 'mine' | 'b0' | 'b1'>[]): {
+  domain: [number, number]; ticks: number[]
+} {
+  const vals = rows.flatMap(r => [r.mine, r.b0, r.b1]).filter((v): v is number => v != null && Number.isFinite(v))
+  const lo0 = Math.min(0, ...vals), hi0 = Math.max(0, ...vals)
+  const span = hi0 - lo0
+  if (!vals.length || span === 0) return { domain: [-1, 1], ticks: [-1, -0.5, 0, 0.5, 1] }
+  const raw = span / 4
+  const mag = 10 ** Math.floor(Math.log10(raw))
+  const step = [1, 2, 2.5, 5, 10].map(k => k * mag).find(s => s >= raw) ?? 10 * mag
+  // 막대 끝이 축 끝에 붙지 않게 — 끝값이 눈금에 딱 맞으면 한 칸 더.
+  const lo = lo0 < 0 ? Math.floor(lo0 / step - 0.15) * step : 0
+  const hi = hi0 > 0 ? Math.ceil(hi0 / step + 0.15) * step : 0
+  const ticks: number[] = []
+  for (let v = lo; v <= hi + step / 2; v += step) ticks.push(+v.toFixed(6))
+  return { domain: [+lo.toFixed(6), +hi.toFixed(6)], ticks }
+}
+
+/** 세로축 범위만 (`barScale().domain`). */
+export const barDomain = (rows: readonly Pick<PeriodBarRow, 'mine' | 'b0' | 'b1'>[]): [number, number] =>
+  barScale(rows).domain
+
+/** 기간 표기 — '2026-10-01 ~ 2026-10-31', 진행 중이면 '2026-12-01 ~ 오늘 (진행 중)'. */
+export function periodRangeText(row: Pick<PeriodBarRow, 'start' | 'end' | 'partial'>): string {
+  return row.partial ? `${row.start} ~ 오늘 (진행 중)` : `${row.start} ~ ${row.end}`
+}
+
+/** 툴팁의 세 줄 — 내 보유 종목 · 벤치마크 둘. 이름은 응답에서. */
+export function periodTooltipLines(
+  row: PeriodBarRow,
+  benchmarks: readonly { symbol: string; label: string }[],
+): { key: 'mine' | 'b0' | 'b1'; name: string; text: string; tone: Tone }[] {
+  const out: { key: 'mine' | 'b0' | 'b1'; name: string; text: string; tone: Tone }[] = [
+    { key: 'mine', name: '내 보유 종목', text: pctText(row.mine), tone: toneOf(row.mine) },
+  ]
+  if (benchmarks[0]) out.push({ key: 'b0', name: benchmarks[0].label, text: pctText(row.b0), tone: toneOf(row.b0) })
+  if (benchmarks[1]) out.push({ key: 'b1', name: benchmarks[1].label, text: pctText(row.b1), tone: toneOf(row.b1) })
+  return out
+}

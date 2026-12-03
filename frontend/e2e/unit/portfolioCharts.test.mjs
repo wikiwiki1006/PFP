@@ -1,0 +1,204 @@
+/**
+ * 포트폴리오 두 그래프의 순수 규칙 — `lib/portfolioCharts.ts` (포트폴리오 v2, 2026-12-03).
+ *
+ *   종목 수익률   기간 칩 자르기(시장 현지 날짜 · 달력 · 말일) · 거래일 묶기 · 점선 '근처' 판정 ·
+ *                 툴팁 거래 줄(이름 규칙 · 통화는 티커 · 매도만 실현 손익, 모르면 '—')
+ *   기간별 수익   응답 → 막대 행(벤치마크는 응답의 순서·이름 · null 은 null) · 쪽 넘김 · 세로축 범위
+ *
+ * 입력은 계약서(portfolio_v2_contract.md)의 응답 예시 모양이다.
+ */
+import assert from 'node:assert/strict'
+import test, { before, describe } from 'node:test'
+
+import { resolveExtensionlessTs } from '../lib/resolveTs.mjs'
+
+let C
+before(async () => {
+  resolveExtensionlessTs()
+  C = await import('../../src/lib/portfolioCharts.ts')
+})
+
+// 계약서 예시 그대로
+const TRADES = [
+  { date: '2026-11-03', ticker: 'AAPL', name: 'Apple', side: 'BUY', qty: 3, price: 231.4,
+    amount: 694.2, realized_pnl: null, realized_pct: null },
+  { date: '2026-11-10', ticker: 'MSFT', name: 'Microsoft', side: 'SELL', qty: 2, price: 480.0,
+    amount: 960.0, realized_pnl: 160.0, realized_pct: 20.0 },
+]
+const PERIODS = {
+  interval: '1m',
+  benchmarks: [{ symbol: '^GSPC', label: 'S&P 500' }, { symbol: '^IXIC', label: 'NASDAQ' }],
+  periods: [
+    { start: '2026-10-01', end: '2026-10-31', label: '2026.10', partial: false,
+      portfolio_pct: 3.21, benchmarks: { '^GSPC': 2.10, '^IXIC': 2.85 } },
+    { start: '2026-11-01', end: '2026-11-30', label: '2026.11', partial: false,
+      portfolio_pct: null, benchmarks: { '^GSPC': -1.5, '^IXIC': null } },
+    { start: '2026-12-01', end: '2026-12-02', label: '2026.12', partial: true,
+      portfolio_pct: -0.4, benchmarks: { '^GSPC': 0.2 } },
+  ],
+  is_empty: false,
+}
+
+describe('부호·퍼센트·색', () => {
+  test('모름은 na, 0 은 flat — 0% 를 모름으로도, 모름을 0% 로도 그리지 않는다', () => {
+    assert.equal(C.toneOf(null), 'na')
+    assert.equal(C.toneOf(Number.NaN), 'na')
+    assert.equal(C.toneOf(0), 'flat')
+    assert.equal(C.toneOf(0.01), 'up')
+    assert.equal(C.toneOf(-0.01), 'down')
+    assert.equal(C.pctText(null), '—')
+    assert.equal(C.pctText(0), '0.00%')
+    assert.equal(C.pctText(12.345), '+12.35%')
+    assert.equal(C.pctText(-3), '-3.00%')
+  })
+  test('상승 초록 · 하락 빨강, 라이트는 한 단계 진하게 (light-theme.css 치환과 같은 값)', () => {
+    assert.equal(C.toneColor('up', 'dark'), '#10b981')
+    assert.equal(C.toneColor('down', 'dark'), '#ef4444')
+    assert.equal(C.toneColor('up', 'light'), '#059669')
+    assert.equal(C.toneColor('down', 'light'), '#dc2626')
+    assert.equal(C.toneColor('na', 'dark'), C.toneColor('flat', 'dark'))
+  })
+  test('부호는 통화기호 앞', () => {
+    assert.equal(C.signedPrice(160, 'US'), '+$160.00')
+    assert.equal(C.signedPrice(-3000, 'KR'), '-₩3,000')
+    assert.equal(C.signedPrice(0, 'US'), '$0.00')
+    assert.equal(C.signedPrice(null, 'US'), '—')
+  })
+})
+
+describe('종목 수익률 — 기간 칩', () => {
+  test('달력 기준, 말일 넘침은 그 달 말일', () => {
+    assert.equal(C.shiftDate('2026-03-31', 1), '2026-02-28')
+    assert.equal(C.shiftDate('2024-03-31', 1), '2024-02-29')
+    assert.equal(C.shiftDate('2026-01-15', 1), '2025-12-15')
+    assert.equal(C.shiftDate('2026-12-03', 12), '2025-12-03')
+    assert.equal(C.rangeStart('3M', '2026-12-03'), '2026-09-03')
+    assert.equal(C.rangeStart('ALL', '2026-12-03'), null)
+  })
+  test('자르기는 그 날 포함, 전체는 그대로(새 배열)', () => {
+    const pts = ['2026-10-31', '2026-11-03', '2026-12-02'].map(date => ({ date, return_pct: 1 }))
+    assert.deepEqual(C.sliceByRange(pts, '1M', '2026-12-03').map(p => p.date), ['2026-11-03', '2026-12-02'])
+    const all = C.sliceByRange(pts, 'ALL', '2026-12-03')
+    assert.deepEqual(all, pts)
+    assert.notEqual(all, pts)
+  })
+  test('마지막 값은 값이 있는 마지막 점 — 끝이 null(보유 0)이면 그 앞', () => {
+    const pts = [{ date: 'a', return_pct: 3 }, { date: 'b', return_pct: null }]
+    assert.equal(C.lastValuePoint(pts).date, 'a')
+    assert.equal(C.lastValuePoint([{ date: 'x', return_pct: null }]), null)
+    assert.equal(C.hasCurveValue([{ date: 'x', return_pct: null }]), false)
+    assert.equal(C.hasCurveValue(pts), true)
+  })
+})
+
+describe('종목 수익률 — 거래한 날', () => {
+  test('날짜로 묶고 표식 종류를 가른다', () => {
+    const m = C.tradesByDate([...TRADES, { ...TRADES[0], ticker: 'NVDA', side: 'SELL' }])
+    assert.deepEqual([...m.keys()], ['2026-11-03', '2026-11-10'])
+    assert.equal(C.tradeDayKind(m.get('2026-11-03')), 'both')
+    assert.equal(C.tradeDayKind(m.get('2026-11-10')), 'sell')
+    assert.equal(C.tradeDayKind([TRADES[0]]), 'buy')
+  })
+  test('점선 근처 — 허용 픽셀 안의 가장 가까운 날, 밖이면 없음, 좌표 모르는 날은 건너뜀', () => {
+    const days = [{ date: 'd1', x: 100 }, { date: 'd2', x: 110 }, { date: 'd3', x: null }]
+    assert.equal(C.nearestTradeDay(104, days, 6), 'd1')
+    assert.equal(C.nearestTradeDay(108, days, 6), 'd2')
+    assert.equal(C.nearestTradeDay(105, days, 6), 'd1')   // 같은 거리면 앞(이른) 날
+    assert.equal(C.nearestTradeDay(130, days, 6), null)
+    assert.equal(C.nearestTradeDay(130, days, 20), 'd2')
+  })
+  test('툴팁 줄 — 수량·단가·금액, 매도만 실현 수익률·수익금(색은 부호)', () => {
+    const [buy, sell] = C.tradeLines(TRADES, 'US', t => `name:${t}`)
+    assert.deepEqual(buy, {
+      side: 'BUY', sideLabel: '매수', name: 'AAPL', qtyPrice: '3주 × $231.40', amount: '$694.20', realized: null,
+    })
+    assert.equal(sell.sideLabel, '매도')
+    assert.equal(sell.amount, '$960.00')
+    assert.deepEqual(sell.realized, { text: '+20.00% · +$160.00', tone: 'up' })
+  })
+  test('손실 매도는 빨강, 실현 손익을 모르면 "—" (0 으로 위장하지 않는다)', () => {
+    const loss = C.tradeLines([{ ...TRADES[1], realized_pnl: -50, realized_pct: -5 }], 'US', t => t)[0]
+    assert.deepEqual(loss.realized, { text: '-5.00% · -$50.00', tone: 'down' })
+    const unknown = C.tradeLines([{ ...TRADES[1], realized_pnl: null, realized_pct: null }], 'US', t => t)[0]
+    assert.deepEqual(unknown.realized, { text: '실현 손익 —', tone: 'na' })
+  })
+  test('한국은 이름(서버 이름 → 이름 사전 순), 통화는 티커가 정한다', () => {
+    const kr = { date: '2026-11-03', ticker: '005930.KS', name: '삼성전자', side: 'SELL', qty: 10, price: 71900,
+                 amount: 719000, realized_pnl: 120000, realized_pct: 20.04 }
+    const [l] = C.tradeLines([kr], 'KR', () => '사전')
+    assert.equal(l.name, '삼성전자')
+    assert.equal(l.qtyPrice, '10주 × ₩71,900')
+    assert.equal(l.realized.text, '+20.04% · +₩120,000')
+    assert.equal(C.tradeLines([{ ...kr, name: null }], 'KR', () => '사전')[0].name, '사전')
+    // 한국 화면에서 미국 종목도 달러
+    assert.equal(C.tradeLines([TRADES[0]], 'KR', t => t)[0].qtyPrice, '3주 × $231.40')
+  })
+  test('툴팁 머리 — 수익률과 평가액·원가 (포트폴리오 시장 통화), 없으면 —/null', () => {
+    const s = C.curvePointSummary({ date: '2026-11-03', return_pct: 12.34, market_value: 15234.5, cost_basis: 13560 }, 'US')
+    assert.deepEqual(s, { date: '2026-11-03', pct: '+12.34%', tone: 'up', value: '$15,234.50', cost: '$13,560.00' })
+    const e = C.curvePointSummary({ date: 'x', return_pct: null, market_value: null, cost_basis: null }, 'KR')
+    assert.deepEqual(e, { date: 'x', pct: '—', tone: 'na', value: null, cost: null })
+  })
+})
+
+describe('기간별 수익', () => {
+  test('막대 행 — 벤치마크는 응답 순서, 값 없음은 null 그대로', () => {
+    const rows = C.periodBarRows(PERIODS)
+    assert.deepEqual(rows.map(r => [r.label, r.mine, r.b0, r.b1, r.partial]), [
+      ['2026.10', 3.21, 2.1, 2.85, false],
+      ['2026.11', null, -1.5, null, false],
+      ['2026.12', -0.4, 0.2, null, true],
+    ])
+    assert.equal(new Set(rows.map(r => r.key)).size, rows.length, 'keys are unique')
+    assert.deepEqual(C.periodBarRows(null), [])
+  })
+  test('벤치마크가 하나뿐이면 b1 은 null (지어내지 않는다)', () => {
+    const one = { ...PERIODS, benchmarks: [{ symbol: '^KS11', label: '코스피' }],
+                  periods: [{ ...PERIODS.periods[0], benchmarks: { '^KS11': 1 } }] }
+    const [r] = C.periodBarRows(one)
+    assert.equal(r.b0, 1)
+    assert.equal(r.b1, null)
+  })
+  test('툴팁 세 줄 — 이름은 응답, 값 없음은 —', () => {
+    const rows = C.periodBarRows(PERIODS)
+    assert.deepEqual(C.periodTooltipLines(rows[1], PERIODS.benchmarks).map(l => [l.name, l.text, l.tone]), [
+      ['내 보유 종목', '—', 'na'], ['S&P 500', '-1.50%', 'down'], ['NASDAQ', '—', 'na'],
+    ])
+    assert.equal(C.periodRangeText(rows[0]), '2026-10-01 ~ 2026-10-31')
+    assert.equal(C.periodRangeText(rows[2]), '2026-12-01 ~ 오늘 (진행 중)')
+  })
+  test('쪽 넘김 — 0 쪽이 최근, 마지막 쪽은 덜 차도 겹치지 않는다', () => {
+    assert.deepEqual(C.periodPage(30, 12, 0), { from: 18, to: 30, pages: 3, page: 0 })
+    assert.deepEqual(C.periodPage(30, 12, 1), { from: 6, to: 18, pages: 3, page: 1 })
+    assert.deepEqual(C.periodPage(30, 12, 2), { from: 0, to: 6, pages: 3, page: 2 })
+    assert.deepEqual(C.periodPage(30, 12, 9), { from: 0, to: 6, pages: 3, page: 2 })   // 넘치면 끝 쪽
+    assert.deepEqual(C.periodPage(5, 12, 0), { from: 0, to: 5, pages: 1, page: 0 })
+    assert.deepEqual(C.periodPage(0, 12, 0), { from: 0, to: 0, pages: 1, page: 0 })
+  })
+  test('세로축 — 0 을 늘 넣고 여유, 값이 없으면 ±1', () => {
+    const rows = C.periodBarRows(PERIODS)
+    const [lo, hi] = C.barDomain(rows)
+    assert.ok(lo < -1.5 && lo <= 0, `lo ${lo}`)
+    assert.ok(hi > 3.21, `hi ${hi}`)
+    const up = C.barDomain([{ mine: 2, b0: 1, b1: null }])
+    assert.equal(up[0], 0)
+    const down = C.barDomain([{ mine: -2, b0: -1, b1: null }])
+    assert.equal(down[1], 0)
+    assert.deepEqual(C.barDomain([{ mine: null, b0: null, b1: null }]), [-1, 1])
+  })
+  test('눈금 — 0 을 지나는 고른 간격, 범위 양 끝이 눈금', () => {
+    for (const rows of [C.periodBarRows(PERIODS), [{ mine: 12.3, b0: -0.4, b1: 30 }], [{ mine: -0.07, b0: 0.02, b1: null }]]) {
+      const { domain, ticks } = C.barScale(rows)
+      assert.ok(ticks.includes(0), `0 not a tick: ${ticks}`)
+      assert.equal(ticks[0], domain[0])
+      assert.equal(ticks[ticks.length - 1], domain[1])
+      const gaps = new Set(ticks.slice(1).map((t, i) => +(t - ticks[i]).toFixed(6)))
+      assert.equal(gaps.size, 1, `uneven ticks ${ticks}`)
+      assert.ok(ticks.length >= 3 && ticks.length <= 9, `${ticks.length} ticks`)
+    }
+  })
+  test('간격 칩 — 1주·1달·3달·6달, 서버 interval 값', () => {
+    assert.deepEqual(C.PERIOD_INTERVALS.map(i => [i.key, i.label]),
+      [['1w', '1주'], ['1m', '1달'], ['3m', '3달'], ['6m', '6달']])
+  })
+})

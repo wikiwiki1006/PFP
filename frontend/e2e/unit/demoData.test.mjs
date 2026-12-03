@@ -9,7 +9,7 @@
  * 그래서 두 가지를 시장마다 잰다:
  *
  *   단위   보유·섹터 비중이 0~1 이고 합이 1 (반올림 허용)
- *   정합   비중 == 평가액 / 총자산, 섹터 비중 == 그 섹터 보유 비중의 합, 그리고
+ *   정합   비중 == 평가액 / 보유 평가액, 섹터 비중 == 그 섹터 보유 비중의 합, 그리고
  *          집계가 자기 표와 맞는다 (이 파일의 주석이 적어 둔 불변식 — 한국·미국
  *          데모가 차례로 표와 안 맞는 집계를 들고 있었다)
  *
@@ -65,10 +65,11 @@ for (const m of ['US', 'KR']) {
       assert.ok(Math.abs(sum - 1) <= values.length * ROUNDING, `sector weights sum to ${sum}`)
     })
 
-    test('비중은 평가액 / 총자산이다', () => {
+    test('비중은 평가액 / 보유 평가액이다 (현금 칸 없음 — 2026-12-03)', () => {
       const { rows, metrics } = snapshot(m)
-      const off = rows.filter(r => Math.abs(r.weight - r.market_value / metrics.total_equity) > ROUNDING)
-      assert.deepEqual(off.map(r => `${r.ticker} ${r.weight} vs ${r.market_value / metrics.total_equity}`), [])
+      const off = rows.filter(r => Math.abs(r.weight - r.market_value / metrics.holdings_value) > ROUNDING)
+      assert.deepEqual(off.map(r => `${r.ticker} ${r.weight} vs ${r.market_value / metrics.holdings_value}`), [])
+      assert.equal(rows.some(r => r.ticker === 'CASH'), false, 'a CASH row is left in the demo')
     })
 
     test('섹터 비중은 그 섹터 보유 비중의 합이다', () => {
@@ -89,14 +90,12 @@ for (const m of ['US', 'KR']) {
 
     test('집계가 자기 표와 맞는다', () => {
       const { rows, raw, metrics } = snapshot(m)
-      const stocks = rows.filter(r => r.ticker !== 'CASH')
-      const cash = rows.find(r => r.ticker === 'CASH')
+      const stocks = rows
       const stockValue = stocks.reduce((a, r) => a + r.market_value, 0)
       const cost = stocks.reduce((a, r) => a + r.qty * r.avg_cost, 0)
 
-      assert.equal(metrics.stock_value, stockValue, 'stock_value vs the table')
-      assert.equal(metrics.cash_value, cash.market_value, 'cash_value vs the CASH row')
-      assert.equal(metrics.total_equity, stockValue + cash.market_value, 'total_equity')
+      assert.equal(metrics.holdings_value, stockValue, 'holdings_value vs the table')
+      assert.deepEqual(Object.keys(raw).sort(), stocks.map(r => r.ticker).sort(), 'raw holdings vs the table')
       assert.ok(Math.abs(metrics.total_cost - cost) <= 0.5, `total_cost ${metrics.total_cost} vs ${cost}`)
       assert.ok(Math.abs(metrics.total_return_pct - (stockValue / cost - 1) * 100) <= 0.005 + 1e-9,
         `total_return_pct ${metrics.total_return_pct}`)
@@ -110,6 +109,55 @@ for (const m of ['US', 'KR']) {
         assert.ok(Math.abs(r.pnl - (r.current_price - r.avg_cost) * r.qty) <= 1, `${r.ticker} pnl`)
         assert.deepEqual([raw[r.ticker]?.q, raw[r.ticker]?.avg], [r.qty, r.avg_cost], `${r.ticker} raw holdings`)
       }
+    })
+  })
+}
+
+for (const m of ['US', 'KR']) {
+  describe(`${m} 그래프 예시`, () => {
+    test('종목 수익률 곡선 — 서버 응답 모양 · 끝점이 지표와 같다', () => {
+      market.setMarket(m)
+      const metrics = demo.demoMetrics()
+      const c = demo.demoEquityCurve()
+      assert.equal(c.is_empty, false)
+      assert.ok(c.points.length > 10)
+      for (const p of c.points) {
+        assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(p.date))
+        assert.equal(typeof p.return_pct, 'number')
+      }
+      const last = c.points[c.points.length - 1]
+      assert.equal(last.return_pct, metrics.total_return_pct, 'the curve ends where the metric says')
+      assert.equal(last.market_value, metrics.holdings_value)
+      // 거래는 곡선 위 날짜에 있고, 매도만 실현 손익을 든다
+      const days = new Set(c.points.map(p => p.date))
+      for (const t of c.trades) {
+        assert.ok(days.has(t.date), `${t.ticker} ${t.date} is not on the curve`)
+        assert.equal(t.amount, +(t.qty * t.price).toFixed(2))
+        if (t.side === 'BUY') assert.equal(t.realized_pnl, null)
+      }
+      assert.ok(c.trades.some(t => t.side === 'SELL' && t.realized_pnl != null))
+      // 같은 객체 — 렌더마다 새로 만들면 그래프가 매번 다시 그려진다
+      assert.equal(demo.demoEquityCurve(), c)
+    })
+    test('기간별 수익 — 간격마다 서버 응답 모양 · 벤치마크는 그 시장 지수 · 마지막만 진행 중', () => {
+      market.setMarket(m)
+      const want = m === 'KR' ? ['^KS11', '^KQ11'] : ['^GSPC', '^IXIC']
+      for (const iv of ['1w', '1m', '3m', '6m']) {
+        const r = demo.demoPeriodReturns(iv)
+        assert.equal(r.interval, iv)
+        assert.deepEqual(r.benchmarks.map(b => b.symbol), want)
+        assert.ok(r.periods.length >= 2, `${iv}: ${r.periods.length} periods`)
+        assert.deepEqual(r.periods.map(p => p.partial), r.periods.map((_, i) => i === r.periods.length - 1))
+        for (const p of r.periods) {
+          assert.ok(p.start <= p.end, `${iv} ${p.label}`)
+          assert.deepEqual(Object.keys(p.benchmarks).sort(), [...want].sort())
+        }
+        assert.equal(demo.demoPeriodReturns(iv), r, 'memoised per market and interval')
+      }
+      assert.match(demo.demoPeriodReturns('1w').periods[0].label, /^\d{2}\/\d{2} 주$/)
+      assert.match(demo.demoPeriodReturns('1m').periods[0].label, /^\d{4}\.\d{2}$/)
+      assert.match(demo.demoPeriodReturns('3m').periods[0].label, /^\d{4} Q[1-4]$/)
+      assert.match(demo.demoPeriodReturns('6m').periods[0].label, /^\d{4} H[12]$/)
     })
   })
 }

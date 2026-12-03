@@ -15,24 +15,19 @@
  * 요구한다. 여기 있는 건 포트폴리오 화면의 형태를 보여주기 위한 것뿐이다.
  */
 import type {
-  PortfolioMetrics, EquityCurvePoint, HoldingDetail, HoldingsMap,
-  SectorWeights, NewsItem, EarningsEvent,
+  PortfolioMetrics, EquityCurve, EquityCurvePoint, EquityCurveTrade, HoldingDetail, HoldingsMap,
+  SectorWeights, NewsItem, EarningsEvent, PeriodInterval, PeriodReturns,
 } from '@/types'
 import { getMarket } from './market'
 
 export const DEMO_METRICS: PortfolioMetrics = {
-  total_equity:     128_450,
-  stock_value:      118_197,   // 보유 표의 증권 6종 합
-  cash_value:        10_253,   // 표의 CASH 행
+  holdings_value:   118_197,   // 보유 표의 6종 평가액 합 (현금 개념은 2026-12-03 에 없앴다)
   // 아래 보유 표에서 계산해 넣었다. 한국 데모가 같은 자리에서 틀려 있었고
   // (집계가 표와 안 맞았다) 미국 쪽도 같았다 — 표 안쪽은 일관된데
-  // (stock_value - total_cost == pnl 합) 집계 셋이 표와 무관한 값이었다.
-  //   total_cost        104,200 → 102,069   (2,131 차이)
-  //   total_return_pct    23.27% →   15.80%
-  //   today_change_pct     1.06% →    0.69%  (비중가중)
+  // (holdings_value - total_cost == pnl 합) 집계 셋이 표와 무관한 값이었다.
   total_cost:       102_069,
   total_return_pct: 15.80,
-  today_change_pct: 0.69,
+  today_change_pct: 0.75,      // 비중가중 (비중은 종목만으로 100%)
   portfolio_beta:   1.14,
   vix:              16.8,
   perf_1w:          2.41,
@@ -53,7 +48,7 @@ export const DEMO_METRICS: PortfolioMetrics = {
   realized_sales:      0,
   // 일변동 집계 근거. 데모는 전 종목이 반영된 상태로 둔다 — 미리보기에서
   // "일부만 반영" 경고가 뜨면 방문자는 그게 데모의 한계인지 서비스의 상태인지
-  // 구분할 수 없다. DEMO_HOLDINGS_DETAIL 의 CASH 제외 6종목과 맞춘다.
+  // 구분할 수 없다. DEMO_HOLDINGS_DETAIL 의 6종목과 맞춘다.
   change_counted:   6,
   change_holdings:  6,
   change_stale:     [],
@@ -61,19 +56,17 @@ export const DEMO_METRICS: PortfolioMetrics = {
 
 export const DEMO_HOLDINGS_DETAIL: HoldingDetail[] = [
   { ticker: 'AAPL', qty: 120, avg_cost: 182.40, current_price: 214.60, market_value: 25_752,
-    pnl: 3_864,  pnl_pct: 17.65, sector: 'Technology',        weight: 0.2, chg_pct:  0.84 },
+    pnl: 3_864,  pnl_pct: 17.65, sector: 'Technology',        weight: 0.218, chg_pct:  0.84 },
   { ticker: 'NVDA', qty:  85, avg_cost: 118.20, current_price: 168.90, market_value: 14_357,
-    pnl: 4_310,  pnl_pct: 42.89, sector: 'Technology',        weight: 0.112, chg_pct:  2.31 },
+    pnl: 4_310,  pnl_pct: 42.89, sector: 'Technology',        weight: 0.121, chg_pct:  2.31 },
   { ticker: 'MSFT', qty:  55, avg_cost: 392.10, current_price: 441.75, market_value: 24_296,
-    pnl: 2_731,  pnl_pct: 12.66, sector: 'Technology',        weight: 0.189, chg_pct: -0.42 },
+    pnl: 2_731,  pnl_pct: 12.66, sector: 'Technology',        weight: 0.206, chg_pct: -0.42 },
   { ticker: 'TSLA', qty:  70, avg_cost: 241.80, current_price: 262.35, market_value: 18_365,
-    pnl: 1_439,  pnl_pct:  8.50, sector: 'Consumer Cyclical', weight: 0.143, chg_pct:  1.77 },
+    pnl: 1_439,  pnl_pct:  8.50, sector: 'Consumer Cyclical', weight: 0.155, chg_pct:  1.77 },
   { ticker: 'SPY',  qty:  40, avg_cost: 512.30, current_price: 587.20, market_value: 23_488,
-    pnl: 2_996,  pnl_pct: 14.62, sector: 'ETF',               weight: 0.183, chg_pct:  0.36 },
+    pnl: 2_996,  pnl_pct: 14.62, sector: 'ETF',               weight: 0.199, chg_pct:  0.36 },
   { ticker: 'JEPQ', qty: 210, avg_cost:  53.10, current_price:  56.85, market_value: 11_939,
-    pnl:   788,  pnl_pct:  7.06, sector: 'ETF',               weight:  0.093, chg_pct:  0.21 },
-  { ticker: 'CASH', qty: 10_253, avg_cost: 1, current_price: 1, market_value: 10_253,
-    pnl: 0, pnl_pct: 0, sector: 'Cash', weight: 0.08, chg_pct: 0 },
+    pnl:   788,  pnl_pct:  7.06, sector: 'ETF',               weight: 0.101, chg_pct:  0.21 },
 ]
 
 export const DEMO_HOLDINGS_RAW: HoldingsMap = {
@@ -83,61 +76,108 @@ export const DEMO_HOLDINGS_RAW: HoldingsMap = {
   TSLA: { q:  70,    avg: 241.80, sector: 'Consumer Cyclical' },
   SPY:  { q:  40,    avg: 512.30, sector: 'ETF' },
   JEPQ: { q: 210,    avg:  53.10, sector: 'ETF' },
-  CASH: { q: 10_253, avg: 1,      sector: 'Cash' },
 }
 
 export const DEMO_SECTOR_WEIGHTS: SectorWeights = {
-  Technology:         0.501,
-  ETF:                0.276,
-  'Consumer Cyclical': 0.143,
-  Cash:                0.08,
+  Technology:         0.545,
+  ETF:                0.300,
+  'Consumer Cyclical': 0.155,
 }
 
-/** 2년치 주간 곡선 — 완만한 우상향에 조정 구간을 섞어 실제처럼 보이게 한다.
+/** 2년치 주간 '종목 수익률' 곡선과 거래 몇 건 — 미리보기에서 점선·툴팁이 어떤 모양인지 보이게.
  *
- *  **서버 응답과 같은 모양이어야 한다.** 예전에는 `{ value, benchmark_value }`
- *  를 만들었는데 서버는 `{ port, benchmark_pct, total_equity, ... }` 를 준다.
- *  AlphaTerminal 은 서버 쪽 키를 읽으므로 비로그인 방문자의 미리보기
- *  자산곡선이 통째로 비어 있었다 — firstOf('port') 가 전 포인트에서 null 이라
- *  선이 그려지지 않았다.
+ *  **서버 응답과 같은 모양이어야 한다** (`GET /api/portfolio/equity-curve` — `{ points, trades,
+ *  is_empty }`). 예전 데모는 틀린 타입 선언을 따라가 미리보기 곡선이 통째로 비어 있었다.
+ *  데모 상수는 타입 선언이 아니라 실제 응답을 따른다.
  *
- *  데모 상수는 타입 선언이 아니라 **실제 응답**을 따라야 한다. 타입이 틀리면
- *  데모가 그 틀린 모양을 성실히 따라가고, 그게 화면에서만 드러난다. */
-function makeCurve(finalEquity: number): EquityCurvePoint[] {
+ *  마지막 점은 위 지표(`total_return_pct` · `holdings_value` · `total_cost`)에 맞춘다 — 곡선이
+ *  끝나는 자리와 상단 '보유 종목 수익' 이 다른 숫자를 말하면 미리보기가 자기와 안 맞는다. */
+function makeCurve(m: PortfolioMetrics, picks: Omit<EquityCurveTrade, 'date' | 'amount'>[]): EquityCurve {
   // 결정적 유사난수 — 렌더마다 곡선이 달라지지 않도록 시드를 고정한다.
   let seed = 42
   const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 }
-
-  const vs: number[] = []
-  const bs: number[] = []
-  let v = 1, b = 1
-  for (let i = 0; i < 105; i++) {
-    // 20~32주 구간에 조정을 넣어 곡선이 밋밋하지 않게 한다
-    const drawdown = i > 20 && i < 32 ? -0.004 : 0
-    v *= 1 + drawdown + (rnd() - 0.42) * 0.022
-    b *= 1 + drawdown * 0.7 + (rnd() - 0.44) * 0.016
-    vs.push(v); bs.push(b)
-  }
-
-  // 마지막 점을 선언된 총 자산에 맞춘다. 배율은 `port`(누적 수익률)를 바꾸지
-  // 않는다 — v 를 통째로 곱해도 v/v0 가 같기 때문이다. 곡선이 끝나는 자리와
-  // 상단 "총 자산" 이 다른 숫자를 말하면 미리보기가 자기와 안 맞는다.
-  const scale = finalEquity / vs[vs.length - 1]
+  const n = 105
+  const final = m.total_return_pct ?? 0
   const startDate = new Date('2024-08-01T00:00:00Z')
-
-  return vs.map((vi, i) => ({
-    date:          new Date(startDate.getTime() + i * 7 * 86400_000).toISOString().slice(0, 10),
-    // 서버는 금액이 아니라 **누적 수익률(%)** 을 준다.
-    port:          +((vi / vs[0] - 1) * 100).toFixed(2),
-    benchmark_pct: +((bs[i] / bs[0] - 1) * 100).toFixed(2),
-    total_equity:  Math.round(vi * scale),
-    cash_flow:     null,
-    trades:        [],
-    holdings:      [],
+  const dateAt = (i: number) => new Date(startDate.getTime() + i * 7 * 86400_000).toISOString().slice(0, 10)
+  const points: EquityCurvePoint[] = []
+  let wobble = 0
+  for (let i = 0; i < n; i++) {
+    // 20~32주 구간에 조정을 넣어 곡선이 밋밋하지 않게 한다. 끝은 지표 값에 닿는다.
+    const amp = Math.max(3, Math.abs(final) * 0.08)
+    wobble = wobble * 0.8 + (rnd() - 0.5) * amp + (i > 20 && i < 32 ? -amp * 0.3 : 0)
+    const r = i === n - 1 ? final : final * (i / (n - 1)) ** 1.3 + wobble * (1 - i / n)
+    const cost = m.total_cost
+    points.push({
+      date: dateAt(i),
+      return_pct: +r.toFixed(2),
+      market_value: Math.round(cost * (1 + r / 100)),
+      cost_basis: cost,
+    })
+  }
+  points[n - 1].market_value = m.holdings_value
+  const at = [0, 14, 40, 71, 96]
+  const trades: EquityCurveTrade[] = picks.map((t, k) => ({
+    ...t, date: dateAt(at[k % at.length]), amount: +(t.qty * t.price).toFixed(2),
   }))
+  return { points, trades, is_empty: false, as_of: points[n - 1].date }
 }
 
-export const DEMO_EQUITY_CURVE: EquityCurvePoint[] = makeCurve(128_450)
+export const DEMO_EQUITY_CURVE: EquityCurve = makeCurve(DEMO_METRICS, [
+  { ticker: 'AAPL', side: 'BUY',  qty: 120, price: 182.40, realized_pnl: null, realized_pct: null },
+  { ticker: 'NVDA', side: 'BUY',  qty: 85,  price: 118.20, realized_pnl: null, realized_pct: null },
+  { ticker: 'TSLA', side: 'SELL', qty: 10,  price: 268.00, realized_pnl: 262.00, realized_pct: 10.84 },
+  { ticker: 'SPY',  side: 'BUY',  qty: 40,  price: 512.30, realized_pnl: null, realized_pct: null },
+  { ticker: 'MSFT', side: 'BUY',  qty: 5,   price: 430.00, realized_pnl: null, realized_pct: null },
+])
+
+/** 기간별 수익 예시 — 서버 응답 모양(`GET /api/portfolio/period-returns`). 기간 경계·라벨 규칙도 서버와 같다:
+ *  1w 달력 주(월요일 시작) '11/03 주' · 1m '2026.10' · 3m '2026 Q4' · 6m '2026 H2'. 마지막 기간은 진행 중. */
+function makePeriods(interval: PeriodInterval, benchmarks: { symbol: string; label: string }[], seed0: number): PeriodReturns {
+  let seed = seed0
+  const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 }
+  const first = new Date(Date.UTC(2024, 7, 1)), last = new Date(Date.UTC(2026, 6, 23))
+  const iso = (d: Date) => d.toISOString().slice(0, 10)
+  const months = interval === '1m' ? 1 : interval === '3m' ? 3 : 6
+  const periods: PeriodReturns['periods'] = []
+  let cur: Date
+  if (interval === '1w') {
+    cur = new Date(first); cur.setUTCDate(cur.getUTCDate() - ((cur.getUTCDay() + 6) % 7))
+  } else {
+    cur = new Date(Date.UTC(first.getUTCFullYear(), Math.floor(first.getUTCMonth() / months) * months, 1))
+  }
+  const scale = interval === '1w' ? 1.6 : interval === '1m' ? 3.5 : interval === '3m' ? 6 : 9
+  while (cur <= last) {
+    let end: Date, label: string
+    if (interval === '1w') {
+      end = new Date(cur); end.setUTCDate(end.getUTCDate() + 4)
+      label = `${String(cur.getUTCMonth() + 1).padStart(2, '0')}/${String(cur.getUTCDate()).padStart(2, '0')} 주`
+    } else {
+      end = new Date(Date.UTC(cur.getUTCFullYear(), cur.getUTCMonth() + months, 0))
+      const y = cur.getUTCFullYear(), mo = cur.getUTCMonth()
+      label = interval === '1m' ? `${y}.${String(mo + 1).padStart(2, '0')}`
+        : interval === '3m' ? `${y} Q${Math.floor(mo / 3) + 1}` : `${y} H${mo < 6 ? 1 : 2}`
+    }
+    const partial = end >= last
+    const mkt = (rnd() - 0.42) * scale
+    const mine = +(mkt * 1.15 + (rnd() - 0.5) * scale * 0.6).toFixed(2)
+    periods.push({
+      start: iso(cur), end: iso(partial ? last : end), label, partial,
+      portfolio_pct: mine,
+      benchmarks: {
+        [benchmarks[0].symbol]: +mkt.toFixed(2),
+        [benchmarks[1].symbol]: +(mkt * 1.2 + (rnd() - 0.5) * scale * 0.3).toFixed(2),
+      },
+    })
+    cur = interval === '1w'
+      ? new Date(cur.getTime() + 7 * 86400_000)
+      : new Date(Date.UTC(cur.getUTCFullYear(), cur.getUTCMonth() + months, 1))
+  }
+  return { interval, benchmarks, periods, is_empty: false }
+}
+
+const BENCH_US = [{ symbol: '^GSPC', label: 'S&P 500' }, { symbol: '^IXIC', label: 'NASDAQ' }]
+const BENCH_KR = [{ symbol: '^KS11', label: '코스피' }, { symbol: '^KQ11', label: '코스닥' }]
 
 
 
@@ -165,8 +205,7 @@ export const DEMO_ANALYST_FEEDBACK = {
     '### 주요 관찰',
     '',
     '- **베타 1.14** — 시장 대비 변동성이 14% 큽니다. 현재 VIX 16.8 구간에서는 부담이 크지 않으나, 20을 넘어서면 낙폭이 확대될 수 있습니다.',
-    '- **NVDA 미실현 수익률 42.9%** — 비중이 11.2%로 관리 범위 안에 있습니다. 일부 이익 실현으로 현금 비중을 높이는 선택지를 고려할 만합니다.',
-    '- **현금 8.0%** — 조정 시 대응 여력이 제한적입니다. 12~15% 수준을 권장합니다.',
+    '- **NVDA 미실현 수익률 42.9%** — 비중이 12.1%로 관리 범위 안에 있습니다. 수익이 큰 종목이라 변동이 커질 때 비중이 빠르게 흔들릴 수 있습니다.',
     '',
     '### 제안',
     '',
@@ -208,11 +247,11 @@ export const DEMO_NEWS: NewsItem[] = [
  */
 /* 숫자는 아래 보유 표에서 **계산해 넣었다.** 데모라도 불변식은 지킨다:
  *
- *   total_equity   == 증권 평가액 합 + 현금        170,895,000
+ *   holdings_value == 평가액 합                    157,395,000
  *   total_cost     == qty × avg_cost 합             71,000,000
- *   total_return_pct == 증권/원가 - 1                  121.68%
+ *   total_return_pct == 평가액/원가 - 1                121.68%
  *   today_change_pct == 비중가중 chg_pct                 0.07%
- *   change_counted == change_holdings == CASH 제외 종목 수   4
+ *   change_counted == change_holdings == 종목 수           4
  *
  * 처음에는 이 값들을 눈대중으로 적고 `...DEMO_METRICS` 로 나머지를 상속했다.
  * 그 결과 총 자산이 표와 1,505,000 어긋나고 원가가 두 배였으며, 수익률·
@@ -222,9 +261,7 @@ export const DEMO_NEWS: NewsItem[] = [
  */
 const DEMO_METRICS_KR: PortfolioMetrics = {
   ...DEMO_METRICS,
-  total_equity:      170_895_000,
-  stock_value:       157_395_000,   // 보유 표의 증권 4종 합
-  cash_value:         13_500_000,   // 표의 CASH 행
+  holdings_value:    157_395_000,   // 보유 표의 4종 평가액 합
   total_cost:         71_000_000,
   total_return_pct:      121.68,
   today_change_pct:        0.07,
@@ -237,7 +274,7 @@ const DEMO_METRICS_KR: PortfolioMetrics = {
   alpha_vs_benchmark:      6.40,
   perf_1w:                 1.80,
   perf_1m:                 4.20,
-  // 표는 CASH 제외 4종목이다. 미국 데모는 6종목이라 상속하면 표와 어긋난다.
+  // 표는 4종목이다. 미국 데모는 6종목이라 상속하면 표와 어긋난다.
   change_counted:             4,
   change_holdings:            4,
   benchmark:        '^KS11',
@@ -246,15 +283,13 @@ const DEMO_METRICS_KR: PortfolioMetrics = {
 
 const DEMO_HOLDINGS_DETAIL_KR: HoldingDetail[] = [
   { ticker: '005930.KS', name: '삼성전자',   qty: 200, avg_cost: 71_900,  current_price: 260_250,
-    market_value: 52_050_000, pnl: 37_670_000, pnl_pct: 261.96, sector: 'Technology',        weight: 0.305, chg_pct: -0.19 },
+    market_value: 52_050_000, pnl: 37_670_000, pnl_pct: 261.96, sector: 'Technology',        weight: 0.331, chg_pct: -0.19 },
   { ticker: '000660.KS', name: 'SK하이닉스', qty:  20, avg_cost: 245_000, current_price: 1_807_500,
-    market_value: 36_150_000, pnl: 31_250_000, pnl_pct: 637.76, sector: 'Technology',        weight: 0.212, chg_pct:  1.24 },
+    market_value: 36_150_000, pnl: 31_250_000, pnl_pct: 637.76, sector: 'Technology',        weight: 0.230, chg_pct:  1.24 },
   { ticker: '005380.KS', name: '현대차',     qty: 120, avg_cost: 198_500, current_price: 241_000,
-    market_value: 28_920_000, pnl:  5_100_000, pnl_pct:  21.41, sector: 'Consumer Cyclical', weight: 0.169, chg_pct:  0.62 },
+    market_value: 28_920_000, pnl:  5_100_000, pnl_pct:  21.41, sector: 'Consumer Cyclical', weight: 0.184, chg_pct:  0.62 },
   { ticker: '035420.KS', name: 'NAVER',      qty: 150, avg_cost: 186_000, current_price: 268_500,
-    market_value: 40_275_000, pnl: 12_375_000, pnl_pct:  44.35, sector: 'Communication Services', weight: 0.236, chg_pct: -1.03 },
-  { ticker: 'CASH', qty: 13_500_000, avg_cost: 1, current_price: 1, market_value: 13_500_000,
-    pnl: 0, pnl_pct: 0, sector: 'Cash', weight: 0.079, chg_pct: 0 },
+    market_value: 40_275_000, pnl: 12_375_000, pnl_pct:  44.35, sector: 'Communication Services', weight: 0.256, chg_pct: -1.03 },
 ]
 
 const DEMO_HOLDINGS_RAW_KR: HoldingsMap = {
@@ -262,14 +297,12 @@ const DEMO_HOLDINGS_RAW_KR: HoldingsMap = {
   '000660.KS': { q:  20,        avg: 245_000, sector: 'Technology' },
   '005380.KS': { q: 120,        avg: 198_500, sector: 'Consumer Cyclical' },
   '035420.KS': { q: 150,        avg: 186_000, sector: 'Communication Services' },
-  CASH:        { q: 13_500_000, avg: 1,       sector: 'Cash' },
 }
 
 const DEMO_SECTOR_WEIGHTS_KR: SectorWeights = {
-  Technology:          0.517,   // 비율 — 삼성전자 0.305 + SK하이닉스 0.212
-  'Communication Services': 0.236,
-  'Consumer Cyclical': 0.169,
-  Cash:                 0.079,
+  Technology:          0.560,   // 비율 — 삼성전자 + SK하이닉스 (평가액 합 ÷ 보유 평가액)
+  'Communication Services': 0.256,
+  'Consumer Cyclical': 0.184,
 }
 
 /* ── 시장별 선택자 ────────────────────────────────────────────────────────────
@@ -290,10 +323,16 @@ export const demoSectorWeights  = (): SectorWeights    => getMarket() === 'KR' ?
  * 티커가 여섯 개나 있어도 "이 표는 원래 이런가 보다" 가 된다. 테스트 창이
  * G3(한국 화면에 미국 지수 문자열 없음)를 켜면서 찾았다.
  *
- * 곡선은 `total_equity` 가 달러 스케일이었다. 화면이 원화 기호만 붙이므로
- * 툴팁에 ₩128,450 같은 값이 뜬다 — DEMO_METRICS 가 같은 이유로 틀렸던 자리다.
+ * 곡선의 평가액도 시장 규모여야 한다 — 달러 규모 숫자에 원화 기호만 붙으면 툴팁에
+ * ₩128,450 같은 값이 뜬다 (DEMO_METRICS 가 같은 이유로 틀렸던 자리다).
  */
-const DEMO_EQUITY_CURVE_KR: EquityCurvePoint[] = makeCurve(170_895_000)
+const DEMO_EQUITY_CURVE_KR: EquityCurve = makeCurve(DEMO_METRICS_KR, [
+  { ticker: '005930.KS', name: '삼성전자',   side: 'BUY',  qty: 200, price: 71_900,  realized_pnl: null, realized_pct: null },
+  { ticker: '000660.KS', name: 'SK하이닉스', side: 'BUY',  qty: 25,  price: 245_000, realized_pnl: null, realized_pct: null },
+  { ticker: '000660.KS', name: 'SK하이닉스', side: 'SELL', qty: 5,   price: 412_000, realized_pnl: 835_000, realized_pct: 68.16 },
+  { ticker: '005380.KS', name: '현대차',     side: 'BUY',  qty: 120, price: 198_500, realized_pnl: null, realized_pct: null },
+  { ticker: '035420.KS', name: 'NAVER',      side: 'BUY',  qty: 150, price: 186_000, realized_pnl: null, realized_pct: null },
+])
 
 const DEMO_EARNINGS_KR: EarningsEvent[] = [
   { ticker: '005930.KS', earn_date: '2026-10-29', div_date: '2026-11-14', div_yield: '0.56%' },
@@ -313,27 +352,38 @@ const DEMO_NEWS_KR: NewsItem[] = [
     url: '#', datetime: 1_754_700_000 },
 ]
 
-export const demoEquityCurve = (): EquityCurvePoint[] => getMarket() === 'KR' ? DEMO_EQUITY_CURVE_KR : DEMO_EQUITY_CURVE
+export const demoEquityCurve = (): EquityCurve => getMarket() === 'KR' ? DEMO_EQUITY_CURVE_KR : DEMO_EQUITY_CURVE
+// 시장·간격마다 한 번만 만든다 — 렌더마다 새 객체면 그래프가 매번 다시 그려진다.
+const periodCache = new Map<string, PeriodReturns>()
+export const demoPeriodReturns = (interval: PeriodInterval): PeriodReturns => {
+  const m = getMarket()
+  const key = `${m}:${interval}`
+  let r = periodCache.get(key)
+  if (!r) {
+    r = m === 'KR' ? makePeriods(interval, BENCH_KR, 7) : makePeriods(interval, BENCH_US, 11)
+    periodCache.set(key, r)
+  }
+  return r
+}
 export const demoEarnings    = (): EarningsEvent[]    => getMarket() === 'KR' ? DEMO_EARNINGS_KR : DEMO_EARNINGS
 export const demoNews        = (): NewsItem[]         => getMarket() === 'KR' ? DEMO_NEWS_KR : DEMO_NEWS
 
 // AI 피드백 예시도 시장별이다. 미국판(AAPL·NVDA·MSFT · VIX 16.8)만 있어서 한국
 // 미리보기에 미국 종목과 미국 지수가 나갔다. 숫자는 위 한국 예시 표와 맞춘다 —
-// 반도체 비중 0.305 + 0.212, 베타 0.92, SK하이닉스 수익률 637.76% · 비중 0.212,
-// 현금 0.079, 변동성(VKOSPI) 19.4.
+// 반도체 비중 0.331 + 0.230, 베타 0.92, SK하이닉스 수익률 637.76% · 비중 0.230,
+// 변동성(VKOSPI) 19.4.
 const DEMO_ANALYST_FEEDBACK_KR = {
   ...DEMO_ANALYST_FEEDBACK,
   feedback: [
     '## 포트폴리오 진단',
     '',
-    '반도체 두 종목(삼성전자·SK하이닉스) 비중이 51.7%로 업종 집중도가 높습니다. 두 종목이',
+    '반도체 두 종목(삼성전자·SK하이닉스) 비중이 56.1%로 업종 집중도가 높습니다. 두 종목이',
     '같은 메모리 업황을 따라 움직여, 업황이 꺾이면 함께 흔들리는 구조입니다.',
     '',
     '### 주요 관찰',
     '',
     '- **베타 0.92** — 코스피보다 조금 덜 움직입니다. 현재 VKOSPI 19.4 구간에서는 부담이 크지 않으나, 20을 넘어서면 낙폭이 확대될 수 있습니다.',
-    '- **SK하이닉스 미실현 수익률 637.8%** — 비중이 21.2%까지 커졌습니다. 일부 이익 실현으로 현금 비중을 높이는 선택지를 고려할 만합니다.',
-    '- **현금 7.9%** — 조정 시 대응 여력이 제한적입니다. 12~15% 수준을 권장합니다.',
+    '- **SK하이닉스 미실현 수익률 637.8%** — 비중이 23.0%까지 커졌습니다. 수익이 큰 종목이라 업황이 꺾일 때 평가액이 크게 흔들릴 수 있습니다.',
     '',
     '### 제안',
     '',
