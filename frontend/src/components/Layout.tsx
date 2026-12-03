@@ -5,16 +5,18 @@ import UserMenu from './auth/UserMenu'
 import Disclaimer from './Disclaimer'
 import ThemeToggle from './ThemeToggle'
 import MarketSwitch from './MarketSwitch'
-import logo from '@/assets/image_logo.png'
+// 화면에는 28~36px 로 그린다 — 원본(1337×1176, 546KB)은 앱 첫 방문 전송량의 절반 가까이를 먹었다.
+// 136×120 webp(약 4KB)면 3배 화면에서도 충분하다. 원본은 src/assets/image_logo.png 에 남겨 둔다.
+import logo from '@/assets/logo-mark.webp'
 import { useAuth } from '@/lib/AuthContext'
 import RouteErrorBoundary from './RouteErrorBoundary'
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { Suspense, useEffect, useLayoutEffect, useRef } from 'react'
 import { startMotionObserver } from '@/lib/revealObserver'
-import { titleForPath } from '@/lib/seoRoutes'
+import { HOME_TITLE, NOT_FOUND_TITLE, titleForPath } from '@/lib/seoRoutes'
 import { OPERATOR, PRIVACY_PATH, TERMS_PATH } from '@/lib/operator'
 import { AI_NOTICE } from './auth/signupConsent'
 
-const DEFAULT_TITLE = '줍줍(ZOOPZOOP) | 주식 포트폴리오 관리·수익률 분석'
+const DEFAULT_TITLE = HOME_TITLE
 
 /** 앱 하단 공통 AI 사전고지 한 문장. */
 // AI 사전고지 문구는 가입 화면과 같은 상수 하나를 쓴다 (두 곳이 어긋나지 않게).
@@ -33,7 +35,8 @@ export default function Layout() {
   const { user, serverUnreachable } = useAuth()
   const { pathname } = useLocation()
   // 탭 제목을 경로마다 — 빌드 때 만든 경로별 HTML(scripts/postbuild.mjs)과 같은 문장이다.
-  useEffect(() => { document.title = titleForPath(pathname) ?? DEFAULT_TITLE }, [pathname])
+  // 모르는 경로는 NotFound 화면이다 (App.tsx 의 path="*") — `/` 는 /terminal 로 넘어가는 중이라 기본 제목.
+  useEffect(() => { document.title = titleForPath(pathname) ?? (pathname === '/' ? DEFAULT_TITLE : NOT_FOUND_TITLE) }, [pathname])
   // 등장 동작(data-reveal·data-grow) 관찰자 하나 — 본문 아래 요소를 지금·나중(경로 이동·데이터 도착) 모두 지켜본다.
   // 그리기 전에 켠다(layout effect): 첫 화면의 카드가 한 번 보였다가 숨는 깜빡임이 없게.
   const mainRef = useRef<HTMLElement>(null)
@@ -52,7 +55,7 @@ export default function Layout() {
               동작해서 사용자가 먼저 눌러 본다. */}
           <Link to="/terminal" aria-label="포트폴리오로 이동"
                 className="flex items-center gap-2 min-w-0 rounded transition-opacity hover:opacity-80">
-            <img src={logo} alt="ZOOPZOOP" className="w-9 h-9 object-contain flex-shrink-0" />
+            <img src={logo} alt="ZOOPZOOP" width={36} height={36} className="w-9 h-9 object-contain flex-shrink-0" />
             <div className="hidden lg:block min-w-0">
               <div className="text-xs font-bold text-[#e2e8f0] tracking-widest">ZOOPZOOP</div>
               <div className="text-[9px] font-bold text-[#10b981] tracking-widest -mt-0.5">투자의 기회를 줍다</div>
@@ -120,7 +123,7 @@ export default function Layout() {
           <div className="justify-self-center md:hidden max-[339px]:hidden">
             <Link to="/terminal" aria-label="ZOOPZOOP 포트폴리오로 이동"
                   className="flex h-[40px] w-[40px] items-center justify-center rounded-lg active:opacity-70">
-              <img src={logo} alt="ZOOPZOOP" className="h-[28px] w-[28px] flex-shrink-0 object-contain" />
+              <img src={logo} alt="ZOOPZOOP" width={28} height={28} className="h-[28px] w-[28px] flex-shrink-0 object-contain" />
             </Link>
           </div>
 
@@ -146,7 +149,11 @@ export default function Layout() {
           {/* 화면 하나가 렌더 중에 죽어도 상단 바·하단 탭·고지는 남는다. 경계가 없으면
               앱 전체가 빈 화면이 되어 탭도 시장도 못 바꿨다 (shell-12). 주소가 바뀌면 새로 시작한다. */}
           <RouteErrorBoundary key={pathname}>
-            <Outlet />
+            {/* 화면은 따로 받는다 (App.tsx · lib/lazyPage). 첫 화면은 받은 뒤에 그리므로 이 대기는
+                다른 화면으로 옮길 때만 잠깐 보인다 — 높이를 잡아 고지 줄이 위로 튀지 않게 한다. */}
+            <Suspense fallback={<div className="min-h-[60vh]" aria-busy="true" />}>
+              <Outlet />
+            </Suspense>
           </RouteErrorBoundary>
 
           {/* 면책 고지 — 라우팅되는 다섯 화면 전부가 이 레이아웃 안에 있으므로

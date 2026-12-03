@@ -95,6 +95,8 @@ ul, ol { padding: 0; list-style: none; }
 .desc { margin-top: 20px; font-size: 18px; color: var(--ink-2); max-width: 31em; }
 .cta-row { margin-top: 36px; display: flex; align-items: center; gap: 26px; flex-wrap: wrap; }
 
+/* 장면에서 그 기능 화면으로 가는 링크 (landing.html — 메뉴가 #앵커뿐이라 화면 주소로 가는 진짜 링크) */
+.panel__link { margin-top: 24px; }
 .points { margin-top: 26px; display: grid; gap: 14px; max-width: 32em; }
 .points li { font-size: 16px; color: var(--ink-3); padding-left: 16px; border-left: 2px solid var(--line); }
 .points li b { display: block; color: var(--ink); font-size: 16.5px; font-weight: 750; margin-bottom: 2px; }

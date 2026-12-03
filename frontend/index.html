@@ -8,14 +8,16 @@
          없으면 그 값이 늘 0 이라 하단 탭 바·서랍 머리글의 safe-area 여백이 동작하지 않는다.
          대신 화면 가장자리까지 그리므로 상단 바·하단 탭·가로 모드 좌우는 Layout.tsx 가 띄운다. -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>줍줍(ZOOPZOOP) | 주식 포트폴리오 관리·수익률 분석</title>
-    <meta name="description" content="줍줍(ZOOPZOOP)은 미국·한국 주식의 보유 현황과 수익률, 시장 시나리오, 포트폴리오 최적화, 기술적 지표, AI 리서치를 한 곳에서 보여 주는 포트폴리오 관리 서비스예요. 투자 권유가 아닌 참고 정보를 제공해요." />
+    <!-- 제목·설명·canonical·og 는 빌드 뒤 scripts/postbuild.mjs 가 경로마다 바꾼다 (lib/seoRoutes.ts).
+         여기 값은 경로 사본을 만들기 전의 틀이다. app.html(로그인 콜백 셸)·404.html 은 noindex 가 붙는다. -->
+    <title>ZOOPZOOP(줍줍) | 주식 포트폴리오 관리·수익률 분석</title>
+    <meta name="description" content="미국·한국 주식의 보유 현황과 수익률, 시장 시나리오, 포트폴리오 최적화, 기술적 지표, AI 리서치를 한 곳에서 보여 주는 포트폴리오 관리 서비스예요." />
     <meta name="keywords" content="줍줍, ZOOPZOOP, 주식 포트폴리오 관리, 수익률 계산, 포트폴리오 최적화, 트레이딩 신호, 주식 리서치" />
     <link rel="canonical" href="https://zoopzoop.ai.kr/" />
 
     <!-- Open Graph (카카오톡/페이스북 공유 미리보기) -->
     <meta property="og:type" content="website" />
-    <meta property="og:site_name" content="줍줍 ZOOPZOOP" />
+    <meta property="og:site_name" content="ZOOPZOOP(줍줍)" />
     <meta property="og:title" content="줍줍 — 투자의 기회를 줍다" />
     <meta property="og:description" content="보유 종목과 수익률·위험 지표, 시장·산업 정보를 한 곳에서 확인하는 포트폴리오 관리 도구." />
     <meta property="og:url" content="https://zoopzoop.ai.kr/" />
@@ -35,8 +37,8 @@
       {
         "@context": "https://schema.org",
         "@type": "WebApplication",
-        "name": "ZOOPZOOP",
-        "alternateName": "줍줍",
+        "name": "ZOOPZOOP(줍줍)",
+        "alternateName": ["ZOOPZOOP", "줍줍", "줍줍 ZOOPZOOP"],
         "url": "https://zoopzoop.ai.kr/",
         "description": "보유 종목과 수익률·위험 지표, 시장·산업 정보를 확인하는 주식 포트폴리오 관리 도구. 투자자문·매매 권유를 제공하지 않습니다.",
         "applicationCategory": "FinanceApplication",
@@ -44,6 +46,39 @@
         "inLanguage": "ko-KR"
       }
     </script>
+
+    <!-- 테마를 첫 그림 전에 정한다 — lib/ThemeContext 의 initialTheme 과 같은 규칙(저장값이 dark 일 때만 다크).
+         없으면 React 가 뜰 때까지 다크 배경이 보였다가 라이트로 바뀌었다(라이트가 기본이라 대부분의 방문자). -->
+    <script>(function(d){var t='light';try{if(localStorage.getItem('pfp_theme')==='dark')t='dark'}catch(e){}d.setAttribute('data-theme',t);d.style.colorScheme=t})(document.documentElement)</script>
+
+    <!-- 숫자 글꼴(JetBrains Mono). 예전에는 index.css 의 @import 라 앱 CSS → 글꼴 CSS 가 줄줄이 막혔다.
+         첫 그림을 막지 않게 따로 받는다 (display=swap — 받기 전에는 시스템 고정폭 글꼴). -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'" />
+    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" /></noscript>
+
+    <!-- 정적 본문(#root 안, scripts/postbuild.mjs 가 경로마다 넣는다)의 모양. 앱이 뜨면 React 가 본문을 바꾸므로
+         이 규칙은 그 전 잠깐만 쓰인다. 문서 부분은 앱 CSS 의 .policy(pages/policies/policy.css)를 같이 쓴다. -->
+    <style>
+      .seo-static{min-height:100%;background:#0b0f1a;color:#cbd5e1}
+      .seo-head{height:48px;display:flex;align-items:center;padding:0 16px;background:#060b14;border-bottom:1px solid #1e2d40}
+      .seo-brand{display:flex;align-items:center;gap:8px;color:#e2e8f0;font-size:12px;font-weight:700;letter-spacing:.12em;text-decoration:none}
+      .seo-nav{display:flex;flex-wrap:wrap;gap:6px 16px;padding:10px 16px;background:#060b14;border-bottom:1px solid #1e2d40;font-size:13px}
+      .seo-nav a{color:#94a3b8;text-decoration:none}
+      .seo-nav a[aria-current=page]{color:#10b981;font-weight:700}
+      .seo-foot{max-width:760px;margin:0 auto;padding:16px 20px 32px;border-top:1px solid #1e2d40;font-size:11px;line-height:1.6;color:#64748b}
+      .seo-foot p{margin:0 0 4px}
+      .seo-foot nav{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:8px}
+      .seo-foot a{color:#94a3b8}
+      [data-theme=light] .seo-static{background:#f6f8fb;color:#334155}
+      [data-theme=light] .seo-head,[data-theme=light] .seo-nav{background:#fff;border-color:#dfe5ee}
+      [data-theme=light] .seo-brand{color:#111827}
+      [data-theme=light] .seo-nav a{color:#5b6a80}
+      [data-theme=light] .seo-nav a[aria-current=page]{color:#047857}
+      [data-theme=light] .seo-foot{border-color:#dfe5ee;color:#5b6a80}
+      [data-theme=light] .seo-foot a{color:#334155}
+    </style>
   </head>
   <body>
     <div id="root"></div>

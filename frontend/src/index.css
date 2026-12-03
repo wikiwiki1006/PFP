@@ -1,7 +1,7 @@
 @import './styles/light-theme.css';
 @import './styles/light-theme-manual.css';
 @import './styles/mobile.css';
-@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+/* JetBrains Mono 는 index.html 의 <link> 로 받는다 — @import 는 앱 CSS 뒤에 줄줄이 막혔다. */
 
 @tailwind base;
 @tailwind components;

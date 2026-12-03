@@ -5,15 +5,30 @@ import { AuthProvider } from './lib/AuthContext'
 import { ThemeProvider } from './lib/ThemeContext'
 import { TourProvider } from './lib/TourContext'
 import TourOverlay from './components/onboarding/TourOverlay'
-import AlphaTerminal from './pages/AlphaTerminal'
-import MacroScenario from './pages/MacroScenario'
-import Optimizer from './pages/Optimizer'
-import TimingEngine from './pages/TimingEngine'
-import LensReport from './pages/LensReport'
+import { lazyPage } from './lib/lazyPage'
+import NotFound from './pages/NotFound'
 import KakaoCallback from './pages/KakaoCallback'
 import NaverCallback from './pages/NaverCallback'
 import Privacy from './pages/policies/Privacy'
 import Terms from './pages/policies/Terms'
+
+// 화면은 따로 받는다 — 정책 문서만 여는 사람이 차트 라이브러리까지 받지 않게 (lib/lazyPage).
+// 정책 문서·콜백은 작아서 앱 묶음에 그대로 둔다 (정적 본문의 정책 문서 모양 policy.css 도 같이 실린다).
+const AlphaTerminal = lazyPage(() => import('./pages/AlphaTerminal'))
+const MacroScenario = lazyPage(() => import('./pages/MacroScenario'))
+const Optimizer = lazyPage(() => import('./pages/Optimizer'))
+const TimingEngine = lazyPage(() => import('./pages/TimingEngine'))
+const LensReport = lazyPage(() => import('./pages/LensReport'))
+
+const PAGE_BY_PATH: Record<string, { preload: () => Promise<unknown> }> = {
+  '/terminal': AlphaTerminal, '/macro': MacroScenario, '/optimizer': Optimizer,
+  '/timing': TimingEngine, '/lens': LensReport,
+}
+
+/** 지금 주소의 화면을 미리 받는다 — main.tsx 가 render 전에 기다린다 (lib/lazyPage 주석). */
+export function preloadPath(pathname: string): Promise<unknown> {
+  return PAGE_BY_PATH[pathname]?.preload() ?? Promise.resolve()
+}
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -60,6 +75,9 @@ export default function App() {
               {/* 정책 문서 — 로그인 없이 열린다 (개인정보 보호법 시행령 제31조②: 홈페이지에 계속 게재) */}
               <Route path="privacy" element={<Privacy />} />
               <Route path="terms" element={<Terms />} />
+
+              {/* 없는 주소 — 운영에서는 Hosting 이 404 상태와 dist/404.html(noindex)을 준다 */}
+              <Route path="*" element={<NotFound />} />
             </Route>
           </Routes>
         <TourOverlay />
