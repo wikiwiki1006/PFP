@@ -43,9 +43,12 @@ export interface PortfolioMetrics {
    *  금액 필드는 이때 0 이다 — 아무것도 없는 사용자의 평가액은 실제로 0 이다.
    *  비율 필드는 분모가 없어 null 이다. */
   is_empty?: boolean
-  /** null = VIX 를 읽지 못함. 20 같은 기본값으로 메우면 '변동성 정상'이라는
-   *  실측 판단이 되어 버린다. */
+  /** 그 시장의 내재 변동성 지수(미국 VIX · 한국 VKOSPI). 포트폴리오 v2 부터 화면 칸은
+   *  `volatility_pct`(보유 종목 변동성)이고 이 값은 AI 피드백 입력이 쓴다.
+   *  null = 읽지 못함. 20 같은 기본값으로 메우면 '변동성 정상'이라는 실측 판단이 되어 버린다. */
   vix: number | null
+  /** 보유 종목 변동성 — 보유 종목 일별 수익률의 연율 표준편차(%). 이력이 짧으면 null. */
+  volatility_pct?: number | null
   /** 보유 종목 기준 시간가중 수익률 — 기간 중 매수·매도로 생긴 점프는 빼고 가격 움직임만.
    *  포트폴리오가 해당 기간보다 짧으면 null (계산 불가와 보합을 구분) */
   perf_1w: number | null
@@ -110,16 +113,24 @@ export interface EquityCurvePoint {
 
 /** 종목 수익률 그래프의 거래 한 건 — 세로 점선과 그날 툴팁에 쓴다. */
 export interface EquityCurveTrade {
+  /** 거래를 적은 날 (주말·휴장일일 수 있다). */
   date: string
+  /** 곡선에서 이 거래가 붙는 점의 날짜 — 주말·휴장일·장 전에 적은 거래는 다음 세션. 곡선이
+   *  없으면 null. 점선·툴팁은 이 날짜로 묶는다 (없으면 `date`). */
+  point_date?: string | null
   ticker: string
   /** 화면용 종목명 (서버가 채운다). 없으면 화면이 이름 사전·티커로 떨어진다. */
   name?: string | null
   side: 'BUY' | 'SELL'
   qty: number
-  /** 체결 단가 — 통화는 티커가 정한다 (§2.4). */
-  price: number
-  /** qty × price */
-  amount: number
+  /** 체결 단가 — 통화는 티커가 정한다 (§2.4). 모르면 null. */
+  price: number | null
+  /** qty × price. 모르면 null. */
+  amount: number | null
+  /** 보유 등록 — 체결이 아니라 '이미 갖고 있다' 는 신고 (등록 마법사). 화면은 '보유 등록'. */
+  registration?: boolean
+  /** 거래 내역의 행 번호. */
+  id?: number | null
   /** 매도만 — 평균단가 기준 실현 수익금. 매수 · 계산 불가는 null. */
   realized_pnl: number | null
   /** 매도만 — 실현 수익률(%). 매수 · 계산 불가는 null. */
@@ -132,6 +143,9 @@ export interface EquityCurve {
   trades: EquityCurveTrade[]
   is_empty: boolean
   as_of?: string | null
+  /** 마지막 점의 가격 세션 — 'pre'·'post' 면 시간외 체결가 (운영자 결정 O-3, `last_point_session`).
+   *  서버는 점 안이 아니라 여기 한 번 싣는다. */
+  session?: EquityCurvePoint['session'] | null
 }
 
 /** 기간별 수익 막대의 간격 — 1w 달력 주(월~금) · 1m 달력 월 · 3m 분기 · 6m 반기. */

@@ -168,12 +168,12 @@ export default function HoldingReturnChart({
         `<span style="font-family:monospace;font-weight:700;color:${tipTone(s.tone)}">${esc(s.pct)}</span></div>`
       const ext = afterHoursLabel(p.session)
       if (ext) h += `<div style="color:#f59e0b;font-size:10px;margin-bottom:4px">${esc(ext.text)} · ${p.session === 'pre' ? '장 시작 전' : '장 마감 뒤'} 체결 (정규장 종가 아님)</div>`
-      if (s.value || s.cost) {
+      if (!s.held) {
+        h += `<div style="font-size:10px;color:#94a3b8">이날은 보유 종목이 없어요</div>`
+      } else if (s.value || s.cost) {
         h += `<div style="display:flex;justify-content:space-between;gap:12px;font-size:10px;color:#94a3b8">` +
           `<span>평가액 <b style="font-family:monospace;color:#e2e8f0">${esc(s.value ?? '—')}</b></span>` +
           `<span>매입원가 <b style="font-family:monospace;color:#e2e8f0">${esc(s.cost ?? '—')}</b></span></div>`
-      } else if (p.return_pct == null) {
-        h += `<div style="font-size:10px;color:#94a3b8">이날은 보유 종목이 없어요</div>`
       }
       const list = byDay.get(day)
       if (list?.length) {
@@ -186,7 +186,7 @@ export default function HoldingReturnChart({
               `<span style="color:${c};white-space:nowrap"><span style="font-size:9px">${l.side === 'BUY' ? '▲' : '▼'}</span> ` +
               `<b style="font-size:11px;color:#e2e8f0">${esc(l.name)}</b> <span style="font-size:10px">${l.sideLabel}</span></span>` +
               `<span style="font-family:monospace;font-size:11px;color:#e2e8f0;white-space:nowrap">${esc(l.amount)}</span></div>` +
-              `<div style="font-family:monospace;font-size:10px;color:#94a3b8">${esc(l.qtyPrice)}</div>` +
+              `<div style="font-family:monospace;font-size:10px;color:#94a3b8">${esc(l.qtyPrice)}${l.when ? ` · ${esc(l.when)}` : ''}</div>` +
               (l.realized
                 ? `<div style="font-size:10px;color:#94a3b8">실현 <b style="font-family:monospace;color:${tipTone(l.realized.tone)}">${esc(l.realized.text)}</b></div>`
                 : '') +

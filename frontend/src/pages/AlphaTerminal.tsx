@@ -196,13 +196,6 @@ function usePortfolioQuery<T>(
 const chgColor = (v: number | null | undefined) =>
   isNA(v) || v === 0 ? '#64748b' : (v as number) > 0 ? '#10b981' : '#ef4444'
 
-// 변동성 지수(VIX·VKOSPI) 색 — 30 이상 위험 · 20 이상 주의 · 나머지 정상, 모르면 회색.
-// 화면에 **적힌 숫자**(fn 의 소수 둘째 자리)로 가른다. 근거는 지표 줄의 주석.
-const volColor = (v: number | null | undefined) => {
-  if (isNA(v)) return '#64748b'
-  const shown = Number((v as number).toFixed(2))
-  return shown >= 30 ? '#ef4444' : shown >= 20 ? '#f59e0b' : '#10b981'
-}
 
 const SECTORS = [
   'Technology','Healthcare','Financials','Consumer Discretionary',
@@ -617,7 +610,16 @@ function PortfolioCharts({ curveQ, metrics }: {
   const curveBad = curveQ.data != null && !Array.isArray(curveQ.data.points)
   const curve = curveBad ? undefined : curveQ.data
   const today = marketToday(market)
-  const points = useMemo(() => (curve ? sliceByRange(curve.points, range, today) : []), [curve, range, today])
+  // 마지막 점의 세션(시간외 체결가인가)은 서버가 응답 꼭대기에 한 번 싣는다 — 마지막 점에 붙여 그래프와
+  // 머리가 같은 값을 읽게 한다. 점 안에 실려 와도 그대로 쓴다.
+  const points = useMemo(() => {
+    if (!curve) return []
+    const all = curve.points
+    const withSession = curve.session && all.length
+      ? [...all.slice(0, -1), { ...all[all.length - 1], session: curve.session }]
+      : all
+    return sliceByRange(withSession, range, today)
+  }, [curve, range, today])
   const trades = curve?.trades ?? NO_TRADES
   const lastPt = lastValuePoint(points)
   const lastAfterHours = afterHoursLabel(points[points.length - 1]?.session)
@@ -3394,32 +3396,14 @@ export default function AlphaTerminal() {
                   시장별 벤치마크로 계산한다는 사실(^GSPC / ^KS11)은 사라지면 안
                   되므로 마우스를 올렸을 때 제목으로 밝힌다. */}
               <Pill phone={shortWide} label="베타" className="col-span-3 md:order-7"
-                    title={m.benchmark_label ? `${m.benchmark_label} 대비 베타` : undefined}
+                    title={`보유 종목이 ${m.benchmark_label ?? '기준 지수'}보다 얼마나 크게 움직였는지예요. 1보다 크면 지수보다 크게, 작으면 덜 움직여요.`}
                     value={fn(m.portfolio_beta)} />
-              {/* 값(`m.vix`)은 **그 시장의** 내재 변동성 지수다 — 미국 VIX, 한국
-                  VKOSPI (서버 ba60ceb · markets.MarketSpec.volatility_index). 예전
-                  한국 화면은 야후에 VKOSPI 가 없어 미국 VIX 를 쓰고 라벨에 "(미국
-                  VIX)" 로 출처를 밝혔는데, 지금 그 라벨이면 VKOSPI 값이 미국 VIX
-                  라는 이름을 단다. 필드 이름은 서버 호환으로 `vix` 그대로다. 라벨의
-                  괄호는 사용자 요청으로 뺐고, 어느 지수인지는 제목(마우스를 올리면
-                  보인다)에 남긴다.
-                  색은 구간 기준이라 chgColor(증감 기준)를 못 쓴다. 대신 null 을
-                  먼저 갈라낸다 — fv 로 0 을 만들면 `0 >= 30`·`0 >= 20` 이 둘 다
-                  거짓이라 **읽지 못한 상태가 초록(정상)** 으로 칠해진다.
-                  구간은 30 이상 빨강(위험) · 20 이상 노랑(주의)이고 두 시장에 같다.
-                  AI 피드백 프롬프트의 등급(ai_analysis._VOL_BANDS)과 같은 경계다 —
-                  예전 18/25 로는 같은 화면 오른쪽 AI 피드백이 '정상' 이라 쓰는 19 가
-                  노랑, '주의' 라 쓰는 27 이 빨강이었다. 그 파일에 두 지수의 분포가
-                  적혀 있다(2013-08 이후 20 은 VIX 73.5 · VKOSPI 72.6 백분위, 30 은
-                  95.2 · 91.0). 등급은 **적힌 숫자**(소수 둘째 자리)로 가른다 —
-                  서버가 이미 둘째 자리로 반올림해 보내 지금은 원값과 같지만, 자리가
-                  바뀌어도 칸의 숫자와 색이 어긋나지 않게. AI 프롬프트는 첫째 자리로
-                  적고 가르므로, 첫째 자리로 적으면 20.0·30.0 이 되는 값에서는 둘의
-                  등급이 한 칸 다르다 (실측: 19.99 칸 초록·AI 주의, 29.99 칸 노랑·AI
-                  위험. 19.95 는 파이썬이 19.9 로 적어 둘 다 정상). */}
-              <Pill phone={shortWide} label="변동성" value={fn(m.vix)} className="col-span-3 md:order-8"
-                    title={market === 'KR' ? 'VKOSPI — 코스피200 변동성 지수' : 'VIX — S&P 500 변동성 지수'}
-                    color={volColor(m.vix)} />
+              {/* 포트폴리오 v2(2026-12-03, 계약서 5번): 칸의 값은 **보유 종목 변동성**(`volatility_pct`, 보유 종목
+                  일별 수익률의 연율 표준편차 %)이다 — 예전에는 그 시장의 변동성 지수(VIX·VKOSPI, `m.vix`)를
+                  구간 색(20·30)으로 칠해 보였다. 시장 지수는 이제 AI 피드백 입력만 쓴다. 보유 종목 변동성에는
+                  좋고 나쁨의 경계가 없어 색을 칠하지 않는다 (null 은 '—'). */}
+              <Pill phone={shortWide} label="변동성" value={fp(m.volatility_pct, 1, false)} className="col-span-3 md:order-8"
+                    title="보유 종목 값이 하루하루 얼마나 출렁였는지를 1년 기준으로 나타낸 값이에요. 클수록 오르내림이 커요." />
                 </div>
                 </div>
               </div>

@@ -30,6 +30,7 @@ export const DEMO_METRICS: PortfolioMetrics = {
   today_change_pct: 0.75,      // 비중가중 (비중은 종목만으로 100%)
   portfolio_beta:   1.14,
   vix:              16.8,
+  volatility_pct:   18.4,      // 보유 종목 변동성 (연율 %, 화면 '변동성' 칸)
   perf_1w:          2.41,
   perf_1m:          5.83,
   alpha_vs_benchmark: 4.12,
@@ -92,7 +93,8 @@ export const DEMO_SECTOR_WEIGHTS: SectorWeights = {
  *
  *  마지막 점은 위 지표(`total_return_pct` · `holdings_value` · `total_cost`)에 맞춘다 — 곡선이
  *  끝나는 자리와 상단 '보유 종목 수익' 이 다른 숫자를 말하면 미리보기가 자기와 안 맞는다. */
-function makeCurve(m: PortfolioMetrics, picks: Omit<EquityCurveTrade, 'date' | 'amount'>[]): EquityCurve {
+type DemoPick = Omit<EquityCurveTrade, 'date' | 'amount' | 'price'> & { price: number }
+function makeCurve(m: PortfolioMetrics, picks: DemoPick[]): EquityCurve {
   // 결정적 유사난수 — 렌더마다 곡선이 달라지지 않도록 시드를 고정한다.
   let seed = 42
   const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 }
@@ -271,6 +273,7 @@ const DEMO_METRICS_KR: PortfolioMetrics = {
   // 예시값이다 — 두 지수 분포의 몸통이 비슷해(p50 약 16) 미국 예시와 같은 '정상'
   // 구간(20 미만)에 둔다.
   vix:                    19.4,
+  volatility_pct:         27.2,   // 반도체 비중이 커 미국 예시보다 출렁임이 크다
   alpha_vs_benchmark:      6.40,
   perf_1w:                 1.80,
   perf_1m:                 4.20,

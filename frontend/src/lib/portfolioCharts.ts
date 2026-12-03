@@ -110,11 +110,15 @@ export function lastValuePoint(points: readonly EquityCurvePoint[]): EquityCurve
 
 // ── 종목 수익률: 거래한 날 ───────────────────────────────────────────────────
 
-/** 날짜 → 그날 거래 (서버 순서 그대로). */
+/** 거래가 곡선에 붙는 날 — 서버의 `point_date`(주말·휴장일 거래는 다음 세션), 없으면 거래일. */
+export const tradeDay = (t: Pick<EquityCurveTrade, 'date' | 'point_date'>): string =>
+  (t.point_date || t.date).slice(0, 10)
+
+/** 곡선 날짜 → 그날 붙는 거래 (서버 순서 그대로). */
 export function tradesByDate(trades: readonly EquityCurveTrade[]): Map<string, EquityCurveTrade[]> {
   const m = new Map<string, EquityCurveTrade[]>()
   for (const t of trades) {
-    const day = t.date.slice(0, 10)
+    const day = tradeDay(t)
     const list = m.get(day)
     if (list) list.push(t)
     else m.set(day, [t])
@@ -148,7 +152,7 @@ export function nearestTradeDay(
 /** 툴팁의 거래 한 줄. 통화는 **티커**가 정한다 (§2.4) — 한국 화면에서 미국 종목도 달러. */
 export interface TradeLine {
   side: 'BUY' | 'SELL'
-  /** '매수' · '매도' */
+  /** '매수' · '매도' · '보유 등록'(등록 마법사로 넣은 보유 — 체결이 아니다) */
   sideLabel: string
   name: string
   /** '3주 × $231.40' */
@@ -157,6 +161,8 @@ export interface TradeLine {
   amount: string
   /** 매도만 — '+20.00% · +$160.00'. 계산 불가면 '실현 손익 —'. 매수는 null. */
   realized: { text: string; tone: Tone } | null
+  /** 거래를 적은 날이 곡선의 날과 다르면(주말·휴장일 거래) 그 날 — '11/29 거래'. 같으면 null. */
+  when: string | null
 }
 
 /** 종목 이름 규칙 — 보유 표와 같다: 한국은 이름(코드만으로는 회사를 알 수 없다), 미국은 티커. */
@@ -185,27 +191,34 @@ export function tradeLines(
           }
         : { text: '실현 손익 —', tone: 'na' }
     }
+    const day = t.date.slice(0, 10)
     return {
       side: t.side,
-      sideLabel: sell ? '매도' : '매수',
+      sideLabel: sell ? '매도' : t.registration ? '보유 등록' : '매수',
       name: tradeName(t, market, nameOf),
       qtyPrice: `${fmtQty(t.qty)}주 × ${formatPrice(t.price, mk)}`,
       amount: formatPrice(t.amount, mk),
       realized,
+      when: day !== tradeDay(t) ? `${day.slice(5).replace('-', '/')} 거래` : null,
     }
   })
 }
 
-/** 툴팁 머리 — 그날의 보유 종목 수익률과 평가액·매입원가 (포트폴리오 시장 통화). */
+/** 툴팁 머리 — 그날의 보유 종목 수익률과 평가액·매입원가 (포트폴리오 시장 통화).
+ *  `held` = 그날 보유가 있었는가. 서버는 보유 0 인 날 수익률 null · 금액 0 을 준다 — 그날
+ *  '평가액 $0.00' 을 적지 않고 '보유 없음' 으로 말한다. */
 export function curvePointSummary(p: EquityCurvePoint, market: Market): {
-  date: string; pct: string; tone: Tone; value: string | null; cost: string | null
+  date: string; pct: string; tone: Tone; value: string | null; cost: string | null; held: boolean
 } {
+  const held = p.return_pct != null && Number.isFinite(p.return_pct)
+  const money = (v: number | null) => (held && v != null && Number.isFinite(v) ? formatMoney(v, market) : null)
   return {
     date: p.date,
     pct: pctText(p.return_pct),
     tone: toneOf(p.return_pct),
-    value: p.market_value != null && Number.isFinite(p.market_value) ? formatMoney(p.market_value, market) : null,
-    cost: p.cost_basis != null && Number.isFinite(p.cost_basis) ? formatMoney(p.cost_basis, market) : null,
+    value: money(p.market_value),
+    cost: money(p.cost_basis),
+    held,
   }
 }
 

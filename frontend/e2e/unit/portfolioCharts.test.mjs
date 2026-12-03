@@ -111,6 +111,7 @@ describe('종목 수익률 — 거래한 날', () => {
     const [buy, sell] = C.tradeLines(TRADES, 'US', t => `name:${t}`)
     assert.deepEqual(buy, {
       side: 'BUY', sideLabel: '매수', name: 'AAPL', qtyPrice: '3주 × $231.40', amount: '$694.20', realized: null,
+      when: null,
     })
     assert.equal(sell.sideLabel, '매도')
     assert.equal(sell.amount, '$960.00')
@@ -133,11 +134,33 @@ describe('종목 수익률 — 거래한 날', () => {
     // 한국 화면에서 미국 종목도 달러
     assert.equal(C.tradeLines([TRADES[0]], 'KR', t => t)[0].qtyPrice, '3주 × $231.40')
   })
-  test('툴팁 머리 — 수익률과 평가액·원가 (포트폴리오 시장 통화), 없으면 —/null', () => {
+  test('툴팁 머리 — 수익률과 평가액·원가 (포트폴리오 시장 통화), 보유 0 인 날은 금액 대신 보유 없음', () => {
     const s = C.curvePointSummary({ date: '2026-11-03', return_pct: 12.34, market_value: 15234.5, cost_basis: 13560 }, 'US')
-    assert.deepEqual(s, { date: '2026-11-03', pct: '+12.34%', tone: 'up', value: '$15,234.50', cost: '$13,560.00' })
-    const e = C.curvePointSummary({ date: 'x', return_pct: null, market_value: null, cost_basis: null }, 'KR')
-    assert.deepEqual(e, { date: 'x', pct: '—', tone: 'na', value: null, cost: null })
+    assert.deepEqual(s, { date: '2026-11-03', pct: '+12.34%', tone: 'up', value: '$15,234.50', cost: '$13,560.00', held: true })
+    // 서버는 보유 0 인 날 수익률 null · 금액 0 을 준다 — '$0.00' 을 적지 않는다
+    const e = C.curvePointSummary({ date: 'x', return_pct: null, market_value: 0, cost_basis: 0 }, 'KR')
+    assert.deepEqual(e, { date: 'x', pct: '—', tone: 'na', value: null, cost: null, held: false })
+  })
+  test('곡선에 붙는 날은 point_date (주말·휴장일 거래는 다음 세션), 적은 날이 다르면 그 날을 밝힌다', () => {
+    const sat = { ...TRADES[0], date: '2026-11-01', point_date: '2026-11-03' }
+    assert.equal(C.tradeDay(sat), '2026-11-03')
+    assert.equal(C.tradeDay({ ...TRADES[0], point_date: null }), '2026-11-03')
+    const m = C.tradesByDate([sat, TRADES[0]])
+    assert.deepEqual([...m.keys()], ['2026-11-03'])
+    assert.equal(m.get('2026-11-03').length, 2)
+    const [l1, l2] = C.tradeLines([sat, TRADES[0]], 'US', t => t)
+    assert.equal(l1.when, '11/01 거래')
+    assert.equal(l2.when, null)
+  })
+  test('보유 등록(등록 마법사로 넣은 보유)은 매수가 아니라 "보유 등록"', () => {
+    const [l] = C.tradeLines([{ ...TRADES[0], registration: true }], 'US', t => t)
+    assert.equal(l.sideLabel, '보유 등록')
+    assert.equal(l.side, 'BUY')
+  })
+  test('단가·금액을 모르면 — (0 으로 위장하지 않는다)', () => {
+    const [l] = C.tradeLines([{ ...TRADES[0], price: null, amount: null }], 'US', t => t)
+    assert.equal(l.qtyPrice, '3주 × —')
+    assert.equal(l.amount, '—')
   })
 })
 
