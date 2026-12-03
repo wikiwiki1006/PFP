@@ -31,7 +31,7 @@ from backend.db.portfolio_repo import (
 from backend.models.portfolio import (
     HoldingItem, AddTradeRequest, UpdateHoldingRequest, PortfolioSetupRequest,
 )
-from backend.services.market_data import get_close_df
+from backend.services.market_data import get_close_df, unadjusted_closes
 from backend.services.portfolio_calculator import (
     calculate_metrics,
     get_holdings_detail,
@@ -1626,9 +1626,11 @@ def get_close_on(ticker: str, date: str, _auth: dict = Depends(current_user),
                  market: str = Depends(market_param)):
     """그 날의 종가 — 거래 입력(등록 마법사·추가 매수/매도)의 단가 자동 채움용.
 
-    응답 {ticker, date_requested, date_used, close, currency, settled, source[, session]}.
+    응답 {ticker, date_requested, date_used, close, currency, settled, source[, session][, gap]}.
       · 확정 전 오늘 → 실시간가 (source='live', settled=False, session=pre|open|post) — 화면 '현재가 (장중)'
-      · 휴장일 → 그 앞 마지막 종가 (date_used ≠ date_requested) — 화면 '11/28 종가'
+      · 휴장일 → 그 앞 마지막 종가 (date_used ≠ date_requested, gap='holiday') — 화면 '11/28 종가'
+      · 개장일인데 출처에 그날 봉이 없다 → 마지막 확정 세션이면 DB 확정 종가, 아니면 앞 종가
+        (gap='source_missing' — 휴장일이 아니다)
       · 못 받음 → 503 (확인 불가) / 404 (그 날 앞 2주 안에 종가 없음). 0 이나 지어낸 값은 없다 (§2.3)
     규칙은 `services/close_on.py`. 화면은 실패하면 칸을 비워 두고 짧게 말한다.
     """
@@ -1698,12 +1700,60 @@ def _traded_tickers(trade_log: list) -> list:
 
 
 def _ledger_frame(holdings: dict, trade_log: list, market: str,
-                  extended_out: "dict | None" = None) -> pd.DataFrame:
+                  extended_out: "dict | None" = None,
+                  basis_out: "dict | None" = None) -> pd.DataFrame:
     """장부용 종가 프레임 — 첫 거래까지 덮는 기간, 보유·매도 종목 + 기준·비교 지수, 실시간가 주입.
-    세 엔드포인트가 같은 인자로 부른다 (두 번째부터는 메모리 캐시)."""
-    return _portfolio_close_df(holdings, period=_period_covering_first_trade(trade_log), ttl=300,
-                               extra_tickers=_traded_tickers(trade_log), market=market,
-                               extended_out=extended_out)
+    세 엔드포인트가 같은 인자로 부른다 (두 번째부터는 메모리 캐시).
+
+    종목 열은 **체결가 단위**로 바꾼다 (`holdings_returns` docstring '가격 단위', 2026-12-04) — 거래
+    단가·그날 종가 입력·실시간가·가격 지수와 같은 단위. 지수 열과 마지막 행(오늘 점)은 그대로다.
+    `basis_out` 에 `{price_basis, adjusted_tickers}` 를 적는다 — 응답이 그대로 싣는다:
+      price_basis  'traded' 전부 체결가 · 'mixed' 일부 종목은 수정 종가(배당 반영) · 'adjusted' 전부 수정 종가
+      adjusted_tickers  체결가 이력을 못 써 수정 종가로 잰 종목 (출처 실패·분할 반영 어긋남)
+    """
+    df = _portfolio_close_df(holdings, period=_period_covering_first_trade(trade_log), ttl=300,
+                             extra_tickers=_traded_tickers(trade_log), market=market,
+                             extended_out=extended_out)
+    df, basis = _traded_basis(df, holdings, trade_log)
+    if basis_out is not None:
+        basis_out.update(basis)
+    return df
+
+
+_basis_warned: dict[str, float] = {}
+_BASIS_WARN_EVERY = 600
+
+
+def _traded_basis(df: pd.DataFrame, holdings: dict, trade_log: list) -> "tuple[pd.DataFrame, dict]":
+    """`_ledger_frame` 의 종목 열을 체결가로 (`holdings_returns.to_traded_prices`). 못 바꾼 종목은 수정
+    종가로 남기고 로그와 응답 표지로 알린다 (§2.3) — 같은 종목 묶음의 경고는 10분에 한 번."""
+    from backend.services.market_data import traded_close_eligible
+    basis = {"price_basis": "traded", "adjusted_tickers": []}
+    if df is None or df.empty:
+        return df, basis
+    cands = [t for t in sorted(set(holdings or {}) | set(_traded_tickers(trade_log)))
+             if t in df.columns and traded_close_eligible(t)]
+    if not cands:
+        return df, basis
+    try:
+        raw = unadjusted_closes(cands)
+    except Exception:
+        logger.warning("체결가 종가 이력 조회가 예외 — 장부를 수정 종가로 잰다 (%s)", cands, exc_info=True)
+        raw = {t: None for t in cands}
+    df, fallback = holdings_returns.to_traded_prices(df, raw, cands)
+    if fallback:
+        basis = {"price_basis": "adjusted" if len(fallback) >= len(cands) else "mixed",
+                 "adjusted_tickers": sorted(fallback)}
+        import time as _time
+        key = ",".join(f"{t}:{r}" for t, r in sorted(fallback.items()))
+        now = _time.time()
+        if now - _basis_warned.get(key, 0.0) >= _BASIS_WARN_EVERY:
+            if len(_basis_warned) > 1000:
+                _basis_warned.clear()
+            _basis_warned[key] = now
+            logger.warning("보유 종목 장부: 체결가 이력을 못 써 수정 종가(배당 반영)로 잰 종목 %s — "
+                           "응답 price_basis=%s", fallback, basis["price_basis"])
+    return df, basis
 
 
 def _book(close_df: pd.DataFrame, trade_log: list, market: str):
@@ -1720,7 +1770,8 @@ def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(marke
     `holdings_value` 보유 평가액 · `total_return_pct` 보유 종목 수익(지금 평가손익률) ·
     `today_change_pct`·`perf_1w`·`perf_1m` 보유 종목 시간가중 수익률 · `portfolio_beta`·
     `volatility_pct` 보유 종목 일별 수익률로 잰 베타·연율 변동성 · `realized_*` 실현 손익.
-    키 목록과 정의는 `portfolio_calculator.calculate_metrics`.
+    키 목록과 정의는 `portfolio_calculator.calculate_metrics`. 여기서 `price_basis`·`adjusted_tickers`
+    (1W·1M·베타·변동성의 가격 단위, `_ledger_frame`)를 덧붙인다.
     """
     uid = _auth["uid"]
     holdings  = get_holdings(uid, market=market)
@@ -1732,7 +1783,8 @@ def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(marke
         # `trade_log` 는 `[]` 다 — `None` 은 "호출자가 안 알려줬다" 라는 다른 뜻이다.
         metrics = calculate_metrics({}, pd.DataFrame(), live={}, market=market, trade_log=[])
         return {**metrics, "is_empty": True}
-    close_df = _ledger_frame(holdings, trade_log, market)
+    basis: dict = {}
+    close_df = _ledger_frame(holdings, trade_log, market, basis_out=basis)
     if close_df.empty:
         raise HTTPException(status_code=400, detail="가격 데이터 없음")
     book = _book(close_df, trade_log, market)
@@ -1767,6 +1819,8 @@ def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(marke
     if not metrics:
         # 계산기가 빈 dict 를 주는 경로는 없지만, 생기면 '가격 데이터 없음' 과 같은 원인이다.
         raise HTTPException(status_code=400, detail="가격 데이터 부족")
+    # 1W·1M·베타·변동성(r_t)의 가격 단위 — `_ledger_frame` docstring. 1DAY 는 이 표지와 무관하다.
+    metrics.update(basis)
     return metrics
 
 
@@ -1781,6 +1835,7 @@ def get_equity_curve(_auth: dict = Depends(current_user), market: str = Depends(
                 realized_pct, registration, id}]` — 매도의 실현 손익은 평균단가 기준.
       · session 마지막 점의 가격 세션 ('pre'·'regular'·'post'·'closed') — 시간외 체결가면 화면이
                 '시간외 가격' 으로 표시한다 (O-3, `last_point_session`).
+      · price_basis · adjusted_tickers  평가 가격의 단위 (`_ledger_frame`) — 'traded' 면 전부 체결가.
     기준 지수 비교선은 없다 — 비교는 `/period-returns`.
     """
     uid = _auth["uid"]
@@ -1791,7 +1846,8 @@ def get_equity_curve(_auth: dict = Depends(current_user), market: str = Depends(
         return {"points": [], "trades": [], "is_empty": True, "as_of": None, "session": None}
 
     extended: dict = {}
-    close_df = _ledger_frame(holdings, trade_log, market, extended_out=extended)
+    basis: dict = {}
+    close_df = _ledger_frame(holdings, trade_log, market, extended_out=extended, basis_out=basis)
     book = _book(close_df, trade_log, market)
 
     from backend.services.markets import name_map_for
@@ -1800,7 +1856,7 @@ def get_equity_curve(_auth: dict = Depends(current_user), market: str = Depends(
     points = holdings_returns.curve_points(book)
     session = _curve_session(points[-1]["date"], holdings, extended, market) if points else None
     return {"points": points, "trades": holdings_returns.trade_markers(book, names),
-            "is_empty": False, "as_of": book.as_of, "session": session}
+            "is_empty": False, "as_of": book.as_of, "session": session, **basis}
 
 
 def _curve_session(last_date: str, held, extended: "dict | None", market: str, now=None) -> str:
@@ -1828,7 +1884,9 @@ def get_period_returns(
                    '2026.10' · 3m '2026 Q4' · 6m '2026 H2'. 진행 중인 기간은 partial=true, end=오늘.
                    첫 기간의 start 는 첫 거래 세션. 값이 없으면 null.
     portfolio_pct 는 그 기간 세션들의 Π(1 + r_t) − 1 (r_t: `holdings_returns` docstring) — 매수·매도로
-    생긴 점프는 빠지고 보유 종목 가격 움직임만 이어 붙인 시간가중 수익률이다.
+    생긴 점프는 빠지고 보유 종목 가격 움직임만 이어 붙인 시간가중 수익률이다. 체결가 기준 **가격
+    수익률**이라(배당 제외) 비교 지수(가격 지수)와 같은 잣대다 — `price_basis`·`adjusted_tickers` 는
+    `_ledger_frame` docstring.
     """
     from backend.services.markets import period_benchmarks_for
     iv = str(interval or "").lower().strip()
@@ -1841,12 +1899,13 @@ def get_period_returns(
     if not holdings and not trade_log:
         return {"interval": iv, "benchmarks": benches, "periods": [], "is_empty": True,
                 "as_of": None}
-    close_df = _ledger_frame(holdings, trade_log, market)
+    basis: dict = {}
+    close_df = _ledger_frame(holdings, trade_log, market, basis_out=basis)
     book = _book(close_df, trade_log, market)
     periods = holdings_returns.period_returns(book, iv, _market_today(market),
                                               [b["symbol"] for b in benches])
     return {"interval": iv, "benchmarks": benches, "periods": periods, "is_empty": False,
-            "as_of": book.as_of}
+            "as_of": book.as_of, **basis}
 
 
 @router.get("/holdings-detail")
@@ -1984,7 +2043,8 @@ def get_sector_weights(_auth: dict = Depends(current_user), market: str = Depend
     total = sum(rows.values())
     if total <= 0:
         return {}
-    return {s: round(v / total, 4) for s, v in sorted(rows.items(), key=lambda x: -x[1])}
+    # 반올림하지 않는다 — 화면이 한 번만 반올림한다 (보유 표 비중과 같은 이유, 이중 반올림 KR F7).
+    return {s: v / total for s, v in sorted(rows.items(), key=lambda x: -x[1])}
 
 
 # ── 포트폴리오 최초 등록 ───────────────────────────────────────────────────────

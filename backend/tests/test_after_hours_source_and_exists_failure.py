@@ -96,6 +96,9 @@ def test_equity_curve_marks_post_only_for_an_extended_trade(monkeypatch):
     monkeypatch.setattr(prt, "get_holdings", lambda uid, market="US": {"AAPL": {"q": 5, "avg": 100.0}})
     monkeypatch.setattr(prt, "get_trade_log", lambda uid, market="US": log)
     monkeypatch.setattr(prt, "get_close_df", lambda tickers, **kw: frame.copy())
+    # 장부의 체결가 종가 이력 (2026-12-04) — 배당 없는 시나리오라 프레임과 같다
+    monkeypatch.setattr(prt, "unadjusted_closes",
+                        lambda tickers: {t: frame[t].copy() for t in tickers if t in frame.columns})
     monkeypatch.setattr(pc, "_trim_to_session", lambda df, market="US": df)
     real_session = pc.last_point_session
     now = datetime(2026, 11, 24, 17, 30, tzinfo=ET)

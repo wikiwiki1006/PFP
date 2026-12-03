@@ -1885,6 +1885,90 @@ def unadjusted_ohlcv(ticker: str, start, end=None) -> pd.DataFrame:
     return h[[c for c in ("Open", "High", "Low", "Close", "Volume") if c in h.columns]]
 
 
+# ── 체결가 종가 이력 (보유 종목 장부용, 2026-12-04) ──────────────────────────────
+#
+# 보유 종목 수익(곡선·r_t·기간 막대·1W/1M·베타·변동성)은 **체결가 단위**로 잰다 (`holdings_returns`
+# docstring). market_prices 는 배당 반영 수정 종가 저장소이고 유일한 기록 지점이 따로 있다(§2.6 —
+# 미조정 값을 거기 넣지 않는다). 장부는 이 이력으로 종목 열을 바꿔 쓴다. 출처는 캔들·그날 종가
+# 입력과 같은 `unadjusted_ohlcv` (미국 FMP `historical-price-eod/full` · 한국 yfinance auto_adjust=False).
+#
+# 비용: 종목마다 **확정 세션이 바뀔 때 한 번** (미국 FMP 1요청 · 한국 yfinance 1요청, 보관 범위 5년치)
+# — 공용 캐시(`raw_close:v1:{시장}:{티커}:{확정 세션}`, §3)라 사용자·인스턴스가 나눠 쓴다. 출처가 그
+# 세션 봉을 아직 안 줬으면(마감 직후 지연 · 야후의 NaN 종가) 30분 뒤 다시 받는다. 실패는 5분만 기억한다.
+
+_RAW_CLOSE_TTL = 26 * 3600         # 키에 확정 세션이 들어 있다 — 다음 세션이 확정되면 새 키다
+_RAW_CLOSE_LAG_TTL = 30 * 60       # 확정 세션 봉이 아직 없다 (출처 지연) — 곧 다시 받는다
+_RAW_CLOSE_NEG_TTL = 300
+_RAW_CLOSE_SLACK_DAYS = 10         # 보관 범위 첫날보다 조금 앞부터 (첫 행의 전 세션까지)
+
+
+def traded_close_eligible(ticker: str) -> bool:
+    """체결가 이력으로 바꿀 종목인가 — 배당이 있을 수 있는 주식·ETF (미국·한국 캘린더).
+    지수·환율·암호화폐·선물은 수정 개념이 없고(프레임 값이 이미 체결가), 캘린더가 없는 해외 상장은
+    확정 세션을 잴 수 없다."""
+    t = str(ticker).upper().strip()
+    return bool(t) and t != "CASH" and not t.startswith("^") and session_calendar_of(t) in ("US", "KR")
+
+
+def _fetch_raw_closes(ticker: str, settled) -> "pd.Series | None":
+    """체결가 종가 (배당 미반영 · 분할 반영), 보관 범위 5년. 확정 세션(`settled`)보다 늦은 봉은 뺀다 —
+    장중 부분 봉을 공용 캐시에 두지 않는다 (§2.6). 출처 실패는 None — 공용 캐시가 짧게 기억한다.
+    `attrs["lag"]` 는 마지막 확정 세션 봉이 빠졌다는 표시다 (캐시 수명을 짧게)."""
+    from datetime import timedelta as _td
+    from backend.services.price_source import retention_cutoff
+    start = retention_cutoff() - _td(days=_RAW_CLOSE_SLACK_DAYS)
+    try:
+        df = unadjusted_ohlcv(ticker, start)
+    except Exception:
+        _logger.warning("체결가 종가 이력 조회 실패 (%s) — 장부가 이 종목을 수정 종가로 잰다", ticker,
+                        exc_info=True)
+        return None
+    if df is None or "Close" not in getattr(df, "columns", []):
+        _logger.warning("체결가 종가 이력에 Close 열이 없다 (%s) — 장부가 이 종목을 수정 종가로 잰다", ticker)
+        return None
+    s = pd.to_numeric(df["Close"], errors="coerce")
+    idx = pd.DatetimeIndex(s.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    s.index = idx.normalize()
+    s = s[(s > 0) & s.notna()]
+    s = s[~s.index.duplicated(keep="last")].sort_index().astype(float)
+    if settled is not None:
+        s = s[s.index <= pd.Timestamp(settled)]
+    if s.empty:
+        # 보유 종목인데 5년치가 하나도 없다 — yfinance 는 막히거나 실패해도 빈 표('possibly delisted')를
+        # 준다. 값으로 오래 두지 않고 실패로 짧게 기억한다 (§3).
+        _logger.warning("체결가 종가 이력이 비었다 (%s) — 장부가 이 종목을 수정 종가로 잰다", ticker)
+        return None
+    s.attrs["lag"] = bool(settled is not None and s.index[-1] < pd.Timestamp(settled))
+    return s
+
+
+def unadjusted_closes(tickers: list[str]) -> "dict[str, pd.Series | None]":
+    """{티커: 체결가 종가 Series (index 자정 날짜, 오름차순) | None(받지 못함 — 출처 실패·빈 이력)} —
+    대상 종목만 (`traded_close_eligible`). 블로킹 I/O — `def` 경로에서만 (§2.8)."""
+    from backend.services import shared_cache
+    want = [t for t in dict.fromkeys(str(x).upper().strip() for x in tickers) if traded_close_eligible(t)]
+    if not want:
+        return {}
+    keys: dict[str, str] = {}
+    fetches: dict = {}
+    for t in want:
+        settled = last_session_for(t)
+        k = f"raw_close:v1:{shared_cache.ticker_market(t)}:{t}:{settled.isoformat() if settled else 'na'}"
+        keys[t] = k
+        fetches[k] = (lambda t=t, settled=settled: _fetch_raw_closes(t, settled))
+
+    def _ttl_of(s) -> float:
+        return _RAW_CLOSE_LAG_TTL if getattr(s, "attrs", {}).get("lag") else _RAW_CLOSE_TTL
+
+    got = shared_cache.get_or_fetch_many(
+        fetches, ttl=_RAW_CLOSE_TTL, neg_ttl=_RAW_CLOSE_NEG_TTL, ttl_of=_ttl_of,
+        encode=shared_cache.encode_series, decode=shared_cache.decode_series,
+        label=lambda k: f"체결가 종가 이력 {k.split(':', 3)[-1]}", max_workers=8)
+    return {t: got.get(keys[t]) for t in want}
+
+
 # ── 시장 스냅샷 ─────────────────────────────────────────────────────────────────
 
 def get_market_snapshot(close_df: pd.DataFrame) -> dict:

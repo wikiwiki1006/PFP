@@ -803,7 +803,9 @@ def get_holdings_detail(
             "market_value":  round(value, 2),
             # 평가액 합이 0 이면 비중이 정의되지 않는다. 이 조건은 전 종목에
             # 동시에 걸리므로 '일부만 null' 인 상태는 생기지 않는다.
-            "weight":        round(_safe_or(value / total_value, 0.0), 4) if total_value else None,
+            # 반올림하지 않는다 — 화면이 소수 한 자리로 한 번만 반올림한다. 여기서 4자리로 끊으면
+            # 0.066452 가 0.0665 → 화면 6.7% 가 됐다 (이중 반올림, 검증 2026-12-04 KR F7).
+            "weight":        _safe_or(value / total_value, 0.0) if total_value else None,
             "as_of":         as_of.strftime("%Y-%m-%d") if as_of is not None else None,
             "is_live":       bool(is_live),
             # 현재가가 어디서 왔는가: "live"(장중 실시간) · "close"(최근 확정 종가)

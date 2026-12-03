@@ -256,3 +256,82 @@ def test_a_settled_answer_is_reused(us_fmp, live):
     co.close_on("AAPL", date(2026, 11, 25), now=_et(2026, 12, 2, 11))
     co.close_on("AAPL", date(2026, 11, 25), now=_et(2026, 12, 2, 11))
     assert len(us_fmp["calls"]) == 1, "확정된 날 종가를 매번 출처에 물었다"
+
+
+# ── ⑧ 마지막 확정 세션의 출처 구멍 (검증 2026-12-04 KR F3) ─────────────────────────
+#
+# 12-04 00:47 KST 에 12-03 종가를 물었더니 야후 일봉의 12-03 Close 가 NaN 이라 12-02 종가(166,200)를
+# 줬고, 그날 NAVER 매수가 2% 낮은 단가로 기록됐다. 같은 시각 market_prices 에는 확정된 12-03 종가
+# (169,600)가 있었다. 마지막 확정 세션은 수정 종가 = 체결가라 DB 값으로 답한다 (캐시는 짧게).
+
+_NAVER = "035420.KS"
+
+
+@pytest.fixture
+def kr_hole(monkeypatch):
+    """야후 미조정 일봉: 12-01·12-02 는 있고 12-03 Close 는 NaN. DB: market_prices 를 대신하는 표."""
+    import yfinance as yf
+    from backend.db import market_cache as mcache
+    state = {"db": {"2026-12-01": 165_000.0, "2026-12-02": 166_200.0, "2026-12-03": 169_600.0},
+             "db_calls": 0}
+
+    def history(start, end, auto_adjust):
+        idx = pd.DatetimeIndex(["2026-12-01", "2026-12-02", "2026-12-03"]).tz_localize("Asia/Seoul")
+        return pd.DataFrame({"Close": [165_000.0, 166_200.0, float("nan")]}, index=idx)
+    monkeypatch.setattr(yf, "Ticker", lambda sym: SimpleNamespace(history=history))
+
+    def get_prices_from_db(tickers, period="2y", fill=True):
+        state["db_calls"] += 1
+        if state["db"] is None:
+            return None
+        rows = state["db"]
+        return pd.DataFrame({tickers[0]: list(rows.values())}, index=pd.to_datetime(list(rows)))
+    monkeypatch.setattr(mcache, "get_prices_from_db", get_prices_from_db)
+    return state
+
+
+def test_a_source_hole_on_the_last_settled_session_is_answered_from_market_prices(kr_hole, live):
+    out = co.close_on(_NAVER, date(2026, 12, 3), now=_kst(2026, 12, 4, 0, 47))
+    assert out["date_used"] == "2026-12-03" and out["close"] == 169_600
+    assert out["source"] == "close" and "gap" not in out
+    assert live["calls"] == 0
+
+
+def test_the_market_prices_answer_is_cached_briefly(kr_hole, monkeypatch):
+    lives = []
+
+    def capture(key, fetch, *, ttl_of, **kw):
+        v = fetch()
+        lives.append(ttl_of(v))
+        return v
+    monkeypatch.setattr(sc, "get_or_fetch", capture)
+    co._cached_close(_NAVER, date(2026, 12, 3), date(2026, 12, 4), now=_kst(2026, 12, 4, 0, 47))
+    assert lives == [co._TTL_GAP_RECENT], "DB 로 메운 답을 7일 캐시했다 — 출처가 채워도 안 바뀐다"
+
+
+def test_a_db_row_that_disagrees_before_the_hole_is_not_trusted(kr_hole, live):
+    """DB 의 직전 관측(12-02)이 체결가와 다르다 = 그 뒤 배당 조정이 들어 있다 (오늘이 배당락일 등) —
+    그날 DB 값도 수정 종가일 수 있다. 예전처럼 앞 종가로 답하고 이유(gap)를 말한다."""
+    kr_hole["db"]["2026-12-02"] = 163_000.0
+    out = co.close_on(_NAVER, date(2026, 12, 3), now=_kst(2026, 12, 4, 0, 47))
+    assert out["date_used"] == "2026-12-02" and out["close"] == 166_200
+    assert out["gap"] == "source_missing"
+
+
+def test_no_db_row_keeps_the_previous_close_with_the_reason(kr_hole, live):
+    kr_hole["db"] = None
+    out = co.close_on(_NAVER, date(2026, 12, 3), now=_kst(2026, 12, 4, 0, 47))
+    assert out["date_used"] == "2026-12-02" and out["gap"] == "source_missing"
+
+
+def test_an_older_hole_does_not_read_the_db(kr_hole, live):
+    """마지막 확정 세션이 아닌 날 — 그 뒤에 배당락이 있었을 수 있어 수정 종가 ≠ 체결가. DB 를 묻지 않는다."""
+    out = co.close_on(_NAVER, date(2026, 12, 3), now=_kst(2026, 12, 8, 10))
+    assert kr_hole["db_calls"] == 0
+    assert out["date_used"] == "2026-12-02" and out["gap"] == "source_missing"
+
+
+def test_a_holiday_says_holiday(us_fmp, live):
+    us_fmp["rows"] = {date(2026, 11, 25): 230.0, date(2026, 11, 27): 232.0}
+    out = co.close_on("AAPL", date(2026, 11, 26), now=_et(2026, 12, 2, 11))      # 추수감사절
+    assert out["date_used"] == "2026-11-25" and out["gap"] == "holiday"

@@ -14,6 +14,22 @@ services/holdings_returns.py
    베타·변동성(`risk_stats`)이 같이 쓴다. 1DAY 카드는 같은 정의를 실제 관측치로 다시 잰다
    (`price_series.portfolio_daily_change`).
 
+## 가격 단위 — 체결가 (운영자 결정 2026-12-04)
+
+P 는 전부 **체결가 단위**다 — 배당을 반영하지 않고 분할만 반영한 종가 (거래소에 찍힌 값). 거래 단가
+(사용자가 넣은 체결가 · 그날 종가 자동 입력 `close_on`)·지금 평가액(실시간가)·비교 지수(가격 지수)가
+모두 이 단위라 서로 바로 빼고 나눌 수 있다. 그래서 곡선과 r_t 는 **가격 수익률**이다 — 배당은 들어가지
+않고, 배당락일에는 배당만큼 가격이 내려간 날로 잡힌다.
+
+예전에는 market_prices 의 배당 반영 수정 종가로 평가했다. 그러면 체결가와 단위가 달라 배당주를 산 날
+가짜 손실(수정 계수 − 1)이, 판 날 가짜 이익이 생겼고, 곡선의 과거 점은 그 뒤 배당만큼 낮게 나왔다
+(검증 2026-12-04: KO 매수일 −1.77% · 삼성전자 매수일 −1.81%).
+
+프레임을 체결가로 바꾸는 것은 `to_traded_prices` — 출처는 `market_data.unadjusted_closes`
+(market_prices 는 수정 종가 저장소 그대로다, §2.6). 체결가 이력을 못 받은 종목은 수정 종가로 남고
+호출자가 응답에 `price_basis`·`adjusted_tickers` 로 밝힌다 (§2.3 — 조용히 섞지 않는다).
+1DAY 와 보유 표의 하루 등락은 예전처럼 수정 종가(배당락일엔 배당 포함)다 — 운영자 결정으로 두었다.
+
 ## r_t 의 정의 (그날 매수·매도로 생긴 점프를 빼고 가격 움직임만)
 
 세션 D 에 대해, P_{D−1}·P_D 를 전 세션·그 세션 종가(장중이면 실시간가)라 하면
@@ -112,6 +128,81 @@ class Book:
         return not self.trades and not self.dates
 
 
+# ── 체결가 단위로 바꾸기 ─────────────────────────────────────────────────────────
+
+# 분할 반영 어긋남 판정 — routers/ticker.py `_split_mismatch` 와 같은 기준. 수정 ÷ 체결가(F)는 배당만
+# 담으면 1 이하이고 배당락일에 그 배당률만큼만 바뀐다. 분할(가장 작은 흔한 비율 5:4 = 1.25)은 그보다 크게 뛴다.
+_SPLIT_LEVEL_TOL = 0.01    # F 가 1 을 이만큼 넘으면 (역분할이 한쪽에만 반영)
+_SPLIT_JUMP = 1.2          # 이웃한 두 관측의 F 가 이보다 크게 갈리면 (분할이 한쪽에만 반영)
+
+TRADED_FALLBACK_REASONS = {
+    "unavailable": "체결가 이력을 받지 못했다",
+    "empty": "출처에 체결가 이력이 없다",
+    "split_mismatch": "수정 종가와 체결가 이력의 분할 반영이 어긋난다",
+}
+
+
+def to_traded_prices(frame: "pd.DataFrame | None", raw: "dict | None",
+                     tickers) -> "tuple[pd.DataFrame, dict[str, str]]":
+    """장부 프레임의 종목 열을 **체결가 단위**(배당 미반영 · 분할 반영)로 바꾼 사본과 {종목: 못 바꾼 이유}.
+
+    frame    ffill 된 수정 종가 프레임 (`routers/portfolio._ledger_frame`). 원본은 건드리지 않는다
+             (메모리 캐시가 같은 객체를 다른 요청에 준다).
+    raw      {종목: 체결가 종가 Series | None} (`market_data.unadjusted_closes`). 키가 없는 종목은 바꿀
+             대상이 아니다 (지수·환율 — 이미 체결가).
+    tickers  바꿀 종목.
+
+    종목마다:
+      · 체결가 관측이 있는 행 → 그 값.
+      · 없는 행 (출처 구멍 — 야후의 NaN 종가, 마감 직후 지연) → 수정 종가 ÷ F. F = 수정 ÷ 체결가 는
+        배당락일에만 바뀌므로 **다음** 관측의 F 를 쓴다 (그 사이에 배당락이 없으면 정확하다).
+      · 마지막 행은 그대로다 (F = 1) — 오늘 실시간가 또는 마지막 확정 종가이고 그 뒤로 배당락이 없다.
+        오늘 점·보유 평가액이 바뀌지 않는다. 그 앞의 구멍도 이 1 을 이어받는다 — 마지막 확정 세션은
+        수정 종가 = 체결가다.
+      · 수정 종가가 없는 행(첫 관측 전)은 그대로 비어 있다 — 곡선이 시작하는 날을 바꾸지 않는다.
+    못 바꾸는 경우 그 종목은 수정 종가 그대로 두고 이유를 돌려준다 (`TRADED_FALLBACK_REASONS`):
+      unavailable 출처 실패 · empty 이력 없음 · split_mismatch 두 출처의 분할 반영이 다르다 (섞으면
+      보유 하나가 −90% 로 보인다 — 같은 날 값이 분할 비율만큼 갈린다).
+    """
+    if frame is None or frame.empty:
+        return (frame if frame is not None else pd.DataFrame()), {}
+    out = frame.copy()
+    n = len(out)
+    days = pd.DatetimeIndex(out.index).normalize()
+    fallback: dict[str, str] = {}
+    for t in dict.fromkeys(tickers or []):
+        if t not in out.columns or t not in (raw or {}):
+            continue
+        s = raw.get(t)
+        if s is None:
+            fallback[t] = "unavailable"
+            continue
+        if len(s) == 0:
+            fallback[t] = "empty"
+            continue
+        a = pd.to_numeric(out[t], errors="coerce").to_numpy(dtype=float)
+        s = s[~s.index.duplicated(keep="last")]
+        rv = pd.to_numeric(s, errors="coerce").reindex(days).to_numpy(dtype=float)
+        ok = np.isfinite(a) & (a > 0) & np.isfinite(rv) & (rv > 0)
+        ok[-1] = False                                    # 마지막 행은 그대로 (F = 1)
+        f = np.full(n, np.nan)
+        f[ok] = a[ok] / rv[ok]
+        # 분할 판정은 수정 종가의 **실제 관측**에서만 — ffill 로 복제된 칸은 묵은 값이라 F 가 틀어진다.
+        real = np.ones(n, dtype=bool)
+        real[1:] = a[1:] != a[:-1]
+        seq = list(f[ok & real]) + [1.0]                 # 맨 끝은 F = 1 (오늘·최근은 수정 = 체결가)
+        if seq[:-1] and (max(seq) > 1.0 + _SPLIT_LEVEL_TOL
+                         or any(max(x / y, y / x) > _SPLIT_JUMP for x, y in zip(seq, seq[1:]))):
+            fallback[t] = "split_mismatch"
+            continue
+        f[-1] = 1.0
+        fb = pd.Series(f).bfill().to_numpy(dtype=float)
+        conv = np.where(ok, rv, a / fb)
+        conv[-1] = a[-1]
+        out[t] = conv
+    return out, fallback
+
+
 def _session_frame(close_df: "pd.DataFrame | None", market: str) -> pd.DataFrame:
     """세션 행만 남긴 ffill 프레임 — 그 시장의 확정 세션까지(장중이면 오늘), 평일만."""
     from backend.services.portfolio_calculator import _trim_to_session
@@ -132,7 +223,8 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
 
     `trade_log` 는 `portfolio_repo.get_trade_log` 의 행 (CASH 행이 섞여 있어도 건너뛴다).
     `close_df` 는 보유·매도 종목과 `benchmarks` 열을 담은 종가 프레임
-    (`routers/portfolio._portfolio_close_df` — 실시간가 주입 포함).
+    (`routers/portfolio._ledger_frame` — 실시간가 주입 포함). 종목 열은 **체결가 단위**여야 한다
+    (`to_traded_prices`, 모듈 docstring '가격 단위') — 거래 단가와 그대로 빼고 나눈다.
     `benchmarks` 의 종가는 `bench_close`·`bench_prev` 로 같이 싣는다 — 기간 막대의 지수 쪽이
     **같은 프레임·같은 세션 행**에서 잰다 (확정 전 봉·캘린더 규칙이 같다, §2.5/§2.6).
     """
