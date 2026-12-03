@@ -339,8 +339,9 @@ def test_equity_curve_response_shape(api):
     prt, _ = api
     out = prt.get_equity_curve(_auth={"uid": "u"}, market="US")
     assert set(out) == {"points", "trades", "is_empty", "as_of", "session",
-                        "price_basis", "adjusted_tickers"}
+                        "price_basis", "adjusted_tickers", "split_unavailable"}
     assert out["price_basis"] == "traded" and out["adjusted_tickers"] == []
+    assert out["split_unavailable"] == []           # 분할 이력을 다 알았다 (conftest — 분할 없음)
     assert out["is_empty"] is False and out["as_of"] == "2026-11-10"
     assert out["points"] == hr.curve_points(_us_book())
     assert set(out["points"][0]) == {"date", "return_pct", "market_value", "cost_basis"}

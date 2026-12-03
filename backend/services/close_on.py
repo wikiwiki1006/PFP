@@ -19,12 +19,22 @@ services/close_on.py
 
 값은 **수정주가가 아니다.** market_prices·화면 차트는 배당 반영 수정주가라 지난 종가가 실제
 체결가보다 낮게 나온다. 여기는 그날 실제로 찍힌 종가가 필요해 미조정 일봉을 따로 받는다
-(FMP `historical-price-eod/full` · yfinance `auto_adjust=False`). 두 출처 모두 **분할은 반영**한
-값이다 — 분할 뒤의 주식 수 기준이라, 지금 보유 수량과 같은 단위다.
+(FMP `historical-price-eod/full` · yfinance `auto_adjust=False`).
+
+**분할 전 날짜는 그날의 실제 가격으로 되돌린다** (운영자 결정 2026-12-04 — 분할 전 거래는 자동 환산).
+두 출처 모두 분할을 반영한 지금 단위라 NVDA 2024-05-01 이 $83.04 로 나온다. 그날 증권사 원장의
+체결가는 $830.41 이다 — 장부는 거래를 그날 단위로 받아 `services/splits` 가 지금 단위로 환산하므로,
+자동 입력도 그날 단위여야 증권사 원장 그대로 넣었을 때 10% 확인창이 뜨지 않는다.
+    close = 출처 종가(지금 단위) × R(요청일)    R = 요청일 **뒤**에 분할일이 온 분할의 누적 비율
+R 은 date_used(앞 종가로 답한 날)가 아니라 **요청일**의 것이다 — 그 날 적는 거래의 단위로 말한다
+(분할일이 월요일이고 출처에 그날 봉이 없으면 금요일 종가를 새 단위로 답한다). 응답 `split_ratio` 가 R,
+`close_split_adjusted` 가 출처 값(지금 단위)이다. 분할 이력을 모르면(`splits` 가 unavailable) 지난날은
+503 — 지금 단위 값을 그날 가격인 양 줄 수 없다 (§2.3).
 
 캐시: 확정된 날의 답은 공용 캐시(`close_on:{시장}:{티커}:{날짜}`)에 둔다 — 모두에게 같은
-값이고(§3) 키에 시장이 들어 있다(§2.1). 확정 전 실시간가는 캐시하지 않는다(`live_quotes` 의
-60초 캐시만).
+값이고(§3) 키에 시장이 들어 있다(§2.1). 값은 출처 값(지금 단위)이라 분할이 나면 단위가 바뀐다 —
+분할 이력이 있는 종목은 키 끝에 마지막 분할일(`:s{날짜}`)을 붙여, 새 분할을 알면 새로 받는다.
+확정 전 실시간가는 캐시하지 않는다(`live_quotes` 의 60초 캐시만).
 """
 from __future__ import annotations
 
@@ -207,10 +217,14 @@ def _last_close_on_or_before(sym: str, day: date, now: Optional[datetime] = None
     return {"date_used": s.index[-1].date().isoformat(), "close": float(s.iloc[-1])}
 
 
-def _cached_close(sym: str, day: date, today: date, now: Optional[datetime] = None) -> Optional[dict]:
-    """공용 캐시를 거친 `_last_close_on_or_before`. 받지 못하면 None."""
+def _cached_close(sym: str, day: date, today: date, now: Optional[datetime] = None,
+                  split_epoch: str = "") -> Optional[dict]:
+    """공용 캐시를 거친 `_last_close_on_or_before`. 받지 못하면 None. `split_epoch` 는 그 종목의
+    마지막 분할일 — 값(지금 단위)의 단위를 키에 넣는다 (모듈 docstring '캐시')."""
     from backend.services import shared_cache as sc
     key = f"close_on:{sc.ticker_market(sym)}:{sym}:{day.isoformat()}"
+    if split_epoch:
+        key += f":s{split_epoch}"
 
     def ttl_of(v: dict) -> float:
         if v.get("from") == "market_prices":
@@ -244,11 +258,28 @@ def _md(d: date, today: date) -> str:
     return f"{d.month}/{d.day}" if d.year == today.year else f"{d.year}/{d.month}/{d.day}"
 
 
+def _split_ratio(sym: str, day: date, today: date, who: str) -> tuple[float, str]:
+    """(요청일의 분할 누적 비율 R, 마지막 분할일 또는 ''). 오늘은 언제나 1 (뒤의 분할이 없다).
+    분할 이력을 모르면 지난날은 CloseOnError 503 (모듈 docstring)."""
+    from backend.services import splits
+    if day >= today or not splits.eligible(sym):
+        return 1.0, ""
+    info = splits.split_info([sym])
+    if not info.checked(sym):
+        raise CloseOnError(503, f"{who} 분할 이력을 지금 확인하지 못해 {_md(day, today)} 종가를 "
+                                f"그날 가격으로 바꾸지 못했습니다 — 단가를 직접 입력해 주세요")
+    evs = info.events_of(sym)
+    return info.ratio_after(sym, day.isoformat()), (evs[-1][0] if evs else "")
+
+
 def close_on(sym: str, day: date, *, label: str = "", now: Optional[datetime] = None) -> dict:
-    """{ticker, date_requested, date_used, close, currency, settled, source}.
+    """{ticker, date_requested, date_used, close, currency, settled, source, split_ratio,
+    close_split_adjusted}.
 
     source: 'close' (그 날 또는 앞 거래일의 확정 종가) | 'live' (실시간가 — 확정 전 오늘).
     source='live' 에만 session('pre'|'open'|'post'|'closed') — 화면이 '장중'·'개장 전' 을 가른다.
+    close 는 **요청일 단위의 실제 가격**(분할 전 날짜면 분할 전 가격), split_ratio 는 그 환산 비율 R
+    (분할 없음 1.0), close_split_adjusted 는 지금 단위 값 (모듈 docstring '분할').
     실패는 CloseOnError (문장은 사용자용, 원인은 로그).
     """
     from backend.services.markets import get_market, market_of_ticker
@@ -268,13 +299,15 @@ def close_on(sym: str, day: date, *, label: str = "", now: Optional[datetime] = 
         if px is None:
             logger.warning("[close-on] %s %s %s — 실시간가도 못 받았다", sym, day, reason)
             raise CloseOnError(503, f"{who} 현재가를 지금 받아오지 못했습니다 — 단가를 직접 입력해 주세요")
-        return {**base, "date_used": today.isoformat(), "close": round_price(px, sym), "source": "live",
-                "session": _session(sym, n)}
+        close = round_price(px, sym)
+        return {**base, "date_used": today.isoformat(), "close": close, "source": "live",
+                "session": _session(sym, n), "split_ratio": 1.0, "close_split_adjusted": close}
 
     if day == today and _today_is_session(sym, n) and not settled:
         return live("확정 전")
 
-    got = _cached_close(sym, day, today, now=n)
+    ratio, epoch = _split_ratio(sym, day, today, who)
+    got = _cached_close(sym, day, today, now=n, split_epoch=epoch)
     if got is None:
         raise CloseOnError(503, f"{who} {_md(day, today)} 종가를 지금 받아오지 못했습니다 — 단가를 직접 입력해 주세요")
     used = got.get("date_used")
@@ -283,7 +316,9 @@ def close_on(sym: str, day: date, *, label: str = "", now: Optional[datetime] = 
         return live("확정 뒤인데 오늘 봉이 아직 없다")
     if used is None or got.get("close") is None:
         raise CloseOnError(404, f"{_md(day, today)} 이전 2주 안에 {who} 종가가 없습니다 — 단가를 직접 입력해 주세요")
-    out = {**base, "date_used": used, "close": round_price(float(got["close"]), sym), "source": "close"}
+    raw = float(got["close"])
+    out = {**base, "date_used": used, "close": round_price(raw * ratio, sym), "source": "close",
+           "split_ratio": ratio, "close_split_adjusted": round_price(raw, sym)}
     if used != day.isoformat():
         # 앞 종가로 답한 이유 — 'holiday' 휴장일 · 'source_missing' 개장일인데 출처에 그날 봉이 없다.
         # 화면이 '(직전 거래일)' 이라고 말해도 되는지 가른다 (출처 구멍을 휴장일로 부르지 않게).

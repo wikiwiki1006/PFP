@@ -294,6 +294,23 @@ def _no_naver_search_key_by_default(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_split_history_fetch_by_default(monkeypatch):
+    """분할 이력(`services/splits.histories` — FMP·yfinance)을 받지 않는다. 기본은 '분할 없음(확인함)'.
+
+    장부의 모든 읽기·쓰기가 분할 이력을 묻는다 (2026-12-04 — 분할 전 거래 자동 환산). 그대로 두면
+    포트폴리오를 지나는 기존 테스트가 전부 바깥으로 나가려 하고(위 네트워크 가드), 공용 캐시
+    (`common_cache`, 실DB 테스트면 개발 DB)에 시험 값이 남아 개발 서버의 분할 계산을 흐린다 — 그래서
+    출처(`_fetch`)가 아니라 `histories` 를 통째로 바꾼다. 분할을 재는 테스트는 `histories` 를 자기 대역으로
+    바꾸고, 원래 함수를 재는 테스트는 import 시점에 잡아 둔다 (test_splits.py)."""
+    from backend.services import splits
+
+    def _none(tickers):
+        return {str(t).upper().strip(): ([], splits.STATUS_OK)
+                for t in dict.fromkeys(tickers or []) if str(t).strip()}
+    monkeypatch.setattr(splits, "histories", _none)
+
+
+@pytest.fixture(autouse=True)
 def _no_kr_etf_listing_fetch_by_default(monkeypatch):
     """한국 ETF·ETN 목록(`korea_universe.fetch_etf_etn_from_naver`, 네이버)을 받지 않는다.
 

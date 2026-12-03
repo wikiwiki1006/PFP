@@ -25,6 +25,13 @@ holdings 를 증분으로 고치고 일부 경로만 재생했다. 두 방식이
 CASH 보유 행·현금만 옮기던 '원장 정정')은 `db/schema.py` 의 정리 문장이 지운다 — 그 전에
 남아 있어도 이 재생은 CASH 행을 건너뛰므로 보유는 같다 (모듈 이름은 그대로 둔다 — 호출부가 많다).
 
+## 주식 분할 (운영자 결정 2026-12-04)
+
+기록은 사용자가 넣은 그날의 단위 그대로다. 재생에 넘기기 **전에** 호출자가 분할 이력으로 지금 단위로
+바꾼다 (`services/splits.SplitInfo.adjust` — q×R · p÷R). 재생 규칙은 단위를 모른다 — 그래서 검사·holdings
+동기화·평단·실현 손익·곡선이 같은 환산을 본다. 정합화(`reconciliation_records`)는 분할 정보를 받으면
+환산한 재생과 비교하고, '분할 때문에 낡은 캐시' 인 종목에는 정정 거래를 만들지 않는다.
+
 ## 거래 유형
 
     ADD/BUY   수량 +q, 원가 +q·p
@@ -199,6 +206,11 @@ def _normalized(trades: list) -> list[dict]:
             "price": None if raw_px is None else _num(raw_px),
             "origin": t.get("origin"),
             "memo": t.get("memo"),
+            # 분할 환산(`services/splits.SplitInfo.adjust`)을 거친 행이면 원본과 비율 — 거래 표식이
+            # 사용자가 넣은 수량·단가를 그대로 보여 주려고 싣고 간다. 재생 계산에는 쓰지 않는다.
+            "split_ratio": t.get("split_ratio"),
+            "q_raw": t.get("q_raw"),
+            "price_raw": t.get("price_raw"),
         })
     return rows
 
@@ -265,7 +277,8 @@ def replay_ledger(trades: list, market: str = "US") -> LedgerState:
             logger.debug("원장 재생: 모르는 거래 유형 %r (%s) 을 건너뛴다", typ, t)
 
     st.schedule = [{"id": r["id"], "date": r["date"], "ticker": r["ticker"], "type": r["type"],
-                    "q": r["q"], "price": r["price"], "origin": r["origin"], "memo": r["memo"]}
+                    "q": r["q"], "price": r["price"], "origin": r["origin"], "memo": r["memo"],
+                    "split_ratio": r["split_ratio"], "q_raw": r["q_raw"], "price_raw": r["price_raw"]}
                    for r in rows]
     return st
 
@@ -311,7 +324,7 @@ def _avg_off(a: float, b: float) -> bool:
 
 
 def reconciliation_records(trades: list, holdings: dict, market: str,
-                           today: str) -> list[dict]:
+                           today: str, splits=None) -> list[dict]:
     """재생 결과가 지금 화면의 보유(holdings 행)와 다르면, 그 차이를 메우는 ADJUST 를
     만든다. **사용자가 보던 값을 그대로 지킨다.**
 
@@ -322,7 +335,17 @@ def reconciliation_records(trades: list, holdings: dict, market: str,
 
     날짜는 오늘(시장 기준) — 원장에 오늘보다 늦은 옛 기록이 있으면 그 날짜 —
     다. 재생 순서의 맨 끝에 와야 재생 결과가 정확히 holdings 가 된다.
+
+    `splits`(`services/splits.SplitInfo`)를 주면 `trades` 는 **원본**이고, 지금 단위로 바꿔 재생한다.
+    holdings 행이 예전 분할 목록으로 맞춘 값이면(`splits.stale_holdings` — 마지막 쓰기 뒤에 분할이
+    났다) 그 종목은 정정하지 않는다: 정정하면 예전 단위를 지키는 거래가 되어 환산을 되돌린다.
+    정정 거래의 수량·원가는 지금 단위이고 날짜가 오늘이라 그 뒤 분할이 없다 — 환산되지 않는다.
     """
+    stale: dict = {}
+    if splits is not None:
+        from backend.services.splits import stale_holdings
+        stale = stale_holdings(trades, holdings, splits)
+        trades = splits.adjust(trades)
     st = replay_ledger(trades, market)
     last = max([today] + [str(t.get("date", ""))[:10] for t in trades or []])
     recs: list[dict] = []
@@ -338,6 +361,13 @@ def reconciliation_records(trades: list, holdings: dict, market: str,
         | {t for t, v in hold.items() if _num(v.get("q")) > 0}
     )
     for t in tickers:
+        if t in stale:
+            continue                      # 분할 때문에 낡은 캐시 — sync_holdings 가 지금 단위로 다시 쓴다
+        if splits is not None and not splits.checked(t):
+            # 분할 이력을 모른다 — 캐시가 환산된 값인지 판단할 수 없다. 여기서 정정하면 '환산 없는 재생'
+            # 과의 차이(분할 비율만큼)가 영구 거래로 남아, 이력을 다시 알게 되면 수량이 두 번 불어난다.
+            logger.warning("원장 정합화 — %s 의 분할 이력을 몰라 정정 여부를 판단하지 않는다", t)
+            continue
         hv = hold.get(t) or {}
         hq, havg = round(_num(hv.get("q")), 6), _num(hv.get("avg"))
         pos = st.positions.get(t) or Position()
@@ -422,12 +452,14 @@ def sync_holdings(uid: str, market: str, state: LedgerState, holdings: dict, *,
 
 def _recalculate_holding_from_trades(ticker: str, uid: str,
                                      market: str = "US",
-                                     drop_when_no_trades: bool = False) -> None:
+                                     drop_when_no_trades: bool = False,
+                                     splits=None) -> None:
     """한 종목의 보유를 원장 재생(`replay_ledger`)으로 다시 만든다. 수량 0 이면 삭제.
 
     라우터의 쓰기 경로는 이걸 부르지 않고 원장 전체를 재생해 holdings 전체를
     맞춘다 (`sync_holdings`). 이 함수는 한 종목만 보는 호출자(테스트·관리 도구)를
-    위해 **같은 재생 규칙**을 쓴다 — 규칙이 두 벌이면 다시 갈라진다.
+    위해 **같은 재생 규칙**을 쓴다 — 규칙이 두 벌이면 다시 갈라진다. 분할 환산도 같다
+    (`splits` 를 안 주면 그 종목의 이력을 받는다 — 네트워크다, 락 밖에서 부른다).
 
     drop_when_no_trades 는 "이 종목의 거래가 방금 지워졌다" 는 뜻이다. 거래가 한
     건도 없는 종목은 (원장 단일화 전에) 직접 등록한 보유일 수 있어, 그 경우는
@@ -445,7 +477,10 @@ def _recalculate_holding_from_trades(ticker: str, uid: str,
             delete_holding(ticker, uid, market=market)
         return
 
-    pos = replay_ledger(trades, market).positions.get(ticker) or Position()
+    if splits is None:
+        from backend.services.splits import split_info
+        splits = split_info([ticker])
+    pos = replay_ledger(splits.adjust(trades), market).positions.get(ticker) or Position()
     existing = get_holdings(uid, market=market).get(ticker, {})
     sector = existing.get("sector", "Other")
     qty = round(pos.qty, 6)

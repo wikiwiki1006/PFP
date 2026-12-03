@@ -315,9 +315,12 @@ def daily_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depe
         try:
             # 원장을 같이 넘긴다 — 브리핑은 그 세션 마감의 보유로 손익을 잰다 (지금 보유로 재면
             # 세션 뒤에 산 종목·판 뒤 수량이 전날 손익에 들어갔다, QA 2026-11-30).
-            report, _price_data = generate_daily_report(holdings, logs.append, market,
+            # 분할 전 거래는 지금 단위로 (운영자 결정 2026-12-04, `splits.view`) — 시세와 같은 단위.
+            from backend.services import splits as _splits
+            _sv = _splits.view(holdings, market, trade_log=get_trade_log(uid, market=market))
+            report, _price_data = generate_daily_report(_sv.holdings, logs.append, market,
                                                         on_progress=_progress,
-                                                        trade_log=get_trade_log(uid, market=market))
+                                                        trade_log=_sv.trades)
             # 취소한 브리핑은 기록에 남기지 않는다.
             if should_cancel():
                 return

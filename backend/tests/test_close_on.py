@@ -83,8 +83,10 @@ def live(monkeypatch):
 def test_a_past_us_trading_day_gives_the_unadjusted_close(us_fmp, live):
     us_fmp["rows"] = {date(2026, 11, 24): 230.115, date(2026, 11, 25): 231.445}
     out = co.close_on("AAPL", date(2026, 11, 25), now=_et(2026, 12, 2, 11))
+    # split_ratio · close_split_adjusted — 분할 전 날짜 환산 (2026-12-04, test_splits.py). 분할이 없으면 1 · 같은 값.
     assert out == {"ticker": "AAPL", "date_requested": "2026-11-25", "date_used": "2026-11-25",
-                   "close": 231.45, "currency": "USD", "settled": True, "source": "close"}
+                   "close": 231.45, "currency": "USD", "settled": True, "source": "close",
+                   "split_ratio": 1.0, "close_split_adjusted": 231.45}
     assert all(c[3] is False for c in us_fmp["calls"]), "배당 반영 수정주가를 받았다 — 실제 체결가가 아니다"
     assert live["calls"] == 0
 

@@ -286,9 +286,12 @@ def _build_optimizer_block(sym: str, uid: "str | None", closes=None, market: str
 
     try:
         from backend.services.quant_metrics import compute_optimizer_context
-        from backend.db.portfolio_repo import get_holdings
+        from backend.db.portfolio_repo import get_holdings, get_trade_log
         from backend.services.market_data import get_close_df
-        holdings = get_holdings(uid, market=market)
+        from backend.services import splits as _splits
+        # 마지막 쓰기 뒤에 분할이 났으면 holdings 캐시가 예전 단위다 — 비중이 틀린다 (`splits.view`).
+        holdings = _splits.view(get_holdings(uid, market=market), market,
+                                load_trade_log=lambda: get_trade_log(uid, market=market)).holdings
         stock = [t for t in holdings if t != "CASH"]
         if not stock:
             optimizer["note"] = "보유 종목이 없어 포트폴리오 맥락을 계산할 수 없습니다"
