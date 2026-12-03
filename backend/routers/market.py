@@ -9,6 +9,7 @@ import logging
 
 from fastapi import APIRouter, Depends, Query
 
+from backend.services.auth import current_user
 from backend.services.markets import market_param
 from backend.services.market_data import (
     get_close_df,
@@ -151,6 +152,50 @@ def portfolio_news(
     """보유 종목 + MACRO 뉴스 최신순 정렬. 시장 뉴스는 시장별 (§1.1)."""
     ticker_list = [t.strip().upper() for t in tickers.split(",") if t.strip()]
     return get_portfolio_news(ticker_list, max_per=max_per, market=market)
+
+
+# ── 뉴스 탭 두 갈래 (운영자 요청 2026-12-04) — services/news_feed ────────────────
+# 위의 /news(섞인 목록)는 배포 직후 옛 화면이 부를 수 있어 남겨 둔다.
+
+_NEWS_FAILED = "뉴스를 지금 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요."
+
+
+@router.get("/news/macro")
+def market_news(market: str = Depends(market_param)):
+    """시장·매크로 기사 (금리·환율·지수·경제지표·정책). 시장별 출처 (§2.1).
+
+    출처가 **전부** 실패하면 503 — 빈 목록을 '기사 없음' 처럼 주지 않는다 (§2.3).
+    일부만 실패하면 200 + `failed_sources`.
+    """
+    from fastapi import HTTPException
+    from backend.services.news_feed import get_market_news
+    out = get_market_news(market)
+    if out["sources"] and len(out["failed_sources"]) == out["sources"]:
+        logger.warning("시장 뉴스 출처 전부 실패 (%s: %s)", market, ",".join(out["failed_sources"]))
+        raise HTTPException(status_code=503, detail=_NEWS_FAILED)
+    return out
+
+
+@router.get("/news/stocks")
+def stock_news(
+    tickers: str = Query(default="", description="콤마 구분 티커 (보유 종목). 예: NVDA,AAPL"),
+    per: int = Query(default=8, ge=1, le=10, description="종목당 최대 건수"),
+    market: str = Depends(market_param),
+    _user: dict = Depends(current_user),
+):
+    """종목별 기사. 종목마다 공용 캐시(사용자 무관) — 사용자는 조합만 다르다.
+
+    로그인 필수: 티커 목록만큼 외부 호출이 펼쳐지는 경로라 비로그인에게 열지 않는다
+    (비로그인 화면은 예시 데이터를 그린다). 티커는 공개 시세 식별자일 뿐 사용자 식별자가 아니다.
+    종목이 **전부** 실패하면 503, 일부만이면 200 + `failed` · 종목별 `status`.
+    """
+    from fastapi import HTTPException
+    from backend.services.news_feed import get_stock_news
+    ticker_list = [t for t in tickers.split(",") if t.strip()]
+    out = get_stock_news(ticker_list, market=market, per_ticker=per)
+    if out["tickers"] and len(out["failed"]) == len(out["tickers"]):
+        raise HTTPException(status_code=503, detail=_NEWS_FAILED)
+    return out
 
 
 @router.get("/earnings")
