@@ -6,17 +6,23 @@
  * 로그인·가입 모두 **이메일 + 비밀번호**를 쓴다. 서버가 비밀번호를 대조한 뒤
  * Firebase Custom Token 을 내려주고, 프론트는 그걸로 세션을 연다.
  *
- * 소셜(구글·카카오·네이버)은 인증에 성공해도 그것만으로는 가입이 아니다. 서버에
+ * 소셜(구글·네이버)은 인증에 성공해도 그것만으로는 가입이 아니다. 서버에
  * 가입 여부를 물어, 로그인인데 미가입이면 세션을 닫고 안내한다. 가입이면
  * 그 자리에서 계정을 만들고 바로 로그인시킨다.
  *
- * 저장하는 정보 — 가입 화면 고지(signupConsent.ts)에 적힌 그대로다: 이메일(카카오는 없을 수 있음)·
+ * 저장하는 정보 — 가입 화면 고지(signupConsent.ts)에 적힌 그대로다: 이메일·
  * 아이디·닉네임·가입 공급자·프로필 사진 주소(소셜)·로그인 시각·약관 동의 기록, 그리고 서비스를
  * 쓰며 생기는 보유·거래·리포트·AI 이용 기록. 비밀번호는 Firebase 가 관리하며 우리 DB 에 남지 않는다
  * (이메일 가입·로그인 때 서버를 거쳐 Firebase 로 전달만 된다). 나이는 2026-12-02 부터 받지 않는다.
  *
- * 가입 모드에는 필수 확인 두 개(만 14세 이상 · 이용약관 동의)가 있다. 둘 다 체크해야 이메일
- * '가입하기' 와 구글·카카오·네이버 가입 버튼이 동작하고, 서버도 같은 값을 다시 검사한다.
+ * 가입에는 필수 확인 두 개(만 14세 이상 · 이용약관 동의)가 있고, 서버도 같은 값을 다시 검사한다.
+ * 받는 자리가 가입 방법마다 다르다 (운영자 결정 2026-12-04):
+ *   · 이메일 — 가입 폼 안의 체크박스. 체크해야 '가입하기' 가 눌린다.
+ *   · Google — 버튼은 체크 없이 누른다. 구글 인증이 끝난 뒤 이 창의 동의 단계(consentStep)에서 받는다.
+ *   · 네이버 — 네이버 로그인 화면(로그인 플러스)에서 받는다. 서버가 그 동의를 확인하지 못하면
+ *              (consent_required) 구글과 같은 동의 단계로 이어진다.
+ * 동의 단계에서 취소하거나 창을 닫으면 가입하지 않은 세션을 닫는다(방금 만든 구글 계정은 지운다).
+ * 카카오 로그인은 2026-12-04 에 없앴다.
  */
 import { useEffect, useRef, useState } from 'react'
 import {
@@ -38,8 +44,13 @@ import {
 } from './providerState'
 import {
   AI_NOTICE, NOTICE_SUMMARY, NOTICE_DETAILS, AGE14_LABEL, TERMS_LABEL, CONSENT_REQUIRED_HINT,
-  PRIVACY_PATH, TERMS_PATH, consentReady, consentPayload, type SignupConsent,
+  PRIVACY_PATH, TERMS_PATH, NAVER_CONSENT_FALLBACK,
+  GOOGLE_CONSENT_STEP, SOCIAL_SIGNUP_NOTE,
+  consentReady, consentPayload, isConsentRequired,
+  type SignupConsent, type SignupMethod,
 } from './signupConsent'
+
+type SocialProvider = Exclude<SignupMethod, 'email'>
 
 type Mode = 'login' | 'signup' | 'reset'
 
@@ -50,11 +61,8 @@ interface Props {
 }
 
 interface Providers {
-  google: boolean; password: boolean; naver: boolean; kakao: boolean; apple: boolean
-  kakao_js_key?: string
+  google: boolean; password: boolean; naver: boolean; apple: boolean
   naver_client_id?: string
-  /** 카카오가 꺼져 있는 구체적 사유 (키 설정 오류 등). */
-  kakao_error?: string
 }
 
 /** 서버 오류 응답에서 사용자에게 보여줄 문구를 뽑는다. */
@@ -84,6 +92,9 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
   // 가입 모드의 필수 확인 두 개 (signupConsent.ts). 로그인 모드에는 없다.
   const [consent, setConsent]   = useState<SignupConsent>({ age14: false, terms: false })
   const [noticeOpen, setNoticeOpen] = useState(false)
+  // 소셜 인증은 끝났고(세션 열림·미가입) 이 창에서 필수 확인을 받는 단계 — 구글은 늘, 네이버는 서버가
+  // 네이버 화면의 동의를 확인하지 못했을 때. 체크한 뒤 같은 세션으로 가입을 마친다.
+  const [consentStep, setConsentStep] = useState<SocialProvider | null>(null)
   const ready = consentReady(consent)
   // 로그인 상태 유지 — 끄면 탭을 닫는 순간 로그아웃된다(공용 PC 대비).
   const [remember, setRemember] = useState(true)
@@ -93,6 +104,14 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
   const pwMatch  = checkPasswordConfirm(password, confirm)
 
   useEffect(() => { if (open) setMode(initialMode) }, [open, initialMode])
+
+  // 동의 단계에서 창을 닫거나 가입 화면을 떠나면, 가입하지 않은 세션을 닫는다(방금 만든 계정은 지운다).
+  // 남겨 두면 미가입 세션이 다음 요청마다 토큰을 싣고, 다음 가입·로그인과 섞인다.
+  useEffect(() => {
+    if (!consentStep || (open && mode === 'signup')) return
+    setConsentStep(null)
+    void discardSignIn()
+  }, [open, mode, consentStep])
 
   useEffect(() => {
     if (!open) return
@@ -164,7 +183,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
   // **!open 가드보다 먼저** 검사한다. 가입에 성공하면 로그인 상태가 되면서
   // 부모가 모달을 닫을 수 있는데, 그때 아래 가드에 걸리면 완료 팝업이
   // 뜨지도 못하고 사라진다.
-  // 또 `signedUpAs !== null` 로 비교한다 — 이메일을 주지 않는 카카오 가입은
+  // 또 `signedUpAs !== null` 로 비교한다 — 이메일이 없는 가입은
   // 빈 문자열이라 truthy 검사로는 걸러진다.
   if (signedUpAs !== null) {
     const badNick = nickname.trim().length > 20 ? '닉네임은 20자 이하로 입력해 주세요.' : ''
@@ -335,7 +354,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
    *   · 가입 화면 → 그 자리에서 계정 생성 후 로그인
    *   · 로그인 화면인데 미가입 → 세션을 닫고 "가입되지 않은 계정" 안내
    */
-  const afterSocialAuth = async () => {
+  const afterSocialAuth = async (provider: SocialProvider) => {
     // 가입 여부를 **먼저** 확인한다. 프로필을 받아오는 경로(/auth/me)로 판단하면
     // 그 사이에 세션이 살아 있어 화면이 잠깐 로그인 상태로 보인다.
     const { data } = await api.get<{ registered: boolean }>('/api/auth/status')
@@ -361,36 +380,71 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
       throw new Error('가입되지 않은 계정입니다. 회원가입을 먼저 진행해 주세요.')
     }
 
-    {
-      try {
-        // 가입 동의를 함께 보낸다 — 서버가 없으면 400 으로 막는다 (버튼은 체크 전엔 눌리지 않는다).
-        const { data: reg } = await api.post<{ email: string | null; username?: string | null; name?: string | null }>(
-          '/api/auth/social/register', consentPayload(consent))
-        // 완료 창을 확인하기 전에 페이지가 다시 열려도 창·투어가 사라지지 않게 (Q-30).
-        if (auth.currentUser) markSignupWelcome(auth.currentUser.uid, reg.email)
-        // 가입 전 /auth/me 가 403 이라 프로필이 비어 있다 — 지금 다시 받는다.
-        await refreshProfile()
-        // 네이버·구글이 알려준 이름을 닉네임 칸에 미리 채워 둔다.
-        // 대부분은 그대로 쓰면 되고, 바꾸고 싶으면 그 자리에서 고치면 된다 —
-        // 빈 칸을 주고 다시 입력하게 하는 것보다 손이 덜 간다.
-        // 서버가 정한 기본 닉네임(name) — 구글·네이버는 계정 이름, 그 밖은 아이디.
-        const defaultNick = reg.name || reg.username
-        if (defaultNick) setNickname(defaultNick)
-        setSignedUpAs(reg.email || '')
-      } catch (e) {
-        // 이미 다른 방법으로 쓰는 이메일 등 — 가입이 끝나지 않았다.
-        // 방금 만들어진 계정이면 지워 이메일 중복 계정이 쌓이지 않게 한다.
-        await discardSignIn()
-        throw new Error(apiError(e, '가입에 실패했습니다.'))
-      }
+    // 구글은 인증 뒤 이 창에서 동의를 받는다 — 폼에서 이미 체크했으면 그 동의로 바로 끝낸다.
+    if (provider === 'google' && !ready) {
+      setError('')
+      setConsentStep('google')
       return
+    }
+    await registerSocial(provider)
+  }
+
+  /**
+   * 소셜 인증을 마친(열린 세션의) 계정으로 가입을 끝낸다.
+   *
+   * 네이버는 서버가 네이버 화면의 약관 동의를 확인했으면 체크 없이 끝난다. 확인하지 못했다는
+   * 답(consent_required)이면 세션을 닫지 않고 동의 단계(consentStep)로 넘긴다 — 체크 후
+   * '가입 마치기' 가 같은 세션으로 이 함수를 다시 부른다. 구글은 동의 단계를 거친 뒤에만 온다.
+   */
+  const registerSocial = async (provider: SocialProvider) => {
+    try {
+      // 가입 동의를 함께 보낸다 — 서버가 없으면 400 으로 막는다.
+      // 네이버는 체크하지 않았으면 '동의 안 함' 이 그대로 간다 — 서버가 네이버 쪽 동의를 본다.
+      const { data: reg } = await api.post<{ email: string | null; username?: string | null; name?: string | null }>(
+        '/api/auth/social/register', consentPayload(consent))
+      setConsentStep(null)
+      // 완료 창을 확인하기 전에 페이지가 다시 열려도 창·투어가 사라지지 않게 (Q-30).
+      if (auth.currentUser) markSignupWelcome(auth.currentUser.uid, reg.email)
+      // 가입 전 /auth/me 가 403 이라 프로필이 비어 있다 — 지금 다시 받는다.
+      await refreshProfile()
+      // 네이버·구글이 알려준 이름을 닉네임 칸에 미리 채워 둔다.
+      // 대부분은 그대로 쓰면 되고, 바꾸고 싶으면 그 자리에서 고치면 된다 —
+      // 빈 칸을 주고 다시 입력하게 하는 것보다 손이 덜 간다.
+      // 서버가 정한 기본 닉네임(name) — 구글·네이버는 계정 이름, 그 밖은 아이디.
+      const defaultNick = reg.name || reg.username
+      if (defaultNick) setNickname(defaultNick)
+      setSignedUpAs(reg.email || '')
+    } catch (e) {
+      if (provider === 'naver' && isConsentRequired(e)) {
+        // 네이버 동의를 확인하지 못했다(로그인 플러스 검수 전·조회 실패 등). 세션은 그대로 두고
+        // 이 창에서 받는다 — 지우고 다시 시작하면 네이버 창을 한 번 더 거쳐야 한다.
+        setConsentStep('naver')
+        return
+      }
+      // 이미 다른 방법으로 쓰는 이메일 등 — 가입이 끝나지 않았다.
+      // 방금 만들어진 계정이면 지워 이메일 중복 계정이 쌓이지 않게 한다.
+      setConsentStep(null)
+      await discardSignIn()
+      throw new Error(apiError(e, '가입에 실패했습니다.'))
     }
   }
 
-  /** 가입 모드에서 필수 확인이 덜 됐으면 막고 안내한다. 버튼도 비활성이지만 키보드·경합 대비. */
-  const consentBlocked = (): boolean => {
-    if (mode === 'signup' && !ready) { setError(CONSENT_REQUIRED_HINT); return true }
-    return false
+  /** 동의 단계에서 체크를 마친 뒤 — 열려 있는 소셜 세션으로 가입을 마친다. */
+  const finishSocialSignup = (provider: SocialProvider) => {
+    if (!ready) { setError(CONSENT_REQUIRED_HINT); return }
+    if (!auth.currentUser) {
+      // 세션이 사라졌다(다른 탭에서 로그아웃 등) — 처음부터 다시.
+      setConsentStep(null)
+      setError('로그인 세션이 끝났습니다. 가입 버튼을 다시 눌러 주세요.')
+      return
+    }
+    void run(provider, () => registerSocial(provider), false)
+  }
+
+  /** 동의 단계를 그만두고 가입 화면으로 — 가입하지 않은 세션은 닫는다(방금 만든 구글 계정은 지운다). */
+  const cancelConsentStep = () => {
+    setConsentStep(null); setError('')
+    void discardSignIn()
   }
 
   const googleAuth = () =>
@@ -398,60 +452,11 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
     run('google', async () => {
       await setRememberMe(remember)
       await loginWithGoogle()
-      await afterSocialAuth()
+      await afterSocialAuth('google')
     }, false)
-
-  // Naver·Kakao: 서버가 액세스 토큰을 검증한 뒤 Custom Token 을 내려준다.
-  const socialViaServer = (path: 'naver' | 'kakao', accessToken: string) =>
-    run(path, async () => {
-      try {
-        const { data } = await api.post<{ custom_token: string }>(`/api/auth/${path}`, {
-          access_token: accessToken, signup: mode === 'signup',
-        })
-        await setRememberMe(remember)
-        await loginWithCustomToken(data.custom_token)
-      } catch (e) {
-        throw new Error(apiError(e, '소셜 로그인에 실패했습니다.'))
-      }
-      await afterSocialAuth()
-    }, false)
-
-  const kakaoLogin = () => {
-    if (consentBlocked()) return
-    if (!providers?.kakao) {
-      setError(providers?.kakao_error || '카카오 로그인이 아직 설정되지 않았습니다.')
-      return
-    }
-    setBusy('kakao'); setError('')
-
-    // JavaScript 키가 있으면 SDK 가 간단하다. REST 키만 있으면 표준 OAuth
-    // 인가 코드 흐름을 쓴다 — Kakao.init() 은 JS 키만 받기 때문이다.
-    const flow = providers.kakao_js_key
-      ? startKakaoLogin(providers.kakao_js_key).then((t) => ({ kind: 'token' as const, value: t }))
-      : startKakaoOAuth().then((c) => ({ kind: 'code' as const, value: c }))
-
-    flow
-      .then(async (r) => {
-        setBusy(null)
-        if (r.kind === 'token') return socialViaServer('kakao', r.value)
-        await run('kakao', async () => {
-          try {
-            const { data } = await api.post<{ custom_token: string }>('/api/auth/kakao/callback', {
-              code: r.value, redirect_uri: kakaoRedirectUri(), signup: mode === 'signup',
-            })
-            await setRememberMe(remember)
-            await loginWithCustomToken(data.custom_token)
-          } catch (e) {
-            throw new Error(apiError(e, '카카오 로그인에 실패했습니다.'))
-          }
-          await afterSocialAuth()
-        }, false)
-      })
-      .catch((e) => { setBusy(null); setError(e?.message || '카카오 로그인에 실패했습니다.') })
-  }
 
   const naverLogin = () => {
-    if (consentBlocked()) return
+    // 가입이어도 체크를 요구하지 않는다 — 네이버 화면에서 동의를 받는다.
     if (!providers?.naver) {
       setError('네이버 로그인이 아직 설정되지 않았습니다.')
       return
@@ -471,15 +476,15 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
           } catch (e) {
             throw new Error(apiError(e, '네이버 로그인에 실패했습니다.'))
           }
-          await afterSocialAuth()
+          await afterSocialAuth('naver')
         }, false)
       })
       .catch((e) => { setBusy(null); setError(e?.message || '네이버 로그인에 실패했습니다.') })
   }
 
   const title = mode === 'signup' ? '회원가입' : mode === 'reset' ? '비밀번호 재설정' : '로그인'
-  // 가입 모드에서 필수 확인 전에는 소셜 가입 버튼도 누를 수 없다 (로그인 모드는 해당 없음).
-  const signupLocked = mode === 'signup' && !ready
+  // 소셜 인증 뒤 이 창에서 필수 확인을 받는 단계 — 가입 폼과 소셜 버튼을 숨기고 이 단계만 보여 준다.
+  const stepProvider = mode === 'signup' ? consentStep : null
 
   return (
     <div
@@ -581,8 +586,56 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
             </form>
           )}
 
+          {/* ── 소셜 인증 뒤 이 창에서 필수 확인을 받는 단계 (구글: 늘 · 네이버: 네이버 동의를 확인 못 했을 때) ── */}
+          {stepProvider && (
+            <div className="space-y-3" data-testid="social-consent-step" data-provider={stepProvider}>
+              {stepProvider === 'naver' ? (
+                <div className="note note-warn flex items-start gap-2 px-3 py-2 text-xs" role="status">
+                  <AlertCircle size={14} className="mt-0.5 shrink-0 text-[#f59e0b]" />
+                  <span>{NAVER_CONSENT_FALLBACK}</span>
+                </div>
+              ) : (
+                <div className="note note-ok flex items-start gap-2 px-3 py-2 text-xs" role="status">
+                  <CheckCircle2 size={14} className="mt-0.5 shrink-0 text-[#10b981]" />
+                  <span>{GOOGLE_CONSENT_STEP}</span>
+                </div>
+              )}
+              {error && <ErrorBox text={error} />}
+              <SignupConsentBlock
+                consent={consent}
+                onChange={(c) => { setConsent(c); if (consentReady(c)) setError('') }}
+                open={noticeOpen}
+                onToggle={() => setNoticeOpen(o => !o)}
+                disabled={!!busy}
+              />
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={cancelConsentStep}
+                  disabled={!!busy}
+                  className="btn-secondary flex-1 px-4 py-2.5 text-sm"
+                >
+                  취소
+                </button>
+                <button
+                  type="button"
+                  onClick={() => finishSocialSignup(stepProvider)}
+                  disabled={!!busy || !ready}
+                  className="btn-primary flex-1 gap-2 px-4 py-2.5 text-sm"
+                  data-testid="social-consent-finish"
+                >
+                  {busy === stepProvider && <Loader2 size={15} className="animate-spin" />}
+                  가입 마치기
+                </button>
+              </div>
+              {!ready && (
+                <p className="text-center text-[11px] text-[#7d8ca3]">{CONSENT_REQUIRED_HINT}</p>
+              )}
+            </div>
+          )}
+
           {/* ── 회원가입 / 비밀번호 재설정 ── */}
-          {mode !== 'login' && (
+          {mode !== 'login' && !stepProvider && (
             <form onSubmit={submit} className="space-y-3">
               <div>
                 <Field
@@ -684,7 +737,7 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
           )}
 
           {/* ── 소셜 로그인 ── */}
-          {mode !== 'reset' && (
+          {mode !== 'reset' && !stepProvider && (
             <>
               <div className="my-4 h-px bg-[#1e2d40]" />
               {/* 휴대폰은 한 줄에 하나 — 두 칸이면 '네이버 로…' 처럼 잘렸다 (shell-08). */}
@@ -694,29 +747,27 @@ export default function AuthModal({ open, onClose, initialMode = 'login' }: Prop
                   icon={<NaverIcon />}
                   state={socialButtonState(providersStatus, providers, 'naver')}
                   busy={busy === 'naver'}
-                  disabled={!!busy || signupLocked}
+                  // 가입이어도 체크를 기다리지 않는다 — 네이버 화면에서 동의를 받는다.
+                  disabled={!!busy}
                   onClick={naverLogin}
                 />
                 <SocialButton
-                  label={mode === 'signup' ? '카카오로 가입' : '카카오 로그인'}
-                  icon={<KakaoIcon />}
-                  state={socialButtonState(providersStatus, providers, 'kakao')}
-                  busy={busy === 'kakao'}
-                  disabled={!!busy || signupLocked}
-                  onClick={kakaoLogin}
+                  label={mode === 'signup' ? 'Google로 가입' : 'Google 로그인'}
+                  icon={<GoogleIcon />}
+                  state={socialButtonState(providersStatus, providers, 'google')}
+                  busy={busy === 'google'}
+                  // 가입이어도 체크를 기다리지 않는다 — 구글 인증 뒤 이 창에서 받는다.
+                  disabled={!!busy}
+                  onClick={() => providers?.google
+                    ? googleAuth()
+                    : setError('Google 로그인이 아직 설정되지 않았습니다.')}
                 />
               </div>
-              <SocialButton
-                wide
-                label={mode === 'signup' ? 'Google로 가입' : 'Google 로그인'}
-                icon={<GoogleIcon />}
-                state={socialButtonState(providersStatus, providers, 'google')}
-                busy={busy === 'google'}
-                disabled={!!busy || signupLocked}
-                onClick={() => consentBlocked() ? undefined : providers?.google
-                  ? googleAuth()
-                  : setError('Google 로그인이 아직 설정되지 않았습니다.')}
-              />
+              {mode === 'signup' && (
+                <p className="mt-2 text-[11px] leading-relaxed text-[#7d8ca3]" data-testid="social-signup-note">
+                  {SOCIAL_SIGNUP_NOTE}
+                </p>
+              )}
               {providersStatus === 'error' && (
                 <div className="note note-warn mt-2 flex items-start gap-2 px-3 py-2 text-xs" role="status">
                   <AlertCircle size={14} className="mt-0.5 shrink-0 text-[#f59e0b]" />
@@ -975,16 +1026,6 @@ function NaverIcon() {
   )
 }
 
-function KakaoIcon() {
-  return (
-    <span className="flex h-[18px] w-[18px] items-center justify-center rounded-sm bg-[#FEE500]">
-      <svg width="11" height="11" viewBox="0 0 24 24" aria-hidden="true">
-        <path fill="#191600" d="M12 4C7 4 3 7.1 3 10.9c0 2.4 1.6 4.5 4.1 5.7l-.9 3.3c-.1.3.2.5.5.4l3.9-2.6c.5.1.9.1 1.4.1 5 0 9-3.1 9-6.9S17 4 12 4z"/>
-      </svg>
-    </span>
-  )
-}
-
 function GoogleIcon() {
   return (
     <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
@@ -995,65 +1036,6 @@ function GoogleIcon() {
     </svg>
   )
 }
-
-// ── 카카오 로그인 ──────────────────────────────────────────────────────────────
-// 카카오는 Firebase 가 지원하지 않으므로 JS SDK 로 액세스 토큰을 받아 서버에 넘긴다.
-// 서버가 카카오 API 로 그 토큰을 검증한 뒤 Firebase Custom Token 을 발급한다.
-// (클라이언트가 보낸 프로필을 그대로 믿으면 남의 계정을 사칭할 수 있다.)
-
-declare global {
-  interface Window {
-    Kakao?: {
-      isInitialized: () => boolean
-      init: (key: string) => void
-      Auth: {
-        login: (opts: {
-          scope?: string
-          success: (r: { access_token: string }) => void
-          fail: (e: unknown) => void
-        }) => void
-      }
-    }
-  }
-}
-
-const KAKAO_SDK_SRC = 'https://t1.kakaocdn.net/kakao_js_sdk/2.7.4/kakao.min.js'
-
-function loadKakaoSdk(): Promise<void> {
-  if (window.Kakao) return Promise.resolve()
-  return new Promise((resolve, reject) => {
-    const existing = document.querySelector<HTMLScriptElement>(`script[src="${KAKAO_SDK_SRC}"]`)
-    if (existing) {
-      existing.addEventListener('load', () => resolve())
-      existing.addEventListener('error', () => reject(new Error('카카오 SDK를 불러오지 못했습니다.')))
-      return
-    }
-    const el = document.createElement('script')
-    el.src = KAKAO_SDK_SRC
-    el.crossOrigin = 'anonymous'
-    el.onload = () => resolve()
-    el.onerror = () => reject(new Error('카카오 SDK를 불러오지 못했습니다.'))
-    document.head.appendChild(el)
-  })
-}
-
-/** 카카오 로그인 창을 띄우고 액세스 토큰을 돌려준다. */
-async function startKakaoLogin(jsKey: string): Promise<string> {
-  await loadKakaoSdk()
-  const Kakao = window.Kakao
-  if (!Kakao) throw new Error('카카오 SDK를 사용할 수 없습니다.')
-  if (!Kakao.isInitialized()) Kakao.init(jsKey)
-
-  return new Promise<string>((resolve, reject) => {
-    Kakao.Auth.login({
-      // scope 를 지정하지 않는다 — 콘솔에 설정된 동의항목이 그대로 적용된다.
-      // account_email 을 강제로 요청하면 권한이 없는 앱에서는 로그인이 막힌다.
-      success: (r) => resolve(r.access_token),
-      fail: () => reject(new Error('카카오 로그인이 취소되었습니다.')),
-    })
-  })
-}
-
 
 // ── 네이버 OAuth ──────────────────────────────────────────────────────────────
 // 인가 페이지를 팝업으로 열고, 리다이렉트된 콜백 페이지가 postMessage 로
@@ -1119,62 +1101,6 @@ async function startNaverOAuth(): Promise<{ code: string; state: string }> {
       if (popup.closed && !done) {
         cleanup()
         reject(new Error('네이버 로그인이 취소되었습니다.'))
-      }
-    }, 500)
-  })
-}
-
-
-// ── 카카오 REST OAuth (JavaScript 키 없이 REST 키만으로) ──────────────────────
-// 인가 페이지를 팝업으로 열고, 리다이렉트된 콜백 페이지가 postMessage 로
-// 인가 코드를 돌려준다. 코드를 토큰으로 바꾸는 건 서버가 한다.
-
-export function kakaoRedirectUri(): string {
-  return `${window.location.origin}/auth/kakao/callback`
-}
-
-interface KakaoOAuthMessage {
-  source: 'pfp-kakao-oauth'
-  code?: string | null
-  error?: string | null
-}
-
-async function startKakaoOAuth(): Promise<string> {
-  const redirectUri = kakaoRedirectUri()
-  const { data } = await api.get<{ url: string }>('/api/auth/kakao/authorize-url', {
-    params: { redirect_uri: redirectUri },
-  })
-
-  const w = 480, h = 640
-  const left = window.screenX + (window.outerWidth - w) / 2
-  const top  = window.screenY + (window.outerHeight - h) / 2
-  const popup = window.open(data.url, 'kakao-login',
-    `width=${w},height=${h},left=${left},top=${top}`)
-  if (!popup) throw new Error('팝업이 차단됐습니다. 브라우저 설정을 확인해 주세요.')
-
-  return new Promise<string>((resolve, reject) => {
-    let done = false
-
-    const cleanup = () => {
-      window.removeEventListener('message', onMessage)
-      clearInterval(closedTimer)
-    }
-
-    const onMessage = (e: MessageEvent<KakaoOAuthMessage>) => {
-      // 우리 콜백 페이지가 보낸 메시지만 받는다 — 다른 출처의 위조를 막는다.
-      if (e.origin !== window.location.origin) return
-      if (e.data?.source !== 'pfp-kakao-oauth') return
-      done = true; cleanup(); popup.close()
-      if (e.data.code) resolve(e.data.code)
-      else reject(new Error(e.data.error || '카카오 로그인이 취소되었습니다.'))
-    }
-    window.addEventListener('message', onMessage)
-
-    // 사용자가 팝업을 그냥 닫으면 메시지가 오지 않는다 — 그 경우도 마무리한다.
-    const closedTimer = setInterval(() => {
-      if (popup.closed && !done) {
-        cleanup()
-        reject(new Error('카카오 로그인이 취소되었습니다.'))
       }
     }, 500)
   })

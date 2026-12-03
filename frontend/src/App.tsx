@@ -10,7 +10,6 @@ import MacroScenario from './pages/MacroScenario'
 import Optimizer from './pages/Optimizer'
 import TimingEngine from './pages/TimingEngine'
 import LensReport from './pages/LensReport'
-import KakaoCallback from './pages/KakaoCallback'
 import NaverCallback from './pages/NaverCallback'
 import Privacy from './pages/policies/Privacy'
 import Terms from './pages/policies/Terms'
@@ -40,8 +39,7 @@ export default function App() {
         <TourProvider>
         <AuthProvider>
           <Routes>
-            {/* 카카오 OAuth 착지점 — 팝업 안에서만 열리므로 레이아웃 밖에 둔다 */}
-            <Route path="/auth/kakao/callback" element={<KakaoCallback />} />
+            {/* 네이버 OAuth 착지점 — 팝업 안에서만 열리므로 레이아웃 밖에 둔다 */}
             <Route path="/auth/naver/callback" element={<NaverCallback />} />
 
             <Route path="/" element={<Layout />}>

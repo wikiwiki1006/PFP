@@ -501,6 +501,49 @@ def purge_cash_records(cur) -> dict[str, int]:
     return counts
 
 
+# ── 카카오 계정 정리 (운영자 결정 2026-12-04) ─────────────────────────────────────────────
+# 카카오 로그인을 없앴다(routers/auth). 카카오로 가입한 계정(uid 'kakao:<id>')은 다시 로그인할 길이 없으므로
+# 개인 데이터를 **탈퇴와 같은 범위로** 지운다 — `users_repo.delete_user` 를 그대로 부른다: users 행(→ CASCADE 로
+# holdings·trade_log·개인 reports) · FK 없는 analysis_cache·jobs·창 지난 deep_analysis_usage, 공용 리포트는
+# 작성자만 익명화. 창 안의 이용 기록은 탈퇴와 같이 남아 `usage_repo.purge_orphan_usage` 가 지운다.
+# 멱등이다(두 번째부터는 대상 0명). `_DDL` 과 따로 두는 이유는 현금 정리와 같다 — conftest 가 `_DDL` 을
+# 공유 개발 브랜치에 적용한다. Firebase 인증 계정(kakao:*)은 여기서 지우지 않는다(DB 계층 · 보고 참고).
+KAKAO_UID_PREFIX = "kakao:"
+
+
+def purge_kakao_accounts() -> dict[str, int]:
+    """카카오 가입 계정의 개인 데이터를 지운다. 지운 수를 돌려준다 — 실패는 `failed` 로 센다(예외 아님).
+
+    대상 목록을 읽지 못하면 예외를 올린다 — 호출자(init_schema)가 로그로 남긴다.
+    """
+    from backend.db.users_repo import delete_user
+    p = KAKAO_UID_PREFIX
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM users WHERE left(id, %s) = %s ORDER BY id", (len(p), p))
+            uids = [r[0] for r in cur.fetchall()]
+            if not uids:
+                return {"users": 0}
+            # CASCADE 로 함께 지워지는 행 수 — delete_user 는 세지 않으므로 로그용으로 미리 센다.
+            cur.execute("SELECT (SELECT COUNT(*) FROM holdings WHERE left(user_id, %s) = %s),"
+                        "       (SELECT COUNT(*) FROM trade_log WHERE left(user_id, %s) = %s)",
+                        (len(p), p, len(p), p))
+            holdings, trades = cur.fetchone()
+    out = {"users": 0, "failed": 0, "holdings": int(holdings), "trade_log": int(trades),
+           "shared_reports_anonymized": 0, "analysis_cache_deleted": 0, "jobs_deleted": 0,
+           "usage_rows_deleted": 0}
+    for uid in uids:
+        r = delete_user(uid)
+        if "error" in r:
+            out["failed"] += 1                   # 원인은 delete_user 가 로그로 남겼다
+            continue
+        out["users"] += int(bool(r.get("deleted")))
+        for k in ("shared_reports_anonymized", "analysis_cache_deleted", "jobs_deleted",
+                  "usage_rows_deleted"):
+            out[k] += int(r.get(k) or 0)
+    return out
+
+
 def init_schema() -> bool:
     """DDL 실행 (멱등) + 현금 기록 정리 (멱등). 기동할 때마다 돌아도 안전하다.
 
@@ -526,6 +569,14 @@ def init_schema() -> bool:
     except Exception as e:
         logger.error(f"스키마 초기화 오류: {e}")
         return False
+    # 카카오 계정 정리는 스키마 적용 여부와 무관하다 — 실패해도 반환값을 바꾸지 않고 다음 기동에 다시 돈다.
+    try:
+        kakao = purge_kakao_accounts()
+        if kakao.get("users") or kakao.get("failed"):
+            log = logger.error if kakao.get("failed") else logger.warning
+            log("카카오 가입 계정 정리 (운영자 결정 2026-12-04 — 카카오 로그인 삭제): %s", kakao)
+    except Exception as e:
+        logger.error(f"카카오 가입 계정 정리 실패 — 다음 기동에 다시 시도한다: {e}")
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:

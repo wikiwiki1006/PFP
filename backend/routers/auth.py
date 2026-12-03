@@ -6,15 +6,17 @@ routers/auth.py
 Google·이메일은 Firebase Auth 가 프론트에서 직접 처리하므로 서버가 할 일은
 ① 토큰 검증(services/auth.py) ② 사용자 레코드 동기화 뿐이다.
 
-Naver·Kakao 는 Firebase 가 기본 지원하지 않는다. 그래서 Custom Token 흐름을 쓴다:
-  ① 프론트가 Naver/Kakao 로 로그인해 액세스 토큰을 받는다
+Naver 는 Firebase 가 기본 지원하지 않는다. 그래서 Custom Token 흐름을 쓴다:
+  ① 프론트가 Naver 로 로그인해 인가 코드(또는 액세스 토큰)를 받는다
   ② 그 토큰을 이 서버로 보낸다
-  ③ 서버가 Naver/Kakao API 로 토큰을 **검증**하고 프로필을 받는다
+  ③ 서버가 Naver API 로 토큰을 **검증**하고 프로필을 받는다
   ④ 서버가 Firebase Custom Token 을 발급한다
   ⑤ 프론트가 그 토큰으로 Firebase 에 로그인한다 → 이후는 Google 과 동일
 
 ③이 핵심이다. 클라이언트가 보낸 프로필을 그대로 믿으면 남의 계정을 사칭할 수
 있으므로, 반드시 공급자 API 에 직접 물어 확인한다.
+
+카카오 로그인은 2026-12-04 에 없앴다(운영자 결정).
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import requests
@@ -42,11 +45,10 @@ from backend.services.credentials import (
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
-# 소셜 로그인 서버(카카오·네이버)와 통신 자체가 실패했을 때 사용자에게 보내는 문장.
+# 소셜 로그인 서버(네이버)와 통신 자체가 실패했을 때 사용자에게 보내는 문장.
 # 예전에는 requests 예외 문구(접속 주소·재시도 횟수·JSON 파싱 오류)를 detail 에
 # 붙여 보냈고, 로그인 창이 그대로 보여 줬다. 원인은 로그로만 남긴다.
 _NAVER_UNREACHABLE = "네이버 로그인 서버와 통신하지 못했습니다. 잠시 후 다시 시도해 주세요."
-_KAKAO_UNREACHABLE = "카카오 로그인 서버와 통신하지 못했습니다. 잠시 후 다시 시도해 주세요."
 
 # Firebase 웹 API 키 — 비밀이 아니다(프론트 번들에 그대로 들어간다).
 # 아이디 로그인에서 비밀번호를 대조할 때 Identity Toolkit 호출에 쓴다.
@@ -65,20 +67,8 @@ IDENTITY_TOOLKIT = (
 
 NAVER_CLIENT_ID     = os.getenv("NAVER_CLIENT_ID", "")
 NAVER_CLIENT_SECRET = os.getenv("NAVER_CLIENT_SECRET", "")
-KAKAO_REST_API_KEY  = os.getenv("KAKAO_REST_API_KEY", "")
-# 카카오 JS SDK 초기화용 키. 미설정이면 REST 키를 쓴다 —
-# 카카오는 두 키가 다르지만, 앱에 따라 REST 키로도 JS 초기화가 동작한다.
-KAKAO_JS_KEY        = os.getenv("KAKAO_JS_KEY", "")
-# 요청할 카카오 동의항목. 콘솔에서 "사용함"으로 켠 것만 넣을 수 있고,
-# 권한이 없는 항목을 요청하면 인가 단계에서 거부된다.
-#
-# account_email 은 기본으로 넣지 않는다 — 개인 개발자 앱에서는 "권한 없음"이라
-# 요청 자체가 막힌다(비즈 앱 전환이 필요하다). 이메일이 없어도 카카오 고유 ID로
-# 계정을 구분할 수 있으므로 로그인에는 지장이 없다.
-# 비즈 앱 전환 후에는 KAKAO_SCOPE=account_email 처럼 넣어 주면 된다.
-KAKAO_SCOPE         = os.getenv("KAKAO_SCOPE", "").strip()
-# 카카오 개발자 콘솔 → 보안 → Client Secret 을 "사용함"으로 켠 경우에만 필요하다.
-KAKAO_CLIENT_SECRET = os.getenv("KAKAO_CLIENT_SECRET", "")
+# 카카오 로그인은 2026-12-04 에 없앴다(운영자 결정) — 엔드포인트·설정·화면 모두. 카카오로 가입한 계정의
+# 개인 데이터는 기동 때 db/schema.purge_kakao_accounts 가 지운다.
 
 
 # ── 현재 사용자 ────────────────────────────────────────────────────────────────
@@ -155,7 +145,7 @@ def get_me(user: dict = Depends(current_user)):
 DISPLAY_NAME_MAX = 20
 
 # 가입할 때 공급자가 알려 준 이름을 기본 닉네임으로 쓰는 공급자 (운영자 결정 2026-12-02).
-# 카카오는 실명이 아니라 카카오 닉네임을 주므로 여기에 넣지 않았다.
+# 지금 가입할 수 있는 소셜 공급자는 이 둘뿐이다(카카오는 2026-12-04 에 없앴다).
 NAME_AS_NICKNAME_PROVIDERS = ("google.com", "naver")
 
 
@@ -169,11 +159,10 @@ def _clean_display_name(raw: Optional[str]) -> Optional[str]:
 
 
 def _social_provider(user: dict) -> Optional[str]:
-    """토큰의 실제 가입 공급자. 카카오·네이버는 Custom Token 이라 sign_in_provider 가
+    """토큰의 실제 가입 공급자. 네이버는 Custom Token 이라 sign_in_provider 가
     "custom" 이므로 uid 접두어에서 되살린다."""
-    for prefix in ("kakao", "naver"):
-        if str(user.get("uid") or "").startswith(f"{prefix}:"):
-            return prefix
+    if str(user.get("uid") or "").startswith("naver:"):
+        return "naver"
     return user.get("provider")
 
 
@@ -242,7 +231,7 @@ def delete_me(user: dict = Depends(current_user)):
       ② 인증 계정을 지운 뒤 DB 삭제가 실패하면 짧게 다시 시도한다(`_WITHDRAW_DB_RETRY_DELAYS`).
       ③ 그래도 실패하면 logger.error + 503(`account_deleted: true`) 으로 사실대로 알린다. 남은 행은
          수집기 주기의 `purge_orphan_user_rows` 가 '인증 저장소에 없는 uid' 로 찾아 지운다 —
-         이메일이 없는 카카오 계정은 재가입 정리(_reconcile_account, 이메일 기준)로는 못 찾는다.
+         재가입 정리(_reconcile_account)는 이메일 기준이라, 같은 이메일로 다시 오지 않으면 못 찾는다.
     """
     uid = user["uid"]
 
@@ -304,8 +293,8 @@ def purge_orphan_user_rows(*, force: bool = False) -> Optional[int]:
 
     탈퇴(`delete_me`)는 인증 계정을 먼저 지운다. 그 뒤 DB 삭제가 실패하면 행(과 CASCADE 로 보유·
     거래·리포트, 그리고 AI 피드백·잡)이 남는데, 로그인할 수 없으니 사용자가 다시 지울 방법이 없다.
-    이메일이 있는 계정은 같은 이메일로 재가입할 때 `_reconcile_account` 가 치우지만 이메일이 없는
-    카카오 계정은 그 길도 없다. 그래서 수집기(routers/internal.collect_prices)가 주기적으로 찾는다.
+    같은 이메일로 재가입하면 `_reconcile_account` 가 치우지만 다시 오지 않으면 그 길도 없다.
+    그래서 수집기(routers/internal.collect_prices)가 주기적으로 찾는다.
 
     지우는 일이라 **닫힌 쪽**으로 둔다.
       · `_may_delete_orphan_db_row` 와 같은 조건 — 운영(인증과 DB 가 짝)에서만, 예약 주소는 제외.
@@ -365,7 +354,7 @@ def purge_orphan_user_rows(*, force: bool = False) -> Optional[int]:
     return n
 
 
-# ── Naver / Kakao — Custom Token 발급 ─────────────────────────────────────────
+# ── Naver — Custom Token 발급 ─────────────────────────────────────────────────
 
 class OAuthTokenIn(BaseModel):
     access_token: str = Field(min_length=10)
@@ -377,9 +366,10 @@ class OAuthTokenIn(BaseModel):
 # ── 가입 동의 (2026-12-02) ─────────────────────────────────────────────────────
 # 가입 화면의 필수 확인 두 개 — '만 14세 이상입니다' · '이용약관에 동의합니다'. 화면에서만 막으면
 # 우회할 수 있으므로 가입을 끝내는 두 경로(/signup · /social/register)가 다시 검사한다.
-# 카카오·네이버·구글은 공급자 인증(custom token 발급) 뒤 /social/register 를 거쳐야 users 행이
+# 구글·네이버는 공급자 인증 뒤 /social/register 를 거쳐야 users 행이
 # 생기므로 거기서 막히면 가입이 안 된다 — 프론트는 실패하면 방금 만든 인증 계정을 지운다
-# (AuthModal.afterSocialAuth → discardSignIn). 기존 가입자의 로그인은 이 검사를 지나지 않는다.
+# (AuthModal.registerSocial → discardSignIn). 기존 가입자의 로그인은 이 검사를 지나지 않는다.
+# 네이버만 예외로 네이버 화면에서 동의를 받는다 — 아래 'NAVER_TERMS_TAG' 절.
 #
 # 약관 버전은 프론트 `components/auth/signupConsent.ts` 의 TERMS_VERSION 과 같아야 한다
 # (backend/tests/test_signup_consent.py 가 대조한다). 약관을 고치면 둘을 같이 올린다 —
@@ -421,6 +411,155 @@ def _require_consent(age14: bool, terms_version: Optional[str], *, fields_sent: 
         )
 
 
+# ── 네이버 가입: 약관 동의는 네이버 화면에서 (운영자 결정 2026-12-04) ──────────────────────────
+# 네이버로 가입할 때는 사이트 체크박스 대신 '네이버 로그인 플러스' 의 약관 동의 대행으로 받는다.
+# 운영자가 네이버 개발자센터 → 네이버 로그인 플러스 → 서비스 약관 정보에 이 약관을 '필수동의' 로,
+# '만 14세 이상만 가입 가능' 을 켜서 등록한다. 서버는 네이버 콜백(액세스 토큰이 있는 곳)에서
+# 약관 동의 내역 조회 API 로 확인하고, 확인되면 그 사실을 custom token 의 클레임에 싣는다
+# (`_naver_terms_claims`) → /social/register 가 그 클레임으로 본문 동의 없이 가입을 끝낸다.
+# 확인하지 못하면(조회 실패·내역 없음·태그 불일치·오래된 동의·검수 전) **네이버 동의로 인정하지 않고**
+# 400 + code=consent_required 로 화면이 사이트 체크박스로 대신 받게 한다 — 닫힌 쪽이지만 가입은 막히지 않는다.
+# 근거 문서: https://developers.naver.com/docs/login/devguide/devguide.md 5.2.1 (서비스 약관 동의 대행)
+#
+# 네이버 개발자센터에 등록한 '약관 태그'. **TERMS_VERSION 과 1:1** 이다 — 약관을 고쳐 TERMS_VERSION 을
+# 올리면 네이버에 새 태그로 약관을 다시 등록하고 이 값도 같이 바꾼다 (test_naver_terms.py 가 날짜를
+# 대조한다). 어긋나면 네이버 동의가 하나도 인정되지 않아 모든 네이버 가입이 체크박스로 내려간다.
+NAVER_TERMS_TAG = "terms_20261202"
+NAVER_AGREEMENT_URL = "https://openapi.naver.com/v1/nid/agreement"
+# 네이버 동의가 '이번 가입' 의 동의로 인정되는 시간. 탈퇴해도 네이버의 동의 기록은 남으므로(네이버
+# 연동은 끊지 않는다) 몇 달 전 동의로 재가입이 끝나지 않게 한다 — 그때는 체크박스로 다시 받는다.
+# 문서가 agreeDate 의 시간대를 밝히지 않아 KST 로 읽는데, 틀려도 차이가 9시간이라 이 창 안에 든다.
+NAVER_TERMS_MAX_AGE_SEC = 24 * 3600
+_NAVER_TERMS_FUTURE_SKEW_SEC = 15 * 60          # 시계 차이로 '조금 미래' 인 동의 시각은 받아 준다
+_KST = timezone(timedelta(hours=9))
+# 화면이 사이트 체크박스로 대신 받으라는 신호. 프론트 signupConsent.ts 의 CONSENT_REQUIRED_CODE 와 같은 값.
+CONSENT_REQUIRED_CODE = "consent_required"
+_NAVER_CONSENT_FALLBACK = (
+    "네이버에서 약관 동의를 확인하지 못했습니다. 필수 항목 두 개에 체크한 뒤 가입을 마쳐 주세요.")
+
+# 'HH:MI:SS.sss AM MM/DD/YYYY' (문서의 agreeDate 형식). strptime 의 %p 는 로캘을 타서 직접 읽는다.
+_NAVER_AGREE_DATE = re.compile(
+    r"^(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?\s*([AaPp][Mm])\s+(\d{1,2})/(\d{1,2})/(\d{4})$")
+
+
+def _parse_naver_agree_date(raw) -> Optional[float]:
+    """네이버 agreeDate → epoch 초. 읽지 못하면 None (호출자는 '동의 확인 안 됨' 으로 닫는다)."""
+    m = _NAVER_AGREE_DATE.match(" ".join(str(raw or "").split()))
+    if not m:
+        return None
+    hh, mi, ss, frac, ampm, mo, dd, yyyy = m.groups()
+    hour = int(hh)
+    if not 1 <= hour <= 12:
+        return None
+    hour = hour % 12 + (12 if ampm.upper() == "PM" else 0)
+    try:
+        dt = datetime(int(yyyy), int(mo), int(dd), hour, int(mi), int(ss),
+                      int((frac or "0").ljust(6, "0")), tzinfo=_KST)
+    except ValueError:
+        return None
+    return dt.timestamp()
+
+
+def _naver_agreement_fresh(agreed_at, now: Optional[float] = None) -> bool:
+    """동의 시각이 '이번 가입' 의 것으로 볼 만큼 최근인가 (NAVER_TERMS_MAX_AGE_SEC)."""
+    if isinstance(agreed_at, bool) or not isinstance(agreed_at, (int, float)):
+        return False
+    now = time.time() if now is None else now
+    return now - NAVER_TERMS_MAX_AGE_SEC <= agreed_at <= now + _NAVER_TERMS_FUTURE_SKEW_SEC
+
+
+def _naver_terms_agreement(access_token: str) -> Optional[float]:
+    """네이버 약관 동의 내역에서 우리 약관(NAVER_TERMS_TAG)의 동의를 찾는다. 동의 시각(epoch) 또는 None.
+
+    None 은 '동의 안 함' 이 아니라 '확인 못 함' 이다 — 실패 시 닫힌다(§2.3): 네이버 동의로 인정하지 않고
+    가입 화면의 체크박스로 받는다. 이유는 로그로 남긴다.
+
+    **응답 본문을 로그에 남기지 않는다** — 네이버가 요청한 액세스 토큰을 `accessToken` 으로 되돌려 준다.
+    조회는 GET https://openapi.naver.com/v1/nid/agreement (Authorization: Bearer). 응답은
+    {"result": "success"|"failure", "accessToken", "agreementInfos": [{termCode, clientId, agreeDate}]}.
+    약관 동의 대행을 켠(검수 통과) 애플리케이션만 조회할 수 있어 그 전에는 실패로 떨어진다.
+    """
+    try:
+        r = requests.get(NAVER_AGREEMENT_URL,
+                         headers={"Authorization": f"Bearer {access_token}"}, timeout=10)
+        data = r.json()
+    except Exception as e:
+        # 예외 문구는 남기지 않는다 — 형식이 정해져 있지 않아 무엇이 섞일지 모른다. 종류만.
+        logger.warning("네이버 약관 동의 내역 조회 실패(%s) — 네이버 동의로 인정하지 않고 가입 화면에서 받는다",
+                       type(e).__name__)
+        return None
+    if r.status_code != 200 or not isinstance(data, dict) or data.get("result") != "success":
+        # 실패 모양은 둘이다(2026-12-04 실측): {"result": "failure"} 또는 게이트웨이의
+        # {"status": 400, "error": "Bad Request", "detail": {"reason": "InvalidLoginStatus"}}. 이유 코드만 남긴다.
+        result = None
+        if isinstance(data, dict):
+            detail = data.get("detail")
+            result = (data.get("result") or data.get("resultcode")
+                      or (detail.get("reason") if isinstance(detail, dict) else None))
+        logger.warning("네이버 약관 동의 내역 조회 거부 (HTTP %s, result=%s) — 로그인 플러스 검수 전이거나 "
+                       "토큰 문제. 가입 화면에서 받는다", r.status_code, result)
+        return None
+    infos = data.get("agreementInfos")
+    if not isinstance(infos, list):
+        logger.warning("네이버 약관 동의 내역 형식이 문서와 다르다(agreementInfos 없음) — 가입 화면에서 받는다")
+        return None
+    ours = [i for i in infos if isinstance(i, dict) and i.get("termCode") == NAVER_TERMS_TAG
+            and i.get("clientId") == NAVER_CLIENT_ID]
+    if not ours:
+        # 태그는 개인정보가 아니다 — 콘솔 등록값과 어긋났는지 운영자가 보게 남긴다.
+        seen = sorted({str(i.get("termCode")) for i in infos if isinstance(i, dict)})[:10]
+        logger.warning("네이버 약관 동의 내역에 우리 약관(%s, 이 앱)이 없다 (받은 태그 %s) — 가입 화면에서 받는다",
+                       NAVER_TERMS_TAG, seen)
+        return None
+    for item in ours:
+        agreed_at = _parse_naver_agree_date(item.get("agreeDate"))
+        if agreed_at is None:
+            # 값 대신 모양만 (숫자를 n 으로) — 형식이 문서와 다르면 여기서 보인다.
+            shape = re.sub(r"\d", "n", str(item.get("agreeDate") or ""))[:40]
+            logger.warning("네이버 약관 동의 시각을 읽지 못했다 (모양 %r) — 가입 화면에서 받는다", shape)
+            continue
+        if _naver_agreement_fresh(agreed_at):
+            return agreed_at
+        logger.info("네이버 약관 동의가 오래됐다(%d시간 전) — 이번 가입의 동의로 보지 않고 가입 화면에서 받는다",
+                    int((time.time() - agreed_at) // 3600))
+    return None
+
+
+def _naver_terms_claims(agreed_at: Optional[float]) -> Optional[dict]:
+    """custom token 에 실을 네이버 약관 동의 클레임. 확인되지 않았으면 None (클레임을 싣지 않는다).
+
+    custom token 은 서버의 서비스 계정 서명으로만 만들어지고, 그 클레임은 그 세션의 ID 토큰에 그대로
+    실린다 — 클라이언트가 만들어 넣을 수 없다. 그래도 /social/register 는 네이버 uid 인지·태그·시각을
+    다시 본다(`_naver_terms_verified`).
+    """
+    if agreed_at is None:
+        return None
+    return {"naver_terms": NAVER_TERMS_TAG, "naver_terms_agreed_at": int(agreed_at)}
+
+
+def _naver_terms_verified(user: dict) -> bool:
+    """이 토큰이 '네이버에서 현재 약관에 동의함' 을 서버가 확인해 실은 클레임을 가졌는가.
+
+    네이버 custom token 으로 연 세션(uid 'naver:…', sign_in_provider 'custom')만 본다 — 다른 공급자
+    uid 에 붙은 같은 이름의 클레임은 인정하지 않는다. 태그가 지금 약관(NAVER_TERMS_TAG)이고 동의가
+    최근(NAVER_TERMS_MAX_AGE_SEC)이어야 한다 — 토큰을 받아 두고 한참 뒤 가입을 끝내는 경우도 다시 본다.
+    """
+    tag = user.get("naver_terms")
+    if tag is None:
+        return False
+    uid = str(user.get("uid") or "")
+    if not uid.startswith("naver:") or user.get("provider") != "custom":
+        logger.warning(f"네이버 약관 클레임이 네이버 세션이 아닌 토큰에 있다 — 인정하지 않는다 uid={uid}")
+        return False
+    if tag != NAVER_TERMS_TAG:
+        logger.info(f"네이버 약관 클레임의 태그가 지금 약관과 다르다 — 가입 화면에서 받는다 uid={uid}")
+        return False
+    if not _naver_agreement_fresh(user.get("naver_terms_agreed_at")):
+        logger.info(f"네이버 약관 동의가 오래됐다 — 가입 화면에서 받는다 uid={uid}")
+        return False
+    return True
+
+
 def _mask_email(email: Optional[str]) -> str:
     """로그용 이메일 가림 — 'kimzz@example.com' → 'k***@e***.com'.
 
@@ -443,14 +582,14 @@ def _provider_label(p: Optional[str]) -> str:
     """가입 공급자를 사용자에게 보여줄 이름으로."""
     return {
         "google.com": "Google", "password": "이메일·비밀번호",
-        "naver": "네이버", "kakao": "카카오",
+        "naver": "네이버",
     }.get(p or "", "다른 방법")
 
 
 def _auto_username(seed: str, uid: str, *fallback_seeds: str) -> Optional[str]:
     """SNS 가입자에게 아이디를 자동으로 부여한다.
 
-    구글·카카오로 가입하면 아이디를 입력할 기회가 없다. 그런데 아이디가 없으면
+    구글·네이버로 가입하면 아이디를 입력할 기회가 없다. 그런데 아이디가 없으면
     화면에 표시할 이름도 없고, 나중에 아이디 로그인으로 전환할 수도 없다.
     닉네임·이메일 앞부분을 규칙에 맞게 다듬어 쓰고, 겹치면 뒤에 숫자를 붙인다.
     씨앗을 차례로 보고 영문 4자 이상이 남는 첫 것을 쓴다 — 한글 이름(구글·네이버)은
@@ -475,7 +614,8 @@ def _auto_username(seed: str, uid: str, *fallback_seeds: str) -> Optional[str]:
 
 def _issue_custom_token(uid: str, email: Optional[str], name: Optional[str],
                         provider: str, photo: Optional[str],
-                        register: bool = False) -> dict:
+                        register: bool = False,
+                        extra_claims: Optional[dict] = None) -> dict:
     """검증된 프로필로 Firebase Custom Token 발급.
 
     register=False (로그인) 이면 가입한 적 없는 계정은 거부한다. 가입 절차를
@@ -484,6 +624,9 @@ def _issue_custom_token(uid: str, email: Optional[str], name: Optional[str],
     register=True (가입) 여도 여기서 users 행을 만들지는 **않는다**. 아이디를
     정해야 가입이 끝나며, 그 처리는 /auth/social/register 가 맡는다. 공급자마다
     가입 흐름이 달라지지 않도록 한 곳으로 모았다.
+
+    `extra_claims` 는 서버가 확인한 사실을 그 세션의 ID 토큰에 싣는다 — 지금은 네이버 약관 동의
+    (`_naver_terms_claims`) 하나다.
     """
     if not init_firebase():
         raise HTTPException(status_code=503, detail="인증 서버를 사용할 수 없습니다.")
@@ -527,7 +670,7 @@ def _issue_custom_token(uid: str, email: Optional[str], name: Optional[str],
 
     if not register:
         users_repo.touch_login(uid)
-    token = fb_auth.create_custom_token(uid, {"provider": provider})
+    token = fb_auth.create_custom_token(uid, {"provider": provider, **(extra_claims or {})})
     return {"custom_token": token.decode() if isinstance(token, bytes) else token,
             "uid": uid, "provider": provider}
 
@@ -582,70 +725,17 @@ def _firebase_signin_config() -> dict:
     return result
 
 
-# 카카오가 토큰 교환 단계에서 돌려주는 '설정 문제' 오류들.
-# 실제 로그인이 실패했을 때 원인을 사용자에게 그대로 보여주기 위해 쓴다.
-KAKAO_SETUP_ERRORS = {
-    "KOE101": "카카오 REST API 키가 유효하지 않습니다. 개발자 콘솔 → 앱 키 → "
-              "'REST API 키'(소문자+숫자 32자)를 넣어 주세요.",
-    "KOE010": "Client Secret 이 일치하지 않습니다. 개발자 콘솔 → 보안에서 Client Secret 을 "
-              "'사용함'으로 켰다면 .env 의 KAKAO_CLIENT_SECRET 에 그 값을 넣어야 합니다.",
-    "KOE004": "카카오 로그인이 활성화되지 않았습니다. 개발자 콘솔 → 제품 설정 → "
-              "카카오 로그인 → 활성화 설정을 켜 주세요.",
-    "KOE006": "Redirect URI 가 등록되지 않았습니다. 개발자 콘솔 → 제품 설정 → "
-              "카카오 로그인 → Redirect URI 에 "
-              "http://localhost:3000/auth/kakao/callback 을 추가해 주세요.",
-    "KOE003": "Redirect URI 가 일치하지 않습니다. 콘솔에 등록한 주소와 정확히 같아야 합니다.",
-    "KOE205": "요청한 동의항목이 설정되지 않았습니다. 개발자 콘솔 → 카카오 로그인 → "
-              "동의항목에서 해당 항목을 '사용함'으로 바꾸거나, KAKAO_SCOPE 를 비워 주세요.",
-    "KOE207": "요청한 동의항목에 접근 권한이 없습니다. 이메일(account_email)은 "
-              "비즈 앱 전환이 필요합니다. KAKAO_SCOPE 를 비워 두면 이메일 없이 로그인됩니다.",
-}
-
-
-def _kakao_config_error() -> str:
-    """카카오 설정이 명백히 잘못됐는지 **로컬에서만** 판정한다. 문제없으면 빈 문자열.
-
-    예전에는 카카오 토큰 엔드포인트에 일부러 실패하는 요청을 보내 확인했다.
-    그 방식은 상대 서버의 오류 로그를 쌓아 KOE010 경고 메일까지 발송되게 만들었다.
-    남의 시스템에 의도적으로 실패 트래픽을 보내는 건 헬스체크로 쓸 방법이 아니다.
-
-    그래서 네트워크 호출 없이 형식만 본다. 실수의 대부분은 키 자리를 바꿔 넣는
-    것이고(REST 키 ↔ Client Secret ↔ JavaScript 키), 이건 형식으로 잡힌다.
-    나머지 설정 문제(로그인 미활성화, Redirect URI 등)는 실제 로그인이 실패하는
-    시점에 KAKAO_SETUP_ERRORS 로 정확한 원인을 알려준다.
-    """
-    if not KAKAO_REST_API_KEY:
-        return "KAKAO_REST_API_KEY 가 설정되지 않았습니다."
-
-    # 카카오 앱 키(네이티브/REST/JavaScript/Admin)는 모두 소문자 16진수 32자다.
-    # Client Secret 은 대소문자가 섞인 32자라 여기서 걸러진다.
-    if not re.fullmatch(r"[0-9a-f]{32}", KAKAO_REST_API_KEY):
-        return ("KAKAO_REST_API_KEY 형식이 올바르지 않습니다. 개발자 콘솔 → 앱 키 → "
-                "'REST API 키'(소문자+숫자 32자)를 넣어 주세요. "
-                "Client Secret(대소문자 혼합)이나 JavaScript 키가 아닙니다.")
-
-    if KAKAO_CLIENT_SECRET and KAKAO_CLIENT_SECRET == KAKAO_REST_API_KEY:
-        return "KAKAO_CLIENT_SECRET 에 REST API 키와 같은 값이 들어 있습니다."
-
-    return ""
-
-
 @router.get("/providers")
 def list_providers():
     """활성화된 로그인 수단 — 프론트가 버튼 노출 여부를 판단한다."""
     live = _firebase_signin_config()
-    kakao_reason = _kakao_config_error()
     return {
         "google":   live.get("google", False),
         "password": live.get("password", True),
         "apple":    live.get("apple", False),
-        # Naver·Kakao 는 Firebase 가 아니라 우리 서버가 처리하므로 키 유무로 판단한다.
+        # Naver 는 Firebase 가 아니라 우리 서버가 처리하므로 키 유무로 판단한다.
         "naver": bool(NAVER_CLIENT_ID and NAVER_CLIENT_SECRET),
-        "kakao": not kakao_reason,
-        "kakao_error": kakao_reason,
         # 프론트가 SDK 를 초기화하는 데 필요한 공개 키. 비밀키는 내려보내지 않는다.
-        # 비어 있으면 프론트는 REST OAuth(팝업) 경로를 쓴다.
-        "kakao_js_key":     KAKAO_JS_KEY if KAKAO_REST_API_KEY else "",
         "naver_client_id":  NAVER_CLIENT_ID if (NAVER_CLIENT_ID and NAVER_CLIENT_SECRET) else "",
     }
 
@@ -673,7 +763,7 @@ def naver_authorize_url(redirect_uri: str, state: str = ""):
         "state": state,
         # 네이버에 이미 로그인돼 있으면 계정 선택 화면 없이 통과한다.
         # reauthenticate 는 매번 로그인 화면을 띄워 다른 계정으로 들어갈 수 있게 한다
-        # (네이버에는 카카오의 select_account 에 해당하는 값이 없다).
+        # (네이버에는 계정 선택만 띄우는 값이 없다).
         "auth_type": "reauthenticate",
     })
     return {"url": f"https://nid.naver.com/oauth2.0/authorize?{q}"}
@@ -744,6 +834,10 @@ def _naver_profile_to_token(access_token: str, register: bool):
     if _is_reserved(email):
         raise HTTPException(status_code=400, detail="사용할 수 없는 이메일입니다.")
 
+    # 가입이면 네이버 화면에서 받은 약관 동의를 확인해 토큰에 싣는다 (운영자 결정 2026-12-04).
+    # 로그인은 묻지 않는다 — 기존 회원에게는 필요 없는 외부 호출이다.
+    claims = _naver_terms_claims(_naver_terms_agreement(access_token)) if register else None
+
     # 네이버가 알려 준 이름을 기본 닉네임으로 쓴다 (운영자 결정 2026-12-02 — 예전에는
     # 실명 노출을 피하려고 넘기지 않았다). 이름 제공은 네이버 개발자센터의 '이름'
     # 동의 항목이 켜져 있고 사용자가 동의해야 오므로, 없으면 네이버 별명, 그것도
@@ -752,6 +846,7 @@ def _naver_profile_to_token(access_token: str, register: bool):
         uid=f"naver:{p['id']}", email=email,
         name=_clean_display_name(p.get("name")) or _clean_display_name(p.get("nickname")),
         provider="naver", photo=p.get("profile_image"), register=register,
+        extra_claims=claims,
     )
 
 
@@ -765,128 +860,6 @@ def naver_login(body: OAuthTokenIn):
     if not (NAVER_CLIENT_ID and NAVER_CLIENT_SECRET):
         raise HTTPException(status_code=503, detail="네이버 로그인이 설정되지 않았습니다.")
     return _naver_profile_to_token(body.access_token, register=body.signup)
-
-
-def _kakao_profile_to_token(access_token: str, register: bool = False) -> dict:
-    """카카오 액세스 토큰을 검증하고 Firebase Custom Token 을 발급한다.
-
-    클라이언트가 보낸 프로필을 그대로 믿으면 남의 계정을 사칭할 수 있으므로,
-    반드시 카카오 API 에 직접 물어 확인한다.
-    """
-    try:
-        r = requests.get(
-            "https://kapi.kakao.com/v2/user/me",
-            headers={"Authorization": f"Bearer {access_token}"},
-            timeout=10,
-        )
-        data = r.json()
-    except Exception as e:
-        raise hidden_http_error(logger, "카카오 프로필 조회", e, status_code=502,
-                                message=_KAKAO_UNREACHABLE)
-
-    if r.status_code != 200 or not data.get("id"):
-        raise HTTPException(status_code=401, detail="카카오 토큰이 유효하지 않습니다.")
-
-    acc = data.get("kakao_account") or {}
-    prof = acc.get("profile") or {}
-    # 이메일은 없을 수 있다 — 개인 개발자 앱은 account_email 권한 자체가 없고,
-    # 권한이 있어도 사용자가 동의하지 않을 수 있다. 카카오 고유 ID 만으로도
-    # 계정을 구분할 수 있으므로 이메일을 필수로 두지 않는다.
-    email = acc.get("email")
-    if acc.get("is_email_valid") is False or acc.get("is_email_verified") is False:
-        email = None
-    return _issue_custom_token(
-        uid=f"kakao:{data['id']}",
-        email=email,
-        name=prof.get("nickname"), provider="kakao",
-        photo=prof.get("profile_image_url"), register=register,
-    )
-
-
-@router.post("/kakao")
-def kakao_login(body: OAuthTokenIn):
-    """Kakao 액세스 토큰 → 검증 → Firebase Custom Token (JS SDK 경로)."""
-    if not KAKAO_REST_API_KEY:
-        raise HTTPException(status_code=503, detail="카카오 로그인이 설정되지 않았습니다.")
-    return _kakao_profile_to_token(body.access_token, register=body.signup)
-
-
-# ── 카카오 REST OAuth (JavaScript 키 없이 REST 키만으로 동작) ────────────────
-#
-# JS SDK 의 Kakao.init() 은 "JavaScript 키"를 요구한다. REST API 키만 있는 경우를
-# 위해 표준 OAuth 인가 코드 흐름을 쓴다:
-#   ① 프론트가 팝업으로 카카오 인가 페이지를 연다
-#   ② 사용자가 동의하면 redirect_uri 로 code 가 돌아온다
-#   ③ 프론트가 그 code 를 서버로 보낸다
-#   ④ 서버가 code 를 액세스 토큰으로 교환한다 (REST 키 사용)
-#   ⑤ 서버가 프로필을 확인하고 Custom Token 을 발급한다
-#
-# ④를 서버에서 하는 편이 안전하다 — 클라이언트 시크릿이 브라우저에 노출되지 않는다.
-
-class KakaoCodeIn(BaseModel):
-    code:         str = Field(min_length=10)
-    redirect_uri: str = Field(min_length=5)
-    signup:       bool = False
-
-
-@router.get("/kakao/authorize-url")
-def kakao_authorize_url(redirect_uri: str, state: str = ""):
-    """카카오 인가 페이지 URL. 프론트가 이 주소를 팝업으로 연다."""
-    if not KAKAO_REST_API_KEY:
-        raise HTTPException(status_code=503, detail="카카오 로그인이 설정되지 않았습니다.")
-    from urllib.parse import urlencode
-    params = {
-        "client_id": KAKAO_REST_API_KEY,
-        "redirect_uri": redirect_uri,
-        "response_type": "code",
-        "state": state,
-    }
-    # 빈 scope 를 보내면 카카오가 거부하므로 값이 있을 때만 넣는다.
-    # 생략하면 콘솔에 설정된 동의항목이 그대로 적용된다.
-    if KAKAO_SCOPE:
-        params["scope"] = KAKAO_SCOPE
-    # 카카오에 이미 로그인돼 있으면 계정 선택 없이 그 계정으로 바로 넘어간다.
-    # 한 기기를 여러 사람이 쓰거나 계정이 둘 이상이면 원하는 계정으로 못 들어간다.
-    # select_account 를 주면 매번 어떤 계정으로 진행할지 고르게 한다.
-    params["prompt"] = "select_account"
-    q = urlencode(params)
-    return {"url": f"https://kauth.kakao.com/oauth/authorize?{q}"}
-
-
-@router.post("/kakao/callback")
-def kakao_callback(body: KakaoCodeIn):
-    """인가 코드 → 액세스 토큰 교환 → 프로필 검증 → Custom Token."""
-    if not KAKAO_REST_API_KEY:
-        raise HTTPException(status_code=503, detail="카카오 로그인이 설정되지 않았습니다.")
-
-    payload = {
-        "grant_type": "authorization_code",
-        "client_id": KAKAO_REST_API_KEY,
-        "redirect_uri": body.redirect_uri,
-        "code": body.code,
-    }
-    if KAKAO_CLIENT_SECRET:
-        payload["client_secret"] = KAKAO_CLIENT_SECRET
-
-    try:
-        r = requests.post("https://kauth.kakao.com/oauth/token", data=payload, timeout=10)
-        data = r.json()
-    except Exception as e:
-        raise hidden_http_error(logger, "카카오 토큰 교환", e, status_code=502,
-                                message=_KAKAO_UNREACHABLE)
-
-    if r.status_code != 200 or not data.get("access_token"):
-        logger.warning(f"카카오 토큰 교환 실패: {data}")
-        if data.get("error_code") in KAKAO_SETUP_ERRORS:
-            # 설정 실수다. 사용자 탓처럼 보이는 문구 대신 원인을 알려준다.
-            raise HTTPException(status_code=503,
-                                detail=KAKAO_SETUP_ERRORS[data["error_code"]])
-        raise HTTPException(
-            status_code=401,
-            detail=data.get("error_description") or "카카오 인증에 실패했습니다.",
-        )
-
-    return _kakao_profile_to_token(data["access_token"], register=body.signup)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1298,7 +1271,7 @@ def login(body: LoginRequest):
 
 @router.post("/social/register")
 def social_register(user: dict = Depends(verified_user), body: Optional[ConsentIn] = None):
-    """구글·카카오·네이버 인증을 마친 계정의 가입 완료 처리.
+    """구글·네이버 인증을 마친 계정의 가입 완료 처리.
 
     Firebase 인증만으로는 가입이 아니다. 여기서 users 행을 만들어야 비로소
     서비스에 접근할 수 있다. 표시용 이름은 이메일에서 자동으로 만든다 —
@@ -1306,13 +1279,36 @@ def social_register(user: dict = Depends(verified_user), body: Optional[ConsentI
 
     본문에 가입 동의(`{"age14": true, "terms_version": "<버전>"}`)가 있어야 한다. 본문이 없거나 동의
     필드가 없으면(옛 화면) 새로 고침을 안내하는 400 — 한국어 문구를 위해 본문을 선택으로 받고 직접 검사한다.
+
+    **네이버는 예외다 (2026-12-04).** 네이버 콜백이 네이버 화면의 약관 동의를 확인해 토큰에 실었으면
+    (`_naver_terms_verified`) 본문 동의 없이 가입을 끝낸다. 확인되지 않은 네이버 세션이 본문 동의도
+    없이 오면 400 + `code: consent_required` — 화면은 방금 연 세션을 그대로 두고 체크박스를 보여 준 뒤
+    같은 계정으로 다시 부른다. 그 밖의 공급자는 예전과 같다.
     """
+    if str(user.get("uid") or "").startswith("kakao:"):
+        # 카카오 로그인을 없앴다(2026-12-04). Firebase 에 남은 옛 카카오 세션(갱신 토큰)으로 가입을 다시
+        # 만들지 못하게 막는다 — 그런 행은 기동 때 지워지고(purge_kakao_accounts) 다시 생기면 안 된다.
+        raise HTTPException(status_code=400, detail="카카오 로그인은 더 이상 지원하지 않습니다. "
+                                                    "다른 방법으로 가입해 주세요.")
     if is_registered(user["uid"]):
         raise HTTPException(status_code=409, detail="이미 가입된 계정입니다. 로그인해 주세요.")
-    consent = body or ConsentIn()
-    _require_consent(consent.age14, consent.terms_version,
-                     fields_sent=bool(body is not None and
-                                      {"age14", "terms_version"} & body.model_fields_set))
+
+    # 동의를 어디서 받았나 — 로그로만 남긴다(기록 컬럼은 같은 terms_version·시각이다).
+    consent_via = "naver" if _naver_terms_verified(user) else "site"
+    if consent_via == "site":
+        consent = body or ConsentIn()
+        fields_sent = bool(body is not None and {"age14", "terms_version"} & body.model_fields_set)
+        version = (consent.terms_version or "").strip()
+        given = consent.age14 and version == TERMS_VERSION
+        # 옛 약관 버전을 보낸 탭은 체크박스를 다시 보여 줘도 같은 버전을 보낸다 — 아래 _require_consent 가
+        # 새로 고침을 안내하게 둔다. 동의 필드가 아예 없는 옛 화면도 마찬가지(_OLD_SCREEN).
+        if (_social_provider(user) == "naver" and fields_sent and not given
+                and version in ("", TERMS_VERSION)):
+            logger.info(f"네이버 가입: 네이버 약관 동의가 확인되지 않아 가입 화면에서 받는다 uid={user['uid']}")
+            return JSONResponse(status_code=400, content={
+                "detail": _NAVER_CONSENT_FALLBACK, "code": CONSENT_REQUIRED_CODE,
+            })
+        _require_consent(consent.age14, consent.terms_version, fields_sent=fields_sent)
 
     email = (user.get("email") or "").strip().lower() or None
 
@@ -1331,7 +1327,7 @@ def social_register(user: dict = Depends(verified_user), body: Optional[ConsentI
                        f"이메일입니다. 기존 방식으로 로그인해 주세요.",
             )
 
-    # 카카오·네이버는 Custom Token 으로 들어오므로 sign_in_provider 가 "custom" 이다.
+    # 네이버는 Custom Token 으로 들어오므로 sign_in_provider 가 "custom" 이다.
     # 그대로 저장하면 나중에 "다른 방법으로 가입됨"이라는 모호한 안내가 나가므로,
     # uid 접두어에서 실제 공급자를 되살린다.
     provider = _social_provider(user)
@@ -1340,6 +1336,14 @@ def social_register(user: dict = Depends(verified_user), body: Optional[ConsentI
     # 구글·네이버는 계정 이름을 기본 닉네임으로 (운영자 결정 2026-12-02). 아이디(username)는
     # 영문 규칙이라 한글 이름을 그대로 못 쓰므로 둘을 따로 둔다. 이름이 없으면 아이디.
     nickname = _default_nickname(user) or display
+    # 동의 기록은 경로와 상관없이 같다 — terms_version·terms_agreed_at·age14_confirmed_at.
+    #   · terms_agreed_at 은 **가입을 끝낸 시각(DB 시계)** 이다. 네이버 동의 시각(agreeDate)은 문서가 시간대를
+    #     밝히지 않고, 동의가 이 계정에 묶이는 것은 가입을 끝낸 때다. 네이버 경로는 동의가 그 전
+    #     NAVER_TERMS_MAX_AGE_SEC 안에 있었음을 확인했다.
+    #   · 네이버 경로의 age14_confirmed 근거는 네이버 로그인 플러스의 '만 14세 이상만 가입 가능' 설정이다 —
+    #     네이버가 연령 정보로 만 14세 미만의 동의를 막고, 연령 정보가 없는 사람은 동의 화면에서
+    #     [만 14세 이상입니다] 를 체크하게 한다(개발 가이드 5.2.1.3). 그 결과는 API 로 따로 오지 않아,
+    #     우리 필수 약관의 동의가 그 관문을 지났다는 뜻이 되려면 **콘솔에서 그 설정이 켜져 있어야 한다.**
     users_repo.upsert_user(
         uid=user["uid"], email=email, name=nickname,
         provider=provider, email_verified=user.get("email_verified", False),
@@ -1348,6 +1352,7 @@ def social_register(user: dict = Depends(verified_user), body: Optional[ConsentI
     )
     if not users_repo.get_user(user["uid"]):
         raise HTTPException(status_code=409, detail="이미 가입된 이메일입니다.")
+    logger.info(f"가입 완료 uid={user['uid']} 약관={TERMS_VERSION} 동의 경로={consent_via}")
 
     return {"uid": user["uid"], "email": email, "username": display,
             "name": nickname, "registered": True}

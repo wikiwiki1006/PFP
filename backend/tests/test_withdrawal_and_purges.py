@@ -219,7 +219,7 @@ def test_new_screen_without_a_tick_still_gets_the_checkbox_message(no_side_effec
 
 def test_old_social_screen_is_told_to_refresh(monkeypatch):
     monkeypatch.setattr(auth_mod, "is_registered", lambda uid: False)
-    user = {"uid": "kakao:5", "email": None, "name": "x", "provider": "custom"}
+    user = {"uid": "g-5", "email": None, "name": "x", "provider": "google.com"}   # 카카오 가입은 없앴다(2026-12-04)
     with pytest.raises(auth_mod.HTTPException) as e:
         auth_mod.social_register(dict(user), None)
     assert e.value.detail == auth_mod._OLD_SCREEN

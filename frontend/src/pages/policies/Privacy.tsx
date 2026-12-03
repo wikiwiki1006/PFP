@@ -17,7 +17,7 @@
  *   · 국외 처리    firebase.json(Cloud Run asia-southeast1) · Neon aws-ap-southeast-1 · Firebase Auth(미국)
  *   · 브라우저 저장소 lib/firebase · authHint · AuthContext · market · ThemeContext · TourContext ·
  *                  signupWelcome · marketStorage · AlphaTerminal(pfp_right_panel_w)
- *   · 외부 리소스  index.css(Google Fonts) · landing.html(jsDelivr) · TradingViewChart · AuthModal(카카오 SDK)
+ *   · 외부 리소스  index.css(Google Fonts) · landing.html(jsDelivr) · TradingViewChart
  *                  · UserMenu(소셜 프로필 사진 — 사업자 이미지 서버에서 직접)
  *   · 가입 화면 고지 components/auth/signupConsent.ts
  * 내용을 바꾸면 PRIVACY_EFFECTIVE 와 '변경 이력' 에 한 줄을 더한다 (표준지침 제21조).
@@ -65,7 +65,6 @@ const sections: PolicySection[] = [
             ['이메일 가입', <>이메일, 비밀번호, 아이디·닉네임(이메일에서 자동으로 만들며 닉네임은 바꿀 수 있음)<br />
               <span className="policy-note">비밀번호는 가입·로그인 때 서버를 거쳐 Google Firebase 로 전달되며, 운영자의 데이터베이스에는 저장하지 않습니다.</span></>],
             ['구글 가입', 'Google 계정 고유 ID, 이메일, 이메일 인증 여부, 이름(기본 닉네임), 프로필 사진 주소'],
-            ['카카오 가입', '카카오 회원번호, 닉네임, 프로필 사진 주소, 이메일(카카오에서 제공에 동의한 경우만)'],
             ['네이버 가입', '네이버 회원 식별값, 이메일, 이름(제공된 경우 기본 닉네임) 또는 별명, 프로필 사진 주소'],
             ['계정 공통', '가입 방법, 가입 시각, 마지막 로그인 시각, 처음 열 시장 설정, 동의한 이용약관 버전과 동의 시각, 만 14세 이상 확인 시각'],
             ['서비스 이용 정보', '보유 종목·수량·평균단가·업종, 거래 기록(날짜·종목·수량·가격·메모), 만든 브리핑·시나리오 리포트, AI 애널리스트 피드백 결과, AI 기능 이용 기록(기능 종류·시각), 진행 중인 분석 작업의 상태와 결과'],
@@ -97,7 +96,7 @@ const sections: PolicySection[] = [
     body: (
       <ul>
         <li>회원가입·계정 설정·포트폴리오 화면에서 이용자가 직접 입력</li>
-        <li>구글·카카오·네이버 로그인을 쓰면, 이용자가 그 사업자 화면에서 제공에 동의한 항목을 그 사업자로부터 받음</li>
+        <li>구글·네이버 로그인을 쓰면, 이용자가 그 사업자 화면에서 제공에 동의한 항목을 그 사업자로부터 받음. 네이버로 가입하면 이용약관 동의와 만 14세 이상 확인을 네이버 로그인 화면에서 받고, 그 동의 여부를 네이버에서 확인함</li>
         <li>서비스를 이용하는 과정에서 자동으로 생성(접속 기록, AI 기능 이용 기록, 마지막 로그인 시각)</li>
       </ul>
     ),
@@ -352,8 +351,7 @@ const sections: PolicySection[] = [
             ['Google LLC (미국) — Google Fonts', '글꼴(JetBrains Mono). Google 은 이 서비스가 쿠키를 쓰지 않는다고 밝히고 있습니다', '앱 화면을 열 때'],
             ['Volentio JSD Limited (영국) — jsDelivr', '소개 페이지 글꼴(Pretendard)', '소개 페이지를 열 때'],
             ['TradingView, Inc. (미국)', '미국 종목 차트 위젯. TradingView 는 위젯 이용 시 분석 정보를 수집할 수 있다고 밝히고 있습니다', '종목 상세에서 미국 종목 차트를 볼 때'],
-            ['주식회사 카카오 (한국)', '카카오 로그인 도구(JavaScript SDK)', '카카오 로그인 버튼을 누를 때'],
-            ['Google LLC (미국) · 주식회사 카카오 (한국) · 네이버 주식회사 (한국) — 가입한 소셜 로그인 사업자', '계정 메뉴 아바타의 프로필 사진 (그 사업자의 이미지 서버에서 직접 불러옴)', '소셜 로그인으로 가입한 이용자가 앱 화면을 열 때'],
+            ['Google LLC (미국) · 네이버 주식회사 (한국) — 가입한 소셜 로그인 사업자', '계정 메뉴 아바타의 프로필 사진 (그 사업자의 이미지 서버에서 직접 불러옴)', '소셜 로그인으로 가입한 이용자가 앱 화면을 열 때'],
           ]}
         />
       </>

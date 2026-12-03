@@ -5,10 +5,10 @@
  *
  * `/api/auth/providers` 가 오기 전에는 **모른다.** 예전에는 그 '모름' 을
  * `providers === null` 하나로 들고 있다가 버튼마다 다르게 읽었다 — Google 은
- * `providers && !providers.google` 이라 모르면 '활성', 네이버·카카오는
+ * `providers && !providers.google` 이라 모르면 '활성', 네이버는
  * `!!providers?.naver` 라 모르면 '준비중'. 그래서 창을 열 때마다 잠깐 틀린 상태가
  * 보였고, 요청이 실패하면 그 틀린 상태가 그대로 굳었다 (Google 은 눌리는데 실제로는
- * 꺼져 있고, 네이버·카카오는 켜져 있는데 '준비중').
+ * 꺼져 있고, 네이버는 켜져 있는데 '준비중'). 카카오 로그인은 2026-12-04 에 없앴다.
  *
  * 그래서 세 경우를 값으로 가른다:
  *   loading — 아직 모른다. 누를 수 없고 '준비중' 도 아니다 (중립).
@@ -17,7 +17,7 @@
  */
 
 export type ProvidersStatus = 'loading' | 'ready' | 'error'
-export type SocialProvider = 'google' | 'naver' | 'kakao'
+export type SocialProvider = 'google' | 'naver'
 
 /**
  * 버튼 하나의 상태.
@@ -41,7 +41,7 @@ export function socialButtonState(
 /**
  * 아직 답이 없는 상태인가 (확인 중·확인 실패). 이때는 누를 수 없다 — 누르면
  * '설정되지 않았습니다' 처럼 사실이 아닌 안내가 나간다. 'unconfigured' 는 누를 수
- * 있다: 눌렀을 때 서버가 준 구체적 사유(kakao_error 등)를 보여 준다.
+ * 있다: 눌렀을 때 '아직 설정되지 않았습니다' 를 보여 준다.
  */
 export function isSocialPending(state: SocialButtonState): boolean {
   return state === 'loading' || state === 'unknown'
