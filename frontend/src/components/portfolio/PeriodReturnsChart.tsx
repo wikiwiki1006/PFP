@@ -10,8 +10,9 @@
  *   · 진행 중인 기간(partial)은 옅게 + 축 글자 아래 '진행 중'.
  *   · 묶음이 많으면 최근 N개(데스크탑 12 · 휴대폰 6)만 보이고 '이전'·'다음' 으로 넘긴다 —
  *     가로 스크롤로 두면 세로축이 같이 밀려 값을 읽을 기준이 사라진다.
- *   · 마우스를 올리면 그 기간의 세 값(툴팁). 휴대폰은 막대 묶음을 톡 치면 차트 위 고정 칸에 그 기간의
- *     세 값 — 처음에는 가장 최근 기간. 손가락 밑 툴팁은 손에 가리고, 터치 뒤 따라오는 mouseleave 에
+ *   · 마우스를 올리면 그 기간의 세 값(툴팁) + 그 기간 **종목별** 수익률(그 종목만 떼어 잰 시간가중)·기여도·
+ *     '일부 기간'(기간 중에 사거나 다 판 종목) — `periodTickerLines`, 길면 상위 N 줄 + '외 k종목' (2026-12-04).
+ *     휴대폰은 막대 묶음을 톡 치면 차트 위 고정 칸에 같은 내용 — 처음에는 가장 최근 기간. 손가락 밑 툴팁은 손에 가리고, 터치 뒤 따라오는 mouseleave 에
  *     바로 닫혔다 (실측, 크롬 터치 에뮬레이션).
  *   · 처음 보일 때 한 번 막대가 0 에서 자란다 (도넛과 같은 규칙 — 움직임 줄이기면 처음부터 다 그린다).
  */
@@ -24,18 +25,55 @@ import { cn } from '@/lib/utils'
 import { motionEnabled, whenVisible } from '@/lib/revealObserver'
 import {
   periodBarRows, periodPage, barScale, periodRangeText, periodTooltipLines,
-  toneOf, toneColor, benchBarColors, type PeriodBarRow,
+  toneOf, toneColor, benchBarColors, periodTickerLines, TIP_PERIOD_TICKERS_LIMIT, type PeriodBarRow,
 } from '@/lib/portfolioCharts'
+import type { Market } from '@/lib/market'
 import type { PeriodReturns } from '@/types'
 
 type Props = {
   data: PeriodReturns
+  /** 포트폴리오 시장 — 종목 이름 규칙 (한국은 이름, 미국은 티커). */
+  market: Market
+  /** 티커 → 화면 이름 */
+  nameOf: (ticker: string) => string
   theme: 'light' | 'dark'
   compact?: boolean
   height?: number
 }
 
-export default function PeriodReturnsChart({ data, theme, compact = false, height = 260 }: Props) {
+/** 그 기간 종목별 줄 — 툴팁(데스크탑, 늘 어두운 바탕 → 색을 직접)과 고정 칸(휴대폰, 페이지 바탕 → 테마가
+ *  바꾸는 클래스 색)이 같이 쓴다. */
+function TickerRows({ row, market, nameOf, limit, theme, panel = false }: {
+  row: PeriodBarRow; market: Market; nameOf: (t: string) => string; limit: number; theme: 'light' | 'dark'
+  panel?: boolean
+}) {
+  const { lines, more } = periodTickerLines(row.tickers, market, nameOf, limit)
+  if (!lines.length) return null
+  const tone = (t: Parameters<typeof toneColor>[0]) => toneColor(t, panel ? theme : 'dark')
+  const fg = panel ? 'text-[#e2e8f0]' : '', sub = panel ? 'text-[#94a3b8]' : ''
+  const fgS = panel ? {} : { color: '#e2e8f0' }, subS = panel ? {} : { color: '#94a3b8' }
+  return (
+    <div data-testid="period-tickers" className={panel ? 'border-t border-[#1e2d40]' : ''}
+      style={{ marginTop: 6, paddingTop: 6, ...(panel ? {} : { borderTop: '1px solid #1e2d40' }) }}>
+      <div className={sub} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 10, marginBottom: 2, ...subS }}>
+        <span>종목별</span><span>수익률 · 기여</span>
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) auto auto', columnGap: 8, rowGap: 1, alignItems: 'baseline' }}>
+        {lines.map(l => [
+          <span key={`${l.ticker}-n`} className={fg} style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', ...fgS }}>
+            {l.name}
+            {l.partial && <span title="기간 중에 사거나 모두 판 종목이에요" style={{ marginLeft: 4, fontSize: 9, color: theme === 'light' && panel ? '#b45309' : '#f59e0b' }}>일부 기간</span>}
+          </span>,
+          <span key={`${l.ticker}-p`} style={{ fontFamily: 'monospace', fontSize: 11, fontWeight: 700, textAlign: 'right', color: tone(l.tone) }}>{l.text}</span>,
+          <span key={`${l.ticker}-c`} className={sub} style={{ fontFamily: 'monospace', fontSize: 10, textAlign: 'right', ...subS }}>{l.contrib ?? '—'}</span>,
+        ])}
+      </div>
+      {more > 0 && <div className={sub} style={{ fontSize: 10, marginTop: 2, ...subS }}>외 {more}종목</div>}
+    </div>
+  )
+}
+
+export default function PeriodReturnsChart({ data, market, nameOf, theme, compact = false, height = 260 }: Props) {
   const rows = useMemo(() => periodBarRows(data), [data])
   const pageSize = compact ? 6 : 12
   // 0 = 최근 쪽. 간격·시장이 바뀌면 부모가 key 로 새로 만들어 0 부터 (같은 간격의 재조회는 쪽을 지킨다).
@@ -93,7 +131,7 @@ export default function PeriodReturnsChart({ data, theme, compact = false, heigh
     if (!r) return null
     const dot = { mine: toneColor(toneOf(r.mine), 'dark'), b0: benchBarColors('dark').b0, b1: benchBarColors('dark').b1 }
     return (
-      <div style={{ background: '#0b1220', border: '1px solid #1e2d40', borderRadius: 4, padding: '8px 10px', fontSize: 12, minWidth: 180 }}>
+      <div style={{ background: '#0b1220', border: '1px solid #1e2d40', borderRadius: 4, padding: '8px 10px', fontSize: 12, minWidth: 200, maxWidth: 300 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, marginBottom: 2 }}>
           <span style={{ color: '#e2e8f0', fontWeight: 700 }}>{r.label}</span>
           {r.partial && <span style={{ color: '#f59e0b', fontSize: 10 }}>진행 중</span>}
@@ -107,6 +145,7 @@ export default function PeriodReturnsChart({ data, theme, compact = false, heigh
             <span style={{ fontFamily: 'monospace', fontWeight: 700, color: toneColor(l.tone, 'dark') }}>{l.text}</span>
           </div>
         ))}
+        <TickerRows row={r} market={market} nameOf={nameOf} limit={TIP_PERIOD_TICKERS_LIMIT.desktop} theme="dark" />
       </div>
     )
   }
@@ -145,6 +184,7 @@ export default function PeriodReturnsChart({ data, theme, compact = false, heigh
               </div>
             ))}
           </div>
+          <TickerRows row={picked} market={market} nameOf={nameOf} limit={TIP_PERIOD_TICKERS_LIMIT.mobile} theme={theme} panel />
         </div>
       )}
       <div style={{ width: '100%', height }}>

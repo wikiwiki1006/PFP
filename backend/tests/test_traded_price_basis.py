@@ -236,7 +236,7 @@ def test_a_failed_history_is_flagged_and_logged_not_hidden(api, caplog, raw):
         curve = prt.get_equity_curve(_auth={"uid": "u"}, market="US")
     assert curve["price_basis"] == "adjusted" and curve["adjusted_tickers"] == ["KO"]
     # 값은 예전(수정 종가)과 같다 — 위조하지 않고 단위만 밝힌다
-    old = hr.curve_points(hr.build_book(_LOG, _ADJ_FRAME, "US"))
+    old = hr.curve_points(hr.build_book(_LOG, _ADJ_FRAME, "US"), holdings=True)
     assert curve["points"] == old
     assert any("수정 종가" in r.getMessage() for r in caplog.records), "실패가 로그에 없다"
 

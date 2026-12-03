@@ -585,10 +585,12 @@ const CHART_TABS: { key: ChartTab; label: string }[] = [
 // (i) 풀이 — 무슨 뜻이고 어떻게 읽는지만. 계산 방식은 쓰지 않는다 (운영자 지시 2026-12-02).
 const CURVE_HELP =
   '그날 들고 있던 종목이 산 값보다 얼마나 올라 있었는지예요. 사고판 날에는 선이 뛸 수 있어요 — ' +
-  '많이 오른 종목을 팔면 내려가요. 점선은 거래한 날이고, 가까이 가져가면(휴대폰은 톡) 그날 거래가 보여요.'
+  '많이 오른 종목을 팔면 내려가요. 그래프에 마우스를 올리면(휴대폰은 톡) 그날 종목별 수익률이, ' +
+  '점선(거래한 날) 근처에서는 그날 거래도 함께 보여요.'
 const PERIOD_HELP =
   '기간마다 보유 종목 값이 얼마나 움직였는지와, 같은 기간 지수 수익률을 나란히 보여 드려요. ' +
-  '사고판 돈의 영향은 빼고 가격 움직임만 비교해요.'
+  '사고판 돈의 영향은 빼고 가격 움직임만 비교해요. 막대에 마우스를 올리면(휴대폰은 톡) 그 기간 종목별 ' +
+  '수익률과 막대에 보탠 몫(기여)이 보여요.'
 const NO_TRADES: EquityCurveTrade[] = []
 const CHIP_GROUP = 'flex flex-nowrap w-full md:w-auto gap-0.5 bg-[#070d18] border border-[#1e2d40] rounded p-0.5'
 const chipCls = (on: boolean) => cn(
@@ -747,7 +749,7 @@ function PortfolioCharts({ curveQ, metrics }: {
               )}
               {points.some(p => p.return_pct != null) ? (
                 <div data-reveal="wipe" style={boxStyle}>
-                  <HoldingReturnChart points={points} trades={trades} market={market} nameOf={nameOf}
+                  <HoldingReturnChart points={points} trades={trades} holdingTickers={curve?.holding_tickers} market={market} nameOf={nameOf}
                     theme={theme} compact={isMobile} height={isMobile ? 260 : 300} />
                 </div>
               ) : (
@@ -773,7 +775,7 @@ function PortfolioCharts({ curveQ, metrics }: {
           {!periodQ.isError && !periodEmpty && period && period.periods.length > 0 && (
             <div data-reveal style={{ margin: isMobile ? '0 0 4px' : '0 12px 4px' }}>
               {/* key — 간격·시장이 바뀌면 쪽 넘김을 처음(최근 쪽)부터 */}
-              <PeriodReturnsChart key={`${market}-${interval}`} data={period} theme={theme} compact={isMobile} height={isMobile ? 240 : 260} />
+              <PeriodReturnsChart key={`${market}-${interval}`} data={period} market={market} nameOf={nameOf} theme={theme} compact={isMobile} height={isMobile ? 240 : 260} />
             </div>
           )}
         </>

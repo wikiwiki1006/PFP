@@ -13,10 +13,10 @@
  *
  * 값이 없으면 null 그대로 둔다 — 0 은 '보합' 이라는 단정이다 (CLAUDE.md §2.3). 화면은 '—'.
  */
-import { formatMoney, formatPrice, type Market } from './market'
+import { formatCompact, formatMoney, formatPrice, type Market } from './market'
 import { fmtQty, moneyMarketOf } from './portfolioView'
 import type {
-  EquityCurvePoint, EquityCurveTrade, PeriodInterval, PeriodReturns,
+  EquityCurve, EquityCurvePoint, EquityCurveTrade, PeriodInterval, PeriodReturns, PeriodTicker,
 } from '../types'
 
 // ── 공통: 부호 · 퍼센트 ──────────────────────────────────────────────────────
@@ -271,6 +271,71 @@ export function curvePointSummary(p: EquityCurvePoint, market: Market): {
   }
 }
 
+// ── 종목 수익률: 그날 보유 종목 (툴팁, 2026-12-04) ───────────────────────────
+
+/** 툴팁 목록의 길이 — 넘치면 상위 N 줄 + '외 k종목'. 휴대폰은 차트 위 고정 칸이라 더 짧게. */
+export const TIP_HOLDINGS_LIMIT = { desktop: 8, mobile: 4 } as const
+export const TIP_PERIOD_TICKERS_LIMIT = { desktop: 8, mobile: 5 } as const
+
+/** 종목 이름 규칙 (`tradeName` 과 같다) — 한국은 이름, 미국은 티커. */
+function holdingName(ticker: string, name: string | null | undefined, market: Market,
+                     nameOf: (ticker: string) => string): string {
+  if (market === 'KR') return name && name !== ticker ? name : nameOf(ticker)
+  return ticker
+}
+
+/** 툴팁의 보유 종목 한 줄. */
+export interface HoldingLine {
+  ticker: string
+  name: string
+  /** 그날 평가손익률 '+3.00%' — 시세가 없어 원가로 평가한 종목은 '—'. */
+  pct: string
+  tone: Tone
+  /** 그날 평가액 — 통화는 티커가 정한다 (§2.4). `compactMoney` 면 짧은 표기(₩3.40억 · $12.3K). */
+  value: string
+  /** 그날 보유 평가액 대비 비중 '42.1%'. */
+  weight: string
+  /** 시세가 없어 원가로 평가했다 (평가손익률 모름). */
+  atCost: boolean
+}
+
+/**
+ * 곡선 점 하나의 보유 종목 — 평가액 큰 순, 상위 `limit` 줄과 나머지 개수.
+ * 서버의 압축 모양(`[k, 평가액, 원가, 평가손익률]` + `holding_tickers`)을 펼친다. 순번이 목록 밖이면
+ * 그 칸은 버린다(옛 응답과 섞일 때). 비중의 분모는 그날 종목 평가액 합(원가 평가 종목 포함 — 점의
+ * `market_value` 와 같은 값)이다.
+ */
+export function pointHoldingLines(
+  p: Pick<EquityCurvePoint, 'holdings'>,
+  holdingTickers: EquityCurve['holding_tickers'],
+  market: Market,
+  nameOf: (ticker: string) => string,
+  opts: { limit?: number; compactMoney?: boolean } = {},
+): { lines: HoldingLine[]; more: number; total: number } {
+  const list = holdingTickers ?? []
+  const rows = (p.holdings ?? []).flatMap(h => {
+    const meta = Array.isArray(h) ? list[h[0]] : undefined
+    if (!meta) return []
+    return [{ meta, mv: finiteOrNull(h[1]), pct: finiteOrNull(h[3]) }]
+  })
+  rows.sort((a, b) => (b.mv ?? -Infinity) - (a.mv ?? -Infinity) || a.meta.ticker.localeCompare(b.meta.ticker))
+  const total = rows.reduce((s, r) => s + (r.mv ?? 0), 0)
+  const limit = opts.limit ?? Infinity
+  const lines = rows.slice(0, limit).map(r => {
+    const mk = moneyMarketOf(r.meta.ticker, market)
+    return {
+      ticker: r.meta.ticker,
+      name: holdingName(r.meta.ticker, r.meta.name, market, nameOf),
+      pct: pctText(r.pct),
+      tone: toneOf(r.pct),
+      value: opts.compactMoney ? formatCompact(r.mv, mk) : formatMoney(r.mv, mk),
+      weight: r.mv != null && total > 0 ? `${(r.mv / total * 100).toFixed(1)}%` : '—',
+      atCost: r.pct == null,
+    }
+  })
+  return { lines, more: Math.max(0, rows.length - lines.length), total: rows.length }
+}
+
 // ── 기간별 수익 ──────────────────────────────────────────────────────────────
 
 export const PERIOD_INTERVALS: { key: PeriodInterval; label: string }[] = [
@@ -291,6 +356,8 @@ export interface PeriodBarRow {
   mine: number | null
   b0: number | null
   b1: number | null
+  /** 그 기간 종목별 몫 (서버 순서 — 수익률 큰 순). 옛 응답은 빈 배열. */
+  tickers: PeriodTicker[]
 }
 
 const finiteOrNull = (v: unknown): number | null =>
@@ -310,6 +377,7 @@ export function periodBarRows(resp: PeriodReturns | null | undefined): PeriodBar
     mine: finiteOrNull(p.portfolio_pct),
     b0: s0 == null ? null : finiteOrNull(p.benchmarks?.[s0]),
     b1: s1 == null ? null : finiteOrNull(p.benchmarks?.[s1]),
+    tickers: Array.isArray(p.tickers) ? p.tickers : [],
   }))
 }
 
@@ -366,4 +434,40 @@ export function periodTooltipLines(
   if (benchmarks[0]) out.push({ key: 'b0', name: benchmarks[0].label, text: pctText(row.b0), tone: toneOf(row.b0) })
   if (benchmarks[1]) out.push({ key: 'b1', name: benchmarks[1].label, text: pctText(row.b1), tone: toneOf(row.b1) })
   return out
+}
+
+/** 기간 툴팁의 종목 한 줄. */
+export interface PeriodTickerLine {
+  ticker: string
+  name: string
+  /** 그 종목의 기간 수익률 '+6.00%' · 모르면 '—'. */
+  text: string
+  tone: Tone
+  /** 막대 값 중 이 종목 몫 '+1.20%p' — 모르면 null (줄에서 뺀다). */
+  contrib: string | null
+  /** 기간 일부만 보유 — 화면은 '일부 기간'. */
+  partial: boolean
+}
+
+/** 기간 하나의 종목 줄 — 서버 순서(수익률 큰 순) 그대로, 상위 `limit` 줄과 나머지 개수. */
+export function periodTickerLines(
+  tickers: readonly PeriodTicker[] | null | undefined,
+  market: Market,
+  nameOf: (ticker: string) => string,
+  limit = Infinity,
+): { lines: PeriodTickerLine[]; more: number } {
+  const all = (tickers ?? []).filter(t => t && typeof t.ticker === 'string')
+  const lines = all.slice(0, limit).map(t => {
+    const pct = finiteOrNull(t.pct)
+    const c = finiteOrNull(t.contribution_pct)
+    return {
+      ticker: t.ticker,
+      name: holdingName(t.ticker, t.name, market, nameOf),
+      text: pctText(pct),
+      tone: toneOf(pct),
+      contrib: c == null ? null : `${c > 0 ? '+' : ''}${c.toFixed(2)}%p`,
+      partial: !!t.partial_hold,
+    }
+  })
+  return { lines, more: Math.max(0, all.length - lines.length) }
 }
