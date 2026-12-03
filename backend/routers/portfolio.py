@@ -39,6 +39,8 @@ from backend.services.portfolio_calculator import (
     realized_pnl_from_log,
 )
 from backend.services import holdings_returns
+# 분할 전 거래는 지금 단위로 환산해 재생한다 (운영자 결정 2026-12-04) — 규칙은 services/splits 한 곳.
+from backend.services import splits as _splits
 
 # ─── 시세·섹터 로직은 services 로 분리 ───────────────────────────────────────
 from backend.services.live_prices import (
@@ -290,6 +292,20 @@ def _ledger_tickers(uid: str, market: str) -> set:
     logged = get_trade_log(uid, market=market)
     names = {str(t).upper() for t in held} | {str(t.get("ticker", "")).upper() for t in logged}
     return names - {"", "CASH"}
+
+
+def _warm_splits(uid: str, market: str, *extra, known: "set | None" = None) -> None:
+    """쓰기 락을 잡기 **전에** 원장 종목(+ 새 종목)의 분할 이력을 공용 캐시에 채운다 — 락 안의 재생이
+    메모리에서 읽게 (§2.2 — 느린 네트워크는 락 밖). 실패해도 쓰기는 계속한다 (`_ledger_write`)."""
+    try:
+        tickers = set(known) if known is not None else _ledger_tickers(uid, market)
+    except Exception:
+        logger.warning("분할 이력 미리 받기 — 원장 종목을 읽지 못했다 (uid=%s, market=%s)",
+                       uid, market, exc_info=True)
+        tickers = set()
+    tickers |= {str(t).upper().strip() for t in extra if t}
+    if tickers:
+        _splits.warm(sorted(tickers))
 
 
 def _match_known(raw: str, known: set) -> "str | None":
@@ -628,11 +644,14 @@ class _LedgerCtx:
     market: str
     today: str
     holdings: dict                    # 쓰기 전 holdings 행 = 사용자가 보던 값
-    trades: list                      # 정합화 뒤의 원장
+    trades: list                      # 정합화 뒤의 원장 (**원본** — 사용자가 넣은 그날 단위)
     before: LedgerState
+    splits: "_splits.SplitInfo | None" = None
+    trades_adj: "list | None" = None  # `trades` 를 지금 단위로 환산한 것 (재생·실현손익은 이것으로)
     sectors: dict = field(default_factory=dict)
     new_tickers: list = field(default_factory=list)
     trades_after: "list | None" = None
+    trades_after_adj: "list | None" = None
     after: "LedgerState | None" = None
 
     @property
@@ -652,13 +671,21 @@ def _ledger_write(uid: str, market: str, apply, *, reconcile: bool = True,
 
     `fresh` — 쓰기 전 상태를 빈 원장으로 본다 (`/setup`: 기존 기록을 지우고 새로 쓴다.
     옛 위반을 새 원장의 면죄부로 쓰면 안 된다).
+
+    **분할** (운영자 결정 2026-12-04): 기록은 사용자가 넣은 그날 단위 그대로 쓰고, 재생·검사·holdings
+    동기화는 지금 단위로 환산한 거래로 한다 (`services/splits`). 분할 이력은 락 밖에서 미리 받아 둔다
+    (`_warm_splits`). 이력을 모르는 종목은 환산 없이 재생하고 응답 `split_unavailable`·로그로 밝힌다 —
+    기록 자체는 단위와 무관하게 맞고, holdings 캐시는 다음 읽기에서 `splits.view` 가 바로잡는다.
     """
     today = _market_today(market).isoformat()
     with transaction():
         holdings = get_holdings(uid, market=market)
         trades = get_trade_log(uid, market=market)
+        info = _splits.SplitInfo()
+        if reconcile or not fresh:
+            info.extend(_splits.SplitInfo.tickers_of(trades))
         if reconcile:
-            recs = reconciliation_records(trades, holdings, market, today)
+            recs = reconciliation_records(trades, holdings, market, today, splits=info)
             if recs:
                 for r in recs:
                     add_trade(r, uid, market=market)
@@ -667,19 +694,31 @@ def _ledger_write(uid: str, market: str, apply, *, reconcile: bool = True,
                     "먼저 기록했다 (uid=%s, market=%s, 종목=%s)",
                     len(recs), uid, market, sorted({r["ticker"] for r in recs}))
                 trades = get_trade_log(uid, market=market)
-        before = LedgerState() if fresh else replay_ledger(trades, market)
+        trades_adj = info.adjust(trades) if (reconcile or not fresh) else None
+        before = LedgerState() if fresh else replay_ledger(trades_adj, market)
         ctx = _LedgerCtx(uid=uid, market=market, today=today, holdings=holdings,
-                         trades=trades, before=before)
+                         trades=trades, before=before, splits=info, trades_adj=trades_adj)
 
         result = apply(ctx)
 
         trades_after = get_trade_log(uid, market=market)
-        after = replay_ledger(trades_after, market)
+        info.extend(_splits.SplitInfo.tickers_of(trades_after))
+        if ctx.trades_adj is None:
+            ctx.trades_adj = info.adjust(trades)
+        trades_after_adj = info.adjust(trades_after)
+        after = replay_ledger(trades_after_adj, market)
         bad = new_violations(before, after, market)
         if bad:
             raise _bad(_violation_message(bad[0], market))
         sync_holdings(uid, market, after, get_holdings(uid, market=market), sectors=ctx.sectors)
-        ctx.trades_after, ctx.after = trades_after, after
+        ctx.trades_after, ctx.trades_after_adj, ctx.after = trades_after, trades_after_adj, after
+    unknown = [t for t in info.unavailable
+               if any(str(r.get("ticker", "")).upper() == t for r in trades_after)]
+    if unknown:
+        logger.warning("원장 쓰기 — 분할 이력을 모르는 종목은 환산 없이 재생했다 (uid=%s, market=%s, 종목=%s)",
+                       uid, market, unknown)
+        if isinstance(result, dict):
+            result = {**result, "split_unavailable": unknown}
     return result, ctx
 
 
@@ -719,7 +758,10 @@ def get_holdings_endpoint(_auth: dict = Depends(current_user), market: str = Dep
     """
     from backend.services.markets import name_map_for
 
-    holdings = get_holdings(_auth["uid"], market=market)
+    uid = _auth["uid"]
+    # 마지막 쓰기 뒤에 분할이 났으면 캐시가 예전 단위다 — 지금 단위로 읽는다 (`splits.view`).
+    holdings = _splits.view(get_holdings(uid, market=market), market,
+                            load_trade_log=lambda: get_trade_log(uid, market=market)).holdings
     tickers = list(holdings)
     names = name_map_for(tickers, market) if tickers else {}
     for t, row in holdings.items():
@@ -788,6 +830,7 @@ def update_holding(
             ctx.sectors[ticker] = body.sector
         return {"ok": True, "ticker": ticker}
 
+    _warm_splits(uid, market, ticker)
     with user_write_lock(uid):
         result, _ctx = _ledger_write(uid, market, apply)
     return result
@@ -814,7 +857,9 @@ def add_holding(
     # `price=0` 인 매수는 실현손익에서 무상취득으로 읽혀 **100% 이익을 지어낸다.**
     avg = _parse_price(item.avg, market, required=True, what="평균 단가")
     event_date = _parse_date(item.date, market)
-    resolved = _resolve_ticker(raw, market, _ledger_tickers(uid, market))   # 락 밖
+    known = _ledger_tickers(uid, market)
+    resolved = _resolve_ticker(raw, market, known)   # 락 밖
+    _warm_splits(uid, market, resolved, known=known)
 
     def apply(ctx: _LedgerCtx):
         # 존재 검사가 락 밖에 있으면 TOCTOU 다. 동시 두 요청이 모두 "없음" 을 보고
@@ -847,6 +892,7 @@ def delete_holding_endpoint(
     market: str = Depends(market_param),
 ):
     uid = _auth["uid"]
+    _warm_splits(uid, market)
     with user_write_lock(uid):
         return _delete_holding_locked(ticker.upper().strip(), uid, market)
 
@@ -879,7 +925,9 @@ def _delete_holding_locked(ticker: str, uid: str, market: str):
         return None
 
     _none, ctx = _ledger_write(uid, market, apply)
-    eff = _delete_effect(ctx.trades, ctx.trades_after, ticker)
+    # 실현손익은 지금 단위로 환산한 거래로 잰다 (원가는 환산에도 그대로지만, 분할 뒤 매도 수량이
+    # 분할 전 매수 수량보다 많으면 원본으로는 '보유 없는 매도' 가 된다).
+    eff = _delete_effect(ctx.trades_adj, ctx.trades_after_adj, ticker)
     return {"ok": True, "ticker": ticker, **eff}
 
 
@@ -901,9 +949,11 @@ def delete_holding_preview(
     if ticker not in holdings:
         raise HTTPException(status_code=404, detail=f"{_ticker_label(ticker)} 미보유")
     trades = get_trade_log(uid, market=market)
-    recs = reconciliation_records(trades, holdings, market, _market_today(market).isoformat())
+    info = _splits.split_info(_splits.SplitInfo.tickers_of(trades))
+    recs = reconciliation_records(trades, holdings, market, _market_today(market).isoformat(),
+                                  splits=info)
     next_id = max([int(t.get("id") or 0) for t in trades] + [0]) + 1
-    base = list(trades) + [{**r, "id": next_id + i} for i, r in enumerate(recs)]
+    base = info.adjust(list(trades) + [{**r, "id": next_id + i} for i, r in enumerate(recs)])
     after = [t for t in base if str(t.get("ticker", "")).upper() != ticker]
     b, a = replay_ledger(base, market), replay_ledger(after, market)
     eff = _delete_effect(base, after, ticker)
@@ -916,7 +966,12 @@ def delete_holding_preview(
 
 @router.get("/trades")
 def get_trades(_auth: dict = Depends(current_user), market: str = Depends(market_param)):
-    return get_trade_log(_auth["uid"], market=market)
+    """거래 내역 — 행은 **사용자가 넣은 그대로**(q·price = 그날 단위)에 분할 환산 정보를 붙인다
+    (`splits.trade_fields`): split_ratio(적용한 R, 분할 없음 1.0) · qty_adjusted · price_adjusted
+    (지금 단위, ✎ 정정은 None) · split_checked(분할 이력을 알고 계산했는가 — False 면 환산 없이 계산)."""
+    trades = get_trade_log(_auth["uid"], market=market)
+    info = _splits.split_info(_splits.SplitInfo.tickers_of(trades))
+    return [{**t, **_splits.trade_fields(a, info)} for t, a in zip(trades, info.adjust(trades))]
 
 
 @router.post("/trades")
@@ -936,14 +991,16 @@ def add_trade_endpoint(
                        "수량·평단을 고쳐 주세요.")
         raise _bad(_TYPE_HINT)
     raw = str(body.ticker or "").upper().strip()
+    known = _ledger_tickers(uid, market)
     if trade_type == "ADD":
         # 새 종목이면 상장 확인 — 네트워크라 락 밖에서 (user_write_lock docstring)
-        ticker = _resolve_ticker(raw, market, _ledger_tickers(uid, market))
+        ticker = _resolve_ticker(raw, market, known)
     else:
         # 매도는 원장에 있는 종목만 의미가 있다. 없으면 재생이 '미보유' 로 거부한다.
         # 한국 종목명도 매수처럼 정확한 것만 푼다 — 네트워크일 수 있어 락 밖에서.
-        ticker = _resolve_sell_ticker(raw, market, _ledger_tickers(uid, market))
+        ticker = _resolve_sell_ticker(raw, market, known)
     body = body.model_copy(update={"ticker": ticker})
+    _warm_splits(uid, market, ticker, known=known)   # 분할 이력도 락 밖에서
     # 사용자별 쓰기 직렬화 — 동시 매매의 read-modify-write 경쟁 방지
     ctxs: list = []
     with user_write_lock(uid):
@@ -1023,9 +1080,10 @@ def update_trade_endpoint(
     new_type = _norm_type(body.type)
     _reject_cash(new_type, body.ticker)
     raw = str(body.ticker or "").upper().strip()
+    known = _ledger_tickers(uid, market)
     if raw and new_type == "ADD":
-        body = body.model_copy(update={
-            "ticker": _resolve_ticker(raw, market, _ledger_tickers(uid, market))})
+        body = body.model_copy(update={"ticker": _resolve_ticker(raw, market, known)})
+    _warm_splits(uid, market, str(body.ticker or "").upper().strip(), known=known)
     with user_write_lock(uid):
         return _update_trade_locked(trade_id, body, uid, market)
 
@@ -1110,6 +1168,7 @@ def delete_trade_endpoint(
     market: str = Depends(market_param),
 ):
     uid = _auth["uid"]
+    _warm_splits(uid, market)
     with user_write_lock(uid):
         return _delete_trade_locked(trade_id, uid, market)
 
@@ -1131,8 +1190,11 @@ def _delete_trade_locked(trade_id: int, uid: str, market: str):
         # 판정을 새로 쓰지 않고 **같은 함수에 묻는다.** 이미 깨진 로그는 막지 않는다
         # — 정리하려는 것일 수 있다. **성립하던 것이 깨지는 경우**만 거부한다.
         _LOST_BASIS = ("no_cost_basis", "missing_buy_price")
-        _remaining = [t for t in all_trades if t.get("id") != trade_id]
-        if (realized_pnl_from_log(all_trades).reason is None
+        # 지금 단위로 환산한 거래로 묻는다 — 분할 뒤 매도가 분할 전 매수보다 수량이 많으면 원본으로는
+        # 처음부터 '보유 없는 매도' 라 판정이 틀린다.
+        _all_adj = ctx.trades_adj if ctx.trades_adj is not None else all_trades
+        _remaining = [t for t in _all_adj if t.get("id") != trade_id]
+        if (realized_pnl_from_log(_all_adj).reason is None
                 and realized_pnl_from_log(_remaining).reason in _LOST_BASIS):
             _tk = str(trade.get("ticker", "")).upper()
             _n = sum(1 for t in _remaining
@@ -1776,6 +1838,9 @@ def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(marke
     uid = _auth["uid"]
     holdings  = get_holdings(uid, market=market)
     trade_log = get_trade_log(uid, market=market)
+    # 분할 전 거래는 지금 단위로 (운영자 결정 2026-12-04, `splits.view`) — 보유·원장 둘 다.
+    sv = _splits.view(holdings, market, trade_log=trade_log)
+    holdings, trade_log = sv.holdings, sv.trades
     if not holdings and not trade_log:
         # 보유가 없는 것은 **새 사용자의 정상 상태**다 (§2.3 마지막 항목) — 400 이 아니라
         # 200 + 빈 값 + `is_empty`. **값을 여기서 조립하지 않는다** — 계산기가 필드를 늘릴 때마다
@@ -1821,6 +1886,8 @@ def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(marke
         raise HTTPException(status_code=400, detail="가격 데이터 부족")
     # 1W·1M·베타·변동성(r_t)의 가격 단위 — `_ledger_frame` docstring. 1DAY 는 이 표지와 무관하다.
     metrics.update(basis)
+    # 분할 이력을 몰라 환산 없이 계산한 종목 (§2.3 — '분할 없음' 으로 위장하지 않는다)
+    metrics["split_unavailable"] = sv.unavailable
     return metrics
 
 
@@ -1836,11 +1903,16 @@ def get_equity_curve(_auth: dict = Depends(current_user), market: str = Depends(
       · session 마지막 점의 가격 세션 ('pre'·'regular'·'post'·'closed') — 시간외 체결가면 화면이
                 '시간외 가격' 으로 표시한다 (O-3, `last_point_session`).
       · price_basis · adjusted_tickers  평가 가격의 단위 (`_ledger_frame`) — 'traded' 면 전부 체결가.
+      · split_unavailable  분할 이력을 몰라 환산 없이 계산한 종목 (`services/splits`)
+    trades 의 qty·price·amount 는 사용자가 넣은 그대로(그날 단위)이고, 분할 전 거래는 지금 단위로
+    환산해 계산한다 — `split_ratio`·`qty_adjusted`·`price_adjusted` (`holdings_returns._marker`).
     기준 지수 비교선은 없다 — 비교는 `/period-returns`.
     """
     uid = _auth["uid"]
     holdings  = get_holdings(uid, market=market)
     trade_log = get_trade_log(uid, market=market)
+    sv = _splits.view(holdings, market, trade_log=trade_log)
+    holdings, trade_log = sv.holdings, sv.trades
     if not holdings and not trade_log:
         # /metrics 와 같은 이유로 200 + 빈 값이다.
         return {"points": [], "trades": [], "is_empty": True, "as_of": None, "session": None}
@@ -1856,7 +1928,8 @@ def get_equity_curve(_auth: dict = Depends(current_user), market: str = Depends(
     points = holdings_returns.curve_points(book)
     session = _curve_session(points[-1]["date"], holdings, extended, market) if points else None
     return {"points": points, "trades": holdings_returns.trade_markers(book, names),
-            "is_empty": False, "as_of": book.as_of, "session": session, **basis}
+            "is_empty": False, "as_of": book.as_of, "session": session, **basis,
+            "split_unavailable": sv.unavailable}
 
 
 def _curve_session(last_date: str, held, extended: "dict | None", market: str, now=None) -> str:
@@ -1896,6 +1969,8 @@ def get_period_returns(
     uid = _auth["uid"]
     holdings  = get_holdings(uid, market=market)
     trade_log = get_trade_log(uid, market=market)
+    sv = _splits.view(holdings, market, trade_log=trade_log)
+    holdings, trade_log = sv.holdings, sv.trades
     if not holdings and not trade_log:
         return {"interval": iv, "benchmarks": benches, "periods": [], "is_empty": True,
                 "as_of": None}
@@ -1905,7 +1980,7 @@ def get_period_returns(
     periods = holdings_returns.period_returns(book, iv, _market_today(market),
                                               [b["symbol"] for b in benches])
     return {"interval": iv, "benchmarks": benches, "periods": periods, "is_empty": False,
-            "as_of": book.as_of, **basis}
+            "as_of": book.as_of, **basis, "split_unavailable": sv.unavailable}
 
 
 @router.get("/holdings-detail")
@@ -1915,6 +1990,14 @@ def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: st
     holdings = get_holdings(uid, market=market)
     if not holdings:
         return []
+    # 분할 뒤의 캐시는 지금 단위로 (`splits.view`). 거래 기록은 아래 기간 계산에도 쓴다.
+    _log_box: list = []
+
+    def _load_log():
+        if not _log_box:
+            _log_box.append(get_trade_log(uid, market=market))
+        return _log_box[0]
+    holdings = _splits.view(holdings, market, load_trade_log=_load_log).holdings
     tickers = list(holdings)
     # fill=False: 실제 관측치만 담은 희소 프레임.
     # ffill 된 프레임을 쓰면 유령 행이 '마지막 종가'로 잡혀 변동률이 0%가 된다.
@@ -1934,7 +2017,7 @@ def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: st
     # 안 넘기면 그 종목이 가격 ₩0 행으로 표시되고, 표 합계가 보유 평가액과
     # 어긋난다 (실측 차이 1,500,000). 채운 행은 마지막 확정 종가를 쓰고
     # chg_pct·as_of 는 null 로 둔다 — 0.0 을 넣으면 '보합' 이 된다.
-    _period = _period_covering_first_trade(get_trade_log(uid, market=market))
+    _period = _period_covering_first_trade(_load_log())
     close_df = _portfolio_close_df(holdings, period=_period, ttl=300, market=market)
 
     rows = get_holdings_detail(holdings, raw_df, live=live, fallback_df=close_df)
@@ -2025,6 +2108,8 @@ def get_sector_weights(_auth: dict = Depends(current_user), market: str = Depend
     holdings = get_holdings(uid, market=market)
     if not holdings:
         return {}
+    holdings = _splits.view(holdings, market,
+                            load_trade_log=lambda: get_trade_log(uid, market=market)).holdings
     tickers = list(holdings)
     # holdings-detail 과 동일 캐시키 공유 (5d, include_market=False, 같은 tickers)
     close_df = _inject_live(get_close_df(tickers, period="5d", ttl=1800, include_market=False),
@@ -2099,6 +2184,7 @@ def setup_portfolio(body: PortfolioSetupRequest, _auth: dict = Depends(current_u
         if name not in resolved:
             resolved[name] = _resolve_ticker(name, market, frozenset())
     rows = [{"ticker": resolved[n], "q": q, "price": p, "date": d} for n, q, p, d in parsed]
+    _warm_splits(uid, market, *resolved.values(), known=set())
 
     # 금액은 **사용자가 친 십진수**로 정확히 곱하고 더한 뒤 사사오입한다 — 화면의
     # 미리보기(`lib/portfolioInput.moneyTotal`)와 같은 값에 같은 규칙이다 (ISSUES P-15).

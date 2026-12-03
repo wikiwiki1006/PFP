@@ -387,6 +387,10 @@ def analyst_feedback_auto(
     if cached:
         return {**cached, **notice, "from_cache": True}
     trade_log = _load_trade_log(uid, market=market)
+    # 분할 전 거래는 지금 단위로 — 보유(평가액·섹터 비중)와 원장(수익률) 둘 다 (`splits.view`).
+    from backend.services import splits as _splits
+    _sv = _splits.view(holdings, market, trade_log=trade_log)
+    holdings, trade_log = _sv.holdings, _sv.trades
 
     close_df = get_close_df(tickers, period="5d", ttl=60)
 

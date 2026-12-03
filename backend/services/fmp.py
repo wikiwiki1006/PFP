@@ -357,6 +357,13 @@ def dividends(symbol: str, limit: int = 8) -> list[dict]:
     return _as_list(get("dividends", symbol=symbol, limit=limit))
 
 
+def splits(symbol: str) -> list[dict]:
+    """분할 이력 (전부, 최근 것부터): date(분할일 = 새 단위로 거래가 시작된 날, NVDA 2024-06-10 실측),
+    numerator, denominator(10:1 → 10, 1 · 역분할 1:8 → 1, 8), splitType('stock-split' · 'spin-off' ·
+    'stock-dividend'). Starter 에서 된다 (2026-12-04 실측). 해석은 `services/splits.py`."""
+    return _as_list(get("splits", symbol=symbol))
+
+
 def stock_news(symbols: list[str], limit: int = 20) -> list[dict]:
     """종목 뉴스: symbol, publishedDate, publisher, title, site, text, url."""
     return _as_list(get("news/stock", symbols=",".join(symbols), limit=limit))

@@ -30,6 +30,13 @@ P 는 전부 **체결가 단위**다 — 배당을 반영하지 않고 분할만
 호출자가 응답에 `price_basis`·`adjusted_tickers` 로 밝힌다 (§2.3 — 조용히 섞지 않는다).
 1DAY 와 보유 표의 하루 등락은 예전처럼 수정 종가(배당락일엔 배당 포함)다 — 운영자 결정으로 두었다.
 
+## 분할 — 거래는 지금 단위로 환산해 넣는다 (운영자 결정 2026-12-04)
+
+프레임의 가격은 전부 분할 반영(지금 단위)이고, 거래는 사용자가 넣은 그날 단위다. `build_book` 에
+넘기는 거래는 호출자가 `services/splits.SplitInfo.adjust` 로 바꾼 것이다 — 분할 전 거래 'NVDA 10주 @
+$830.41' 은 100주 @ $83.041 로 재생된다 (원가는 그대로). 표식의 `qty`·`price` 는 입력 그대로 싣고 환산값은
+`qty_adjusted`·`price_adjusted` 로 따로 싣는다. 환산이 빠지면 평가액이 1/10, 곡선이 매수일에 −90% 가 된다.
+
 ## r_t 의 정의 (그날 매수·매도로 생긴 점프를 빼고 가격 움직임만)
 
 세션 D 에 대해, P_{D−1}·P_D 를 전 세션·그 세션 종가(장중이면 실시간가)라 하면
@@ -224,7 +231,8 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
     `trade_log` 는 `portfolio_repo.get_trade_log` 의 행 (CASH 행이 섞여 있어도 건너뛴다).
     `close_df` 는 보유·매도 종목과 `benchmarks` 열을 담은 종가 프레임
     (`routers/portfolio._ledger_frame` — 실시간가 주입 포함). 종목 열은 **체결가 단위**여야 한다
-    (`to_traded_prices`, 모듈 docstring '가격 단위') — 거래 단가와 그대로 빼고 나눈다.
+    (`to_traded_prices`, 모듈 docstring '가격 단위') — 거래 단가와 그대로 빼고 나눈다. 거래는
+    **분할 환산을 거친 것**이어야 같은 단위다 (모듈 docstring '분할').
     `benchmarks` 의 종가는 `bench_close`·`bench_prev` 로 같이 싣는다 — 기간 막대의 지수 쪽이
     **같은 프레임·같은 세션 행**에서 잰다 (확정 전 봉·캘린더 규칙이 같다, §2.5/§2.6).
     """
@@ -375,14 +383,23 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
 
 def _marker(r: dict, point: "int | None", side: str, q: float, price, realized, realized_pct,
             registration: bool) -> dict:
-    amount = q * float(price) if price is not None else None
+    """거래 표식. `qty`·`price`·`amount` 는 **사용자가 넣은 그대로**(그날 단위), `qty_adjusted`·
+    `price_adjusted` 는 지금 단위(분할 환산 — 계산에 쓴 값), `split_ratio` 는 적용한 R (모듈 docstring
+    '분할'). 환산을 거치지 않은 행(`split_ratio` 없음)은 둘이 같다."""
+    ratio = r.get("split_ratio")
+    q_raw = r.get("q_raw") if ratio is not None else q
+    p_raw = r.get("price_raw") if ratio is not None else price
+    q_raw = q if q_raw is None else float(q_raw)
+    amount = q_raw * float(p_raw) if p_raw is not None else None
     return {
         "date": r["date"], "point": point, "ticker": r["ticker"], "side": side,
-        "qty": q, "price": None if price is None else float(price),
+        "qty": q_raw, "price": None if p_raw is None else float(p_raw),
         "amount": None if amount is None else round(amount, 2),
         "realized_pnl": None if realized is None else round(realized, 2),
         "realized_pct": None if realized_pct is None else round(realized_pct, 4),
         "registration": registration, "id": r.get("id") or None,
+        "split_ratio": 1.0 if ratio is None else float(ratio),
+        "qty_adjusted": q, "price_adjusted": None if price is None else float(price),
     }
 
 
@@ -402,7 +419,9 @@ def curve_points(book: Book) -> list[dict]:
 def trade_markers(book: Book, names: "dict | None" = None) -> list[dict]:
     """거래 표식 — 계약서 모양 + `point_date`(곡선에서 그 거래가 붙는 점의 날짜. 주말·휴장일·
     장 전에 적은 거래는 다음 세션, 곡선 끝보다 늦으면 마지막 점, 곡선이 없으면 None) ·
-    `registration`(보유 등록 — 체결이 아니라 '이미 갖고 있다' 는 신고) · `id`(거래 내역의 행)."""
+    `registration`(보유 등록 — 체결이 아니라 '이미 갖고 있다' 는 신고) · `id`(거래 내역의 행) ·
+    분할 환산 `split_ratio`·`qty_adjusted`·`price_adjusted` (`qty`·`price`·`amount` 는 입력 그대로 —
+    `_marker`). 실현 손익·수익률은 단위와 무관하다 (원가 q × p 가 환산에도 그대로라서)."""
     names = names or {}
     out = []
     for m in book.trades:
@@ -416,6 +435,8 @@ def trade_markers(book: Book, names: "dict | None" = None) -> list[dict]:
             "qty": m["qty"], "price": m["price"], "amount": m["amount"],
             "realized_pnl": m["realized_pnl"], "realized_pct": m["realized_pct"],
             "registration": m["registration"], "id": m["id"],
+            "split_ratio": m["split_ratio"], "qty_adjusted": m["qty_adjusted"],
+            "price_adjusted": m["price_adjusted"],
         })
     return out
 
