@@ -109,7 +109,15 @@ export interface EquityCurvePoint {
    *  'pre'·'post' 는 그 칸에 시간외 **체결가**가 실제로 들어갔을 때만이다 — 장 마감 뒤라도
    *  정규장 종가면 'closed' (운영자 결정 O-3, 서버 `last_point_session`). */
   session?: 'pre' | 'regular' | 'post' | 'closed'
+  /** 그날 마감 보유 종목 — `[k, 평가액, 원가, 평가손익률 %]` (툴팁, 2026-12-04). k 는 응답
+   *  `holding_tickers` 의 순번. 평가손익률 = (그날 종가 × 보유수량 − 그 종목 원가) ÷ 원가 × 100,
+   *  시세가 없는 종목은 원가로 평가하고(평가액 = 원가) 평가손익률 null. 보유 0 인 날은 빈 배열.
+   *  종목 이름을 점마다 되풀이하지 않으려고 압축했다 — 펼치는 것은 `lib/portfolioCharts.pointHoldingLines`. */
+  holdings?: HoldingTuple[]
 }
+
+/** 곡선 점의 종목 한 칸 — `[holding_tickers 순번, 평가액, 원가, 평가손익률 %]`. */
+export type HoldingTuple = [number, number | null, number | null, number | null]
 
 /** 종목 수익률 그래프의 거래 한 건 — 세로 점선과 그날 툴팁에 쓴다. */
 export interface EquityCurveTrade {
@@ -141,6 +149,8 @@ export interface EquityCurveTrade {
 export interface EquityCurve {
   points: EquityCurvePoint[]
   trades: EquityCurveTrade[]
+  /** 점의 `holdings` 가 가리키는 종목 (순번 = 배열 위치). 옛 서버는 싣지 않는다. */
+  holding_tickers?: { ticker: string; name?: string | null }[]
   is_empty: boolean
   as_of?: string | null
   /** 마지막 점의 가격 세션 — 'pre'·'post' 면 시간외 체결가 (운영자 결정 O-3, `last_point_session`).
@@ -162,6 +172,20 @@ export interface PeriodReturn {
   portfolio_pct: number | null
   /** 벤치마크 심볼 → 수익률(%). 심볼·이름은 응답의 `benchmarks` (시장마다 다르다 — §2.1). */
   benchmarks: Record<string, number | null>
+  /** 그 기간 종목별 몫 (툴팁, 2026-12-04). 서버가 수익률 큰 순으로 준다. 옛 서버는 싣지 않는다. */
+  tickers?: PeriodTicker[]
+}
+
+/** 기간 하나의 종목 한 줄 — 서버 `holdings_returns.period_tickers`. */
+export interface PeriodTicker {
+  ticker: string
+  name?: string | null
+  /** 그 종목만 떼어 잰 시간가중 수익률(%) — 매매 없이 들고만 있었으면 가격 수익률. 모르면 null. */
+  pct: number | null
+  /** 막대 값 중 이 종목 몫(%p) — 종목들의 합이 막대 값이다. 모르면 null. */
+  contribution_pct?: number | null
+  /** 기간 일부만 보유 (기간 중에 샀거나 다 팔았다). */
+  partial_hold: boolean
 }
 
 /** `GET /api/portfolio/period-returns?interval=…` 응답. */

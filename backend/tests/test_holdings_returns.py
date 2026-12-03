@@ -338,13 +338,16 @@ def api(monkeypatch):
 def test_equity_curve_response_shape(api):
     prt, _ = api
     out = prt.get_equity_curve(_auth={"uid": "u"}, market="US")
-    assert set(out) == {"points", "trades", "is_empty", "as_of", "session",
+    assert set(out) == {"points", "trades", "holding_tickers", "is_empty", "as_of", "session",
                         "price_basis", "adjusted_tickers", "split_unavailable"}
     assert out["price_basis"] == "traded" and out["adjusted_tickers"] == []
     assert out["split_unavailable"] == []           # 분할 이력을 다 알았다 (conftest — 분할 없음)
     assert out["is_empty"] is False and out["as_of"] == "2026-11-10"
-    assert out["points"] == hr.curve_points(_us_book())
-    assert set(out["points"][0]) == {"date", "return_pct", "market_value", "cost_basis"}
+    assert out["points"] == hr.curve_points(_us_book(), holdings=True)
+    assert set(out["points"][0]) == {"date", "return_pct", "market_value", "cost_basis", "holdings"}
+    assert out["holding_tickers"] == [{"ticker": "AAPL", "name": "AAPL Inc."}]
+    assert out["points"][0]["holdings"] == [[0, 1000.0, 1000.0, 0.0]]
+    assert out["points"][5]["holdings"] == [], "11-09 는 보유가 없다"
     t = out["trades"][2]
     assert {k: t[k] for k in ("date", "ticker", "name", "side", "qty", "price", "amount",
                               "realized_pnl")} == {
@@ -361,6 +364,9 @@ def test_period_returns_response_shape_and_validation(api):
                                  {"symbol": "^IXIC", "label": "NASDAQ"}]
     assert [p["label"] for p in out["periods"]] == ["11/02 주", "11/09 주"]
     assert set(out["periods"][0]["benchmarks"]) == {"^GSPC", "^IXIC"}
+    t = out["periods"][0]["tickers"]
+    assert [(x["ticker"], x["name"]) for x in t] == [("AAPL", "AAPL Inc.")]
+    assert set(t[0]) == {"ticker", "name", "pct", "contribution_pct", "partial_hold"}
     with pytest.raises(HTTPException) as e:
         prt.get_period_returns(interval="2w", _auth={"uid": "u"}, market="US")
     assert e.value.status_code == 400
@@ -385,7 +391,8 @@ def test_an_empty_portfolio_is_200_with_is_empty(api, market):
     prt, state = api
     state["holdings"], state["log"] = {}, []
     curve = prt.get_equity_curve(_auth={"uid": "u"}, market=market)
-    assert curve == {"points": [], "trades": [], "is_empty": True, "as_of": None, "session": None}
+    assert curve == {"points": [], "trades": [], "holding_tickers": [], "is_empty": True,
+                     "as_of": None, "session": None}
     bars = prt.get_period_returns(interval="1m", _auth={"uid": "u"}, market=market)
     assert bars["is_empty"] is True and bars["periods"] == []
     from backend.services.markets import period_benchmarks_for

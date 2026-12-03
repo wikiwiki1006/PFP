@@ -1896,8 +1896,12 @@ def get_equity_curve(_auth: dict = Depends(current_user), market: str = Depends(
     """보유 종목 평가손익률 곡선 (운영자 결정 2026-12-03).
 
     응답 `{points, trades, is_empty, as_of, session}`:
-      · points  `[{date, return_pct, market_value, cost_basis}]` — 첫 거래 세션부터 오늘까지 일별.
+      · points  `[{date, return_pct, market_value, cost_basis, holdings}]` — 첫 거래 세션부터 오늘까지 일별.
                 return_pct = (그날 보유 평가액 − 매입원가) ÷ 매입원가 × 100, 보유 0 이면 null.
+                holdings = 그날 마감 보유 종목 `[[k, 평가액, 원가, 평가손익률 %|null], …]` 평가액 큰 순
+                (툴팁, 2026-12-04 — `holdings_returns.curve_points`). k 는 `holding_tickers` 의 순번.
+      · holding_tickers `[{ticker, name}]` — 점의 holdings 가 가리키는 종목 (한 번만 싣는다: 종목 수 ×
+                일수만큼 이름을 되풀이하지 않게).
       · trades  `[{date, point_date, ticker, name, side, qty, price, amount, realized_pnl,
                 realized_pct, registration, id}]` — 매도의 실현 손익은 평균단가 기준.
       · session 마지막 점의 가격 세션 ('pre'·'regular'·'post'·'closed') — 시간외 체결가면 화면이
@@ -1915,7 +1919,8 @@ def get_equity_curve(_auth: dict = Depends(current_user), market: str = Depends(
     holdings, trade_log = sv.holdings, sv.trades
     if not holdings and not trade_log:
         # /metrics 와 같은 이유로 200 + 빈 값이다.
-        return {"points": [], "trades": [], "is_empty": True, "as_of": None, "session": None}
+        return {"points": [], "trades": [], "holding_tickers": [], "is_empty": True, "as_of": None,
+                "session": None}
 
     extended: dict = {}
     basis: dict = {}
@@ -1923,11 +1928,13 @@ def get_equity_curve(_auth: dict = Depends(current_user), market: str = Depends(
     book = _book(close_df, trade_log, market)
 
     from backend.services.markets import name_map_for
-    tickers = sorted({m["ticker"] for m in book.trades})
+    held = holdings_returns.curve_tickers(book)
+    tickers = sorted({m["ticker"] for m in book.trades} | set(held))
     names = name_map_for(tickers, market) if tickers else {}
-    points = holdings_returns.curve_points(book)
+    points = holdings_returns.curve_points(book, holdings=True)
     session = _curve_session(points[-1]["date"], holdings, extended, market) if points else None
     return {"points": points, "trades": holdings_returns.trade_markers(book, names),
+            "holding_tickers": [{"ticker": t, "name": names.get(t, t)} for t in held],
             "is_empty": False, "as_of": book.as_of, "session": session, **basis,
             "split_unavailable": sv.unavailable}
 
@@ -1952,10 +1959,12 @@ def get_period_returns(
     응답 `{interval, benchmarks, periods, is_empty, as_of}`:
       · benchmarks `[{symbol, label}]` — `markets.period_benchmarks_for` (US S&P 500·NASDAQ ·
                    KR 코스피·코스닥)
-      · periods    `[{start, end, label, partial, portfolio_pct, benchmarks: {심볼: %}}]` — 첫 거래
+      · periods    `[{start, end, label, partial, portfolio_pct, benchmarks: {심볼: %}, tickers}]` — 첫 거래
                    세션이 든 기간부터 오늘이 든 기간까지. 라벨은 1w '11/03 주'(그 주 월요일) · 1m
                    '2026.10' · 3m '2026 Q4' · 6m '2026 H2'. 진행 중인 기간은 partial=true, end=오늘.
                    첫 기간의 start 는 첫 거래 세션. 값이 없으면 null.
+                   tickers `[{ticker, name, pct, contribution_pct, partial_hold}]` — 그 기간 종목별
+                   시간가중 수익률·기여도·일부 기간 보유 (툴팁, `holdings_returns.period_tickers`).
     portfolio_pct 는 그 기간 세션들의 Π(1 + r_t) − 1 (r_t: `holdings_returns` docstring) — 매수·매도로
     생긴 점프는 빠지고 보유 종목 가격 움직임만 이어 붙인 시간가중 수익률이다. 체결가 기준 **가격
     수익률**이라(배당 제외) 비교 지수(가격 지수)와 같은 잣대다 — `price_basis`·`adjusted_tickers` 는
@@ -1977,8 +1986,11 @@ def get_period_returns(
     basis: dict = {}
     close_df = _ledger_frame(holdings, trade_log, market, basis_out=basis)
     book = _book(close_df, trade_log, market)
+    from backend.services.markets import name_map_for
+    tickers = sorted({m["ticker"] for m in book.trades} | set(holdings_returns.curve_tickers(book)))
+    names = name_map_for(tickers, market) if tickers else {}
     periods = holdings_returns.period_returns(book, iv, _market_today(market),
-                                              [b["symbol"] for b in benches])
+                                              [b["symbol"] for b in benches], names=names)
     return {"interval": iv, "benchmarks": benches, "periods": periods, "is_empty": False,
             "as_of": book.as_of, **basis, "split_unavailable": sv.unavailable}
 

@@ -9,7 +9,9 @@
  *     보유가 0 인 날은 값이 없어 선이 끊긴다 (0 으로 채우지 않는다 — §2.3).
  *   · 거래가 있었던 날: 세로 점선 + 선 위 점(매수 초록 · 매도 빨강 · 둘 다 주황 — 색은 lib/portfolioCharts 의
  *     TRADE_DAY_COLOR 하나를 범례와 같이 쓴다).
- *   · 마우스를 점선 근처에 올리면 툴팁에 그날 거래 목록 — 종목·매수/매도·수량·단가·금액,
+ *   · 마우스를 올리면 툴팁에 그날 **보유 종목별** 평가손익률(색)·평가액·비중 — 평가액 큰 순, 길면 상위 N 줄 +
+ *     '외 k종목' (`pointHoldingLines`, 2026-12-04). 시세가 없어 원가로 평가한 종목은 수익률 '—' + '원가'.
+ *   · 점선 근처면 그 아래에 그날 거래 목록 — 종목·매수/매도·수량·단가·금액,
  *     매도는 실현 수익률·수익금을 색으로. 휴대폰은 톡 치면 같은 내용을 차트 위쪽에 고정해 보인다.
  *     '근처' 는 봉 간격으로 정한다 (`snapTolerance` — 마우스는 반 칸, 톡은 1.5칸까지, 최대 6·16px).
  *   · 십자선은 선에 붙는다(Magnet) — 오른쪽 축의 값 글자가 마우스 높이가 아니라 그날 값이고, 툴팁과 같은
@@ -30,15 +32,17 @@ import type { Market } from '@/lib/market'
 import { afterHoursLabel } from '@/lib/portfolioView'
 import {
   tradesByDate, tradeDayKind, nearestTradeDay, tradeLines, curvePointSummary, toneColor, pctText,
-  TRADE_DAY_COLOR, snapTolerance, firstDayTickLabel,
+  TRADE_DAY_COLOR, snapTolerance, firstDayTickLabel, pointHoldingLines, TIP_HOLDINGS_LIMIT,
 } from '@/lib/portfolioCharts'
-import type { EquityCurvePoint, EquityCurveTrade } from '@/types'
+import type { EquityCurve, EquityCurvePoint, EquityCurveTrade } from '@/types'
 
 type Props = {
   /** 기간 칩으로 자른 점 (날짜 오름차순). */
   points: EquityCurvePoint[]
   /** 거래 전체 — 보이는 구간 밖은 여기서 거른다. */
   trades: EquityCurveTrade[]
+  /** 점의 `holdings` 순번 → 종목 (응답 `holding_tickers`). 없으면 툴팁에 종목 줄이 없다. */
+  holdingTickers?: EquityCurve['holding_tickers']
   /** 포트폴리오 시장 — 평가액 통화 · 종목 이름 규칙 (거래 단가 통화는 티커가 정한다). */
   market: Market
   /** 티커 → 화면 이름 (한국은 종목명) */
@@ -100,7 +104,7 @@ class TradeDayLines implements ISeriesPrimitive<Time> {
 const esc = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!))
 
 export default function HoldingReturnChart({
-  points, trades, market, nameOf, theme, compact = false, height = 300,
+  points, trades, holdingTickers, market, nameOf, theme, compact = false, height = 300,
 }: Props) {
   const hostRef = useRef<HTMLDivElement>(null)
   const tipRef = useRef<HTMLDivElement>(null)
@@ -174,7 +178,7 @@ export default function HoldingReturnChart({
     // ── 툴팁 ────────────────────────────────────────────────────────────
     const byDate = new Map(points.map(p => [p.date, p]))
     const tipTone = (t: Parameters<typeof toneColor>[0]) => toneColor(t, 'dark')   // 툴팁 바탕은 늘 어둡다
-    const render = (day: string) => {
+    const render = (day: string, holdLimit: number) => {
       const p = byDate.get(day)
       if (!p) return null
       const s = curvePointSummary(p, market)
@@ -189,6 +193,22 @@ export default function HoldingReturnChart({
         h += `<div style="display:flex;justify-content:space-between;gap:12px;font-size:10px;color:#94a3b8">` +
           `<span>평가액 <b style="font-family:monospace;color:#e2e8f0">${esc(s.value ?? '—')}</b></span>` +
           `<span>매입원가 <b style="font-family:monospace;color:#e2e8f0">${esc(s.cost ?? '—')}</b></span></div>`
+      }
+      // 그날 보유 종목별 — 이름 · 평가손익률 · 평가액 · 비중 (평가액 큰 순)
+      const hold = pointHoldingLines(p, holdingTickers, market, nameOf, { limit: holdLimit, compactMoney: compact })
+      if (hold.lines.length) {
+        h += `<div data-testid="tip-holdings" style="margin-top:6px;padding-top:6px;border-top:1px solid #1e2d40">` +
+          `<div style="display:flex;justify-content:space-between;font-size:10px;color:#94a3b8;margin-bottom:2px">` +
+          `<span>보유 종목 ${hold.total}</span><span>수익률 · 평가액 · 비중</span></div>` +
+          `<div style="display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;column-gap:8px;row-gap:1px;align-items:baseline">` +
+          hold.lines.map(l =>
+            `<span style="font-size:11px;color:#e2e8f0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(l.name)}</span>` +
+            `<span style="font-family:monospace;font-size:11px;font-weight:700;text-align:right;color:${tipTone(l.tone)}">${esc(l.pct)}</span>` +
+            `<span style="font-family:monospace;font-size:10px;text-align:right;color:#cbd5e1;white-space:nowrap">${esc(l.value)}${l.atCost ? '<span style="color:#64748b"> 원가</span>' : ''}</span>` +
+            `<span style="font-family:monospace;font-size:10px;text-align:right;color:#94a3b8">${esc(l.weight)}</span>`,
+          ).join('') + `</div>` +
+          (hold.more ? `<div style="font-size:10px;color:#94a3b8;margin-top:2px">외 ${hold.more}종목</div>` : '') +
+          `</div>`
       }
       const list = byDay.get(day)
       if (list?.length) {
@@ -245,10 +265,17 @@ export default function HoldingReturnChart({
     const show = (day: string | null, x: number, y: number) => {
       const el = tipRef.current
       if (!el || !day) { hide(); return }
-      const html = render(day)
+      // 보유 종목 줄은 툴팁이 차트 높이를 넘지 않을 만큼만 — 거래가 겹친 날 아래 탭·표를 덮지 않게
+      // (실측: 한국 7종목 + 거래 3건이 휴대폰 차트를 77px 넘었다). 최소 2줄은 남기고 나머지는 '외 k종목'.
+      let limit: number = compact ? TIP_HOLDINGS_LIMIT.mobile : TIP_HOLDINGS_LIMIT.desktop
+      let html = render(day, limit)
       if (!html) { hide(); return }
       el.innerHTML = html
       el.style.display = 'block'
+      while (limit > 2 && el.offsetHeight > host.clientHeight - 8) {
+        limit -= 1
+        el.innerHTML = html = render(day, limit) ?? html
+      }
       place(el, x, y)
     }
 
@@ -287,7 +314,7 @@ export default function HoldingReturnChart({
       chart.unsubscribeCrosshairMove(onMove)
       chart.remove()
     }
-  }, [points, trades, market, nameOf, theme, compact])
+  }, [points, trades, holdingTickers, market, nameOf, theme, compact])
 
   return (
     <div style={{ position: 'relative', width: '100%', height }}>
@@ -295,7 +322,7 @@ export default function HoldingReturnChart({
       <div ref={tipRef} data-testid="holding-return-tip" style={{
         position: 'absolute', display: 'none', zIndex: 5, pointerEvents: 'none',
         background: '#0b1220', border: '1px solid #1e2d40', borderRadius: 4,
-        padding: '8px 10px', fontSize: 12, minWidth: 190, maxWidth: compact ? 240 : 280,
+        padding: '8px 10px', fontSize: 12, minWidth: 190, maxWidth: compact ? 250 : 320,
       }} />
     </div>
   )

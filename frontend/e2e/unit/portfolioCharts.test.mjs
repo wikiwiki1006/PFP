@@ -260,3 +260,58 @@ describe('기간별 수익', () => {
       [['1w', '1주'], ['1m', '1달'], ['3m', '3달'], ['6m', '6달']])
   })
 })
+
+// ── 종목별 툴팁 (2026-12-04) ─────────────────────────────────────────────────
+describe('종목별 툴팁', () => {
+  const HT = [{ ticker: 'AAPL', name: 'Apple' }, { ticker: 'MSFT', name: 'Microsoft' },
+              { ticker: '005930.KS', name: '삼성전자' }, { ticker: 'ZZZZ', name: null }]
+  const nameOf = t => `이름:${t}`
+
+  test('곡선 점의 압축 칸을 펼친다 — 평가액 큰 순 · 비중 · 통화는 티커 · 원가 평가는 —', () => {
+    const p = { holdings: [[0, 1030, 1000, 3], [1, 1500, 1495, 0.3344], [3, 100, 100, null]] }
+    const out = C.pointHoldingLines(p, HT, 'US', nameOf)
+    assert.equal(out.total, 3)
+    assert.equal(out.more, 0)
+    assert.deepEqual(out.lines.map(l => [l.name, l.pct, l.tone, l.value, l.weight, l.atCost]), [
+      // 비중 분모 = 그날 평가액 합 2,630 (원가 평가 ZZZZ 포함)
+      ['MSFT', '+0.33%', 'up', '$1,500.00', '57.0%', false],
+      ['AAPL', '+3.00%', 'up', '$1,030.00', '39.2%', false],
+      ['ZZZZ', '—', 'na', '$100.00', '3.8%', true],
+    ])
+  })
+  test('한국 화면은 종목명, 원화는 소수 없이 · 짧은 표기', () => {
+    const p = { holdings: [[2, 71900000, 70000000, 2.7143]] }
+    const [l] = C.pointHoldingLines(p, HT, 'KR', nameOf).lines
+    assert.equal(l.name, '삼성전자')
+    assert.equal(l.value, '₩71,900,000')
+    assert.equal(l.weight, '100.0%')
+    assert.equal(C.pointHoldingLines(p, HT, 'KR', nameOf, { compactMoney: true }).lines[0].value, '₩7,190만')
+  })
+  test('길면 상위 N 줄 + 나머지 개수 · 모르는 순번과 옛 응답은 버린다', () => {
+    const p = { holdings: [[0, 5, 5, 0], [1, 4, 4, 0], [2, 3, 3, 0], [3, 2, 2, 0], [9, 1, 1, 0]] }
+    const out = C.pointHoldingLines(p, HT, 'US', nameOf, { limit: 2 })
+    assert.deepEqual(out.lines.map(l => l.ticker), ['AAPL', 'MSFT'])
+    assert.equal(out.more, 2)
+    assert.equal(out.total, 4)
+    assert.deepEqual(C.pointHoldingLines({}, HT, 'US', nameOf), { lines: [], more: 0, total: 0 })
+    assert.deepEqual(C.pointHoldingLines(p, undefined, 'US', nameOf).lines, [])
+  })
+  test('기간 막대 행이 종목 몫을 싣고, 줄은 서버 순서 · 기여 %p · 일부 기간', () => {
+    const resp = { ...PERIODS, periods: [{ ...PERIODS.periods[0], tickers: [
+      { ticker: 'AAPL', name: 'Apple', pct: 6, contribution_pct: 2.95, partial_hold: true },
+      { ticker: 'MSFT', name: 'Microsoft', pct: -1.2, contribution_pct: -0.6, partial_hold: false },
+      { ticker: 'ZZZZ', name: 'Z', pct: null, contribution_pct: null, partial_hold: false },
+    ] }, PERIODS.periods[1]] }
+    const rows = C.periodBarRows(resp)
+    assert.equal(rows[0].tickers.length, 3)
+    assert.deepEqual(rows[1].tickers, [], '옛 응답은 빈 배열')
+    const out = C.periodTickerLines(rows[0].tickers, 'US', nameOf, 2)
+    assert.deepEqual(out.lines.map(l => [l.name, l.text, l.tone, l.contrib, l.partial]), [
+      ['AAPL', '+6.00%', 'up', '+2.95%p', true],
+      ['MSFT', '-1.20%', 'down', '-0.60%p', false],
+    ])
+    assert.equal(out.more, 1)
+    const z = C.periodTickerLines(rows[0].tickers, 'KR', nameOf).lines[2]
+    assert.deepEqual([z.name, z.text, z.tone, z.contrib], ['Z', '—', 'na', null])
+  })
+})

@@ -125,6 +125,11 @@ class Book:
     bench_close: dict = field(default_factory=dict)           # {지수: [그날 종가, …]} — dates 와 같은 길이
     bench_prev: dict = field(default_factory=dict)            # {지수: 첫 날 전 세션 종가 or None}
     start_row: int = 0                                        # dates[0] 의 프레임 행 (표식 위치 환산)
+    # 종목별 — 툴팁 (`curve_points(holdings=True)` · `period_tickers`). dates 와 같은 길이.
+    holdings: list = field(default_factory=list)              # [[(종목, 평가액, 원가, 시세 있음), …] 그날 마감]
+    ticker_flows: list = field(default_factory=list)          # [{종목: (분자, 분모)}] 그날 r_t 의 종목 몫
+    active: list = field(default_factory=list)                # [{종목}] 그날 r_t 에 참여 (전 세션 보유 · 당일 체결 매수)
+    flow_den: list = field(default_factory=list)              # 그날 r_t 의 분모 (포트폴리오 전체)
 
     @property
     def as_of(self) -> "str | None":
@@ -269,9 +274,11 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
     no_buy_px: set[str] = set()               # 매수 단가가 비어 평단을 모르는 종목 (실현손익 None)
     markers: list[dict] = []
 
-    def _apply(r: dict, point: "int | None", p_now: "float | None", flows: "list | None") -> None:
+    def _apply(r: dict, point: "int | None", p_now: "float | None", flows: "list | None",
+               tf: "dict | None" = None, act: "set | None" = None) -> None:
         """사건 하나를 상태에 반영하고 (체결이면) 그날 r_t 의 조각을 `flows` 에 더한다.
-        flows = [분자, 분모]. 표식은 체결·보유 등록만 (✎ 정정·UPDATE 는 표식이 없다)."""
+        flows = [분자, 분모]. `tf` 는 같은 조각의 종목 몫 {종목: [분자, 분모]}, `act` 는 그날 r_t 에
+        참여한 종목 (체결 매수). 표식은 체결·보유 등록만 (✎ 정정·UPDATE 는 표식이 없다)."""
         t, typ, q = r["ticker"], r["type"], float(r["q"] or 0)
         price = r["price"]
         p = float(price) if price is not None else 0.0
@@ -280,9 +287,15 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
         if typ == "ADD":
             if price is None:
                 no_buy_px.add(t)
+            if not record and flows is not None and act is not None and q > 0:
+                act.add(t)
             if not record and flows is not None and p_now is not None and q > 0 and p > 0:
                 flows[0] += q * (p_now - p)
                 flows[1] += q * p
+                if tf is not None:
+                    f = tf.setdefault(t, [0.0, 0.0])
+                    f[0] += q * (p_now - p)
+                    f[1] += q * p
             pos.cost += q * p
             pos.qty += q
             if pos.qty <= _DUST:
@@ -298,6 +311,8 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
                 realized_pct = (p / avg - 1) * 100 if avg > 0 else None
             if flows is not None and p_now is not None and sold > 0 and price is not None:
                 flows[0] += sold * (p - p_now)
+                if tf is not None:
+                    tf.setdefault(t, [0.0, 0.0])[0] += sold * (p - p_now)
             if q >= held - _DUST:
                 pos.qty, pos.cost = 0.0, 0.0
             else:
@@ -314,10 +329,12 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
             if pos.qty <= _DUST:
                 pos.qty, pos.cost = 0.0, 0.0
 
-    def _value(i: int) -> tuple[float, float, float, float, bool]:
-        """(평가액, 원가, 시세 있는 평가액, 시세 있는 원가, 보유 있음) — 행 i 가격으로."""
+    def _value(i: int) -> tuple[float, float, float, float, bool, list]:
+        """(평가액, 원가, 시세 있는 평가액, 시세 있는 원가, 보유 있음, 종목별) — 행 i 가격으로.
+        종목별 = [(종목, 평가액, 원가, 시세 있음)] — 합이 앞의 평가액·원가다 (같은 값을 더했다)."""
         mv = cost = pmv = pcost = 0.0
         held = False
+        per: list = []
         for t, pos_ in positions.items():
             if pos_.qty <= _DUST:
                 continue
@@ -329,9 +346,11 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
                 mv += v
                 pmv += v
                 pcost += pos_.cost
+                per.append((t, v, pos_.cost, True))
             else:
                 mv += pos_.cost
-        return mv, cost, pmv, pcost, held
+                per.append((t, pos_.cost, pos_.cost, False))
+        return mv, cost, pmv, pcost, held, per
 
     # 첫 행 전의 사건 — 이미 있던 보유 (그날 손익·분모 없음)
     for r in by_pos.get(-1, []):
@@ -343,23 +362,31 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
         book.start_row = s0
         for i in range(s0, n):
             flows = [0.0, 0.0]
+            tf: dict = {}
+            act: set = set()
             # 전 세션 마감 보유분의 가격 변화 (그날 사건 전 수량, 시세가 양쪽에 있는 종목만)
-            if i > 0:
-                for t, pos_ in positions.items():
-                    if pos_.qty <= _DUST:
-                        continue
+            for t, pos_ in positions.items():
+                if pos_.qty <= _DUST:
+                    continue
+                act.add(t)              # 전 세션 마감에 들고 있었다 — 시세가 없어도 '보유한 날'
+                if i > 0:
                     p0, p1 = px[i - 1, col[t]], px[i, col[t]]
                     if _finite_pos(p0) and _finite_pos(p1):
                         flows[0] += pos_.qty * (float(p1) - float(p0))
                         flows[1] += pos_.qty * float(p0)
+                        tf[t] = [pos_.qty * (float(p1) - float(p0)), pos_.qty * float(p0)]
             for r in by_pos.get(i, []):
                 p1 = px[i, col[r["ticker"]]]
-                _apply(r, i, float(p1) if _finite_pos(p1) else None, flows)
+                _apply(r, i, float(p1) if _finite_pos(p1) else None, flows, tf, act)
             if i == n - 1:
                 # 마지막 행보다 늦은 사건 — 다음 세션 몫. r_t 에는 넣지 않고 지금 보유(마지막 점)에만.
                 for r in by_pos.get(n, []):
                     _apply(r, i, None, None)
-            mv, cost, pmv, pcost, held = _value(i)
+            mv, cost, pmv, pcost, held, per = _value(i)
+            book.holdings.append(per)
+            book.ticker_flows.append({t: (f[0], f[1]) for t, f in tf.items()})
+            book.active.append(act)
+            book.flow_den.append(flows[1])
             book.dates.append(frame.index[i].strftime("%Y-%m-%d"))
             book.market_value.append(mv if held else 0.0)
             book.cost_basis.append(cost if held else 0.0)
@@ -403,17 +430,42 @@ def _marker(r: dict, point: "int | None", side: str, q: float, price, realized, 
     }
 
 
-def curve_points(book: Book) -> list[dict]:
-    """곡선 점 — `[{date, return_pct, market_value, cost_basis}]`."""
+def curve_points(book: Book, holdings: bool = False) -> list[dict]:
+    """곡선 점 — `[{date, return_pct, market_value, cost_basis}]`.
+
+    `holdings=True` 면 점마다 그날 마감 보유 종목을 **압축 모양**으로 붙인다 (툴팁, 2026-12-04):
+        holdings  [[k, 평가액, 원가, 평가손익률 %], …]  — k 는 `curve_tickers(book)` 의 순번,
+                  평가액 큰 순. 평가손익률 = (그날 종가 × 보유수량 − 그 종목 원가) ÷ 원가 × 100.
+    종목 이름을 점마다 되풀이하면 응답이 종목 수 × 일수만큼 커진다 — 종목 목록은 응답에 한 번만 싣는다
+    (`routers/portfolio.get_equity_curve` 의 `holding_tickers`). 점의 `market_value`·`cost_basis` 는 그날
+    종목들의 합이다 (같은 값을 더했다 — 반올림 차이만).
+    **시세가 없는 종목**은 원가로 평가하고(평가액 = 원가) 평가손익률은 null — 점의 `return_pct` 에서
+    빠지는 것과 같은 규칙이다 (모듈 docstring, §2.3). 보유가 0 인 날은 빈 배열.
+    """
+    index = {t: k for k, t in enumerate(curve_tickers(book))} if holdings else {}
     out = []
-    for d, rp, mv, cb in zip(book.dates, book.return_pct, book.market_value, book.cost_basis):
-        out.append({
+    for i, (d, rp, mv, cb) in enumerate(zip(book.dates, book.return_pct, book.market_value,
+                                            book.cost_basis)):
+        pt = {
             "date": d,
             "return_pct": None if rp is None else round(rp, 4),
             "market_value": round(mv, 2),
             "cost_basis": round(cb, 2),
-        })
+        }
+        if holdings:
+            rows = book.holdings[i] if i < len(book.holdings) else []
+            pt["holdings"] = [
+                [index[t], round(v, 2), round(c, 2),
+                 round((v / c - 1) * 100, 4) if priced and c > 0 else None]
+                for t, v, c, priced in sorted(rows, key=lambda x: (-x[1], x[0]))
+            ]
+        out.append(pt)
     return out
+
+
+def curve_tickers(book: Book) -> list[str]:
+    """곡선 점의 `holdings` 가 가리키는 종목 목록 — 한 번이라도 보유한 종목, 티커 순."""
+    return sorted({row[0] for day in book.holdings for row in day})
 
 
 def trade_markers(book: Book, names: "dict | None" = None) -> list[dict]:
@@ -487,10 +539,12 @@ def period_label(start: _date, interval: str) -> str:
 
 
 def period_returns(book: Book, interval: str, today: _date,
-                   benchmarks: "list[str] | None" = None) -> list[dict]:
+                   benchmarks: "list[str] | None" = None,
+                   names: "dict | None" = None) -> list[dict]:
     """기간별 막대 — 첫 거래 세션이 든 기간부터 `today` 가 든 기간까지.
 
     · `portfolio_pct` — 그 기간 세션들의 Π(1 + r_t) − 1 (%). 보유가 없던 기간은 None.
+    · `tickers` — 그 기간 종목별 몫 (`period_tickers`, 툴팁 2026-12-04). `names` 는 {티커: 이름}.
     · `benchmarks` — {지수: %}. 같은 프레임의 종가로, 기간 직전 세션 종가 → 기간 마지막 세션 종가
       (진행 중이면 오늘 실시간가). 첫 기간은 첫 거래 세션 직전 종가부터 (포트폴리오와 같은 출발).
       기준 종가가 없으면 None.
@@ -528,8 +582,68 @@ def period_returns(book: Book, interval: str, today: _date,
             "partial": partial,
             "portfolio_pct": None if port is None else round(port * 100, 4),
             "benchmarks": bench,
+            "tickers": period_tickers(book, idx, names),
         })
         start, end = period_bounds(end + _td(days=1 if interval != "1w" else 3), interval)
+    return out
+
+
+def period_tickers(book: Book, idx: list, names: "dict | None" = None) -> list[dict]:
+    """기간(장부 행 `idx`) 하나의 종목별 몫 — `[{ticker, name, pct, contribution_pct, partial_hold}]`.
+
+    · `pct` — 그 종목만 떼어 잰 **시간가중 수익률** (%): 그 종목이 r_t 에 들어간 날들의 종목 몫
+      r_t,종목 = 분자_종목 ÷ 분모_종목 을 Π(1 + r) − 1 로 잇는다. 분자·분모는 포트폴리오 r_t 와 같은 식
+      (모듈 docstring)을 그 종목에만 적용한 것 — 전 세션 보유분은 q × (P_D − P_{D−1}) ÷ q × P_{D−1},
+      매수일은 (종가 − 체결가) ÷ 체결가, 매도일은 (체결가 − 전일 종가). 기간 내내 매매 없이 들고만
+      있었다면 가격 수익률(기간 끝 종가 ÷ 기간 직전 종가 − 1)과 같다. 시세가 없는 날은 건너뛰고, 그런
+      날밖에 없으면 None (§2.3).
+    · `contribution_pct` — 그 기간 포트폴리오 수익률 중 이 종목 몫 (%p). 날마다 분자_종목 ÷ 분모_전체 에
+      그 기간 그 날 전까지의 포트폴리오 누적 성장 Π(1 + r_s) 를 곱해 더한다:
+          기여_종목 = Σ_D (분자_종목,D ÷ 분모_D) × Π_{s<D}(1 + r_s)
+      r_D = Σ_종목 분자_종목,D ÷ 분모_D 이므로 종목 기여의 합이 정확히 막대의 `portfolio_pct` 다
+      (Π(1 + r) − 1 = Σ_D r_D × Π_{s<D}(1 + r_s)). 포트폴리오 r_t 가 없는 날은 막대처럼 건너뛴다.
+    · `partial_hold` — 기간의 일부만 보유했다: 포트폴리오 r_t 가 있는 날 중 이 종목이 r_t 에 참여하지
+      않은 날(전 세션 마감에 없었고 그날 체결 매수도 없음)이 있다. 기간 중에 사거나 다 판 종목이다.
+      첫 기간은 첫 거래 세션부터라 그날 산 종목은 '일부' 가 아니다.
+    대상은 기간 중 하루라도 r_t 에 참여했거나 마감에 들고 있던 종목. 정렬은 `pct` 큰 순(None 은 뒤).
+    """
+    if not idx or not book.ticker_flows:
+        return []
+    names = names or {}
+    seen: set = set()
+    for i in idx:
+        seen |= book.active[i]
+        seen |= {row[0] for row in book.holdings[i]}
+    counted = [i for i in idx if book.daily_return[i] is not None]
+    out = []
+    for t in sorted(seen):
+        growth = 1.0           # 그 종목
+        port_growth = 1.0      # 포트폴리오 (그 날 전까지)
+        has_r = False
+        contrib = 0.0
+        has_c = False
+        for i in idx:
+            f = book.ticker_flows[i].get(t)
+            if f is not None and f[1] > 0:
+                growth *= 1.0 + f[0] / f[1]
+                has_r = True
+            r = book.daily_return[i]
+            if r is None:
+                continue
+            den = book.flow_den[i]
+            if f is not None and den > 0:
+                contrib += f[0] / den * port_growth
+                has_c = True
+            port_growth *= 1.0 + r
+        partial = any(t not in book.active[i] for i in counted)
+        pct = (growth - 1.0) * 100 if has_r else None
+        out.append({
+            "ticker": t, "name": names.get(t, t),
+            "pct": None if pct is None or not math.isfinite(pct) else round(pct, 4),
+            "contribution_pct": round(contrib * 100, 4) if has_c and math.isfinite(contrib) else None,
+            "partial_hold": partial,
+        })
+    out.sort(key=lambda x: (x["pct"] is None, -(x["pct"] or 0.0), x["ticker"]))
     return out
 
 
