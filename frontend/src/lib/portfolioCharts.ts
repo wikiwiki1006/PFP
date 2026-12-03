@@ -273,9 +273,9 @@ export function curvePointSummary(p: EquityCurvePoint, market: Market): {
 
 // ── 종목 수익률: 그날 보유 종목 (툴팁, 2026-12-04) ───────────────────────────
 
-/** 툴팁 목록의 길이 — 넘치면 상위 N 줄 + '외 k종목'. 휴대폰은 차트 위 고정 칸이라 더 짧게. */
-export const TIP_HOLDINGS_LIMIT = { desktop: 8, mobile: 4 } as const
-export const TIP_PERIOD_TICKERS_LIMIT = { desktop: 8, mobile: 5 } as const
+/** 데스크탑 툴팁 목록의 길이 — 넘치면 상위 N 줄 + '외 k종목'. 휴대폰은 톡 → 차트 아래 칸이라 전부 보인다. */
+export const TIP_HOLDINGS_LIMIT = { desktop: 8 } as const
+export const TIP_PERIOD_TICKERS_LIMIT = { desktop: 8 } as const
 
 /** 종목 이름 규칙 (`tradeName` 과 같다) — 한국은 이름, 미국은 티커. */
 function holdingName(ticker: string, name: string | null | undefined, market: Market,
