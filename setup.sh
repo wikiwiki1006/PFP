@@ -142,7 +142,6 @@ elif [ "$HAVE_GCLOUD" = 1 ]; then
       echo "DB_PASSWORD="
     fi
     for k in ANTHROPIC_API_KEY PERPLEXITY_API_KEY KOREA_BANK_API_KEY \
-             KAKAO_REST_API_KEY KAKAO_CLIENT_SECRET \
              NAVER_CLIENT_ID NAVER_CLIENT_SECRET; do
       echo "$k=$(sm "$k" || true)"
     done

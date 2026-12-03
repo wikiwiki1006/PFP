@@ -5,7 +5,7 @@
 - 운영: https://zoopzoop.ai.kr (Firebase 기본 주소 https://personalfinancialplatform.web.app 도 같은 사이트)
 - 백엔드: FastAPI → Cloud Run (`pfp-backend`, asia-southeast1)
 - 프론트: React 18 + TypeScript + Vite → Firebase Hosting (`/api/**` 는 Cloud Run 으로 리라이트)
-- DB: PostgreSQL (Neon) · 인증: Firebase Auth (이메일 · 카카오 · 네이버)
+- DB: PostgreSQL (Neon) · 인증: Firebase Auth (이메일 · 구글 · 네이버)
 
 ## 화면
 

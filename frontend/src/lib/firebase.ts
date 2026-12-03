@@ -84,7 +84,7 @@ export async function loginWithGoogle(): Promise<User> {
 
 /**
  * 서버가 발급한 Custom Token 으로 로그인한다.
- * 아이디 로그인·회원가입·Naver·Kakao 가 모두 이 경로를 쓴다 — 서버가 신원을
+ * 아이디 로그인·회원가입·Naver 가 모두 이 경로를 쓴다 — 서버가 신원을
  * 확인한 뒤 토큰을 내주고, 프론트는 그걸로 Firebase 세션을 연다.
  */
 export async function loginWithCustomToken(token: string): Promise<User> {

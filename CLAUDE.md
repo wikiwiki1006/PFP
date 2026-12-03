@@ -8,7 +8,7 @@
 | 백엔드 | FastAPI → Cloud Run `pfp-backend` (asia-southeast1). Firebase Hosting 이 `/api/**` 를 리라이트 |
 | 프론트 | React 18 + TypeScript + Vite → Firebase Hosting |
 | DB | PostgreSQL (Neon). 로컬은 도커 postgres 5433 |
-| 인증 | Firebase Auth (이메일/비밀번호 · 카카오 · 네이버). 서버는 ID 토큰 서명만 믿는다 |
+| 인증 | Firebase Auth (이메일/비밀번호 · 구글 · 네이버 — 카카오는 2026-12-04 삭제). 로그인 도메인 zoopzoop.ai.kr. 서버는 ID 토큰 서명만 믿는다 |
 | 외부 | FMP(미국 시세·재무, Starter) · yfinance(한국·FMP 가 막은 심볼) · FRED · 한국은행 ECOS · 네이버 금융 · Perplexity · Anthropic |
 
 알려진 결함 목록은 [ISSUES.md](ISSUES.md) 에 있다. 고치면 거기서 지운다.
@@ -53,7 +53,7 @@ backend/
   tests/               pytest. 대부분 모킹이고 실DB 는 conftest 의 live_db 픽스처만
 
 frontend/src/
-  App.tsx              라우트 5개 + /auth/{kakao,naver}/callback
+  App.tsx              라우트 5개 + /privacy·/terms + /auth/naver/callback
   api/index.ts         axios. 인터셉터가 모든 요청에 Bearer 토큰 + market 을 붙인다
   lib/market.ts        ★ 현재 시장 + 통화 포맷터 (formatPrice/formatCompact/formatAxisPrice/formatMoney)
   lib/marketStorage.ts 시장별 sessionStorage (잡 상태 격리)   lib/useMarket.ts  시장 변경 구독
