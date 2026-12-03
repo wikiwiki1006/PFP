@@ -107,12 +107,15 @@ export function priceWarnItem(w: PriceWarn): string {
     + `${formatPrice(w.answer.close, mk)} 보다 ${pctText(w.pct)} ${way(w.pct)}음`
 }
 
-/** 확인창 본문. 하나면 문장 하나, 여럿이면 목록. 끝에 묻는 말(`ask`)을 붙인다. */
+/** 확인창 본문. 하나면 문장 하나, 여럿이면 목록. 끝에 묻는 말(`ask`)을 붙인다.
+ *  같은 종목이 여러 줄이면(등록 마법사 — 다른 날 나눠 산 매수) '종목이 N개' 가 아니라 '거래가 N건' 이다. */
 export function priceWarnMessage(warns: PriceWarn[], ask: string): string {
   if (warns.length === 0) return ''
   if (warns.length === 1) return `${priceWarnSentence(warns[0])}\n${ask}`
   const side = warns.every(w => w.side === 'SELL') ? '매도가' : '매수가'
-  return `${side}가 그날 종가와 ${PRICE_WARN_PCT}% 이상 다른 종목이 ${warns.length}개 있습니다.\n\n`
+  const distinct = new Set(warns.map(w => w.label ?? '')).size === warns.length
+  const what = distinct ? `종목이 ${warns.length}개` : `거래가 ${warns.length}건`
+  return `${side}가 그날 종가와 ${PRICE_WARN_PCT}% 이상 다른 ${what} 있습니다.\n\n`
     + `${warns.map(priceWarnItem).join('\n')}\n\n${ask}`
 }
 

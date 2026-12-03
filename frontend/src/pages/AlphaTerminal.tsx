@@ -55,6 +55,7 @@ import HoldingReturnChart from '@/components/portfolio/HoldingReturnChart'
 import PeriodReturnsChart from '@/components/portfolio/PeriodReturnsChart'
 import {
   CURVE_RANGES, PERIOD_INTERVALS, sliceByRange, lastValuePoint, hasCurveValue, type CurveRange,
+  TRADE_DAY_COLOR, TRADE_DAY_LEGEND,
 } from '@/lib/portfolioCharts'
 import { useTheme } from '@/lib/ThemeContext'
 import SuggestionList from '@/components/SuggestionList'
@@ -395,6 +396,9 @@ const HOLDINGS_VALUE_HELP =
 // 띠 여백: 1440×900 에서 8칸 합(약 1,250px)이 띠 폭(1,042px)을 넘어 베타·변동성이 띠 안 가로 스크롤
 // 뒤로 잘렸다. 1800px 미만은 좌우 여백 12px · 라벨 자간 wider 로 줄여 1440 에서 다 들어가게 하고,
 // 그보다 넓은 화면은 예전(24px · widest) 그대로 (2026-12-02).
+// 그래도 한국 금액(₩17,227,350 · +₩1,475,065)이면 1440 에서 29px, 1366 에서 103px 넘쳐 마지막 칸 '변동성' 이
+// 시계 뒤로 잘렸다 (시나리오 검증 KR F4). 1600px 미만은 여백 8px · 라벨 15px · 값 20px 로 한 단계 더 줄인다 —
+// 1366 에서 한국 계좌(₩1억대 금액 포함)까지 한 줄에 들어간다. 1600 이상은 그대로.
 // info: 라벨 옆 (i) 설명 단추(components/InfoTip) — 기준이 헷갈리는 칸만. title 툴팁은 휴대폰에서
 // 안 보인다. 단추는 음수 여백으로 누름 칸만 넓히고 라벨 줄의 폭·높이는 아이콘 크기만큼만 쓴다.
 // fit: 휴대폰 첫 줄(보유 평가액 · 실현 손익 · 1DAY 세 칸, 칸당 약 98px)에서 값이 칸보다 길면 글자를
@@ -449,7 +453,7 @@ function Pill({ label, value, compactValue, color, title, info, className, phone
   return (
     <div data-reveal className={cn(
       'min-w-0 rounded-md border border-[#1e2d40] bg-[#0b1220] px-2.5 py-1.5 text-left',
-      !phone && 'md:rounded-none md:border-0 md:border-r md:bg-transparent md:text-center md:px-3 min-[1800px]:px-6 md:py-3 md:last:border-r-0 md:flex-shrink-0',
+      !phone && 'md:rounded-none md:border-0 md:border-r md:bg-transparent md:text-center md:px-2 min-[1600px]:px-3 min-[1800px]:px-6 md:py-3 md:last:border-r-0 md:flex-shrink-0',
       phone ? phoneCls(className) : className,
     )}
          title={title}>
@@ -457,13 +461,13 @@ function Pill({ label, value, compactValue, color, title, info, className, phone
           낱말 단위로 줄을 넘기고(아이콘은 마지막 낱말에 붙는다), md 이상은 한 줄. */}
       <div className={cn('text-[0.75rem] text-[#cbd5e1] font-bold tracking-normal uppercase',
         info ? 'whitespace-normal break-keep' : 'whitespace-nowrap',
-        !phone && 'md:whitespace-nowrap md:text-[17px] md:tracking-wider min-[1800px]:tracking-widest')}>
+        !phone && 'md:whitespace-nowrap md:text-[15px] min-[1600px]:text-[17px] md:tracking-wide min-[1600px]:tracking-wider min-[1800px]:tracking-widest')}>
         {label}{info && <>{' '}{info}</>}
       </div>
       {/* 색 미지정(중립) 값은 인라인 style 대신 클래스로 — 라이트모드에서 light-theme.css 가
           text-[#e2e8f0] 를 검정으로 재정의해야 흰 배경에서 읽힌다. 인라인 style 은 그 재정의가 닿지 않는다. */}
       <div ref={valueRef}
-        className={`text-[15px]${phone ? '' : ' md:text-[22px]'} font-mono font-bold mt-0.5 tabular-nums whitespace-nowrap${fit ? ' overflow-hidden' : ''}${color ? '' : ' text-[#e2e8f0]'}`}
+        className={`text-[15px]${phone ? '' : ' md:text-[20px] min-[1600px]:text-[22px]'} font-mono font-bold mt-0.5 tabular-nums whitespace-nowrap${fit ? ' overflow-hidden' : ''}${color ? '' : ' text-[#e2e8f0]'}`}
         style={{ ...(color ? { color } : {}), ...(fitted ? { fontSize: `${fitted.px}px` } : {}) }}
         title={shown !== value ? value : undefined}
       ><CountUp text={shown} /></div>
@@ -535,7 +539,7 @@ function Clock() {
   return (
     <div className="hidden md:flex w-full md:w-auto flex-shrink-0 border-t md:border-t-0 md:border-l border-[#1e2d40]
                     flex-row md:flex-col justify-end items-center md:items-end
-                    gap-3 md:gap-2 px-3 md:px-5 py-1 md:py-3">
+                    gap-3 md:gap-2 px-3 min-[1600px]:px-5 py-1 md:py-3">
       <div className="flex items-center gap-1.5 md:gap-3">
         <span className="text-[9px] md:text-[11px] text-[#64748b] md:text-[#94a3b8] font-bold tracking-wide">서울</span>
         <span className="text-[11px] md:text-[13px] font-mono font-semibold md:font-bold text-[#94a3b8] md:text-[#e2e8f0] tabular-nums">{kr}</span>
@@ -724,14 +728,18 @@ function PortfolioCharts({ curveQ, metrics }: {
                     </span>
                   )}
                 </span>
-                {/* 범례 — 점선 = 거래한 날, 점 색 = 매수/매도 */}
-                <span className="inline-flex flex-nowrap items-center gap-1.5 text-[11px] text-[#94a3b8] whitespace-nowrap">
+                {/* 범례 — 점선 = 거래한 날, 점 색 = 매수 · 매도 · 같은 날 둘 다. 색은 그래프의 점과 같은 상수
+                    (TRADE_DAY_COLOR) — 예전에는 주황(같은 날 매수·매도) 설명이 없었다 (US3-4). */}
+                <span data-testid="curve-legend" className="inline-flex flex-nowrap items-center gap-1.5 text-[11px] text-[#94a3b8] whitespace-nowrap">
                   <svg width="8" height="14" aria-hidden className="flex-shrink-0">
                     <line x1="4" y1="0" x2="4" y2="14" stroke="#94a3b8" strokeWidth="1" strokeDasharray="3 3" />
                   </svg>
                   거래한 날
-                  <span className="ml-1.5" style={{ color: '#10b981' }}>●</span>매수
-                  <span className="ml-1" style={{ color: '#ef4444' }}>●</span>매도
+                  {TRADE_DAY_LEGEND.map((it, k) => (
+                    <span key={it.kind} title={it.title} className={cn('inline-flex items-center gap-1', k === 0 ? 'ml-1.5' : 'ml-1')}>
+                      <span aria-hidden style={{ color: TRADE_DAY_COLOR[it.kind] }}>●</span>{it.label}
+                    </span>
+                  ))}
                 </span>
               </div>
               {historyNote && range === 'ALL' && (
@@ -2459,11 +2467,15 @@ function SectorsPanel({
     return () => window.clearTimeout(t)
   }, [sweep, hasSectors])
 
+  // 도넛 가운데와 범례는 **같은 글자**(`pct`)를 쓴다. 예전에는 범례가 소수 한 자리로 반올림한 값을, 가운데가
+  // recharts 의 percent(반올림한 값들의 합 100.1 로 다시 나눈 값)를 써서 '72.2%' 와 '72.1%' 가 나란히 떴다
+  // (US3-2 · KR F5). 조각 각도는 반올림 전 값(`value`)으로 그린다.
   const data = Object.entries(sectorData)
     .sort(([, a], [, b]) => b - a)
     .map(([name, v], i) => ({
       name,
-      value: +(v * 100).toFixed(1),
+      value: v * 100,
+      pct: `${(v * 100).toFixed(1)}%`,
       fill: SECTOR_COLORS[i % SECTOR_COLORS.length],
     }))
 
@@ -2476,7 +2488,7 @@ function SectorsPanel({
   })
 
   const renderActiveShape = (props: any) => {
-    const { cx, cy, innerRadius, outerRadius, startAngle, endAngle, fill, payload, percent } = props
+    const { cx, cy, innerRadius, outerRadius, startAngle, endAngle, fill, payload } = props
     return (
       <g>
         <Sector cx={cx} cy={cy} innerRadius={outerRadius + 6} outerRadius={outerRadius + 11}
@@ -2487,7 +2499,7 @@ function SectorsPanel({
           {sectorLabel(payload.name)}
         </text>
         <text x={cx} y={cy + 12} textAnchor="middle" fill={fill} fontSize={20} fontWeight="700" fontFamily="ui-monospace,monospace">
-          {`${(percent * 100).toFixed(1)}%`}
+          {payload.pct}
         </text>
       </g>
     )
@@ -2555,8 +2567,12 @@ function SectorsPanel({
         </div>
 
         {/* 휴대폰 범례: 400px 미만은 1열, 그 이상은 2열. 360·390px 의 2열은 이름 칸이 58·73px 라
-            '커뮤니케이션'이 '커뮤니…'로 잘려 어느 섹터인지 읽을 수 없었다 (모바일 검증 2026-11-30). */}
-        <div className="grid grid-cols-1 min-[400px]:grid-cols-[repeat(2,minmax(0,1fr))] gap-x-2 gap-y-0.5 px-3 pb-3 md:block md:flex-1 md:overflow-y-auto md:py-2 md:pl-0 md:pr-3 md:pb-2 md:space-y-1.5">
+            '커뮤니케이션'이 '커뮤니…'로 잘려 어느 섹터인지 읽을 수 없었다 (모바일 검증 2026-11-30).
+            데스크탑: 범례 칸이 좁으면(1366~1600 · 오른쪽 패널을 넓힌 경우) 막대를 뺀다 — 막대·값 칸이 이름 칸을 먹어
+            1440 에서 '기…'·'필…', 1366 에서 한 글자도 안 남았다 (US3-3). 막대는 옆의 퍼센트·도넛과 같은 정보다.
+            화면 폭이 아니라 **범례 칸의 폭**으로 가른다(container query) — 오른쪽 패널 폭을 끌어 바꿔도 맞는다.
+            13rem = 막대를 둬도 이름 칸이 약 95px('커뮤니케이션' 84px)인 폭. */}
+        <div className="grid grid-cols-1 min-[400px]:grid-cols-[repeat(2,minmax(0,1fr))] gap-x-2 gap-y-0.5 px-3 pb-3 md:block md:flex-1 md:overflow-y-auto md:py-2 md:pl-0 md:pr-3 md:pb-2 md:space-y-1.5 [container-type:inline-size]">
           {data.map((s, i) => (
             <div key={s.name} onMouseEnter={() => { setActive(i); setHoveredSector(s.name) }}
               onMouseLeave={() => setHoveredSector(null)}
@@ -2572,7 +2588,7 @@ function SectorsPanel({
                 active === i ? 'text-[#e2e8f0] font-semibold' : 'text-[#94a3b8]')}>
                 {sectorLabel(s.name)}
               </span>
-              <div className="sector-legend-bar w-12 h-2 bg-[#1e2d40] rounded-full overflow-hidden flex-shrink-0">
+              <div className="sector-legend-bar hidden [@container(min-width:13rem)]:block w-12 h-2 bg-[#1e2d40] rounded-full overflow-hidden flex-shrink-0">
                 <div data-grow="x" className="h-full rounded-full transition-all duration-300"
                   style={{
                     width: `${Math.min(100, (s.value / (data[0]?.value || 1)) * 100)}%`,
@@ -2580,10 +2596,10 @@ function SectorsPanel({
                     opacity: active === i ? 1 : 0.5,
                   }} />
               </div>
-              <span className={cn('text-[12px] font-mono font-bold w-12 text-right flex-shrink-0 tabular-nums whitespace-nowrap',
+              <span className={cn('text-[12px] font-mono font-bold min-w-[5ch] text-right flex-shrink-0 tabular-nums whitespace-nowrap',
                 active !== i && 'text-[#94a3b8]')}
                 style={active === i ? { color: s.fill } : undefined}>
-                {s.value}%
+                {s.pct}
               </span>
             </div>
           ))}

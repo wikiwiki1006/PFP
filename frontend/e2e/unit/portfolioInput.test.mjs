@@ -1,5 +1,5 @@
 /**
- * 포트폴리오 입력 규칙 — `lib/portfolioInput.ts` (ISSUES P-3 · P-8 · P-12 · P-15).
+ * 포트폴리오 입력 규칙 — `lib/portfolioInput.ts` (ISSUES P-8 · P-12 · P-15 · 같은 종목 여러 줄).
  *
  * 반올림은 파이썬 `Decimal(str(x)) … .quantize(…, ROUND_HALF_UP)` 과 같아야 한다
  * (서버가 기록하는 금액과 미리보기가 같은 숫자를 말하도록 — 그때는 '최초 입금액' 이었다). 무작위 4,001건을 node 와
@@ -134,25 +134,46 @@ describe('setupBlockers — 확인 안 된 행은 보내지 않는다 (P-8)', ()
   })
 })
 
-describe('같은 종목 두 줄 (P-3)', () => {
+describe('같은 종목 여러 줄 — 막지 않고 줄마다 매수 한 건 (2026-12-04, KR F2)', () => {
+  // 다른 날 나눠 산 같은 종목. 서버(/setup)는 줄마다 그 매수일의 매수 한 건을 기록한다.
+  // 예전에는 두 줄을 막고 '합치기'(가장 이른 매수일)를 강제해, 나중에 산 수량이 첫 매수일로 옮겨갔다.
   const rows = [
     row({ ticker: 'AAPL', verified: 'AAPL', q: 20, price: 180, date: '2025-03-01' }),
     row({ ticker: 'MSFT', verified: 'MSFT', q: 1, price: 400 }),
     row({ ticker: 'aapl', verified: 'AAPL', q: 5, price: 220, date: '2025-01-02' }),
   ]
-  test('duplicateTickers 가 찾는다', () => {
-    assert.deepEqual(P.duplicateTickers(rows).map(d => [d.ticker, d.rows]), [['AAPL', [0, 2]]])
-    assert.deepEqual(P.duplicateTickers([rows[0], rows[1]]), [])
+  test('같은 종목 두 줄은 등록을 막지 않는다', () => {
+    assert.deepEqual(P.setupBlockers(rows.map(r => ({ ...r, ticker: r.ticker.toUpperCase() }))), [])
   })
-  test('합치면 수량 합 · 가중평균 · 가장 이른 매수일', () => {
+  test('duplicateTickers 가 찾고, 매수일이 같은지 알려 준다', () => {
+    assert.deepEqual(P.duplicateTickers(rows).map(d => [d.ticker, d.rows, d.sameDate]), [['AAPL', [0, 2], false]])
+    assert.deepEqual(P.duplicateTickers([rows[0], rows[1]]), [])
+    const sameDay = [rows[0], { ...rows[2], date: '2025-03-01' }]
+    assert.equal(P.duplicateTickers(sameDay)[0].sameDate, true)
+  })
+  test('안내 문장 — N줄 → 매수 N건', () => {
+    const kr = [
+      row({ ticker: '005930.KS', label: '삼성전자', verified: '005930.KS', q: 20, price: 196500, date: '2026-04-07' }),
+      row({ ticker: '005930.KS', label: '삼성전자', verified: '005930.KS', q: 10, price: 260680, date: '2026-05-06' }),
+    ]
+    assert.equal(P.duplicateRowsNote(P.duplicateTickers(kr)[0]), '삼성전자 2줄 → 매수 2건으로 기록됩니다')
+  })
+  test('매수일이 다르면 합치지 않는다 — 나중에 산 수량을 첫 매수일로 옮기지 않는다', () => {
     const { rows: out, note } = P.mergeDuplicateRows(rows, 'AAPL', 'US')
+    assert.equal(out.length, 3)
+    assert.deepEqual(out.map(r => [r.q, r.date]), [[20, '2025-03-01'], [1, '2026-11-20'], [5, '2025-01-02']])
+    assert.equal(note, '')
+  })
+  test('매수일이 같으면 합친다 — 수량 합 · 가중평균', () => {
+    const sameDay = [rows[0], rows[1], { ...rows[2], date: '2025-03-01' }]
+    const { rows: out, note } = P.mergeDuplicateRows(sameDay, 'AAPL', 'US')
     assert.equal(out.length, 2)
     assert.equal(out[0].q, 25)
     assert.equal(out[0].price, 188)               // (20×180 + 5×220) / 25
-    assert.equal(out[0].date, '2025-01-02')
+    assert.equal(out[0].date, '2025-03-01')
     assert.equal(out[1].ticker, 'MSFT')
     assert.match(note, /2줄을 한 줄로/)
-    assert.match(note, /가장 이른 날/)
+    assert.doesNotMatch(note, /가장 이른 날/)
   })
   test('원화 평단은 1원 단위로 사사오입', () => {
     const kr = [

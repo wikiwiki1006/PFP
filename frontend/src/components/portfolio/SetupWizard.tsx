@@ -18,8 +18,11 @@
  *
  * 보내기 전에 막는 것 (규칙은 lib/portfolioInput.ts — node 로 잰다):
  *  · 서버가 확인하지 못한 종목 · 접미사 없는 한국 코드 (ISSUES P-8)
- *  · 같은 종목 두 줄 — 서버가 뒤 줄로 덮어써 보유가 틀어졌다 (ISSUES P-3)
  *  · 단가·수량을 빠뜨린 행 — 예전에는 조용히 등록에서 빠졌다 (§2.3)
+ *
+ * 같은 종목 여러 줄은 막지 않는다 (2026-12-04) — 다른 날 나눠 산 것은 줄마다 그 매수일의 매수 한 건으로
+ * 기록된다. 아래에 "N줄 → 매수 N건" 으로 알리기만 하고, 매수일이 모두 같을 때만 '한 줄로 합치기' 를 고를 수
+ * 있다. 예전에는 합치기를 강제해 나중에 산 수량이 가장 이른 매수일로 옮겨갔다 (lib/portfolioInput.ts 설명).
  *
  * 보내기 전에 묻는 것 (2026-12-04 운영자 요청, 규칙은 lib/priceDeviation.ts):
  *  · 매수 단가가 매수일 종가와 10% 이상 다른 줄 — 여러 줄이면 한 창에 모아 묻는다.
@@ -43,7 +46,7 @@ import {
 import { useTickerNames, tickerName } from '@/lib/useTickerNames'
 import {
   marketToday, amountInputProps, moneyTotal, isBlankRow,
-  setupBlockers, duplicateTickers, mergeDuplicateRows, serverChecksTyped, priceLookupOutcome,
+  setupBlockers, duplicateTickers, duplicateRowsNote, mergeDuplicateRows, serverChecksTyped, priceLookupOutcome,
 } from '@/lib/portfolioInput'
 import { setupConflictCode, conflictDetail } from '@/lib/portfolioView'
 import {
@@ -92,7 +95,7 @@ interface Row extends SetupHolding {
   moved?: boolean
   /** 단가를 사용자가 직접 쳤다 (안내 문장만 가른다 — 덮지 않는 규칙은 useCloseFill) */
   priceEdited?: boolean
-  /** 이 열쇠(종목|날짜)로 바뀔 때는 단가를 비우거나 덮지 않는다 — 같은 종목 합치기의 가중평균 단가 */
+  /** 이 열쇠(종목|날짜)로 바뀔 때는 단가를 비우거나 덮지 않는다 — 같은 날 같은 종목 합치기의 가중평균 단가 */
   keepPriceFor?: string
   /** 이 줄의 그날 종가 (HoldingSteps 의 useCloseFill 이 알려 준다) — 등록 전 가격 확인용.
       key 가 지금 종목|매수일과 같을 때만 이 줄의 값이다. */
@@ -206,7 +209,6 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
   const closeLoading = filled.some(r => rowClose(r, today)?.loading)
   const reasons  = [
     ...blockers,
-    ...dups.map(d => `${d.label}: 같은 종목이 여러 줄에 있습니다`),
     ...(filled.length === 0 ? ['종목을 하나 이상 입력해 주세요'] : []),
     ...(closeLoading ? ['매수일 종가를 확인하는 중입니다…'] : []),
   ]
@@ -347,10 +349,11 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
     }
   }
 
-  /** 같은 종목 줄들을 하나로 (수량 합 · 가중평균 단가 · 가장 이른 매수일). */
+  /** 매수일이 같은 같은 종목 줄들을 하나로 (수량 합 · 가중평균 단가). 매수일이 다르면 합치지 않는다. */
   const mergeDup = (ticker: string) => {
     const { rows: next, note } = mergeDuplicateRows(rows, ticker, market)
-    // 합친 줄의 단가는 가중평균이다 — 매수일이 가장 이른 날로 바뀌어도 그날 종가가 덮지 않는다.
+    if (!note) return   // 매수일이 달라 합치지 않았다 (버튼은 같은 날일 때만 보인다)
+    // 합친 줄의 단가는 가중평균이다 — 그날 종가가 덮지 않게 열쇠를 남긴다.
     const t = ticker.trim().toUpperCase()
     setRows(next.map(r => (r.ticker.trim().toUpperCase() === t
       ? { ...r, keepPriceFor: closeKey(r.ticker, r.date, today), priceEdited: true,
@@ -379,9 +382,10 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
    *  `priceOk` — 종가와 먼 가격을 사용자가 '이대로 등록' 했다. */
   const submit = async (withReplace = replace, priceOk = false) => {
     if (submittingRef.current) return
-    // 확인 안 된 행·같은 종목 두 줄은 보내지 않는다 (1단계에서 이미 막지만 한 번 더).
-    if (blockers.length || dups.length) {
-      setError(blockers[0] ?? `같은 종목이 여러 줄에 있습니다: ${dups.map(d => d.label).join(', ')}`)
+    // 확인 안 된 행은 보내지 않는다 (1단계에서 이미 막지만 한 번 더). 같은 종목 여러 줄은 그대로 보낸다 —
+    // 줄마다 매수 한 건이다.
+    if (blockers.length) {
+      setError(blockers[0])
       return
     }
     if (closeLoading) return
@@ -542,6 +546,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
               <p className="text-xs leading-relaxed text-[#7d8ca3]">
                 현재 보유 중인 종목을 하나씩 입력해 주세요 — 종목, <span className="text-[#e2e8f0]">매수일</span>,
                 <span className="text-[#e2e8f0]"> 매수 단가({curLabel})</span>, 수량 순서입니다. 단가는 매수일 종가로 채워지며 고칠 수 있습니다.
+                같은 종목을 여러 날 나눠 샀다면 매수일마다 한 줄씩 넣어 주세요.
               </p>
 
               {/* 종목 한 건 = 카드 하나. 카드 안은 단계식(종목 → 매수일 → 매수 단가 → 수량) — 한 칸씩
@@ -575,15 +580,18 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
                 <Plus size={13} /> 종목 추가
               </button>
 
-              {/* 같은 종목 두 줄 — 예전에는 서버가 뒤 줄로 덮어써 보유가 5주인데 거래 내역은
-                  25주였다 (ISSUES P-3). 조용히 합치지 않고, 합친 결과를 줄에 보여 준다. */}
+              {/* 같은 종목 여러 줄 — 줄마다 그 매수일의 매수 한 건으로 기록된다. 막지 않고 알리기만 한다.
+                  합치기는 매수일이 모두 같을 때만 — 다른 날을 합치면 나중에 산 수량이 첫 매수일로 옮겨간다. */}
               {dups.map(d => (
-                <div key={d.ticker} className="note note-warn flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
-                  <span>{d.label} 이(가) {d.rows.length}줄에 있습니다. 한 종목은 한 줄로 등록합니다.</span>
-                  <button onClick={() => mergeDup(d.ticker)}
-                          className="btn-secondary gap-1 px-2 py-1 text-xs">
-                    <Merge size={12} /> 한 줄로 합치기
-                  </button>
+                <div key={d.ticker} data-testid="setup-dup-note"
+                     className="note flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <span>{duplicateRowsNote(d)}</span>
+                  {d.sameDate && (
+                    <button onClick={() => mergeDup(d.ticker)}
+                            className="btn-secondary gap-1 px-2 py-1 text-xs">
+                      <Merge size={12} /> 한 줄로 합치기
+                    </button>
+                  )}
                 </div>
               ))}
               {mergeNote && (
@@ -615,7 +623,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
           <div className="flex-shrink-0 border-t border-[#1e2d40] px-6 py-4 [@media(max-height:480px)]:py-2">
             {!canSubmit && (
               <p className={cn('mb-2 break-keep text-[11px] leading-relaxed sm:hidden',
-                blockers.length + dups.length ? 'text-[#f59e0b]' : 'text-[#64748b]')}>
+                blockers.length ? 'text-[#f59e0b]' : 'text-[#64748b]')}>
                 {reasons[0]}
                 {reasons.length > 1 ? ` 외 ${reasons.length - 1}건` : ''}
               </p>
@@ -631,7 +639,7 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
               {/* 왜 못 보내는지 버튼 옆에 말한다 — 비활성 버튼만 있으면 이유를 모른다. */}
               {!canSubmit && (
                 <span className={cn('hidden min-w-0 truncate text-[11px] sm:inline',
-                        blockers.length + dups.length ? 'text-[#f59e0b]' : 'text-[#64748b]')}
+                        blockers.length ? 'text-[#f59e0b]' : 'text-[#64748b]')}
                       title={reasons.join('\n')}>
                   {reasons[0]}
                   {reasons.length > 1 ? ` 외 ${reasons.length - 1}건` : ''}
@@ -730,14 +738,17 @@ function HoldingSteps(p: HoldingStepsProps) {
         className="flex items-center gap-2 rounded-xl border border-[#1e2d40] bg-[#0b1220]/40 py-1.5 pl-3 pr-1">
         <button type="button" onClick={() => edit('qty')} aria-label={`${label} 고치기`}
           className="flex min-w-0 flex-1 items-center gap-2 text-left">
-          {/* 첫 줄: 종목 · 매수금, 둘째 줄: 수량 × 단가 · 매수일 — 360px 에서도 날짜가 잘리지 않게 둘로 나눈다. */}
+          {/* 첫 줄: 종목 · 매수금, 둘째 줄: 매수일 · 수량 × 단가. 매수일을 앞에 두고 자르지 않는다 — 같은 종목을
+              다른 날 나눠 산 줄들은 매수일로만 구별된다. 예전(수량 × 단가 · 매수일, 말줄임)은 390px 한국 원화에서
+              '2026-04-…' 로 잘려 두 줄이 똑같아 보였다. 좁으면 두 덩어리 사이에서만 줄을 바꾼다. */}
           <span className="flex min-w-0 flex-1 flex-col">
             <span className="flex min-w-0 items-baseline justify-between gap-2">
               <span className={cn('truncate text-sm font-semibold text-[#e2e8f0]', market !== 'KR' && 'font-mono')}>{label}</span>
               <span className="flex-shrink-0 font-mono text-sm text-[#cbd5e1]">{money(moneyTotal([row], market), market)}</span>
             </span>
-            <span className="truncate font-mono text-[11px] text-[#7d8ca3]">
-              {row.q}주 × {money(row.price, market)} · {row.date}
+            <span className="font-mono text-[11px] text-[#7d8ca3]">
+              <span className="whitespace-nowrap">{row.date} ·</span>{' '}
+              <span className="whitespace-nowrap">{row.q}주 × {money(row.price, market)}</span>
             </span>
           </span>
           <Pencil size={13} className="flex-shrink-0 text-[#64748b]" />
