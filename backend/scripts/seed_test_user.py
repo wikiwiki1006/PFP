@@ -67,6 +67,10 @@ _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 # 현금은 없다 (운영자 결정 2026-12-03 — 현금 개념 삭제). 예전에는 미국 $10,000 · 한국 ₩5,000,000
 # 현금과 '매수금 + 현금' 시드 입금을 함께 넣었다.
 #
+# 매수단가는 FIRST_DATE 의 실제 종가(근사)다 — 보유 종목 일별 수익률은 매수일 (종가−매수단가)를
+# 그날 수익으로 센다. 예전 값(AAPL 180 등)은 첫날 +35%·+76% 점프를 만들어 1월 막대·변동성·알파를
+# 부풀렸다 (2026-12-04).
+#
 # 섹터는 고정값이다. 등록 API 는 yfinance 로 섹터를 채우는데(백그라운드), 시드는
 # 결정적이어야 하고 네트워크에 나가서도 안 된다 — yfinance 는 IP 단위로 막아
 # 한 창이 걸리면 다섯 창이 같이 죽는다 (§7.7).
@@ -75,18 +79,18 @@ SEED_PORTFOLIOS: dict[str, dict[str, Any]] = {
     "US": {
         "holdings": [
             # (티커, 수량, 매수단가, 섹터)
-            ("AAPL", 10, 180.0, "Technology"),
-            ("MSFT", 5,  400.0, "Technology"),
-            ("NVDA", 8,  120.0, "Technology"),
-            ("AMZN", 6,  180.0, "Consumer Discretionary"),
+            ("AAPL", 10, 266.33, "Technology"),
+            ("MSFT", 5,  468.96, "Technology"),
+            ("NVDA", 8,  187.38, "Technology"),
+            ("AMZN", 6,  233.06, "Consumer Discretionary"),
         ],
     },
     "KR": {
         "holdings": [
-            ("005930.KS", 20, 70_000.0,  "Technology"),              # 삼성전자
-            ("000660.KS", 5,  180_000.0, "Technology"),              # SK하이닉스
-            ("373220.KS", 3,  400_000.0, "Industrials"),             # LG에너지솔루션
-            ("035420.KS", 10, 200_000.0, "Communication Services"),  # NAVER
+            ("005930.KS", 20, 135_300.0, "Technology"),              # 삼성전자
+            ("000660.KS", 5,  681_000.0, "Technology"),              # SK하이닉스
+            ("373220.KS", 3,  371_500.0, "Industrials"),             # LG에너지솔루션
+            ("035420.KS", 10, 247_000.0, "Communication Services"),  # NAVER
         ],
     },
 }
