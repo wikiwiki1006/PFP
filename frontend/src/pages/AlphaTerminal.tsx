@@ -29,6 +29,7 @@ import { useTour } from '@/lib/TourContext'
 import ConfirmDialog from '@/components/auth/ConfirmDialog'
 import { useDemoQuery } from '@/lib/useDemoQuery'
 import { useAuth } from '@/lib/AuthContext'
+import { likelySignedIn, type ReadableStore } from '@/lib/authHint'
 import { useIsMobile } from '@/lib/useIsMobile'
 import { useShortWideTouch } from '@/components/timing/compactLayout'
 // 예시 데이터는 **전부 시장별 접근자(함수)로** 받고, 렌더할 때 부른다. 상수로 받으면
@@ -270,7 +271,15 @@ const MARQUEE_CONFIG: { ticker: string; label: string; fmt: 'usd' | 'krw' | 'krw
 ]
 
 function Marquee({ snapshot, exclude = [] }: { snapshot: any; exclude?: string[] }) {
-  if (!snapshot?.prices) return null
+  // 시세가 오기 전에도 줄 높이를 잡아 둔다 — 비워 두면(null) 휴대폰에서 시세가 도착하는 순간 이 줄이
+  // 생기며 아래 전체가 44px 밀렸다 (모바일 CLS 측정 2026-12-04). 값은 그리지 않는다(빈 칸).
+  if (!snapshot?.prices) {
+    return (
+      <div className="overflow-hidden bg-[#070d18] py-1.5 select-none" aria-hidden="true">
+        <span className="inline-flex items-center mr-6 font-mono text-[14px]">&nbsp;</span>
+      </div>
+    )
+  }
   const prices = snapshot.prices as Record<string, any>
 
   // 통화 기호는 market.ts 의 포맷터가 붙인다 (§2.4). BTC·WTI 는 글로벌 지표라 어느 화면에서나
@@ -3283,6 +3292,16 @@ export default function AlphaTerminal() {
   // 휴대폰 로그인 안내 카드를 본문 흐름 맨 앞에 둘지 (AuthOverlay 가 카드를 숨기는 조건과 같다).
   const { isAuthed: authed, loading: authLoading } = useAuth()
   const showMobileAuthCard = !authLoading && !authed
+  // 카드 자리는 로그인 확인 전에도 잡아 둔다 — 이 브라우저에 로그인 흔적(lib/authHint)이 없으면 비로그인일
+  // 가능성이 높다. 확인이 끝난 뒤 152px 카드가 끼어들면 아래 전체가 밀렸다 (모바일 CLS 측정 2026-12-04).
+  // 카드 자체는 AuthOverlay 가 확인이 끝난 뒤에만 그린다 — 여기서는 빈 자리만.
+  const [guessAnon] = useState(() => {
+    const stores: ReadableStore[] = []
+    try { stores.push(window.localStorage) } catch { /* 저장소 접근 불가 */ }
+    try { stores.push(window.sessionStorage) } catch { /* 저장소 접근 불가 */ }
+    return !likelySignedIn(stores)
+  })
+  const reserveMobileAuthCard = showMobileAuthCard || (authLoading && guessAnon)
   // 휴대폰에서 패널을 여는 자리는 본문 흐름 안의 카드다 (아래 m-order-3). 예전에는 화면 오른쪽
   // 가장자리에 붙은 '브리핑' 세로 탭(fixed · 드래그로 위치 이동)이었는데, 스크롤 어디서나 그 아래의
   // 검색 버튼·휴지통·기록 수정 ✓/✕·도넛 비율을 덮고 그 탭을 가로챘다 (모바일 감사 T-02).
@@ -3410,6 +3429,9 @@ export default function AlphaTerminal() {
   // 데스크탑은 기존대로 화면에 맞추고 패널별로 스크롤한다.
   return (
     <div className={cn('flex flex-col bg-[#0b0f1a]', !shortWide && 'md:h-full md:overflow-hidden')}>
+      {/* 화면 이름 — 보이는 제목 줄이 없는 화면이라 읽기 도구·검색 로봇용으로만 둔다(하단 탭의 이름과 같다).
+          정적 본문(dist/terminal.html, lib/seoContent.ts)의 h1 도 같은 말이다. */}
+      <h1 className="sr-only">포트폴리오</h1>
 
       {/* ── Ticker Detail Modal ── */}
       {tickerModal && (
@@ -3439,8 +3461,10 @@ export default function AlphaTerminal() {
               </button>
             </div>
           )}
+          {/* 높이는 값이 들어온 지표 줄과 맞춘다 (휴대폰 세 칸 + '상세보기' 142.6px, 데스크탑 84.7px 실측) —
+              한 줄짜리 안내였을 때는 값이 도착하는 순간 아래 전체가 100px 넘게 밀렸다 (모바일 CLS 0.4~1.0). */}
           {!metricsQ.isError && metricsQ.isLoading && (
-            <div className="px-4 py-2 text-xs text-[#64748b]">지표 불러오는 중...</div>
+            <div className="px-4 py-2 text-xs text-[#64748b] min-h-[142.6px] md:min-h-[84.7px]" aria-busy="true">지표 불러오는 중...</div>
           )}
           {/* `!m.is_empty` 가 필요하다. 빈 포트폴리오의 holdings_value 는 **0 이고
               그건 참이라서** `typeof === 'number'` 를 그대로 통과한다 — 빼면
@@ -3576,7 +3600,7 @@ export default function AlphaTerminal() {
             첫 화면들에는 흐린 예시만 보였다 (모바일 검증 2026-11-30). 본문 흐름 맨 앞(order 0 —
             나머지 구역은 m-order-1 부터)에 둔다. 카드는 AuthOverlay 그대로 — 이 상자를 채워 가운데에 놓인다.
             카드가 절대 위치라 상자 높이를 직접 준다 (휴대폰 카드 실측 128px + 위아래 12px). */}
-        {showMobileAuthCard && (
+        {reserveMobileAuthCard && (
           <div data-testid="mobile-auth-card" className={cn('relative h-[152px] flex-shrink-0 border-b border-[#1e2d40]', !shortWide && 'md:hidden')}>
             <AuthOverlay />
           </div>

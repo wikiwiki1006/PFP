@@ -38,6 +38,8 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: false,    // 프로덕션 빌드 — 소스맵 비공개
+    // scripts/postbuild.mjs 가 경로별 HTML 에 그 화면 묶음의 modulepreload 를 넣을 때 읽는다 (다 쓰면 지운다).
+    manifest: true,
     rollupOptions: {
       // 두 페이지: 앱(index.html → 빌드 뒤 app.html)과 소개 페이지(landing.html → index.html).
       // 이름 바꾸기는 scripts/postbuild.mjs 가 한다. 소개 페이지는 앱 번들을 싣지 않는다.
@@ -46,12 +48,21 @@ export default defineConfig({
         landing: path.resolve(__dirname, 'landing.html'),
       },
       output: {
-        // 청크 분리로 초기 로드 최적화
-        manualChunks: {
-          vendor: ['react', 'react-dom'],
-          charts: ['recharts'],
-          query: ['@tanstack/react-query'],
-          firebase: ['firebase/app', 'firebase/auth'],
+        // 청크 분리로 초기 로드 최적화.
+        // 패키지 이름으로만 고른다(함수형). 예전 객체형({ charts: ['recharts'] })은 recharts 가 쓰는 react-dom·
+        // scheduler 까지 charts 묶음에 넣어, 앱 셸이 어느 주소에서든 580KB 차트 묶음을 받았다(/privacy 포함).
+        // 예전 vendor: ['react','react-dom'] 은 빈 1바이트 파일이었다. scripts/postbuild.mjs 가 앱 셸이
+        // 차트 묶음을 부르면 빌드를 멈춘다.
+        manualChunks(id) {
+          // Vite 는 모듈 id 를 / 로 정규화한다 (Windows 에서도).
+          const pkg = id.match(/\/node_modules\/((?:@[^/]+\/)?[^/]+)\//)?.[1]
+          if (!pkg) return undefined
+          if (/^(recharts|recharts-scale|victory-vendor|d3-.+|internmap|decimal\.js-light)$/.test(pkg)) return 'charts'
+          // clsx 는 앱(lib/utils 의 cn)과 recharts 가 같이 쓴다 — 지정하지 않으면 charts 묶음으로 끌려가 앱 셸이 그 묶음을 부른다.
+          if (/^(react|react-dom|scheduler|clsx)$/.test(pkg)) return 'react'
+          if (pkg.startsWith('@tanstack/')) return 'query'
+          if (pkg === 'firebase' || pkg.startsWith('@firebase/')) return 'firebase'
+          return undefined
         },
       },
     },

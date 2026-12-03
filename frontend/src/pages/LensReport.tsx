@@ -993,7 +993,7 @@ function EquityTab() {
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <div>
-            <h1 className="text-base font-bold text-[#e2e8f0]">종목 리서치</h1>
+            <h2 className="text-base font-bold text-[#e2e8f0]">종목 리서치</h2>
           
           </div>
         </div>
@@ -1481,7 +1481,7 @@ function IndustryTab() {
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <div>
-            <h1 className="text-base font-bold text-[#e2e8f0]">산업 리서치</h1>
+            <h2 className="text-base font-bold text-[#e2e8f0]">산업 리서치</h2>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -1901,6 +1901,7 @@ export default function LensReport() {
       {/* 헤더 */}
       <div className="flex items-center gap-2">
         <div>
+          {/* 화면의 h1 은 이것 하나다 — 탭 안의 '종목 리서치'·'산업 리서치' 는 h2 (같은 모양). */}
           <h1 className="text-base font-bold text-[#e2e8f0]">AI 리서치</h1>
         </div>
       </div>

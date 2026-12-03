@@ -3,8 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>줍줍(ZOOPZOOP) | 주식 포트폴리오 관리·수익률 분석</title>
-    <meta name="description" content="투자에 필요한 A부터 Z까지 줍줍(ZOOPZOOP) 하나로. 시장 대비 수익률·섹터 비중·배당과 실적 일정, 전날 브리핑, AI 시장 시나리오, 트레이딩 신호, 포트폴리오 최적화, 심층 종목 리포트를 미국·한국 주식 모두 제공해요." />
+    <!-- 제목·설명은 2026-12-04 에 한 번 정리했다 (제목 40자·설명 80자 안, 이름 표기 'ZOOPZOOP(줍줍)').
+         네이버는 메인 제목·설명을 자주 바꾸면 불이익을 줄 수 있다 — 기능이 바뀔 때만 고친다.
+         제목은 src/lib/seoRoutes.ts 의 HOME_TITLE 과 같아야 한다 (scripts/postbuild.mjs 가 검사). -->
+    <title>ZOOPZOOP(줍줍) | 주식 포트폴리오 관리·수익률 분석</title>
+    <meta name="description" content="미국·한국 주식의 시장 대비 수익률과 섹터 비중, 배당·실적 일정부터 AI 시장 시나리오, 포트폴리오 최적화, 종목 리포트까지 한 곳에서 봐요." />
     <meta name="keywords" content="줍줍, ZOOPZOOP, 주식 포트폴리오 관리, 수익률 계산, 포트폴리오 최적화, 블랙리터만, 트레이딩 신호, 주식 리서치, 미국 주식, 한국 주식" />
     <link rel="canonical" href="https://zoopzoop.ai.kr/" />
     <meta name="theme-color" content="#ffffff" />
@@ -12,7 +15,7 @@
     <link rel="apple-touch-icon" href="/favicon.png?v=2" />
 
     <meta property="og:type" content="website" />
-    <meta property="og:site_name" content="줍줍 ZOOPZOOP" />
+    <meta property="og:site_name" content="ZOOPZOOP(줍줍)" />
     <meta property="og:title" content="줍줍 — 투자의 기회를 줍다" />
     <meta property="og:description" content="투자에 필요한 A부터 Z까지 줍줍 하나로. 시장 대비 성과·배당·섹터 비중부터 시나리오 분석, 비중 최적화, 심층 리포트까지." />
     <meta property="og:url" content="https://zoopzoop.ai.kr/" />
@@ -34,18 +37,47 @@
     <script>(function(d){d.classList.add('js');try{if(matchMedia('(max-width: 899px) and (min-height: 620px) and (prefers-reduced-motion: no-preference)').matches)d.classList.add('m-motion')}catch(e){}})(document.documentElement)</script>
     <link rel="stylesheet" href="/src/landing/landing.css" />
 
+    <!-- 구조화 데이터 — 이름은 'ZOOPZOOP(줍줍)' 하나로 맞춘다 (src/lib/seoRoutes.ts 의 SITE_NAME, og:site_name 과 같게 —
+         scripts/postbuild.mjs 가 검사). WebSite 는 구글 '사이트 이름' 의 가장 중요한 신호라 도메인 루트(여기)에만 둔다.
+         운영 주체는 Organization 으로 적는다. sameAs(공식 채널)는 아직 없어 넣지 않는다 — 블로그 등이 생기면 더한다
+         (네이버 '사이트 연관채널' 은 sameAs 가 있어야 인식한다). FAQ·브레드크럼·검색창 마크업은 넣지 않는다
+         (구글이 FAQ 리치결과·사이트링크 검색창을 중단했다). 평점·후기는 지어내지 않는다. -->
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
-        "@type": "WebApplication",
-        "name": "ZOOPZOOP",
-        "alternateName": ["줍줍", "줍줍 ZOOPZOOP"],
-        "url": "https://zoopzoop.ai.kr/",
-        "description": "미국·한국 주식의 보유 현황과 수익률, 시장 시나리오, 포트폴리오 최적화, 기술적 지표, AI 리서치를 한 곳에서 보여 주는 포트폴리오 관리 서비스. 투자 권유가 아닌 참고 정보를 제공합니다.",
-        "applicationCategory": "FinanceApplication",
-        "operatingSystem": "Web",
-        "inLanguage": "ko-KR",
-        "featureList": ["거래 기록 기반 수익률(TWRR) 계산", "시장 시나리오 분석", "Black-Litterman 포트폴리오 최적화", "이동평균·MACD·RSI 트레이딩 신호", "AI 종목·산업 리포트"]
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://zoopzoop.ai.kr/#website",
+            "name": "ZOOPZOOP(줍줍)",
+            "alternateName": ["ZOOPZOOP", "줍줍 ZOOPZOOP", "줍줍"],
+            "url": "https://zoopzoop.ai.kr/",
+            "inLanguage": "ko-KR",
+            "publisher": { "@id": "https://zoopzoop.ai.kr/#organization" }
+          },
+          {
+            "@type": "Organization",
+            "@id": "https://zoopzoop.ai.kr/#organization",
+            "name": "ZOOPZOOP(줍줍)",
+            "url": "https://zoopzoop.ai.kr/",
+            "logo": "https://zoopzoop.ai.kr/landing/logo-192.png",
+            "email": "wikiwiki041006@gmail.com"
+          },
+          {
+            "@type": "WebApplication",
+            "name": "ZOOPZOOP(줍줍)",
+            "alternateName": ["ZOOPZOOP", "줍줍 ZOOPZOOP", "줍줍"],
+            "url": "https://zoopzoop.ai.kr/",
+            "description": "미국·한국 주식의 보유 현황과 수익률, 시장 시나리오, 포트폴리오 최적화, 기술적 지표, AI 리서치를 한 곳에서 보여 주는 포트폴리오 관리 서비스. 투자 권유가 아닌 참고 정보를 제공합니다.",
+            "applicationCategory": "FinanceApplication",
+            "operatingSystem": "Web",
+            "inLanguage": "ko-KR",
+            "offers": { "@type": "Offer", "price": 0, "priceCurrency": "KRW" },
+            "screenshot": "https://zoopzoop.ai.kr/landing/d-portfolio-chart.webp",
+            "publisher": { "@id": "https://zoopzoop.ai.kr/#organization" },
+            "featureList": ["거래 기록 기반 수익률(TWRR) 계산", "시장 시나리오 분석", "Black-Litterman 포트폴리오 최적화", "이동평균·MACD·RSI 트레이딩 신호", "AI 종목·산업 리포트"]
+          }
+        ]
       }
     </script>
   </head>
@@ -186,6 +218,7 @@
                 <li>섹터 영향 분석</li><li>현재 vs 과거 비교</li><li>투자 전략</li>
                 <li>리스크 관리</li><li>종목별 영향</li><li>최종 판정</li>
               </ol>
+              <p class="panel__link"><a class="link-arrow" href="/macro">시장 시나리오 분석 열기</a></p>
               <figure class="shot shot--phone"><img src="/landing/m-scenario-agents.webp" alt="시장 시나리오 결과 — 9개 분석 항목" width="390" height="844" loading="lazy" /></figure>
             </article>
 
@@ -241,6 +274,7 @@
                 <li><b>지수부터 내 종목까지</b> S&amp;P 500·코스피는 물론 어떤 종목이든 1~5년 국면을 볼 수 있어요.</li>
                 <li><b>추세의 시작점</b> 추세가 시작된 저점·고점까지 거슬러 표시해요.</li>
               </ul>
+              <p class="panel__link"><a class="link-arrow" href="/timing">트레이딩 신호 열기</a></p>
               <figure class="shot shot--laptop"><img src="/landing/d-signals.webp" alt="시장 국면 비율과 국면별로 색을 나눈 S&amp;P 500 차트" width="1440" height="900" loading="lazy" /></figure>
             </article>
             <article class="panel" aria-labelledby="t2">
@@ -285,6 +319,7 @@
                 <div><dt>헤지 방어</dt><dd>상관관계로 묶어 위험을 고르게 나누는 HRP</dd></div>
                 <div><dt>목표 수익률</dt><dd>원하는 수익률을 가장 낮은 위험으로</dd></div>
               </dl>
+              <p class="panel__link"><a class="link-arrow" href="/optimizer">포트폴리오 최적화 열기</a></p>
               <figure class="shot shot--laptop"><img src="/landing/d-optimizer.webp" alt="네 가지 최적화 방식의 비중과 기대수익, 변동성, 기대 샤프" width="1440" height="900" loading="lazy" /></figure>
             </article>
             <article class="panel" aria-labelledby="o2">
@@ -327,6 +362,7 @@
                 <li>투자의견 요약</li><li>기업 개요</li><li>시황·업종·산업 분석</li><li>투자 근거</li>
                 <li>재무제표 &amp; KPI</li><li>동종업체 비교</li><li>리스크 요인</li><li>적정주가 산출</li><li>종합 결론</li>
               </ol>
+              <p class="panel__link"><a class="link-arrow" href="/lens">AI 리서치 열기</a></p>
               <figure class="shot shot--phone"><img src="/landing/m-report-toc.webp" alt="종목 리포트 목차" width="390" height="844" loading="lazy" /></figure>
             </article>
             <article class="panel" aria-labelledby="r2">
@@ -429,6 +465,15 @@
           <span>ZOOPZOOP · 줍줍</span>
         </div>
         <p class="footer__legal">본 서비스 운영자는 금융투자업자가 아니며 개별적인 투자 상담과 자금운용이 불가능합니다. 제공 정보는 매매 권유가 아닌 투자 참고 자료이며, 투자 시 원금 손실이 발생할 수 있고 그 손실은 투자자에게 귀속됩니다. AI가 작성한 분석에는 AI 생성물임을 표시합니다.</p>
+        <!-- 기능 화면 링크 — 위 메뉴는 #앵커라 검색 로봇(네이버는 # 뒤를 버린다)이 화면 주소를 찾지 못했다.
+             scripts/postbuild.mjs 가 다섯 화면 링크가 있는지 검사한다. -->
+        <nav class="footer__links" aria-label="기능 화면">
+          <a href="/terminal">포트폴리오</a>
+          <a href="/macro">시장 시나리오</a>
+          <a href="/optimizer">포트폴리오 최적화</a>
+          <a href="/timing">트레이딩 신호</a>
+          <a href="/lens">AI 리서치</a>
+        </nav>
         <!-- 정책 링크 — '개인정보 처리방침' 은 굵게 구별한다 (표준 개인정보 보호지침 제20조①).
              문의 이메일은 src/lib/operator.ts 의 OPERATOR.email 과 같아야 한다 (scripts/postbuild.mjs 가 검사). -->
         <nav class="footer__links" aria-label="정책·문의">

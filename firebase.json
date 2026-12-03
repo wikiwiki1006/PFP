@@ -18,13 +18,13 @@
         }
       },
       {
-        "source": "**",
+        "source": "/auth/**",
         "destination": "/app.html"
       }
     ],
     "headers": [
       {
-        "source": "/assets/**",
+        "source": "/assets/*-*",
         "headers": [
           {
             "key": "Cache-Control",
@@ -69,7 +69,8 @@
         ]
       }
     ],
-    "cleanUrls": true
+    "cleanUrls": true,
+    "trailingSlash": false
   },
   "emulators": {
     "auth": {
