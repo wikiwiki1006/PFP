@@ -7,7 +7,7 @@
  *   · 기간 하나 = 막대 묶음 하나: 내 보유 종목 수익률(초록/빨강) + 같은 기간 벤치마크 둘(무채색).
  *     벤치마크 이름·심볼은 응답에서 읽는다 (미국 S&P 500·NASDAQ / 한국 코스피·코스닥 — 지어내지 않는다).
  *   · 값이 없는 칸은 막대 없이 '—' (0 은 보합이라는 단정이다 — §2.3).
- *   · 진행 중인 기간(partial)은 옅게 + 축 글자 아래 '진행 중'.
+ *   · 진행 중인 기간(partial)은 옅게 + 축 글자 아래 '이번 주·이번 달·이번 분기·이번 반기' (currentPeriodLabel).
  *   · 묶음이 많으면 최근 N개(데스크탑 12 · 휴대폰 6)만 보이고 '이전'·'다음' 으로 넘긴다 —
  *     가로 스크롤로 두면 세로축이 같이 밀려 값을 읽을 기준이 사라진다.
  *   · 마우스를 올리면 그 기간의 세 값(툴팁) + 그 기간 **종목별** 수익률(그 종목만 떼어 잰 시간가중)·기여도·
@@ -26,7 +26,7 @@ import { cn } from '@/lib/utils'
 import { motionEnabled, whenVisible } from '@/lib/revealObserver'
 import {
   periodBarRows, periodPage, barScale, periodRangeText, periodTooltipLines,
-  toneOf, toneColor, benchBarColors, periodTickerLines, TIP_PERIOD_TICKERS_LIMIT, type PeriodBarRow,
+  toneOf, toneColor, benchBarColors, periodTickerLines, TIP_PERIOD_TICKERS_LIMIT, currentPeriodLabel, type PeriodBarRow,
 } from '@/lib/portfolioCharts'
 import type { Market } from '@/lib/market'
 import type { PeriodReturns } from '@/types'
@@ -43,7 +43,15 @@ type Props = {
   height?: number
 }
 
-/** 그 기간 종목별 줄 — 툴팁(데스크탑, 늘 어두운 바탕 → 색을 직접)과 아래 칸(휴대폰, 페이지 바탕 → 테마가
+/** 데스크탑 툴팁 글자색. 라이트 테마는 light-theme-manual.css 가 recharts 툴팁 래퍼 바탕을 흰색으로 강제하므로
+ *  어두운 바탕용 옅은 글자를 그대로 두면 거의 안 보였다 (2026-12-04 — 소개 페이지 캡처에서 발견). */
+function tipPalette(theme: 'light' | 'dark') {
+  return theme === 'light'
+    ? { fg: '#0f172a', mid: '#334155', sub: '#64748b', line: '#dfe5ee', bg: '#ffffff', border: '#dfe5ee' }
+    : { fg: '#e2e8f0', mid: '#cbd5e1', sub: '#94a3b8', line: '#1e2d40', bg: '#0b1220', border: '#1e2d40' }
+}
+
+/** 그 기간 종목별 줄 — 툴팁(데스크탑, 테마별 팔레트 tipPalette 로 색을 직접)과 아래 칸(휴대폰, 페이지 바탕 → 테마가
  *  바꾸는 클래스 색)이 같이 쓴다. */
 function TickerRows({ row, market, nameOf, limit, theme, panel = false }: {
   row: PeriodBarRow; market: Market; nameOf: (t: string) => string; limit?: number; theme: 'light' | 'dark'
@@ -51,23 +59,24 @@ function TickerRows({ row, market, nameOf, limit, theme, panel = false }: {
 }) {
   const { lines, more } = periodTickerLines(row.tickers, market, nameOf, limit)
   if (!lines.length) return null
-  const tone = (t: Parameters<typeof toneColor>[0]) => toneColor(t, panel ? theme : 'dark')
+  const tone = (t: Parameters<typeof toneColor>[0]) => toneColor(t, theme)
+  const P = tipPalette(theme)
   const fg = panel ? 'text-[#e2e8f0]' : '', sub = panel ? 'text-[#94a3b8]' : ''
-  const fgS = panel ? {} : { color: '#e2e8f0' }, subS = panel ? {} : { color: '#94a3b8' }
+  const fgS = panel ? {} : { color: P.fg }, subS = panel ? {} : { color: P.sub }
   return (
     <div data-testid="period-tickers" className={panel ? 'border-t border-[#1e2d40]' : ''}
-      style={{ marginTop: 6, paddingTop: 6, ...(panel ? {} : { borderTop: '1px solid #1e2d40' }) }}>
-      <div className={sub} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 10, marginBottom: 2, ...subS }}>
+      style={{ marginTop: 6, paddingTop: 6, ...(panel ? {} : { borderTop: `1px solid ${P.line}` }) }}>
+      <div className={sub} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 12, marginBottom: 3, ...subS }}>
         <span>종목별</span><span>수익률 · 기여</span>
       </div>
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) auto auto', columnGap: 8, rowGap: 1, alignItems: 'baseline' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) auto auto', columnGap: 8, rowGap: 3, alignItems: 'baseline' }}>
         {lines.map(l => [
-          <span key={`${l.ticker}-n`} className={fg} style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', ...fgS }}>
+          <span key={`${l.ticker}-n`} className={fg} style={{ fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', ...fgS }}>
             {l.name}
-            {l.partial && <span title="기간 중에 사거나 모두 판 종목이에요" style={{ marginLeft: 4, fontSize: 9, color: theme === 'light' && panel ? '#b45309' : '#f59e0b' }}>일부 기간</span>}
+            {l.partial && <span title="기간 중에 사거나 모두 판 종목이에요" style={{ marginLeft: 4, fontSize: 11, color: theme === 'light' ? '#b45309' : '#f59e0b' }}>일부 기간</span>}
           </span>,
-          <span key={`${l.ticker}-p`} style={{ fontFamily: 'monospace', fontSize: 11, fontWeight: 700, textAlign: 'right', color: tone(l.tone) }}>{l.text}</span>,
-          <span key={`${l.ticker}-c`} className={sub} style={{ fontFamily: 'monospace', fontSize: 10, textAlign: 'right', ...subS }}>{l.contrib ?? '—'}</span>,
+          <span key={`${l.ticker}-p`} style={{ fontFamily: 'monospace', fontSize: 13, fontWeight: 700, textAlign: 'right', color: tone(l.tone) }}>{l.text}</span>,
+          <span key={`${l.ticker}-c`} className={sub} style={{ fontFamily: 'monospace', fontSize: 12, textAlign: 'right', ...subS }}>{l.contrib ?? '—'}</span>,
         ])}
       </div>
       {more > 0 && <div className={sub} style={{ fontSize: 10, marginTop: 2, ...subS }}>외 {more}종목</div>}
@@ -115,7 +124,7 @@ export default function PeriodReturnsChart({ data, market, nameOf, theme, compac
     return (
       <g transform={`translate(${x},${y})`}>
         <text dy={12} textAnchor="middle" fill={axis} fontSize={compact ? 10 : 11}>{r.label}</text>
-        {r.partial && <text dy={25} textAnchor="middle" fill={light ? '#b45309' : '#f59e0b'} fontSize={10}>진행 중</text>}
+        {r.partial && <text dy={25} textAnchor="middle" fill={light ? '#b45309' : '#f59e0b'} fontSize={10}>{currentPeriodLabel(data.interval)}</text>}
       </g>
     )
   }
@@ -131,23 +140,24 @@ export default function PeriodReturnsChart({ data, market, nameOf, theme, compac
   const renderTip = ({ active, payload }: { active?: boolean; payload?: { payload?: PeriodBarRow }[] }) => {
     const r = active ? payload?.[0]?.payload : undefined
     if (!r) return null
-    const dot = { mine: toneColor(toneOf(r.mine), 'dark'), b0: benchBarColors('dark').b0, b1: benchBarColors('dark').b1 }
+    const P = tipPalette(theme)
+    const dot = { mine: toneColor(toneOf(r.mine), theme), b0: benchBarColors(theme).b0, b1: benchBarColors(theme).b1 }
     return (
-      <div style={{ background: '#0b1220', border: '1px solid #1e2d40', borderRadius: 4, padding: '8px 10px', fontSize: 12, minWidth: 200, maxWidth: 300 }}>
+      <div style={{ background: P.bg, border: `1px solid ${P.border}`, borderRadius: 4, padding: '10px 12px', fontSize: 13, minWidth: 220, maxWidth: 320 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, marginBottom: 2 }}>
-          <span style={{ color: '#e2e8f0', fontWeight: 700 }}>{r.label}</span>
-          {r.partial && <span style={{ color: '#f59e0b', fontSize: 10 }}>진행 중</span>}
+          <span style={{ color: P.fg, fontWeight: 700, fontSize: 14 }}>{r.label}</span>
+          {r.partial && <span style={{ color: theme === 'light' ? '#b45309' : '#f59e0b', fontSize: 12 }}>{currentPeriodLabel(data.interval)}</span>}
         </div>
-        <div style={{ color: '#94a3b8', fontSize: 10, marginBottom: 6 }}>{periodRangeText(r)}</div>
+        <div style={{ color: P.sub, fontSize: 12, marginBottom: 6 }}>{periodRangeText(r)}</div>
         {periodTooltipLines(r, bench).map(l => (
           <div key={l.key} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, marginTop: 2 }}>
-            <span style={{ color: '#cbd5e1', fontSize: 11 }}>
+            <span style={{ color: P.mid, fontSize: 13 }}>
               <span style={{ color: dot[l.key], marginRight: 4 }}>■</span>{l.name}
             </span>
-            <span style={{ fontFamily: 'monospace', fontWeight: 700, color: toneColor(l.tone, 'dark') }}>{l.text}</span>
+            <span style={{ fontFamily: 'monospace', fontSize: 13, fontWeight: 700, color: toneColor(l.tone, theme) }}>{l.text}</span>
           </div>
         ))}
-        <TickerRows row={r} market={market} nameOf={nameOf} limit={TIP_PERIOD_TICKERS_LIMIT.desktop} theme="dark" />
+        <TickerRows row={r} market={market} nameOf={nameOf} limit={TIP_PERIOD_TICKERS_LIMIT.desktop} theme={theme} />
       </div>
     )
   }
@@ -164,6 +174,7 @@ export default function PeriodReturnsChart({ data, market, nameOf, theme, compac
           </span>
           <span className="text-[#e2e8f0] font-semibold">내 보유 종목</span>
         </span>
+        <span className="text-[#64748b]">벤치마크</span>
         {bench.map((b, i) => (
           <span key={b.symbol} className="inline-flex items-center gap-1.5 whitespace-nowrap">
             <span aria-hidden className="inline-block h-2.5 w-2.5" style={{ background: i === 0 ? bc.b0 : bc.b1 }} />

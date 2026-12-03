@@ -65,9 +65,9 @@ export function benchBarColors(theme: 'light' | 'dark'): { b0: string; b1: strin
 export type CurveRange = '1M' | '3M' | '1Y' | 'ALL'
 
 export const CURVE_RANGES: { key: CurveRange; label: string; title: string }[] = [
-  { key: '1M', label: '1M', title: '최근 1개월' },
-  { key: '3M', label: '3M', title: '최근 3개월' },
-  { key: '1Y', label: '1Y', title: '최근 1년' },
+  { key: '1M', label: '1달', title: '최근 1개월' },
+  { key: '3M', label: '3달', title: '최근 3개월' },
+  { key: '1Y', label: '1년', title: '최근 1년' },
   { key: 'ALL', label: '전체', title: '첫 거래일부터' },
 ]
 
@@ -417,6 +417,11 @@ export function barScale(rows: readonly Pick<PeriodBarRow, 'mine' | 'b0' | 'b1'>
 /** 세로축 범위만 (`barScale().domain`). */
 export const barDomain = (rows: readonly Pick<PeriodBarRow, 'mine' | 'b0' | 'b1'>[]): [number, number] =>
   barScale(rows).domain
+
+/** 진행 중인 기간의 이름 — 막대 축·툴팁에 '진행 중' 대신 쓴다 (운영자 지시 2026-12-04). */
+export function currentPeriodLabel(interval: string | undefined): string {
+  return ({ '1w': '이번 주', '1m': '이번 달', '3m': '이번 분기', '6m': '이번 반기' } as Record<string, string>)[interval ?? ''] ?? '진행 중'
+}
 
 /** 기간 표기 — '2026-10-01 ~ 2026-10-31', 진행 중이면 '2026-12-01 ~ 오늘 (진행 중)'. */
 export function periodRangeText(row: Pick<PeriodBarRow, 'start' | 'end' | 'partial'>): string {

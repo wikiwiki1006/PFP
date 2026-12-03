@@ -315,3 +315,14 @@ describe('종목별 툴팁', () => {
     assert.deepEqual([z.name, z.text, z.tone, z.contrib], ['Z', '—', 'na', null])
   })
 })
+
+describe('currentPeriodLabel — 진행 중 기간 이름 (운영자 지시 2026-12-04)', () => {
+  test('간격마다 이번 주·달·분기·반기, 모르는 간격은 진행 중', async () => {
+    const C = await import('../../src/lib/portfolioCharts.ts')
+    assert.equal(C.currentPeriodLabel('1w'), '이번 주')
+    assert.equal(C.currentPeriodLabel('1m'), '이번 달')
+    assert.equal(C.currentPeriodLabel('3m'), '이번 분기')
+    assert.equal(C.currentPeriodLabel('6m'), '이번 반기')
+    assert.equal(C.currentPeriodLabel(undefined), '진행 중')
+  })
+})

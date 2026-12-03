@@ -192,48 +192,43 @@ export default function HoldingReturnChart({
       const p = byDate.get(day)
       if (!p) return null
       const s = curvePointSummary(p, market)
+      // 글자 크기: 운영자 지시(2026-12-04) — 작아서 안 보였다. 평가액·매입원가·종목별 평가액·비중은 뺐다.
       let h = `<div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:4px">` +
-        `<span style="color:#cbd5e1;font-size:11px">${esc(s.date)}</span>` +
-        `<span style="font-family:monospace;font-weight:700;color:${tipTone(s.tone)}">${esc(s.pct)}</span></div>`
+        `<span style="color:#cbd5e1;font-size:13px">${esc(s.date)}</span>` +
+        `<span style="font-family:monospace;font-size:15px;font-weight:700;color:${tipTone(s.tone)}">${esc(s.pct)}</span></div>`
       const ext = afterHoursLabel(p.session)
-      if (ext) h += `<div style="color:#f59e0b;font-size:10px;margin-bottom:4px">${esc(ext.text)} · ${p.session === 'pre' ? '장 시작 전' : '장 마감 뒤'} 체결 (정규장 종가 아님)</div>`
+      if (ext) h += `<div style="color:#f59e0b;font-size:12px;margin-bottom:4px">${esc(ext.text)} · ${p.session === 'pre' ? '장 시작 전' : '장 마감 뒤'} 체결 (정규장 종가 아님)</div>`
       if (!s.held) {
-        h += `<div style="font-size:10px;color:#94a3b8">이날은 보유 종목이 없어요</div>`
-      } else if (s.value || s.cost) {
-        h += `<div style="display:flex;justify-content:space-between;gap:12px;font-size:10px;color:#94a3b8">` +
-          `<span>평가액 <b style="font-family:monospace;color:#e2e8f0">${esc(s.value ?? '—')}</b></span>` +
-          `<span>매입원가 <b style="font-family:monospace;color:#e2e8f0">${esc(s.cost ?? '—')}</b></span></div>`
+        h += `<div style="font-size:12px;color:#94a3b8">이날은 보유 종목이 없어요</div>`
       }
-      // 그날 보유 종목별 — 이름 · 평가손익률 · 평가액 · 비중 (평가액 큰 순)
+      // 그날 보유 종목별 — 이름 · 평가손익률 (평가액 큰 순)
       const hold = pointHoldingLines(p, holdingTickers, market, nameOf, { limit: holdLimit })
       if (hold.lines.length) {
         h += `<div data-testid="tip-holdings" style="margin-top:6px;padding-top:6px;border-top:1px solid #1e2d40">` +
-          `<div style="display:flex;justify-content:space-between;font-size:10px;color:#94a3b8;margin-bottom:2px">` +
-          `<span>보유 종목 ${hold.total}</span><span>수익률 · 평가액 · 비중</span></div>` +
-          `<div style="display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;column-gap:8px;row-gap:1px;align-items:baseline">` +
+          `<div style="display:flex;justify-content:space-between;font-size:12px;color:#94a3b8;margin-bottom:3px">` +
+          `<span>보유 종목 ${hold.total}</span><span>수익률</span></div>` +
+          `<div style="display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:14px;row-gap:3px;align-items:baseline">` +
           hold.lines.map(l =>
-            `<span style="font-size:11px;color:#e2e8f0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(l.name)}</span>` +
-            `<span style="font-family:monospace;font-size:11px;font-weight:700;text-align:right;color:${tipTone(l.tone)}">${esc(l.pct)}</span>` +
-            `<span style="font-family:monospace;font-size:10px;text-align:right;color:#cbd5e1;white-space:nowrap">${esc(l.value)}${l.atCost ? '<span style="color:#64748b"> 원가</span>' : ''}</span>` +
-            `<span style="font-family:monospace;font-size:10px;text-align:right;color:#94a3b8">${esc(l.weight)}</span>`,
+            `<span style="font-size:13px;color:#e2e8f0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(l.name)}</span>` +
+            `<span style="font-family:monospace;font-size:13px;font-weight:700;text-align:right;color:${tipTone(l.tone)}">${esc(l.pct)}</span>`,
           ).join('') + `</div>` +
-          (hold.more ? `<div style="font-size:10px;color:#94a3b8;margin-top:2px">외 ${hold.more}종목</div>` : '') +
+          (hold.more ? `<div style="font-size:12px;color:#94a3b8;margin-top:3px">외 ${hold.more}종목</div>` : '') +
           `</div>`
       }
       const list = byDay.get(day)
       if (list?.length) {
         h += `<div style="margin-top:6px;padding-top:6px;border-top:1px solid #1e2d40">` +
-          `<div style="font-size:10px;color:#94a3b8;margin-bottom:2px">이날 거래 ${list.length}건</div>` +
+          `<div style="font-size:12px;color:#94a3b8;margin-bottom:3px">이날 거래 ${list.length}건</div>` +
           tradeLines(list, market, nameOf).map(l => {
             const c = l.side === 'BUY' ? '#10b981' : '#ef4444'
             return `<div style="margin-top:4px">` +
               `<div style="display:flex;justify-content:space-between;gap:10px">` +
-              `<span style="color:${c};white-space:nowrap"><span style="font-size:9px">${l.side === 'BUY' ? '▲' : '▼'}</span> ` +
-              `<b style="font-size:11px;color:#e2e8f0">${esc(l.name)}</b> <span style="font-size:10px">${l.sideLabel}</span></span>` +
-              `<span style="font-family:monospace;font-size:11px;color:#e2e8f0;white-space:nowrap">${esc(l.amount)}</span></div>` +
-              `<div style="font-family:monospace;font-size:10px;color:#94a3b8">${esc(l.qtyPrice)}${l.when ? ` · ${esc(l.when)}` : ''}</div>` +
+              `<span style="color:${c};white-space:nowrap"><span style="font-size:11px">${l.side === 'BUY' ? '▲' : '▼'}</span> ` +
+              `<b style="font-size:13px;color:#e2e8f0">${esc(l.name)}</b> <span style="font-size:12px">${l.sideLabel}</span></span>` +
+              `<span style="font-family:monospace;font-size:13px;color:#e2e8f0;white-space:nowrap">${esc(l.amount)}</span></div>` +
+              `<div style="font-family:monospace;font-size:12px;color:#94a3b8">${esc(l.qtyPrice)}${l.when ? ` · ${esc(l.when)}` : ''}</div>` +
               (l.realized
-                ? `<div style="font-size:10px;color:#94a3b8">실현 <b style="font-family:monospace;color:${tipTone(l.realized.tone)}">${esc(l.realized.text)}</b></div>`
+                ? `<div style="font-size:12px;color:#94a3b8">실현 <b style="font-family:monospace;color:${tipTone(l.realized.tone)}">${esc(l.realized.text)}</b></div>`
                 : '') +
               `</div>`
           }).join('') + `</div>`
@@ -340,7 +335,7 @@ export default function HoldingReturnChart({
         <div ref={tipRef} data-testid="holding-return-tip" style={{
           position: 'absolute', display: 'none', zIndex: 5, pointerEvents: 'none',
           background: '#0b1220', border: '1px solid #1e2d40', borderRadius: 4,
-          padding: '8px 10px', fontSize: 12, minWidth: 190, maxWidth: 320,
+          padding: '10px 12px', fontSize: 13, minWidth: 200, maxWidth: 340,
         }} />
       </div>
       {pickedPoint && (
@@ -368,53 +363,43 @@ function HoldingDayPanel({ point, trades, holdingTickers, market, nameOf, theme,
   const tone = (t: Parameters<typeof toneColor>[0]) => toneColor(t, theme)
   return (
     <ChartDetailPanel testId="holding-day-panel" onClose={onClose} framed={false}
-      title={<span className="text-[13px] font-bold text-[#e2e8f0] whitespace-nowrap">{s.date}</span>}
-      aside={<span className="font-mono text-[14px] font-bold tabular-nums" style={{ color: tone(s.tone) }}>{s.pct}</span>}>
+      title={<span className="text-[14px] font-bold text-[#e2e8f0] whitespace-nowrap">{s.date}</span>}
+      aside={<span className="font-mono text-[16px] font-bold tabular-nums" style={{ color: tone(s.tone) }}>{s.pct}</span>}>
       {ext && (
-        <div className="text-[11px]" style={{ color: amber }}>
+        <div className="text-[12px]" style={{ color: amber }}>
           {ext.text} · {point.session === 'pre' ? '장 시작 전' : '장 마감 뒤'} 체결 (정규장 종가 아님)
         </div>
       )}
-      {!s.held ? (
-        <div className="text-[12px] text-[#94a3b8]">이날은 보유 종목이 없어요</div>
-      ) : (s.value || s.cost) && (
-        <div className="flex flex-nowrap justify-between gap-3 text-[11px] text-[#94a3b8]">
-          <span>평가액 <b className="font-mono text-[#e2e8f0]">{s.value ?? '—'}</b></span>
-          <span>매입원가 <b className="font-mono text-[#e2e8f0]">{s.cost ?? '—'}</b></span>
-        </div>
-      )}
+      {/* 평가액·매입원가·종목별 평가액·비중은 뺐다 — 글자가 작아 안 보였다 (운영자 지시 2026-12-04) */}
+      {!s.held && <div className="text-[13px] text-[#94a3b8]">이날은 보유 종목이 없어요</div>}
       {hold.lines.length > 0 && (
         <div data-testid="day-holdings" className="mt-2 border-t border-[#1e2d40] pt-1.5">
-          <div className="mb-0.5 flex justify-between text-[11px] text-[#94a3b8]">
-            <span>보유 종목 {hold.total}</span><span>수익률 · 평가액 · 비중</span>
+          <div className="mb-1 flex justify-between text-[12px] text-[#94a3b8]">
+            <span>보유 종목 {hold.total}</span><span>수익률</span>
           </div>
-          <div className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-baseline gap-x-2 gap-y-0.5">
+          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-4 gap-y-1">
             {hold.lines.map(l => [
-              <span key={`${l.ticker}-n`} className="truncate text-[12px] text-[#e2e8f0]">{l.name}</span>,
-              <span key={`${l.ticker}-p`} className="text-right font-mono text-[12px] font-bold tabular-nums" style={{ color: tone(l.tone) }}>{l.pct}</span>,
-              <span key={`${l.ticker}-v`} className="whitespace-nowrap text-right font-mono text-[11px] tabular-nums text-[#cbd5e1]">
-                {l.value}{l.atCost && <span className="text-[#64748b]"> 원가</span>}
-              </span>,
-              <span key={`${l.ticker}-w`} className="text-right font-mono text-[11px] tabular-nums text-[#94a3b8]">{l.weight}</span>,
+              <span key={`${l.ticker}-n`} className="truncate text-[14px] text-[#e2e8f0]">{l.name}</span>,
+              <span key={`${l.ticker}-p`} className="text-right font-mono text-[14px] font-bold tabular-nums" style={{ color: tone(l.tone) }}>{l.pct}</span>,
             ])}
           </div>
         </div>
       )}
       {trades.length > 0 && (
         <div data-testid="day-trades" className="mt-2 border-t border-[#1e2d40] pt-1.5">
-          <div className="text-[11px] text-[#94a3b8]">이날 거래 {trades.length}건</div>
+          <div className="text-[12px] text-[#94a3b8]">이날 거래 {trades.length}건</div>
           {tradeLines(trades, market, nameOf).map((l, i) => (
             <div key={i} className="mt-1.5">
               <div className="flex flex-nowrap justify-between gap-2.5">
                 <span className="min-w-0 truncate" style={{ color: tone(l.side === 'BUY' ? 'up' : 'down') }}>
-                  <span className="text-[9px]">{l.side === 'BUY' ? '▲' : '▼'}</span>{' '}
-                  <b className="text-[12px] text-[#e2e8f0]">{l.name}</b> <span className="text-[11px]">{l.sideLabel}</span>
+                  <span className="text-[11px]">{l.side === 'BUY' ? '▲' : '▼'}</span>{' '}
+                  <b className="text-[14px] text-[#e2e8f0]">{l.name}</b> <span className="text-[12px]">{l.sideLabel}</span>
                 </span>
-                <span className="whitespace-nowrap font-mono text-[12px] tabular-nums text-[#e2e8f0]">{l.amount}</span>
+                <span className="whitespace-nowrap font-mono text-[14px] tabular-nums text-[#e2e8f0]">{l.amount}</span>
               </div>
-              <div className="font-mono text-[11px] text-[#94a3b8]">{l.qtyPrice}{l.when ? ` · ${l.when}` : ''}</div>
+              <div className="font-mono text-[12px] text-[#94a3b8]">{l.qtyPrice}{l.when ? ` · ${l.when}` : ''}</div>
               {l.realized && (
-                <div className="text-[11px] text-[#94a3b8]">
+                <div className="text-[12px] text-[#94a3b8]">
                   실현 <b className="font-mono" style={{ color: tone(l.realized.tone) }}>{l.realized.text}</b>
                 </div>
               )}
