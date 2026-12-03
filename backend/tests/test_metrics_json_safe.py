@@ -43,59 +43,40 @@ def _prices(**cols) -> pd.DataFrame:
     return pd.DataFrame({k: v for k, v in cols.items()}, index=_DATES)
 
 
-def _flat(n: float) -> pd.Series:
-    return pd.Series([n] * len(_DATES), index=_DATES)
+_TRADES = [{"id": 1, "date": "2026-01-05", "ticker": "AAPL", "type": "ADD", "q": 10, "price": 100.0}]
 
 
-# (id, holdings, close_df, equity_curve)
+# (id, holdings, close_df, trade_log). 예전에는 넷째 칸이 자산곡선이었다 — 현금이 없어진 뒤
+# (2026-12-03) 지표는 원장(trade_log)으로 보유 종목 장부를 직접 만든다.
 _DEGENERATE = [
-    pytest.param(
-        _HOLDINGS, _prices(AAPL=[100.0] * 6), _flat(1000.0),
-        id="정상-대조군",
-    ),
-    pytest.param(
-        {}, _prices(AAPL=[100.0] * 6), _flat(0.0),
-        id="보유-없음",
-    ),
-    pytest.param(
-        _HOLDINGS, _prices(AAPL=[np.nan] * 6), _flat(0.0),
-        id="가격-전량-NaN",
-    ),
-    pytest.param(
-        _HOLDINGS, _prices(AAPL=[100.0] * 6),
-        pd.Series([0.0, 0.0, 0.0, 0.0, 0.0, 1000.0], index=_DATES),
-        id="곡선이-0에서-시작",
-    ),
-    pytest.param(
-        _HOLDINGS, _prices(AAPL=[100.0] * 6), _flat(0.0),
-        id="곡선-전량-0",
-    ),
-    pytest.param(
-        _HOLDINGS, _prices(AAPL=[100.0] * 6), _flat(float("nan")),
-        id="곡선-전량-NaN",
-    ),
+    pytest.param(_HOLDINGS, _prices(AAPL=[100.0, 101.0, 99.0, 102.0, 103.0, 104.0]), _TRADES,
+                 id="정상-대조군"),
+    pytest.param({}, _prices(AAPL=[100.0] * 6), [], id="보유-없음"),
+    pytest.param(_HOLDINGS, _prices(AAPL=[np.nan] * 6), _TRADES, id="가격-전량-NaN"),
+    pytest.param(_HOLDINGS, _prices(AAPL=[0.0] * 6), _TRADES, id="가격-0"),
+    pytest.param(_HOLDINGS, _prices(AAPL=[100.0] * 6), None, id="원장-모름"),
     pytest.param(
         {"AAPL": {"q": float("nan"), "avg": float("nan"), "sector": "Tech"}},
-        _prices(AAPL=[100.0] * 6), _flat(1000.0),
+        _prices(AAPL=[100.0] * 6),
+        [{**_TRADES[0], "q": float("nan"), "price": float("nan")}],
         id="보유-수량이-NaN",
     ),
     pytest.param(
         {"CASH": {"q": float("inf"), "avg": 1.0, "sector": "Cash"}},
-        _prices(AAPL=[100.0] * 6), _flat(1000.0),
-        id="현금이-inf",
+        _prices(AAPL=[100.0] * 6), [],
+        id="정리-전에-남은-현금행이-inf",
     ),
     pytest.param(
-        _HOLDINGS, _prices(AAPL=[100.0] * 6, **{"^VIX": [18.0] * 5 + [np.nan]}),
-        _flat(1000.0),
+        _HOLDINGS, _prices(AAPL=[100.0] * 6, **{"^VIX": [18.0] * 5 + [np.nan]}), _TRADES,
         id="VIX-마지막만-NaN",
     ),
 ]
 
 
-@pytest.mark.parametrize("holdings, close_df, equity", _DEGENERATE)
-def test_no_non_finite_float_in_metrics(holdings, close_df, equity):
+@pytest.mark.parametrize("holdings, close_df, trade_log", _DEGENERATE)
+def test_no_non_finite_float_in_metrics(holdings, close_df, trade_log):
     """퇴화 입력에서도 응답의 모든 float 이 유한해야 한다."""
-    metrics = calculate_metrics(holdings, close_df, equity)
+    metrics = calculate_metrics(holdings, close_df, trade_log=trade_log)
 
     bad = non_finite(metrics)
     assert not bad, (
@@ -106,8 +87,8 @@ def test_no_non_finite_float_in_metrics(holdings, close_df, equity):
     )
 
 
-@pytest.mark.parametrize("holdings, close_df, equity", _DEGENERATE)
-def test_metrics_is_clean_before_the_safety_net(holdings, close_df, equity):
+@pytest.mark.parametrize("holdings, close_df, trade_log", _DEGENERATE)
+def test_metrics_is_clean_before_the_safety_net(holdings, close_df, trade_log):
     """안전망 없이도 응답이 엄격한 JSON 이어야 한다.
 
     Starlette 의 기본 `JSONResponse` 는 `allow_nan=False` 라 NaN 이 있으면
@@ -118,7 +99,7 @@ def test_metrics_is_clean_before_the_safety_net(holdings, close_df, equity):
     훑기가 못 보는 형태 — 예를 들어 `float` 이 아닌데 직렬화 때 NaN 이 되는
     numpy 스칼라 — 가 들어와도 여기서 걸린다.
     """
-    metrics = calculate_metrics(holdings, close_df, equity)
+    metrics = calculate_metrics(holdings, close_df, trade_log=trade_log)
     try:
         JSONResponse(metrics)
     except ValueError as e:
@@ -165,7 +146,7 @@ def test_all_nan_vix_column_does_not_poison_the_response():
     metrics = calculate_metrics(
         _HOLDINGS,
         _prices(AAPL=[100.0] * 6, **{"^VIX": [np.nan] * 6}),
-        _flat(1000.0),
+        trade_log=_TRADES,
     )
 
     bad = non_finite(metrics)

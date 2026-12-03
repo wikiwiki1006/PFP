@@ -169,12 +169,13 @@ def test_portfolio_total_equals_sum_of_parts():
         {"AAA": [100.0, 110.0], "BBB": [50.0, 49.0]},
         index=pd.to_datetime(idx),
     )
+    # CASH 는 정리 전에 남은 옛 현금 행 — 현금 개념이 없어져(2026-12-03) 분모에 들지 않는다
     holdings = {"AAA": {"q": 10}, "BBB": {"q": 20}, "CASH": {"q": 1000.0}}
     val, pct, as_of = portfolio_daily_change(holdings, df, now=_et(2026, 8, 3, 8, 0))[:3]
 
     expected_val = 10 * (110.0 - 100.0) + 20 * (49.0 - 50.0)   # +100 - 20 = +80
     assert val == pytest.approx(expected_val, abs=0.01)
-    base = 10 * 100.0 + 20 * 50.0 + 1000.0                     # 1000 + 1000 + 1000
+    base = 10 * 100.0 + 20 * 50.0                              # 보유 종목 평가액만 (현금 없음)
     assert pct == pytest.approx(expected_val / base * 100, abs=0.01)
     assert as_of == pd.Timestamp("2026-07-31")
 

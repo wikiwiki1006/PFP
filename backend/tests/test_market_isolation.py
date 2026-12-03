@@ -5,7 +5,7 @@ DB 는 처음부터 market 컬럼으로 둘을 나눠 두었는데, 정작 저�
 쪽에서 market 을 넘기지 않는 곳이 많았다. 기본값이 "US" 라 한국 화면에서 한
 모든 편집이 조용히 미국 포트폴리오에 기록됐다. 실제로 겪은 것들:
 
-  · 한국에서 현금을 입금하면 미국 현금이 늘었다
+  · 한국에서 현금을 입금하면 미국 현금이 늘었다 (현금 개념은 2026-12-03 에 없어졌다)
   · 한국에서 "포트폴리오 새로 등록" 을 누르면 미국 보유 종목이 통째로 지워졌다
   · 한국 화면의 리포트·최적화가 미국 보유 종목을 읽었다
 
@@ -31,9 +31,8 @@ from backend.services import cash_ledger
     portfolio_repo.get_trade_log,
     portfolio_repo.add_trade,
     portfolio_repo.wipe_portfolio,
-    cash_ledger._adjust_cash,
-    cash_ledger._revert_cash_event,
     cash_ledger._recalculate_holding_from_trades,
+    cash_ledger.sync_holdings,
 ])
 def test_market_scoped_functions_accept_market(fn):
     assert "market" in inspect.signature(fn).parameters, (
@@ -90,17 +89,22 @@ def test_no_call_site_relies_on_the_default_market(call):
     )
 
 
-# ── 현금 원장 ────────────────────────────────────────────────────────────────
+# ── 현금은 없다 (운영자 결정 2026-12-03) ────────────────────────────────────────
+#
+# 예전 이 절은 '입금이 잔고를 움직인다' 를 쟀다. 현금 개념이 없어져 입출금은 거절된다 —
+# 한쪽 시장의 거절이 다른 시장에 무언가를 남기지 않는다는 것은 실DB 시험(test_ledger_writes ·
+# test_cash_is_refused_everywhere)이 잰다. 여기서는 거절 분기가 쓰기 경로마다 있는지만 본다.
 
-def test_cash_deposit_moves_the_balance():
-    """입금이 거래 이력에만 남고 잔고를 건드리지 않던 적이 있다."""
-    assert cash_ledger._cash_event_delta("DEPOSIT", 1000) == 1000
-    assert cash_ledger._cash_event_delta("WITHDRAW", 1000) == -1000
-
-
-def test_trade_handler_applies_cash_events():
-    """CASH 입출금 분기가 _add_trade_locked 안에 남아 있어야 한다."""
-    src = inspect.getsource(portfolio_router._add_trade_locked)
-    assert "_cash_event_delta(trade_type" in src, (
-        "CASH 입출금이 잔고에 반영되지 않으면 입금해도 0 원인 채 성공만 돌아온다"
+@pytest.mark.parametrize("fn", [
+    portfolio_router.add_trade_endpoint,
+    portfolio_router._add_trade_locked,
+    portfolio_router._update_trade_locked,
+    portfolio_router.update_holding,
+    portfolio_router.add_holding,
+    portfolio_router.setup_portfolio,
+])
+def test_every_write_path_refuses_cash(fn):
+    src = inspect.getsource(fn)
+    assert "_reject_cash(" in src, (
+        f"{fn.__qualname__} 가 현금(입출금·CASH 티커)을 거절하지 않는다 — 현금 개념이 없다"
     )

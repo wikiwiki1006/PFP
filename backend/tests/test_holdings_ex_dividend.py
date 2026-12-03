@@ -175,9 +175,9 @@ def test_endpoint_marks_us_row_on_its_ex_date(monkeypatch):
     fetched = _utc("2026-11-12T00:00:00")
     rows, seen = _endpoint_rows(
         monkeypatch, "US",
+        # 현금 행은 없다 (현금 개념 삭제 2026-12-03 — `portfolio_repo.get_holdings` 가 거른다)
         {"AAPL": {"q": 10, "avg": 100.0, "sector": "Tech"},
-         "MSFT": {"q": 5, "avg": 300.0, "sector": "Tech"},
-         "CASH": {"q": 1000.0}},
+         "MSFT": {"q": 5, "avg": 300.0, "sector": "Tech"}},
         {"AAPL": [270.0, 268.5], "MSFT": [500.0, 505.0]},
         ["2026-11-09", "2026-11-10"],
         entries={"AAPL": {"src": "fmp", "days": {"2026-11-10": 0.26}, "from": None, "fetched_at": fetched},
@@ -185,8 +185,8 @@ def test_endpoint_marks_us_row_on_its_ex_date(monkeypatch):
     assert rows["AAPL"]["as_of"] == "2026-11-10"
     assert rows["AAPL"]["ex_dividend"] is True and rows["AAPL"]["ex_dividend_amount"] == 0.26
     assert rows["MSFT"]["ex_dividend"] is False and rows["MSFT"]["ex_dividend_amount"] is None
-    assert rows["CASH"]["ex_dividend"] is None
-    assert seen == [["AAPL", "MSFT"]]            # CASH 는 묻지 않는다
+    assert set(rows) == {"AAPL", "MSFT"}
+    assert seen == [["AAPL", "MSFT"]]
 
 
 def test_endpoint_kr_row_unknown_is_null(monkeypatch):

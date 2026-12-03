@@ -520,7 +520,7 @@ def test_unreadable_news_time_is_none(raw):
 
 def _trade_years_ago(years: float) -> list[dict]:
     d = date.today() - timedelta(days=int(years * 365.25))
-    return [{"date": d.isoformat(), "ticker": "CASH", "type": "DEPOSIT", "q": 1000}]
+    return [{"date": d.isoformat(), "ticker": "AAPL", "type": "ADD", "q": 1, "price": 100}]
 
 
 @pytest.mark.parametrize("trades, expected", [
@@ -535,24 +535,27 @@ def test_price_period_is_capped_at_the_retention_window(trades, expected):
     assert _period_covering_first_trade(trades) == expected
 
 
-def test_equity_curve_replays_trades_older_than_the_window_onto_its_first_day():
-    """첫 거래가 보관 범위(5년)보다 앞이어도 첫 점의 보유·현금이 맞다.
+def test_the_book_replays_trades_older_than_the_window_before_its_first_day():
+    """첫 거래가 보관 범위(5년)보다 앞이어도 첫 점의 보유·원가가 맞다.
 
-    가격 프레임은 보관 범위 첫날부터다. build_equity_curve 는 그 앞의 거래를 첫
-    날짜에 몰아서 재생한다 — 입금 1000, 50에 10주 매수 → 첫 날 60이면 1100.
+    가격 프레임은 보관 범위 첫날부터다. 장부(`holdings_returns.build_book`)는 그 앞의 거래를 첫
+    날 전에 이미 있던 보유로 재생한다 — 50에 10주 매수 → 첫 날 60이면 평가액 600 · 원가 500 ·
+    평가손익률 +20%. 첫 날의 일별 수익률은 없다(전 세션 종가가 프레임 밖) — 7년 전 매수가를
+    첫 날 하루 수익으로 세지 않는다.
     """
-    from backend.services.portfolio_calculator import build_equity_curve
+    from backend.services import holdings_returns as hr
     old = (date.today() - timedelta(days=7 * 365)).isoformat()
-    log = [{"id": 1, "date": old, "ticker": "CASH", "type": "DEPOSIT", "q": 1000, "price": 1},
-           {"id": 2, "date": old, "ticker": "AAPL", "type": "BUY", "q": 10, "price": 50}]
+    log = [{"id": 2, "date": old, "ticker": "AAPL", "type": "BUY", "q": 10, "price": 50}]
     idx = pd.bdate_range(end=pd.Timestamp(date.today() - timedelta(days=30)), periods=3)
     close = pd.DataFrame({"AAPL": [60.0, 61.0, 62.0]}, index=idx)
-    holdings = {"AAPL": {"q": 10, "avg": 50}, "CASH": {"q": 500}}
 
-    curve = build_equity_curve(holdings, log, close, market="US")
+    book = hr.build_book(log, close, market="US")
 
-    assert curve.iloc[0] == pytest.approx(1100.0)
-    assert curve.iloc[-1] == pytest.approx(1120.0)
+    assert book.market_value[0] == pytest.approx(600.0) and book.cost_basis[0] == pytest.approx(500.0)
+    assert book.return_pct[0] == pytest.approx(20.0)
+    assert book.daily_return[0] is None
+    assert book.market_value[-1] == pytest.approx(620.0)
+    assert book.daily_return[1] == pytest.approx(61.0 / 60.0 - 1)
 
 
 def _universe(monkeypatch, row):

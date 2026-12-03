@@ -37,6 +37,7 @@ from backend.services import ai_analysis
 _HOLDINGS = {
     "AAPL": {"q": 10, "avg": 200.0, "sector": "Tech"},
     "MSFT": {"q": 5,  "avg": 400.0, "sector": "Tech"},
+    # 정리 전에 남은 옛 현금 행 — 현금 개념이 없어져(2026-12-03) 합계에도 프롬프트에도 들어가지 않는다
     "CASH": {"q": 1000.0},
 }
 _AAPL = {"price": 231.0, "chg_pct": 1.0, "pnl_pct": 15.5, "pos_val": 2310.0, "day_pnl": 20.0}
@@ -54,9 +55,9 @@ def _brief(price_data: dict) -> str:
 
 def _total_line(text: str) -> str:
     for line in text.splitlines():
-        if "총자산" in line:
+        if "보유 평가액" in line:
             return line.strip()
-    raise AssertionError(f"총자산 줄이 없다:\n{text[:400]}")
+    raise AssertionError(f"보유 평가액 줄이 없다:\n{text[:400]}")
 
 
 # ── 이미 지키고 있는 것 — 되돌아가지 않게 고정한다 ──────────────────────────────
@@ -68,9 +69,11 @@ def test_full_data_does_produce_a_total():
     합계를 안 내는 것이 목적이 아니라, **부분 합을 전체로 적지 않는 것**이
     목적이다.
     """
-    line = _total_line(_brief({"AAPL": _AAPL, "MSFT": _MSFT}))
+    text = _brief({"AAPL": _AAPL, "MSFT": _MSFT})
+    line = _total_line(text)
 
-    assert "$5,410.00" in line, f"주식 평가액 합계가 없다: {line}"
+    assert "$4,410.00" in line, f"보유 평가액 합계가 없다: {line}"
+    assert "CASH" not in text and "현금 $" not in text, "현금이 프롬프트에 남았다 — 현금 개념이 없다"
     assert "$30.00" in line, f"오늘 손익 합계가 없다: {line}"
     assert _CANNOT_SUM not in line, f"데이터가 다 있는데 합산 불가로 적었다: {line}"
 

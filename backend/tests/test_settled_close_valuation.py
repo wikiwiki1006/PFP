@@ -14,7 +14,7 @@
   · `settled_closes` — 한국은 공식 종가 기록의 날짜, 미국은 확정 뒤 기록된 스냅샷만
   · 결과는 60초 동안 나눠 쓴다
   · 한국 포트폴리오 프레임에는 ^VIX 가 없고, 다른 시장 종목은 새 날짜 행을 만들지 못한다
-  · 1DAY 분모는 전 세션 뒤의 입출금을 되돌린다 (입금·출금 둘 다)
+  · 1DAY 분모: 전 세션 마감 전 날짜의 매매는 그 마감 보유에 이미 있다
 DB·네트워크 없이 잰다.
 """
 from __future__ import annotations
@@ -205,42 +205,25 @@ def test_get_settled_closes_without_db_is_empty(monkeypatch):
     assert lp._get_settled_closes([KR]) == {}
 
 
-# ── 1DAY 분모: 입출금은 성과가 아니다 ─────────────────────────────────────────
+# ── 1DAY 분모: 전 세션 마감 전의 기록은 그 마감 보유에 이미 있다 ───────────────
+#
+# 예전 이 절은 '전 세션 뒤의 입출금을 분모에서 되돌린다' 를 쟀다 — 현금 개념이 없어지면서
+# (운영자 결정 2026-12-03) 입출금 시험은 지웠고, 남는 질문은 매매의 경계뿐이다.
 
 def _one_day():
     raw = pd.DataFrame({KR: [100_000.0, 99_000.0]}, index=[MON, TUE])
-    holdings = {KR: {"q": 100}, "CASH": {"q": 1_000_000.0}}
+    holdings = {KR: {"q": 100}}
     return raw, holdings
 
 
-@pytest.mark.parametrize("flow", [
-    {"date": "2026-11-24", "ticker": "CASH", "type": "WITHDRAW", "q": 500_000.0},
-    {"date": "2026-11-25", "ticker": "CASH", "type": "DEPOSIT", "q": 10_000_000_000_000.0},
-])
-def test_today_flows_do_not_move_the_one_day_percentage(flow, monkeypatch):
+def test_trades_on_or_before_the_previous_close_stay_in_the_denominator(monkeypatch):
     monkeypatch.setattr(mc, "last_completed_kr_session", lambda now=None: TUE.date())
     raw, holdings = _one_day()
-    with _at(NIGHT_KST):
-        before = ps.portfolio_daily_change(holdings, raw, trade_log=[])
-        delta = flow["q"] if flow["type"] == "DEPOSIT" else -flow["q"]
-        after_holdings = {**holdings, "CASH": {"q": holdings["CASH"]["q"] + delta}}
-        after = ps.portfolio_daily_change(after_holdings, raw, trade_log=[flow])
-    assert before.chg_val == after.chg_val == -100_000.0
-    assert after.chg_pct == before.chg_pct, (before.chg_pct, after.chg_pct)
-    # 원장을 안 주면 예전처럼 지금 현금 — 그래서 움직였다
-    old = ps.portfolio_daily_change(after_holdings, raw)
-    assert old.chg_pct != before.chg_pct
-
-
-def test_flows_on_or_before_the_previous_close_stay_in_the_denominator(monkeypatch):
-    monkeypatch.setattr(mc, "last_completed_kr_session", lambda now=None: TUE.date())
-    raw, holdings = _one_day()
-    log = [{"date": "2026-11-23", "ticker": "CASH", "type": "DEPOSIT", "q": 1_000_000.0},
-           {"date": "2026-01-02", "ticker": "CASH", "type": "DEPOSIT", "q": 5_000.0},
-           # 전 세션(11-23) 날짜의 매매 — 그 마감에 이미 들어 있다. (2026-11-30 정의 변경: 세션
-           # 당일(11-24) 매매는 체결가로 1DAY 에 들어가므로 이 시험의 '아무것도 안 바뀐다' 와 맞지 않는다)
+    # 전 세션(11-23) 날짜의 매매 — 그 마감에 이미 들어 있다. (2026-11-30 정의 변경: 세션
+    # 당일(11-24) 매매는 체결가로 1DAY 에 들어가므로 이 시험의 '아무것도 안 바뀐다' 와 맞지 않는다)
+    log = [{"date": "2026-01-02", "ticker": KR, "type": "ADD", "q": 99, "price": 90_000.0},
            {"date": "2026-11-23", "ticker": KR, "type": "ADD", "q": 1, "price": 99_000.0}]
     with _at(NIGHT_KST):
         a = ps.portfolio_daily_change(holdings, raw, trade_log=log)
         b = ps.portfolio_daily_change(holdings, raw, trade_log=[])
-    assert a.chg_pct == b.chg_pct
+    assert a.chg_pct == b.chg_pct == pytest.approx(-1.0)

@@ -244,13 +244,13 @@ END $$;
 
 -- 거래 행의 출처 표식 (2026-11-27). 서버가 만든 행을 **메모 문자열이 아니라** 이 값으로
 -- 알아본다 — 메모는 사용자가 고칠 수 있고, 사용자가 같은 글자를 직접 쓸 수도 있다.
---   'user'          사용자 입력으로 생긴 행 (매수·매도·입출금·✎ 정정·/setup 의 매수)
---   'registration'  보유 등록의 현금 중립 짝 (POST /holdings/{티커} 의 입금 + 매수)
+--   'user'          사용자 입력으로 생긴 행 (매수·매도·✎ 정정·/setup 의 매수)
+--   'registration'  보유 등록 매수 (POST /holdings/{티커}) — 체결이 아니라 기록이다 (holdings_returns)
 --   'reconcile'     옛 계정 정합화 (`cash_ledger.reconciliation_records`)
---   'seed'          /setup 의 최초 입금 + 그 입금이 함께 치른 이른 매수 (routers/portfolio `_is_seed_row`
---                   · `_is_early_buy`). 이 값이 생기기 전 'user' 로 남은 개발 DB 행은
---                   scripts/mark_seed_origin.py 가 고친다
---   NULL            표식이 생기기 전의 행 — 읽는 쪽이 메모로 판정한다 (price_series)
+--   'seed'          예전 /setup 최초 입금이 함께 치른 이른 매수 — 현금 삭제(2026-12-03) 뒤 새로 만들지
+--                   않는다. 남은 행은 보통 매수와 같다
+--   NULL            표식이 생기기 전의 행
+-- 현금 행(CASH 입출금)과 그 표식은 아래 `purge_cash_records` 가 지운다.
 ALTER TABLE trade_log ADD COLUMN IF NOT EXISTS origin TEXT;
 
 -- 시장 가격 캐시 (일별 종가) — 공통 데이터
@@ -429,8 +429,80 @@ CREATE INDEX IF NOT EXISTS idx_anon_rate_limit_bucket_time
 """
 
 
+# ── 현금 기록 정리 (운영자 결정 2026-12-03 — 현금 개념 삭제) ─────────────────────
+#
+# 입금·출금·현금 잔고가 없어졌다. 남은 현금 기록을 지운다. **어떤 행이 '현금 전용' 인가** 는
+# 옛 재생 규칙(`cash_ledger.replay_ledger`, 2026-12-02 판)에서 그대로 읽었다:
+#   · 티커가 CASH 인 행은 유형과 출처에 상관없이 현금만 움직였다 — 재생이 `if t == "CASH": … continue`
+#     로 보유 계산 전에 빠져나갔다. 사용자 입출금 · /setup 시드 입금(origin 'seed') · 보유 등록 짝
+#     입금('registration') · 현금만 맞추던 '원장 정정'(origin 'reconcile', 메모 '원장 정정') 이 전부 여기다.
+#   · '원장 정정' 중 **종목 행**(유형 ADJUST, 메모 '원장 정정 — 기존 보유값 유지')은 수량·원가를
+#     옮긴다 — 지우면 보유가 바뀐다. 남긴다. ADD/SOLD 는 현금과 보유를 같이 움직였다 — 보유 쪽만
+#     남으면 되므로 남긴다.
+#   · holdings 의 CASH 행은 현금 잔고 캐시였다.
+# 티커 비교는 재생의 정규화(`str.upper().strip()`)와 같은 모양으로 — 앞뒤 공백·탭·줄바꿈을 걷고
+# 대문자로 (`portfolio_repo.CASH_ROW_SQL`). 지우기 전후 모든 사용자의 보유(수량·원가)가 같은 것은
+# backend/tests/test_cash_purge.py 가 실DB(개발 브랜치)에서 트랜잭션 안에서 지워 보고 대조한다.
+#
+# 지우기 전에 한 가지를 옮긴다: 표식(origin)이 생기기 전의 **보유 등록 매수**는 같은 날·같은 금액의
+# '{티커} 보유 등록' 입금과 짝이어야 등록으로 읽혔다 (price_series 의 옛 `_registration_pairs`).
+# 입금이 지워지면 짝을 다시 찾을 수 없으므로 그 매수에 origin='registration' 을 먼저 단다 — 등록은
+# '이미 갖고 있다' 는 신고라 그날 평단→종가 차이를 하루 수익으로 세지 않는다 (`holdings_returns`).
+# 최초 입금에 포함됐던 이른 매수의 메모 꼬리표('최초 입금에 포함')도 뗀다 — 가리키던 입금이 없다.
+#
+# 멱등이다: 두 번째부터는 모든 문장이 0행이다. `_DDL` 과 따로 둔 이유: pytest 의 conftest 는 `_DDL`
+# 을 여러 창이 함께 쓰는 개발 브랜치에 적용한다 — 데이터 삭제가 거기 섞이면 테스트 한 번에 공유 DB 의
+# 기록이 사라진다. 앱 기동(`init_schema`)은 둘 다 돌린다.
+
+def _cash_purge_statements() -> list[tuple[str, str]]:
+    from backend.db.portfolio_repo import CASH_ROW_SQL
+    cash = CASH_ROW_SQL
+    d_cash = CASH_ROW_SQL.replace("ticker", "d.ticker")
+    b_cash = CASH_ROW_SQL.replace("ticker", "b.ticker")
+    suffix = " 보유 등록"
+    return [
+        ("registration_marked", f"""
+            UPDATE trade_log b SET origin = 'registration'
+             WHERE b.origin IS NULL
+               AND upper(btrim(b.trade_type)) IN ('ADD', 'BUY')
+               AND NOT ({b_cash})
+               AND EXISTS (
+                   SELECT 1 FROM trade_log d
+                    WHERE d.user_id = b.user_id AND d.market = b.market
+                      AND d.trade_date = b.trade_date
+                      AND {d_cash}
+                      AND upper(btrim(d.trade_type)) = 'DEPOSIT'
+                      AND d.origin IS NULL
+                      AND btrim(d.memo) LIKE '%{suffix}'
+                      AND upper(btrim(left(btrim(d.memo), -{len(suffix)})))
+                          = upper(btrim(b.ticker))
+                      AND abs(d.qty - b.qty * b.price)
+                          <= CASE WHEN b.market = 'KR' THEN 0.5 ELSE 0.005 END)
+        """),
+        ("early_tag_removed", f"""
+            UPDATE trade_log
+               SET memo = NULLIF(btrim(replace(replace(memo, ' · 최초 입금에 포함', ''),
+                                               '최초 입금에 포함', '')), '')
+             WHERE memo LIKE '%최초 입금에 포함%'
+               AND (origin IS NULL OR origin = 'seed')
+               AND NOT ({cash})
+        """),
+        ("cash_trades_deleted", f"DELETE FROM trade_log WHERE {cash}"),
+        ("cash_holdings_deleted", f"DELETE FROM holdings WHERE {cash}"),
+    ]
+
+
+def purge_cash_records(cur) -> dict[str, int]:
+    """현금 기록을 지운다 (위 설명). 문장별 행 수를 돌려준다 — 커밋은 호출자가 한다."""
+    counts: dict[str, int] = {}
+    for name, sql in _cash_purge_statements():
+        cur.execute(sql)
+        counts[name] = cur.rowcount
+    return counts
+
+
 def init_schema() -> bool:
-    """DDL 실행 (멱등). 기동할 때마다 돌아도 안전하다.
+    """DDL 실행 (멱등) + 현금 기록 정리 (멱등). 기동할 때마다 돌아도 안전하다.
 
     **적용됐는지를 반환한다.** 예전에는 반환값이 없고 예외를 삼켜서, 불러도
     적용 여부를 알 수 없었다 — 실패해도 앱은 정상 기동하고 로그 한 줄만
@@ -439,7 +511,9 @@ def init_schema() -> bool:
     specification`), 증상은 한참 뒤에 "저장이 안 된다" 로 나타난다. §1.3(c) 다.
 
     지금도 예외를 올리지는 않는다 — 기동을 막으면 DB 순단 한 번에 배포가
-    멈춘다. 대신 호출자가 실패를 **볼 수 있게** 한다.
+    멈춘다. 대신 호출자가 실패를 **볼 수 있게** 한다. 현금 정리는 DDL 과 다른
+    트랜잭션이다 — 정리가 실패해도 스키마는 적용된 채로 남고 False 를 준다. 그동안
+    남은 현금 행은 읽기(`portfolio_repo`)가 거르므로 화면·계산에 나오지 않는다.
     """
     if not is_available():
         logger.error("DB 미연결 — 스키마를 적용하지 못했다")
@@ -449,7 +523,16 @@ def init_schema() -> bool:
             with conn.cursor() as cur:
                 cur.execute(_DDL)
         logger.info("DB 스키마 초기화 완료")
-        return True
     except Exception as e:
         logger.error(f"스키마 초기화 오류: {e}")
+        return False
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                counts = purge_cash_records(cur)
+        if any(counts.values()):
+            logger.warning("현금 기록 정리 (운영자 결정 2026-12-03): %s", counts)
+        return True
+    except Exception as e:
+        logger.error(f"현금 기록 정리 실패 — 남은 현금 행은 읽기에서 거른다: {e}")
         return False

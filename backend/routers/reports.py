@@ -297,7 +297,7 @@ def daily_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depe
     holdings = get_holdings(uid, market=market)
     # 보유 주식이 없는 것은 실패가 아니라 정상 상태다 (§2.3, 운영자 결정 2026-11-23).
     # 400 대신 200 + is_empty 로 답하고 잡을 만들지 않는다 — 브리핑할 종목이 없으면
-    # 모델 호출(비용)도 없다. 현금만 있는 포트폴리오도 같다.
+    # 모델 호출(비용)도 없다.
     if not any(t != "CASH" for t in holdings):
         return {"job_id": None, "is_empty": True,
                 "detail": "보유 종목이 없어 브리핑할 내용이 없습니다. 종목을 추가한 뒤 다시 시도해 주세요."}

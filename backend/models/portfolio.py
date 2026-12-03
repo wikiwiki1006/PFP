@@ -11,7 +11,7 @@ class HoldingItem(BaseModel):
     prev_eps: float = Field(default=0.0)
     cur_eps: float = Field(default=0.0)
     earn_date: str = Field(default="N/A", description="다음 실적 발표일")
-    date: Optional[str] = Field(default=None, description="CASH 최초 입금 날짜 (YYYY-MM-DD)")
+    date: Optional[str] = Field(default=None, description="보유 등록 날짜 (YYYY-MM-DD) — 없으면 시장 기준 오늘")
 
 
 # Holdings · TradeType · TradeRecord 도 지웠다. 셋 다 미사용이다.
@@ -33,7 +33,7 @@ class UpdateHoldingRequest(BaseModel):
     q: float
     avg: float
     sector: Optional[str] = None
-    date: Optional[str] = None   # CASH DEPOSIT/WITHDRAW 날짜 (YYYY-MM-DD)
+    # `date`(현금 입출금 날짜)는 지웠다 — 현금 개념이 없다 (운영자 결정 2026-12-03).
 
 
 # PortfolioMetrics · EquityCurvePoint · HoldingDetail 을 지웠다.
@@ -55,7 +55,7 @@ class SetupHolding(BaseModel):
     """최초 등록 시 입력하는 보유 종목 한 줄."""
     ticker: str
     q:      float
-    price:  float          # 매수 단가 (USD)
+    price:  float          # 매수 단가 (그 시장 통화)
     date:   str            # 매수일 YYYY-MM-DD
 
 
@@ -63,7 +63,7 @@ class PortfolioSetupRequest(BaseModel):
     """포트폴리오 최초 등록 / 새로 등록.
 
     replace=True 면 기존 보유·거래 이력을 모두 지우고 새로 만든다.
+    현금 입력(`cash`)은 없다 — 현금 개념 삭제 (운영자 결정 2026-12-03). 보내도 읽지 않는다.
     """
     holdings: list[SetupHolding] = []
-    cash:     float = 0.0        # 현재 현금 잔고 (USD)
     replace:  bool = False

@@ -10,6 +10,9 @@ QA 에서 본 것:
   · 미국 브리핑이 '11월 30일 나스닥 +2.31% 반등' 을 근거로 썼다 (기준 세션 뒤 날짜).
   · 한국 브리핑 출처가 '연합뉴스 계열' · '국내 경제지'.
   · '현금 … 활용한 AAPL 단기 모멘텀 추가 편입 … 을 검토할 시점이다' 같은 직접 권유.
+
+현금 개념은 2026-12-03 에 없어졌다 — 보유·합계·프롬프트에 현금이 없고, 1일 손익률의 분모는
+전 세션 마감 **보유 종목** 평가액(+ 그날 매수 금액)이다 (`price_series.portfolio_daily_change`).
 """
 from __future__ import annotations
 
@@ -46,9 +49,7 @@ def _t(i, d, ticker, typ, q, price=1.0, origin="user"):
 
 def _replayed(log, market, sector="Tech"):
     st = cl.replay_ledger(log, market)
-    out = {t: {"q": p.qty, "avg": p.avg, "sector": sector} for t, p in st.held().items()}
-    out["CASH"] = {"q": float(cl.round_cash(st.cash, market)), "avg": 1.0}
-    return out
+    return {t: {"q": p.qty, "avg": p.avg, "sector": sector} for t, p in st.held().items()}
 
 
 def _frame(monkeypatch, cols: dict, dates: list[str]):
@@ -61,7 +62,6 @@ def _frame(monkeypatch, cols: dict, dates: list[str]):
 
 US_NOW = datetime(2026, 11, 30, 0, 52, tzinfo=ET)
 US_LOG = [
-    _t(130, "2026-09-02", "CASH", "DEPOSIT", 7_132, origin="seed"),
     _t(131, "2026-09-02", "AAPL", "ADD", 10, 210.5),
     _t(132, "2026-09-15", "MSFT", "ADD", 5, 405.25),
     _t(150, "2026-11-30", "AAPL", "SOLD", 2, 360.0),
@@ -71,7 +71,7 @@ US_COLS = {"AAPL": [355.58, 358.54], "MSFT": [489.93, 492.85], "NVDA": [149.29, 
            "SPY": [680.0, 691.0], "^VIX": [28.3, 23.81], "^TNX": [4.85, 4.94]}
 US_DATES = ["2026-11-25", "2026-11-27"]                       # 11-26 추수감사절 휴장
 US_CHG = 10 * (358.54 - 355.58) + 5 * (492.85 - 489.93)       # 11-27 보유: AAPL 10 · MSFT 5
-US_PCT = US_CHG / (10 * 355.58 + 5 * 489.93 + 3_000.75) * 100
+US_PCT = US_CHG / (10 * 355.58 + 5 * 489.93) * 100
 
 
 def test_us_brief_uses_the_holdings_at_the_session_close(monkeypatch):
@@ -82,14 +82,14 @@ def test_us_brief_uses_the_holdings_at_the_session_close(monkeypatch):
     assert pd_["__session"] == "2026-11-27"
     assert "NVDA" not in pd_, "세션 뒤에 산 종목이 그 세션 브리핑에 들어갔다"
     assert pd_["AAPL"]["qty"] == 10 and pd_["MSFT"]["qty"] == 5
-    assert pd_["__cash"] == pytest.approx(3_000.75)
+    assert "__cash" not in pd_
     # 합계는 화면 1DAY 카드와 같은 정의 — 예전 '+$43.04 (약 +0.73%)'
     assert pd_["__pnl"]["val"] == pytest.approx(US_CHG, abs=0.01)
     assert pd_["__pnl"]["pct"] == pytest.approx(US_PCT, abs=1e-3)
 
     p = dr._build_prompt(now_h, pd_, {}, "US")
     assert f"전일 총 P&L: +${US_CHG:,.2f} ({US_PCT:+.2f}%" in p
-    assert "현금: $3,000.75" in p
+    assert "현금:" not in p, "현금 줄이 프롬프트에 남았다 — 현금 개념이 없다"
     assert "NVDA" not in p.split("=== 관련 뉴스 ===")[0]
 
 
@@ -107,7 +107,6 @@ def test_us_brief_without_the_ledger_keeps_the_old_contract(monkeypatch):
 HY, SS = "000660.KS", "005930.KS"
 KR_NOW = datetime(2026, 11, 30, 12, 0, tzinfo=KST)
 KR_LOG = [
-    _t(133, "2026-09-01", "CASH", "DEPOSIT", 2_874_567, origin="seed"),
     _t(134, "2026-09-01", SS, "ADD", 20, 55_000),
     _t(135, "2026-09-10", HY, "ADD", 3, 180_000),
     _t(137, "2026-11-30", SS, "SOLD", 5, 190_000),
@@ -126,7 +125,8 @@ def test_kr_brief_uses_the_session_quantity(monkeypatch):
     assert pd_[SS]["qty"] == 20
     want = 3 * (1_110_000 - 1_033_000) + 20 * (179_100 - 171_300)        # 387,000 (예전 348,000)
     assert pd_["__pnl"]["val"] == pytest.approx(want)
-    assert pd_["__pnl"]["pct"] == pytest.approx(want / 7_759_567 * 100, abs=1e-3)
+    # 분모: 11-26 마감 보유 평가액 3 × 1,033,000 + 20 × 171,300 = 6,525,000 (현금 없음)
+    assert pd_["__pnl"]["pct"] == pytest.approx(want / 6_525_000 * 100, abs=1e-3)
     assert pd_[SS]["day_pnl"] == pytest.approx(20 * 7_800)
 
 
@@ -134,7 +134,7 @@ def test_kr_trades_inside_the_session_count_at_execution_prices(monkeypatch):
     """세션(11-27) 안에 판 종목 — '세션 중 전량 매도' 로 남고 체결가 손익이 합계에 든다."""
     monkeypatch.setattr(mc, "last_settled_kr_session", lambda now=None: date(2026, 11, 27))
     _frame(monkeypatch, KR_COLS, KR_DATES)
-    log = KR_LOG[:3] + [_t(140, "2026-11-27", HY, "SOLD", 3, 1_100_000)]
+    log = KR_LOG[:2] + [_t(140, "2026-11-27", HY, "SOLD", 3, 1_100_000)]
     now_h = _replayed(log, "KR")
     pd_ = dr._fetch_price_data(now_h, "KR", now=KR_NOW, trade_log=log)
     assert pd_[HY]["sold_in_session"] is True and pd_[HY]["pos_val"] == 0
@@ -250,7 +250,7 @@ def test_generation_pass_warns_without_changing_the_text(monkeypatch, caplog):
 
 # ── 브리핑의 종목 줄 합 = 합계 (세션 뒤 기록이 섞여도) ─────────────────────────────
 
-_BASE = US_LOG[:3]          # AAPL 10 · MSFT 5 · 현금 3,000.75 — 11-27 뒤 사건 없음
+_BASE = US_LOG[:2]          # AAPL 10 · MSFT 5 — 11-27 뒤 사건 없음
 
 
 def _rows_and_total(log):
@@ -264,11 +264,9 @@ def _rows_and_total(log):
     # 월요일 장 전의 ✎ 수정 (예전: AAPL 줄 +$59.20 · 합계 +0.5875%)
     [_t(200, "2026-11-30", "AAPL", "ADJUST", 10, 2_000.0)],
     # 월요일 장 전의 보유 등록 (예전: 합계 +0.5687%, 줄에는 NVDA 없음)
-    [_t(200, "2026-11-30", "CASH", "DEPOSIT", 3_000, origin="registration"),
-     _t(201, "2026-11-30", "NVDA", "ADD", 20, 150.0, origin="registration")],
-    # 옛 계정의 '원장 정정' (오늘 날짜 — 표식 없는 옛 행은 메모로 고른다)
-    [{**_t(200, "2026-11-30", "AAPL", "ADJUST", 2, 400.0), "origin": None, "memo": "원장 정정"},
-     {**_t(201, "2026-11-30", "CASH", "DEPOSIT", 500.0), "origin": None, "memo": "원장 정정"}],
+    [_t(201, "2026-11-30", "NVDA", "ADD", 20, 150.0, origin="registration")],
+    # 옛 계정의 '원장 정정' (오늘 날짜, 표식 없는 옛 행)
+    [{**_t(200, "2026-11-30", "AAPL", "ADJUST", 2, 400.0), "origin": None, "memo": "원장 정정"}],
 ], ids=["late-adjust", "late-registration", "legacy-reconcile"])
 def test_brief_rows_add_up_to_the_total(monkeypatch, late):
     _frame(monkeypatch, US_COLS, US_DATES)
@@ -302,7 +300,7 @@ def test_price_failure_says_prices_not_holdings(monkeypatch, caplog):
 def test_no_holdings_at_the_session_keeps_its_own_message(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     _frame(monkeypatch, US_COLS, US_DATES)
-    log = [_t(1, "2026-11-30", "CASH", "DEPOSIT", 5_000), _t(2, "2026-11-30", "AAPL", "ADD", 10, 360.0)]
+    log = [_t(2, "2026-11-30", "AAPL", "ADD", 10, 360.0)]
     monkeypatch.setattr(dr, "_brief_session", lambda market, now: date(2026, 11, 27))
     with pytest.raises(RuntimeError) as ei:
         dr.generate_daily_report(_replayed(log, "US"), lambda m: None, "US", trade_log=log)

@@ -139,8 +139,9 @@ def test_market_data_says_unavailable_when_every_source_fails(caplog):
 
 # ── 보유가 없는 계좌 ──────────────────────────────────────────────────────────
 
-def test_cash_only_account_reports_no_pnl_total():
-    """현금만 있는 계좌에 '오늘 손익 합계' 를 적지 않는다.
+def test_an_account_without_holdings_reports_no_pnl_total():
+    """보유 종목이 없는 계좌에 '오늘 손익 합계' 를 적지 않는다. 정리 전에 남은 옛 현금 행만 있어도
+    같다 — 현금 개념이 없다 (2026-12-03, 예전 이 시험은 '현금만 있는 계좌' 였다).
 
     더할 종목이 하나도 없는데 합계를 적으면 그 0 은 '오늘 변동 없음' 으로
     읽힌다. 실제로는 잴 대상이 없는 것이다 (§1.3).
@@ -149,8 +150,9 @@ def test_cash_only_account_reports_no_pnl_total():
          mock.patch.object(ai_analysis, "call_claude", lambda prompt, *a, **kw: prompt):
         prompt = ai_analysis.generate_daily_brief({"CASH": {"q": 1000.0}}, {}, [], "US")
 
-    total_lines = [ln for ln in prompt.splitlines() if "총자산" in ln]
-    assert total_lines, f"총자산 줄이 없다:\n{prompt[:300]}"
+    assert "CASH" not in prompt, "옛 현금 행이 프롬프트에 실렸다"
+    total_lines = [ln for ln in prompt.splitlines() if "보유 평가액" in ln]
+    assert total_lines, f"보유 평가액 줄이 없다:\n{prompt[:300]}"
     assert not any("손익 합계" in ln for ln in total_lines), (
         f"a cash-only account was given a day's P&L total: {total_lines} -- "
         "there is nothing to sum, and 0 reads as 'unchanged today'. "

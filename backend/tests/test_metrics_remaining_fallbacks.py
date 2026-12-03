@@ -31,9 +31,14 @@ _HOLDINGS = {"AAPL": {"q": 10, "avg": 165.4, "sector": "Tech"}}
 _PRICES = pd.DataFrame({"AAPL": [165.4] * 100 + [155.28] * 80}, index=_IDX)
 
 
+# 첫 행에 산 원장 — 장부(1W·1M·베타·변동성·알파)가 프레임 전체를 덮는다. 예전에는 자산곡선을
+# 따로 만들어 넘겼다 (현금 삭제로 곡선 함수가 장부로 바뀌었다, 2026-12-03).
+_LOG = [{"id": 1, "date": _IDX[0].strftime("%Y-%m-%d"), "ticker": "AAPL", "type": "ADD",
+         "q": 10, "price": 165.4}]
+
+
 def _metrics(close_df: pd.DataFrame, **kw) -> dict:
-    curve = pc.build_equity_curve(_HOLDINGS, [], close_df)
-    return pc.calculate_metrics(_HOLDINGS, close_df, curve, **kw)
+    return pc.calculate_metrics(_HOLDINGS, close_df, trade_log=_LOG, **kw)
 
 
 # ── 알파: 재지 못하면 None 이다 ────────────────────────────────────────────────
@@ -105,7 +110,7 @@ def test_metrics_survive_a_broken_trading_day_calendar():
                     side_effect=RuntimeError("calendar down")):
         out = _metrics(_PRICES)
 
-    assert out.get("total_equity") is not None, "캘린더 실패가 지표를 통째로 없앴다"
+    assert out.get("holdings_value") is not None, "캘린더 실패가 지표를 통째로 없앴다"
 
 
 def test_trim_survives_a_broken_session_calendar():
@@ -279,8 +284,8 @@ def test_the_money_totals_survive_every_one_of_those_failures():
         damaged_prices, patch = break_it(healthy)
         with patch:
             damaged = _metrics(damaged_prices, raw_df=_recent(healthy))
-        for key in ("total_equity", "total_cost", "total_return_pct",
-                    "stock_value", "cash_value"):
+        for key in ("holdings_value", "total_cost", "total_return_pct",
+                    "priced_value", "at_cost_value"):
             assert damaged.get(key) == baseline[key], (
                 f"{key} moved when {break_it.__name__} was applied: "
                 f"{damaged.get(key)!r} vs {baseline[key]!r} -- the money "

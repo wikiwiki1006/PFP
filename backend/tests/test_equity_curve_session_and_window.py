@@ -1,7 +1,7 @@
 """
 자산곡선의 끝과 처음 — 운영자 결정 O-3 · O-1 (2026-11-27).
 
-  O-3  마지막 점이 시간외 **체결가**면 응답이 그렇게 말한다 — 레코드 마지막 점의 `session`
+  O-3  마지막 점이 시간외 **체결가**면 응답이 그렇게 말한다 — `/equity-curve` 의 `session`
        ('pre'·'regular'·'post'·'closed'). 판정은 **포트폴리오 시장**의 시계 + 그 칸에 시간외 체결이
        실제로 들어갔는가(`extended`)다 (2026-11 검토: 시계만 보면 정규장 종가에 '시간외' 가 붙었다).
        화면은 'pre'/'post' 에 '시간외 가격' 을 붙인다.
@@ -58,42 +58,27 @@ def test_after_hours_clock_alone_is_not_an_after_hours_price(market, now):
     assert pc.last_point_session(_TUE, market, now, extended=False) == "closed"
 
 
-def _curve(dates, market="US", now=None, extended=None):
-    idx = pd.DatetimeIndex(pd.to_datetime(dates))
-    close = pd.DataFrame({"AAPL": [100.0 + i for i in range(len(idx))],
-                          "^GSPC": [4000.0 + i for i in range(len(idx))],
-                          "^KS11": [2500.0 + i for i in range(len(idx))]}, index=idx)
-    hold = {"AAPL": {"q": 10, "avg": 100.0, "sector": "Tech"}}
-    log = [{"date": dates[0], "ticker": "CASH", "type": "DEPOSIT", "q": 1000.0, "price": 1.0},
-           {"date": dates[0], "ticker": "AAPL", "type": "ADD", "q": 10, "price": 100.0}]
-    rp, hbd, init, cf, eq = pc.build_return_pct_curve(hold, log, close, market=market)
-    return pc.return_pct_to_records(rp, hbd, close, [], init, cf, eq, market=market, now=now,
-                                    extended=extended)
-
-
-def test_only_the_last_record_carries_the_session():
-    recs = _curve(["2026-11-20", "2026-11-23", "2026-11-24"],
-                  now=datetime(2026, 11, 24, 17, 30, tzinfo=ET), extended={"AAPL": _TUE})
-    assert recs[-1]["date"] == _TUE and recs[-1]["session"] == "post"
-    assert all("session" not in r for r in recs[:-1])
+def _session(last=_TUE, market="US", now=None, extended=None, held=("AAPL",)):
+    """`/equity-curve` 의 `session` — 마지막 점 날짜 + 보유 종목 + 시간외 체결 칸 (routers/portfolio).
+    예전에는 레코드 목록의 마지막 점에 붙었다 (곡선 응답이 바뀌어 최상위 `session` 이다, 2026-12-03)."""
+    from backend.routers import portfolio as prt
+    return prt._curve_session(last, list(held), extended, market, now=now)
 
 
 def test_the_marker_needs_an_extended_trade_in_a_held_ticker_on_the_last_day():
     """17:30 ET 의 마지막 점 — 시간외 체결이 없거나, 다른 날 칸이거나, 보유하지 않은 종목이면 'closed'."""
     now = datetime(2026, 11, 24, 17, 30, tzinfo=ET)
-    days = ["2026-11-20", "2026-11-23", "2026-11-24"]
-    assert _curve(days, now=now)[-1]["session"] == "closed"                              # 출처 모름
-    assert _curve(days, now=now, extended={})[-1]["session"] == "closed"                 # 정규장 종가
-    assert _curve(days, now=now, extended={"AAPL": "2026-11-23"})[-1]["session"] == "closed"
-    assert _curve(days, now=now, extended={"MSFT": _TUE})[-1]["session"] == "closed"     # 보유 아님
-    assert _curve(days, now=now, extended={"AAPL": _TUE})[-1]["session"] == "post"
+    assert _session(now=now) == "closed"                                     # 출처 모름
+    assert _session(now=now, extended={}) == "closed"                        # 정규장 종가
+    assert _session(now=now, extended={"AAPL": "2026-11-23"}) == "closed"
+    assert _session(now=now, extended={"MSFT": _TUE}) == "closed"            # 보유 아님
+    assert _session(now=now, extended={"AAPL": _TUE}) == "post"
 
 
 def test_a_korean_curve_is_judged_on_the_korean_clock():
     # 17:30 ET 11-24 = 07:30 KST 11-25 — 한국 오늘은 11-25 라 11-24 칸은 확정 종가다
     now_kst = datetime(2026, 11, 24, 17, 30, tzinfo=ET).astimezone(KST)
-    recs = _curve(["2026-11-20", "2026-11-23", "2026-11-24"], market="KR", now=now_kst)
-    assert recs[-1]["session"] == "closed"
+    assert _session(market="KR", now=now_kst, extended={"AAPL": _TUE}) == "closed"
 
 
 # ── O-1 보관 범위 ─────────────────────────────────────────────────────────────
@@ -164,7 +149,6 @@ def test_metrics_carry_the_window_fields():
     close = pd.DataFrame({"AAPL": [100.0 + i for i in range(30)], "^GSPC": [4000.0] * 30}, index=idx)
     hold = {"AAPL": {"q": 10, "avg": 100.0, "sector": "Tech"}}
     log = [{"date": "2015-06-01", "ticker": "AAPL", "type": "ADD", "q": 10, "price": 100.0}]
-    curve = pc.build_equity_curve(hold, log, close)
-    m = pc.calculate_metrics(hold, close, curve, trade_log=log, curve_frame=True)
+    m = pc.calculate_metrics(hold, close, trade_log=log, curve_frame=True)
     assert m["history_truncated"] is True and m["history_start"] == "2026-01-05"
     assert m["first_trade_date"] == "2015-06-01" and m["history_years"] == RETENTION_YEARS

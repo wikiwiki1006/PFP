@@ -2,11 +2,8 @@
 2C 검증 후속 — 포트폴리오 (2026-11-30).
 
 3) /ticker-price 미국: 상장 목록 조회 실패·DB 없음·빈 목록은 503. '목록이 있고 그 심볼이 없다' 만 404.
-4) 이른 매수(origin='seed')를 PUT 으로 더 이른 날짜의 입금으로 바꾸면 그 행이 시드를 가로채 현금
-   +$200 이 생겼다 → 유형·종목을 바꾼 수정은 origin 을 'user' 로 내리고, 시드는 가장 먼저 기록된
-   표식 입금이다.
-5) scripts/mark_seed_origin: 이른 매수는 시드의 원래 입금일보다 이를 때만, 옛 NULL 시드가 있으면
-   사용자 입금을 시드로 올리지 않는다.
+4) 유형·종목을 바꾼 수정은 origin 을 'user' 로 내린다 (서버가 만든 행의 표식이 새 거래에 남지 않게).
+   (예전 4)·5) 의 시드 입금·mark_seed_origin 시험은 현금 삭제(2026-12-03)로 지웠다.)
 6) history_window: 휴장일(미국 추수감사절 · 한국 추석)의 첫 거래는 잘림이 아니다 — 그 시장 캘린더.
 """
 from __future__ import annotations
@@ -113,118 +110,39 @@ def test_a_transient_first_miss_finds_the_row_on_recheck(us_price, monkeypatch):
     assert seen["sym"] == "ZZQQ" and out["price"] == pytest.approx(12.5) and out["name"] == "ZZ Corp"
 
 
-# ── 4) 이른 매수를 입금으로 고치면 시드가 아니다 ──────────────────────────────
-
-def test_seed_is_the_first_created_marked_deposit():
-    seed = {"id": 10, "date": "2026-11-02", "ticker": "CASH", "type": "DEPOSIT", "q": 1950,
-            "origin": "seed", "memo": "포트폴리오 등록"}
-    hijack = {"id": 12, "date": "2026-09-01", "ticker": "CASH", "type": "DEPOSIT", "q": 100,
-              "origin": "seed", "memo": "입금"}
-    assert prt._seed_deposit([hijack, seed])["id"] == 10
-    # 표식 없는 옛 행은 예전처럼 가장 이른 날짜
-    a = {"id": 3, "date": "2026-05-01", "ticker": "CASH", "type": "DEPOSIT", "q": 1, "origin": None,
-         "memo": "포트폴리오 등록"}
-    b = {"id": 2, "date": "2026-06-01", "ticker": "CASH", "type": "DEPOSIT", "q": 1, "origin": None,
-         "memo": "포트폴리오 등록"}
-    assert prt._seed_deposit([a, b])["id"] == 3
-
+# ── 4) 유형·종목을 바꾼 수정은 사용자의 새 거래다 ─────────────────────────────
+#
+# 예전 4) 는 '이른 매수(origin=seed)를 입금으로 고치면 시드를 가로챈다' 였다 — 현금 삭제(2026-12-03)로
+# 시드 입금이 없어졌다. 남는 규칙: 서버가 만든 행의 표식은 유형·종목을 바꾼 수정에 이어지지 않는다.
+# 보유 등록(origin 'registration')을 다른 종목의 매수로 고치면 그건 체결이다 — 기록으로 남으면 그날
+# 손익이 빠진다.
 
 @pytest.fixture
 def uid(db_uid, monkeypatch):
     monkeypatch.setattr(prt, "_resolve_ticker",
                         lambda raw, market, known=frozenset(), label="": str(raw).upper().strip())
+    monkeypatch.setattr(prt, "_ledger_tickers", lambda uid, market: set())
     monkeypatch.setattr(prt, "_fetch_sector", lambda t: "Technology")
     monkeypatch.setattr(prt, "_start_sector_lookup", lambda tickers, uid, market: None)
     return db_uid
 
 
-def test_converting_an_early_buy_into_an_earlier_deposit_does_not_hijack_the_seed(uid):
-    from backend.db.portfolio_repo import get_holdings, get_trade_log
-    from backend.models.portfolio import AddTradeRequest, PortfolioSetupRequest, SetupHolding
+def test_editing_a_registration_into_another_ticker_drops_the_marker(uid):
+    from backend.db.portfolio_repo import get_trade_log
+    from backend.models.portfolio import HoldingItem
     a = {"uid": uid}
-    prt.setup_portfolio(PortfolioSetupRequest(
-        holdings=[SetupHolding(ticker="MSFT", q=1, price=250, date="2026-11-02")], cash=1_500),
-        _auth=a, market="US")
-    prt.add_trade_endpoint(AddTradeRequest(ticker="AMZN", type="BUY", q=1, price=200, date="2026-10-05"),
-                           _auth=a, market="US")
-    early = next(t for t in get_trade_log(uid) if t["ticker"] == "AMZN")
-    assert early["origin"] == "seed"
-    prt.update_trade_endpoint(early["id"], prt.UpdateTradeRequest(
-        date="2026-09-01", ticker="CASH", type="DEPOSIT", q=100, price=None, memo="입금"),
-        _auth=a, market="US")
-    log = get_trade_log(uid)
-    conv = next(t for t in log if t["id"] == early["id"])
-    assert conv["origin"] == "user"
-    seed = prt._seed_deposit(log)
-    assert seed["id"] != early["id"]
-    assert (str(seed["date"])[:10], float(seed["q"])) == ("2026-11-02", pytest.approx(1_750))
-    assert float(get_holdings(uid)["CASH"]["q"]) == pytest.approx(1_600)
-
-
-# ── 5) 시드 표식 정정 스크립트 ────────────────────────────────────────────────
-
-def _insert(uid, rows):
-    import backend.db as db
-    ids = []
-    with db.get_conn() as conn:
-        with conn.cursor() as cur:
-            for r in rows:
-                cur.execute(
-                    """INSERT INTO trade_log(user_id, market, trade_date, ticker, trade_type, qty, price,
-                                             memo, origin, created_at)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
-                    (uid, r.get("market", "US"), r["date"], r["ticker"], r["type"], r["q"],
-                     r.get("price", 1.0), r["memo"], r["origin"], r["at"]))
-                ids.append(cur.fetchone()[0])
-    return ids
-
-
-def _targets(uid, cutoff):
-    import backend.db as db
-    from backend.scripts import mark_seed_origin as mso
-    with db.get_conn() as conn:
-        with conn.cursor() as cur:
-            return {r[0] for r in mso.find_targets(cur, cutoff, uid)}
-
-
-T0 = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
-CUT = T0 + timedelta(hours=1)
-
-
-def test_script_keeps_a_user_deposit_when_a_legacy_null_seed_exists(db_uid):
-    legacy, user_dep = _insert(db_uid, [
-        {"date": "2026-06-01", "ticker": "CASH", "type": "DEPOSIT", "q": 5000, "memo": "포트폴리오 등록",
-         "origin": None, "at": T0 - timedelta(days=30)},
-        {"date": "2026-11-10", "ticker": "CASH", "type": "DEPOSIT", "q": 100, "memo": "포트폴리오 등록 보충",
-         "origin": "user", "at": T0},
-    ])
-    assert _targets(db_uid, CUT) == set()
-
-
-def test_script_promotes_only_early_buys_dated_before_the_original_seed_date(db_uid):
-    dep, early, late, legacy_early = _insert(db_uid, [
-        {"date": "2026-10-01", "ticker": "CASH", "type": "DEPOSIT", "q": 1950,
-         "memo": "포트폴리오 등록 (원래 입금 2026-11-02 · 1750)", "origin": "user", "at": T0},
-        {"date": "2026-10-05", "ticker": "AMZN", "type": "ADD", "q": 1, "price": 200,
-         "memo": "최초 입금에 포함", "origin": "user", "at": T0 + timedelta(minutes=1)},
-        {"date": "2026-11-15", "ticker": "AAPL", "type": "ADD", "q": 1, "price": 100,      # 등록일 뒤
-         "memo": "내 메모 · 최초 입금에 포함", "origin": "user", "at": T0 + timedelta(minutes=2)},
-        {"date": "2026-11-02", "ticker": "NVDA", "type": "ADD", "q": 1, "price": 100,      # 같은 날 = 이르지 않다
-         "memo": "최초 입금에 포함", "origin": "user", "at": T0 + timedelta(minutes=3)},
-    ])
-    assert _targets(db_uid, CUT) == {dep, early}
-
-
-def test_script_early_buys_of_a_legacy_seed_use_its_date(db_uid):
-    legacy, early, late = _insert(db_uid, [
-        {"date": "2026-06-01", "ticker": "CASH", "type": "DEPOSIT", "q": 5000, "memo": "포트폴리오 등록",
-         "origin": None, "at": T0 - timedelta(days=30)},
-        {"date": "2026-05-01", "ticker": "AMZN", "type": "ADD", "q": 1, "price": 200,
-         "memo": "최초 입금에 포함", "origin": "user", "at": T0},
-        {"date": "2026-07-01", "ticker": "AAPL", "type": "ADD", "q": 1, "price": 100,
-         "memo": "최초 입금에 포함", "origin": "user", "at": T0},
-    ])
-    assert _targets(db_uid, CUT) == {early}
+    prt.add_holding("NVDA", HoldingItem(q=2, avg=120, date="2026-11-02"), _auth=a, market="US")
+    reg = get_trade_log(uid)[0]
+    assert reg["origin"] == "registration"
+    # 같은 종목·유형의 수정(수량만)은 표식을 지킨다
+    prt.update_trade_endpoint(reg["id"], prt.UpdateTradeRequest(
+        date="2026-11-02", ticker="NVDA", type="ADD", q=3, price=120), _auth=a, market="US")
+    assert get_trade_log(uid)[0]["origin"] == "registration"
+    # 다른 종목으로 바꾸면 사용자의 새 매수다
+    prt.update_trade_endpoint(reg["id"], prt.UpdateTradeRequest(
+        date="2026-11-02", ticker="AMD", type="ADD", q=3, price=120), _auth=a, market="US")
+    conv = get_trade_log(uid)[0]
+    assert conv["ticker"] == "AMD" and conv["origin"] == "user"
 
 
 # ── 6) 휴장일의 첫 거래 ───────────────────────────────────────────────────────

@@ -39,9 +39,12 @@ class MarketSpec:
     suffixes: tuple[str, ...] = ()
     # 화면·리포트에 쓰는 자연어 (LLM 프롬프트에도 들어간다)
     lang_note: str = ""
-    # 그 시장의 **내재 변동성 지수**. 포트폴리오 화면의 '변동성' 칸과 AI 입력에
+    # 그 시장의 **내재 변동성 지수**. AI 입력과 화면의 시장 변동성 표시에
     # 쓴다. source 는 조회 경로("yahoo" | "investing"), symbol 은 그 경로의 식별자.
     volatility_index: dict = field(default_factory=dict)
+    # 포트폴리오 '기간별 수익' 막대 옆에 놓는 비교 지수 (운영자 결정 2026-12-03). `indices` 의
+    # 키여야 한다 — 라벨은 거기서 읽는다 (`period_benchmarks_for`).
+    period_benchmarks: tuple[str, ...] = ()
     extra: dict = field(default_factory=dict)
 
 
@@ -81,6 +84,7 @@ US = MarketSpec(
     },
     lang_note="미국 증시(NYSE·NASDAQ), 통화 USD",
     volatility_index={"label": "VIX", "source": "yahoo", "symbol": "^VIX"},
+    period_benchmarks=("^GSPC", "^IXIC"),
 )
 
 KR = MarketSpec(
@@ -133,6 +137,7 @@ KR = MarketSpec(
     # 인베스팅 instrument 956761 ("KOSPI Volatility") 의 일별 JSON 을 쓴다.
     # 구글 클라우드 asia-southeast1 에서도 열리는 것을 확인했다(HTTP 200).
     volatility_index={"label": "VKOSPI", "source": "investing", "symbol": "956761"},
+    period_benchmarks=("^KS11", "^KQ11"),
 )
 
 # 섹터 키 → 한글 표시명.
@@ -195,6 +200,15 @@ def benchmark_for(market: str | None) -> str:
     반복해서 냈다 (§1.4 통화 표기가 그 예다).
     """
     return next(iter(get_market(market).indices))
+
+
+def period_benchmarks_for(market: str | None) -> list[dict]:
+    """기간별 수익 막대의 비교 지수 — `[{"symbol", "label"}]` (US S&P 500·NASDAQ · KR 코스피·코스닥).
+
+    목록은 `MarketSpec.period_benchmarks`, 라벨은 `indices` 에서 읽는다 — 화면·라우터가 심볼이나
+    이름을 직접 적지 않게 (§2.1)."""
+    spec = get_market(market)
+    return [{"symbol": s, "label": spec.indices.get(s, s)} for s in spec.period_benchmarks]
 
 
 def normalize(code: str | None) -> str:

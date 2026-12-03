@@ -1176,13 +1176,12 @@ def _format_portfolio(holdings: dict, market: str) -> str:
     lines = []
     for t, info in holdings.items():
         if t == "CASH":
-            lines.append(f"CASH: {_fmt_price(info.get('q'), cur)}")
-        else:
-            lines.append(
-                f"{_label(t, names)}: {info['q']} sh @ avg {_fmt_price(info.get('avg'), cur)} "
-                f"(sector: {info.get('sector', '-')})"
-            )
-    return "\n".join(lines)
+            continue        # 현금은 없다 (운영자 결정 2026-12-03) — 남은 옛 행도 싣지 않는다
+        lines.append(
+            f"{_label(t, names)}: {info['q']} sh @ avg {_fmt_price(info.get('avg'), cur)} "
+            f"(sector: {info.get('sector', '-')})"
+        )
+    return "\n".join(lines) if lines else "포트폴리오 없음"
 
 
 # ── 2단계 파이프라인 실행 ─────────────────────────────────────────────────────
@@ -1708,10 +1707,9 @@ def generate_daily_brief(
 
     # 합계의 기준은 `price_data` 가 아니라 **보유 종목**이다. 가격을 못 받은
     # 종목은 조립부에서 통째로 빠지므로, price_data 만 보고 더하면 그 종목이
-    # 없었던 것처럼 총자산이 줄어든다 — 빠졌다는 사실은 프롬프트 어디에도
-    # 없어서 모델이 알 방법이 없다 (§1.3·B3).
+    # 없었던 것처럼 평가액이 줄어든다 — 빠졌다는 사실은 프롬프트 어디에도
+    # 없어서 모델이 알 방법이 없다 (§1.3·B3). 현금은 없다 (운영자 결정 2026-12-03).
     held     = [t for t in holdings if t != "CASH"]
-    cash_val = float(holdings.get("CASH", {}).get("q") or 0)
 
     def _missing(field: str) -> list[str]:
         return [t for t in held if (price_data.get(t) or {}).get(field) is None]
@@ -1723,21 +1721,13 @@ def generate_daily_brief(
     no_pnl = _missing("day_pnl")
 
     if no_val:
-        # 종목 줄은 `평가액 —` 로 나간다. 여기서 남은 것만 더해 '총자산' 이라고
+        # 종목 줄은 `평가액 —` 로 나간다. 여기서 남은 것만 더해 '보유 평가액' 이라고
         # 적으면 같은 프롬프트 안에서 두 줄이 서로 다른 말을 하게 된다.
-        total_line = (
-            f"  주식 평가액·총자산: {', '.join(no_val)} 의 평가액이 없어 합산 불가"
-            f"  ·  현금 {_fmt_price(cash_val, cur)}"
-        )
+        total_line = f"  보유 평가액: {', '.join(no_val)} 의 평가액이 없어 합산 불가"
     else:
-        stock_val = _sum("pos_val")
-        total_line = (
-            f"  주식 평가액 {_fmt_price(stock_val, cur)}"
-            f" + 현금 {_fmt_price(cash_val, cur)}"
-            f" = 총자산 {_fmt_price(stock_val + cash_val, cur)}"
-        )
+        total_line = f"  보유 평가액 {_fmt_price(_sum('pos_val'), cur)}"
 
-    # 보유가 있을 때만 손익 합계를 붙인다. 현금만 있는 계좌에 `₩0` 을 적으면
+    # 보유가 있을 때만 손익 합계를 붙인다. 보유가 없는데 `₩0` 을 적으면
     # '오늘 손익 0' 이라는 관측이 되는데, 실제로는 더할 것이 없었을 뿐이다
     # (§1.3a). 예전에는 `if not held: pass` 로 써서 예외를 삼키는 자리처럼
     # 보였다 — 삼키는 게 아니라 붙일 것이 없는 경우다.
