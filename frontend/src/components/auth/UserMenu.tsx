@@ -205,7 +205,6 @@ function providerLabel(p: string): string {
     'google.com': 'Google',
     password: '이메일',
     naver: '네이버',
-    kakao: '카카오',
     custom: '연동 계정',
   }[p] ?? p
 }

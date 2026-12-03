@@ -112,7 +112,8 @@ def social_repo(monkeypatch):
     return rows
 
 
-USER = {"uid": "kakao:77", "email": None, "name": "별명", "provider": "custom"}
+# 구글 가입 — 동의 본문이 반드시 있어야 하는 경로 (네이버 예외는 test_naver_terms.py).
+USER = {"uid": "g-77", "email": "g77@example.com", "name": "별명", "provider": "google.com"}
 
 
 @pytest.mark.parametrize("body", [
@@ -130,14 +131,14 @@ def test_social_register_without_consent_creates_no_row(social_repo, body):
 
 def test_social_register_with_consent_records_it(social_repo):
     auth_mod.social_register(dict(USER), auth_mod.ConsentIn(**_consent()))
-    row = social_repo["kakao:77"]
+    row = social_repo["g-77"]
     assert row["terms_version"] == auth_mod.TERMS_VERSION
     assert row["age14_confirmed"] is True
 
 
 def test_already_registered_still_gets_409_not_400(social_repo):
     """이미 가입한 계정이 가입 버튼을 누르면 '로그인하라' 가 먼저다 (동의 문구가 아니라)."""
-    social_repo["kakao:77"] = {"id": "kakao:77"}
+    social_repo["g-77"] = {"id": "g-77"}
     with pytest.raises(auth_mod.HTTPException) as e:
         auth_mod.social_register(dict(USER), None)
     assert e.value.status_code == 409

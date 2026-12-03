@@ -260,6 +260,10 @@ def verified_user(
         "provider":       (claims.get("firebase") or {}).get("sign_in_provider"),
         "email_verified": bool(claims.get("email_verified")),
         "picture":        claims.get("picture"),
+        # 네이버 가입 때 서버가 custom token 에 실은 '네이버 화면에서 약관 동의' 확인 (routers/auth
+        # ._naver_terms_claims). /social/register 만 쓰고, 네이버 세션인지·태그·시각을 거기서 다시 본다.
+        "naver_terms":           claims.get("naver_terms"),
+        "naver_terms_agreed_at": claims.get("naver_terms_agreed_at"),
     }
 
 

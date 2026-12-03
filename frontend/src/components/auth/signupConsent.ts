@@ -12,6 +12,8 @@
  * '개인정보 수집 동의' 체크박스는 두지 않는다 — 계정 운영에 필요한 정보는 계약 이행 근거로
  * 처리하고(개인정보 보호법 제15조①4호) 이 고지와 처리방침으로 알린다. 필수 체크는 만 14세 확인과
  * 이용약관 동의 두 개뿐이다. 서버(/api/auth/signup · /api/auth/social/register)도 같은 두 값을 검사한다.
+ * 받는 자리는 가입 방법마다 다르다 (운영자 결정 2026-12-04): 이메일은 가입 폼에서, Google 은 구글 인증을
+ * 마친 뒤 가입 창의 동의 단계에서, 네이버는 네이버 로그인 화면(로그인 플러스)에서. 카카오 가입은 없앴다.
  *
  * 순수 모듈이다 — 단위 검사(e2e/unit/signupConsent.test.mjs)가 node 로 직접 읽는다.
  */
@@ -39,8 +41,8 @@ export const NOTICE_DETAILS: ReadonlyArray<readonly [string, string]> = [
   ['이메일 가입',
     '이메일, 비밀번호(가입·로그인 때 서버를 거쳐 Google Firebase 로 전달되며 운영자 DB 에는 저장하지 않음), '
     + '아이디·닉네임(이메일에서 자동으로 만들며 닉네임은 바꿀 수 있음)'],
-  ['구글·카카오·네이버 가입',
-    '각 사업자가 주는 고유 ID, 이메일(카카오는 제공한 경우만), 이름 또는 별명, 프로필 사진 주소'],
+  ['구글·네이버 가입',
+    '각 사업자가 주는 고유 ID, 이메일, 이름 또는 별명, 프로필 사진 주소'],
   ['서비스 이용 정보',
     '보유 종목·거래 기록, 만든 리포트와 AI 피드백, AI 기능 이용 기록, 마지막 로그인 시각'],
   ['목적', '회원 식별과 로그인, 포트폴리오 관리와 분석 기능 제공'],
@@ -58,14 +60,37 @@ export const TERMS_LABEL = '(필수) 이용약관에 동의합니다'
 /** 필수 확인이 덜 됐을 때 가입 버튼 아래에 보이는 안내. */
 export const CONSENT_REQUIRED_HINT = '필수 항목 두 개에 체크하면 가입할 수 있습니다.'
 
+/** 가입 화면의 소셜 버튼 아래 안내 — 소셜 가입은 버튼을 누르기 전에 체크하지 않는다. */
+export const SOCIAL_SIGNUP_NOTE =
+  'Google은 인증을 마친 뒤 이 창에서, 네이버는 네이버 화면에서 약관에 동의합니다.'
+/** 구글 인증을 마친 뒤 보이는 동의 단계의 안내. */
+export const GOOGLE_CONSENT_STEP =
+  'Google 인증을 마쳤습니다. 아래 필수 항목 두 개에 체크하면 가입이 끝납니다.'
+/**
+ * 서버가 네이버 화면의 동의를 확인하지 못했을 때(로그인 플러스 검수 전·조회 실패 등) 400 + 이 code 를 준다.
+ * 화면은 방금 연 세션을 그대로 두고 구글과 같은 동의 단계로 받는다.
+ * 서버(backend/routers/auth.py CONSENT_REQUIRED_CODE)와 같은 값 — test_naver_terms.py 가 대조한다.
+ */
+export const CONSENT_REQUIRED_CODE = 'consent_required'
+export const NAVER_CONSENT_FALLBACK =
+  '네이버에서 약관 동의를 확인하지 못했습니다. 아래 필수 항목 두 개에 체크한 뒤 가입을 마쳐 주세요.'
+
+export type SignupMethod = 'email' | 'google' | 'naver'
+
 export interface SignupConsent {
   age14: boolean
   terms: boolean
 }
 
-/** 가입 버튼(이메일·구글·카카오·네이버)을 눌러도 되는가. */
+/** 필수 확인 두 개가 다 됐는가 — 이메일 '가입하기' 와 소셜 동의 단계의 '가입 마치기' 가 이 값을 본다. */
 export function consentReady(c: SignupConsent): boolean {
   return c.age14 === true && c.terms === true
+}
+
+/** 서버가 '네이버 동의를 확인하지 못했으니 체크박스로 받아 달라' 고 답했는가 (400 + code). */
+export function isConsentRequired(e: unknown): boolean {
+  const r = (e as { response?: { status?: number; data?: { code?: unknown } } })?.response
+  return r?.status === 400 && r.data?.code === CONSENT_REQUIRED_CODE
 }
 
 /** 서버로 보내는 본문 조각 — /api/auth/signup 과 /api/auth/social/register 가 같은 두 값을 받는다. */

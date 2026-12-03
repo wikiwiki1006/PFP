@@ -1,7 +1,7 @@
 """구글·네이버로 가입하면 계정 이름이 기본 닉네임이 된다 (운영자 결정 2026-12-02).
 
 - 아이디(username)는 영문 규칙이라 한글 이름을 못 담는다 → 닉네임(name)과 따로 둔다.
-- 카카오는 실명이 아니라 카카오 닉네임을 주므로 예전처럼 아이디가 기본 닉네임이다.
+- 카카오 로그인은 2026-12-04 에 없앴다 (test_kakao_removed.py).
 - 예전에 가입해 닉네임이 아이디 그대로인 구글·네이버 회원은 다음 로그인(/auth/me) 때 이름으로 바뀐다.
   직접 바꾼 닉네임은 건드리지 않는다.
 """
@@ -61,12 +61,6 @@ def test_naver_signup_uses_name_and_falls_back_to_username(repo):
     assert out2["name"] == out2["username"]
 
 
-def test_kakao_signup_keeps_username_as_nickname(repo):
-    out = auth_mod.social_register({"uid": "kakao:42", "email": None,
-                                    "name": "카카오별명", "provider": "custom"}, CONSENT)
-    assert out["name"] == out["username"]
-
-
 def test_long_or_spaced_names_are_trimmed():
     assert auth_mod._clean_display_name("  홍   길동  ") == "홍 길동"
     assert len(auth_mod._clean_display_name("가" * 40)) == auth_mod.DISPLAY_NAME_MAX
@@ -88,10 +82,8 @@ def test_custom_nickname_is_never_overwritten(repo):
     assert repo["naver:7"]["name"] == "투자왕"
 
 
-def test_kakao_and_password_members_are_left_alone(repo):
-    repo["kakao:9"] = {"id": "kakao:9", "name": "user9", "username": "user9", "provider": "kakao"}
+def test_password_members_are_left_alone(repo):
     repo["pw1"] = {"id": "pw1", "name": "pwuser", "username": "pwuser", "provider": "password"}
-    assert auth_mod.get_me({"uid": "kakao:9", "name": "카카오별명", "provider": "custom"})["name"] == "user9"
     assert auth_mod.get_me({"uid": "pw1", "name": "홍길동", "provider": "password"})["name"] == "pwuser"
 
 
