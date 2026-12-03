@@ -6,10 +6,11 @@
  * 브라우저 기본 confirm() 은 앱과 생김새가 따로 놀고 문구도 꾸밀 수 없어
  * 직접 만든다. 되돌릴 수 없는 동작(탈퇴)에는 tone="danger" 를 준다.
  */
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { AlertTriangle, CheckCircle2, LogOut } from 'lucide-react'
 
-type Tone = 'default' | 'danger' | 'success'
+// warn — 되돌릴 수 있지만 한 번 더 볼 만한 입력 (거래 가격이 그날 종가와 많이 다름). 주황 경고 아이콘 + 주요 버튼.
+type Tone = 'default' | 'danger' | 'success' | 'warn'
 
 interface Props {
   open: boolean
@@ -20,6 +21,8 @@ interface Props {
   tone?: Tone
   /** 확인만 필요한 알림이면 true — 취소 버튼을 숨긴다. */
   alert?: boolean
+  /** 본문이 목록이면 'left' — 가운데 정렬된 목록은 줄머리가 들쭉날쭉하다. 휴대폰은 늘 왼쪽이다. */
+  align?: 'center' | 'left'
   onConfirm: () => void
   onCancel: () => void
 }
@@ -28,12 +31,14 @@ const ICONS: Record<Tone, typeof AlertTriangle> = {
   default: LogOut,
   danger:  AlertTriangle,
   success: CheckCircle2,
+  warn:    AlertTriangle,
 }
 
 const ACCENT: Record<Tone, string> = {
   default: 'text-[#10b981]',
   danger:  'text-[#ef4444]',
   success: 'text-[#10b981]',
+  warn:    'text-[#f59e0b]',
 }
 
 // 확인 버튼은 공용 주요 버튼(btn-primary). 위험 동작은 글자만 빨간 테두리 버튼(btn-danger) —
@@ -42,6 +47,7 @@ const CONFIRM_BG: Record<Tone, string> = {
   default: 'btn-primary',
   danger:  'btn-danger',
   success: 'btn-primary',
+  warn:    'btn-primary',
 }
 
 /** 이보다 긴 버튼 글자는 한 줄을 다 쓰고 안에서 줄바꿈한다 (아래 버튼 줄 주석). 10자 ≈ 360 화면 한 줄. */
@@ -51,11 +57,18 @@ const labelFit = (label: string) =>
 
 export default function ConfirmDialog({
   open, title, message, confirmText = '확인', cancelText = '취소',
-  tone = 'default', alert = false, onConfirm, onCancel,
+  tone = 'default', alert = false, align = 'center', onConfirm, onCancel,
 }: Props) {
+  // 창을 **연** 키는 받지 않는다. 입력칸의 Enter 가 창을 열면(거래 기록 전 가격 확인), React 18 은
+  // 그 키로 생긴 렌더의 효과를 이벤트가 window 까지 올라오기 전에 돌려 — 막 단 아래 처리기가 같은
+  // Enter 를 받아 곧바로 '확인' 했다 (실측 2026-12-04: 확인창이 보이지도 않고 기록 요청이 나갔다).
+  // 열린 뒤에 생긴 키만 받는다 — 시각은 열릴 때 한 번만 잰다(처리기는 렌더마다 다시 달린다).
+  const openedAt = useRef(0)
+  useEffect(() => { if (open) openedAt.current = performance.now() }, [open])
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
+      if (e.timeStamp <= openedAt.current) return
       if (e.key === 'Escape') onCancel()
       if (e.key === 'Enter') onConfirm()
     }
@@ -82,7 +95,8 @@ export default function ConfirmDialog({
         {/* 한국어는 어절 단위로 줄을 바꾼다(break-keep) — 기본값은 음절마다 끊어 가운데 정렬된
             본문이 '되돌릴 수 없습니 / 다' 처럼 쪼개졌다. 휴대폰은 여러 줄 본문을 왼쪽 정렬한다 —
             가운데 정렬된 긴 문단은 줄머리가 들쭉날쭉해 읽기 어렵다 (모바일 최종 점검). */}
-        <div className="flex flex-col items-center text-center max-md:items-start max-md:text-left">
+        <div className={`flex flex-col ${align === 'left' ? 'items-start text-left'
+          : 'items-center text-center max-md:items-start max-md:text-left'}`}>
           <Icon size={26} className={`mb-3 ${ACCENT[tone]}`} />
           <h3 className="break-keep text-base font-semibold text-[#e2e8f0]">{title}</h3>
           {message && (

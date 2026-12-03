@@ -8,12 +8,48 @@
  *  · 늦게 온 옛 응답은 버린다 — 열쇠가 다르면 아무것도 안 한다.
  *  · 실패는 칸을 비워 둔 채 한 줄로 말한다. 0 이나 지어낸 값을 넣지 않는다 (§2.3).
  *  · 처음 붙을 때 이미 단가가 있으면(단계를 오갔다 돌아옴) 그 값을 사용자 값으로 본다 — 덮지 않는다.
+ *  · 받은 답은 잠깐 기억한다 (`fetchCloseOn`) — 날짜를 A→B→A 로 오가거나 같은 종목·날짜를 다른 입력
+ *    (보유 행 매도 · 거래 수정)이 다시 물어도 서버에 또 묻지 않는다. 기록 전 가격 확인(lib/priceDeviation)
+ *    도 여기서 받아 둔 답을 쓴다 — 기록을 누를 때 다시 묻지 않는다.
  */
 import { useEffect, useRef, useState } from 'react'
 import { getCloseOn } from '@/api'
 import {
   closeKey, closeNote, closeFailNote, fillValue, type CloseOnAnswer,
 } from '@/lib/tradeEntry'
+
+// ── 받은 답 기억 (열쇠 = '티커|날짜') ─────────────────────────────────────────
+// 확정 종가는 바뀌지 않으니 10분, 실시간가(확정 전 오늘)는 서버 시세 캐시와 같은 60초.
+// 실패는 기억하지 않는다 — 다시 물으면 다시 묻는다.
+const SETTLED_MS = 10 * 60_000
+const LIVE_MS = 60_000
+const answers = new Map<string, { at: number; answer: CloseOnAnswer }>()
+const inflight = new Map<string, Promise<CloseOnAnswer>>()
+
+/** 기억해 둔 답 — 없거나 묵었으면 null. */
+export function peekCloseOn(key: string): CloseOnAnswer | null {
+  const hit = key ? answers.get(key) : undefined
+  if (!hit) return null
+  const ttl = hit.answer.source === 'close' ? SETTLED_MS : LIVE_MS
+  if (Date.now() - hit.at > ttl) { answers.delete(key); return null }
+  return hit.answer
+}
+
+/** 그 열쇠의 답 — 기억한 것 · 이미 묻는 중인 것 · 새로 묻기 순. 실패는 그대로 던진다. */
+export function fetchCloseOn(key: string): Promise<CloseOnAnswer> {
+  const hit = peekCloseOn(key)
+  if (hit) return Promise.resolve(hit)
+  const running = inflight.get(key)
+  if (running) return running
+  const [t, d] = key.split('|')
+  const p = getCloseOn(t, d)
+    .then(r => { if (fillValue(r) != null) answers.set(key, { at: Date.now(), answer: r }); return r })
+    .finally(() => { inflight.delete(key) })
+  inflight.set(key, p)
+  return p
+}
+
+const statusOf = (e: unknown) => (e as { response?: { status?: number } } | null)?.response?.status
 
 export interface CloseFill {
   /** 지금 묻는 열쇠 ('' = 물을 것이 없다) */
@@ -68,18 +104,22 @@ export function useCloseFill(
     setEdited(first && keep && initEditedRef.current != null ? initEditedRef.current : keep)
     if (!first && !keep && priceRef.current !== 0) setPriceRef.current(0)   // 다른 종목·날짜의 옛 값
     if (!key) { setState({ key, loading: false, answer: null, fail: null }); return }
-    setState({ key, loading: true, answer: null, fail: null })
-    const [t, d] = key.split('|')
-    getCloseOn(t, d).then(r => {
-      if (keyRef.current !== key) return
+    const take = (r: CloseOnAnswer) => {
       const v = fillValue(r)
       if (v == null) { setState({ key, loading: false, answer: null, fail: 0 }); return }
       setState({ key, loading: false, answer: r, fail: null })
       if (!editedRef.current) setPriceRef.current(v)
+    }
+    // 이미 받아 둔 답이면 '불러오는 중' 을 한 번도 그리지 않고 바로 쓴다.
+    const known = peekCloseOn(key)
+    if (known) { take(known); return }
+    setState({ key, loading: true, answer: null, fail: null })
+    fetchCloseOn(key).then(r => {
+      if (keyRef.current !== key) return
+      take(r)
     }).catch((e: unknown) => {
       if (keyRef.current !== key) return
-      const status = (e as { response?: { status?: number } } | null)?.response?.status
-      setState({ key, loading: false, answer: null, fail: status ?? 0 })
+      setState({ key, loading: false, answer: null, fail: statusOf(e) ?? 0 })
     })
   }, [key])
 
@@ -95,5 +135,43 @@ export function useCloseFill(
   return {
     key, loading, answer, failed, note, edited,
     markEdited: () => { editedRef.current = true; if (!edited) setEdited(true) },
+  }
+}
+
+export interface CloseRef {
+  key: string
+  loading: boolean
+  answer: CloseOnAnswer | null
+  /** 못 받았다 — 확인 없이 기록되므로 화면이 한 줄로 말한다 */
+  failed: boolean
+}
+
+/** 그날 종가를 **묻기만** 한다 — 칸을 채우지 않는 입력(보유 행 매도 · 거래 수정)의 기록 전 가격 확인용
+ *  (lib/priceDeviation). 매도가는 사용자가 직접 친다는 그 화면의 규칙을 바꾸지 않는다.
+ *  `ticker` 가 비면 묻지 않는다 — 확인이 필요 없을 때(가격·날짜를 안 바꾼 거래 수정)는 '' 를 넘긴다. */
+export function useCloseRef(ticker: string, date: string, today: string): CloseRef {
+  const key = closeKey(ticker, date, today)
+  const [state, setState] = useState<{ key: string; loading: boolean; answer: CloseOnAnswer | null; failed: boolean }>(
+    { key: '', loading: false, answer: null, failed: false })
+  const keyRef = useRef(key)
+  keyRef.current = key
+
+  useEffect(() => {
+    if (!key) { setState({ key, loading: false, answer: null, failed: false }); return }
+    const take = (r: CloseOnAnswer) =>
+      setState({ key, loading: false, answer: fillValue(r) != null ? r : null, failed: fillValue(r) == null })
+    const known = peekCloseOn(key)
+    if (known) { take(known); return }
+    setState({ key, loading: true, answer: null, failed: false })
+    fetchCloseOn(key).then(r => { if (keyRef.current === key) take(r) })
+      .catch(() => { if (keyRef.current === key) setState({ key, loading: false, answer: null, failed: true }) })
+  }, [key])
+
+  const live = state.key === key
+  return {
+    key,
+    loading: live ? state.loading : !!key,
+    answer: live ? state.answer : null,
+    failed: live && state.failed,
   }
 }

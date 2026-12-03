@@ -20,6 +20,11 @@
  *  · 서버가 확인하지 못한 종목 · 접미사 없는 한국 코드 (ISSUES P-8)
  *  · 같은 종목 두 줄 — 서버가 뒤 줄로 덮어써 보유가 틀어졌다 (ISSUES P-3)
  *  · 단가·수량을 빠뜨린 행 — 예전에는 조용히 등록에서 빠졌다 (§2.3)
+ *
+ * 보내기 전에 묻는 것 (2026-12-04 운영자 요청, 규칙은 lib/priceDeviation.ts):
+ *  · 매수 단가가 매수일 종가와 10% 이상 다른 줄 — 여러 줄이면 한 창에 모아 묻는다.
+ *    '가격 고치기' 는 그 줄들의 단가 단계를 다시 열고 첫 줄 칸에 포커스. 종가를 모르는 줄은 묻지 않는다
+ *    (단가 단계에 '종가를 불러오지 못했습니다' 가 이미 떠 있었다). 종가를 받는 중이면 기다린다.
  */
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -43,8 +48,9 @@ import {
 import { setupConflictCode, conflictDetail } from '@/lib/portfolioView'
 import {
   activeStep, visibleSteps, allStepsReady, isAskableDate, closeKey, closeSourceLabel,
-  type StepState, type TradeStep,
+  type StepState, type TradeStep, type CloseOnAnswer,
 } from '@/lib/tradeEntry'
+import { checkTradePrice, priceWarnMessage, PRICE_WARN_TITLE, type PriceWarn } from '@/lib/priceDeviation'
 import { useCloseFill } from '@/lib/useCloseFill'
 import { StepSummary, CloseNote, NextButton } from '@/components/portfolio/TradeSteps'
 
@@ -88,6 +94,16 @@ interface Row extends SetupHolding {
   priceEdited?: boolean
   /** 이 열쇠(종목|날짜)로 바뀔 때는 단가를 비우거나 덮지 않는다 — 같은 종목 합치기의 가중평균 단가 */
   keepPriceFor?: string
+  /** 이 줄의 그날 종가 (HoldingSteps 의 useCloseFill 이 알려 준다) — 등록 전 가격 확인용.
+      key 가 지금 종목|매수일과 같을 때만 이 줄의 값이다. */
+  close?: { key: string; loading: boolean; answer: CloseOnAnswer | null }
+}
+
+/** 이 줄의 그날 종가 상태 — 지금 종목·매수일의 것이 아니면 모르는 것으로 본다. */
+function rowClose(r: Row, today: string) {
+  const c = r.close
+  const key = closeKey(r.ticker, r.date, today)
+  return c && key && c.key === key ? c : null
 }
 
 // 날짜 기본값·최대값은 **그 시장의 현지 날짜** (ISSUES P-12). 예전 UTC 날짜는
@@ -173,6 +189,10 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
   rowsRef.current = rows
   // 해석 표식 번호 — 행마다 다른 표식을 달아, 응답이 왔을 때 그 행을 표식으로 찾는다.
   const resolveCounter = useRef(0)
+  // 등록 전 가격 확인 (lib/priceDeviation) — 종가와 10% 이상 다른 줄들. 답은 한 번만(ref) —
+  // Enter(확인창의 키 처리)와 버튼 click 이 겹쳐도 두 번 보내지 않게.
+  const [priceAsk, setPriceAsk] = useState<{ warns: (PriceWarn & { id: number })[]; withReplace: boolean } | null>(null)
+  const priceAskLive = useRef(false)
 
   if (!open) return null
 
@@ -182,10 +202,13 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
   const blockers = setupBlockers(rows)
   const dups     = duplicateTickers(rows)
   // 못 보내는 이유 하나 (버튼 옆·위에 보인다). 현금이 없으니 종목이 하나도 없으면 등록할 것이 없다.
+  // 그날 종가를 받는 중인 줄 — 받기 전에 보내면 가격 확인이 조용히 빠진다. 안내(회색)로 기다리게 한다.
+  const closeLoading = filled.some(r => rowClose(r, today)?.loading)
   const reasons  = [
     ...blockers,
     ...dups.map(d => `${d.label}: 같은 종목이 여러 줄에 있습니다`),
     ...(filled.length === 0 ? ['종목을 하나 이상 입력해 주세요'] : []),
+    ...(closeLoading ? ['매수일 종가를 확인하는 중입니다…'] : []),
   ]
   const canSubmit = reasons.length === 0
   // 미리보기 금액은 **서버와 같은 반올림**(십진 사사오입)으로 만든다 — 예전에는
@@ -337,13 +360,34 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
     setSug({ i: -1, list: [] }); setSugIdx(-1)
   }
 
-  /** `withReplace` — 서버가 옛 거래 기록이 있다고 답해 사용자가 지우기로 한 재시도. */
-  const submit = async (withReplace = replace) => {
+  /** 매수 단가가 매수일 종가와 10% 이상 다른 줄들 (종가를 모르는 줄은 빠진다). */
+  const priceWarns = () => filled.flatMap(r => {
+    const w = checkTradePrice('BUY', r.price, rowClose(r, today)?.answer, (r.label && r.label.trim()) || r.ticker)
+    return w ? [{ ...w, id: r.id }] : []
+  })
+
+  /** '가격 고치기' — 걸린 줄들의 단가 단계를 다시 열고(접힌 줄은 펼친다) 첫 줄 칸에 포커스. */
+  const fixPrices = (ids: number[]) => {
+    setRows(rs => rs.map(r => (ids.includes(r.id) ? { ...r, editing: 'price' as TradeStep, moved: r.id === ids[0] } : { ...r, moved: false })))
+    setTimeout(() => {
+      const el = document.querySelector<HTMLInputElement>(`[data-row-id="${ids[0]}"] [data-testid="step-field-price"] input`)
+      el?.focus(); el?.select()
+    }, 0)
+  }
+
+  /** `withReplace` — 서버가 옛 거래 기록이 있다고 답해 사용자가 지우기로 한 재시도.
+   *  `priceOk` — 종가와 먼 가격을 사용자가 '이대로 등록' 했다. */
+  const submit = async (withReplace = replace, priceOk = false) => {
     if (submittingRef.current) return
     // 확인 안 된 행·같은 종목 두 줄은 보내지 않는다 (1단계에서 이미 막지만 한 번 더).
     if (blockers.length || dups.length) {
       setError(blockers[0] ?? `같은 종목이 여러 줄에 있습니다: ${dups.map(d => d.label).join(', ')}`)
       return
+    }
+    if (closeLoading) return
+    if (!priceOk) {
+      const warns = priceWarns()
+      if (warns.length) { priceAskLive.current = true; setPriceAsk({ warns, withReplace }); return }
     }
     submittingRef.current = true
     setBusy(true); setError('')
@@ -384,8 +428,29 @@ export default function SetupWizard({ open, replace = false, onClose, onDone }: 
           '이전 기록을 이어서 쓰려면 취소하고 거래 내역에서 매수를 추가하세요.'
         }
         confirmText="지우고 등록"
-        onConfirm={() => { setReplaceAsk(null); void submit(true) }}
+        onConfirm={() => { setReplaceAsk(null); void submit(true, true) }}
         onCancel={() => setReplaceAsk(null)}
+      />
+      <ConfirmDialog
+        open={priceAsk != null}
+        tone="warn"
+        title={PRICE_WARN_TITLE}
+        message={priceAsk ? priceWarnMessage(priceAsk.warns, '이대로 등록할까요?') : ''}
+        align={priceAsk && priceAsk.warns.length > 1 ? 'left' : 'center'}
+        confirmText="이대로 등록"
+        cancelText="가격 고치기"
+        onConfirm={() => {
+          if (!priceAskLive.current || !priceAsk) return
+          priceAskLive.current = false
+          const w = priceAsk.withReplace
+          setPriceAsk(null); void submit(w, true)
+        }}
+        onCancel={() => {
+          if (!priceAskLive.current || !priceAsk) return
+          priceAskLive.current = false
+          const ids = priceAsk.warns.map(x => x.id)
+          setPriceAsk(null); fixPrices(ids)
+        }}
       />
       {/* 휴대폰은 보이는 높이(dvh) 기준 — 화상 키보드가 올라오면 함께 줄어든다.
           한국어는 어절 단위로 줄을 바꾼다 (break-keep 은 상속 — 패널에 한 번). 기본값(word-break: normal)은
@@ -640,6 +705,10 @@ function HoldingSteps(p: HoldingStepsProps) {
   useEffect(() => {
     if (!!row.priceEdited !== fill.edited) patch(() => ({ priceEdited: fill.edited }))
   }, [fill.edited])   // eslint-disable-line react-hooks/exhaustive-deps
+  // 이 줄의 그날 종가를 마법사에 알린다 — '등록 완료' 때 가격 확인(lib/priceDeviation)이 다시 묻지 않고 쓴다.
+  useEffect(() => {
+    patch(() => ({ close: { key: fill.key, loading: fill.loading, answer: fill.answer } }))
+  }, [fill.key, fill.loading, fill.answer])   // eslint-disable-line react-hooks/exhaustive-deps
 
   const confirm = (k: TradeStep) =>
     patch(r => ({ confirmed: { ...r.confirmed, [k]: true }, editing: null, moved: true }))
@@ -657,7 +726,7 @@ function HoldingSteps(p: HoldingStepsProps) {
   // ── 다 넣은 줄 — 한 줄 요약. 누르면 펼쳐 고친다 (단계 요약 줄 + 수량 칸). ──
   if (rowDone(row, today)) {
     return (
-      <div data-testid="setup-row" data-done="1"
+      <div data-testid="setup-row" data-done="1" data-row-id={row.id}
         className="flex items-center gap-2 rounded-xl border border-[#1e2d40] bg-[#0b1220]/40 py-1.5 pl-3 pr-1">
         <button type="button" onClick={() => edit('qty')} aria-label={`${label} 고치기`}
           className="flex min-w-0 flex-1 items-center gap-2 text-left">
@@ -811,7 +880,7 @@ function HoldingSteps(p: HoldingStepsProps) {
   }
 
   return (
-    <div data-testid="setup-row" className="space-y-2 rounded-xl border border-[#1e2d40] bg-[#0b1220]/40 p-2.5">
+    <div data-testid="setup-row" data-row-id={row.id} className="space-y-2 rounded-xl border border-[#1e2d40] bg-[#0b1220]/40 p-2.5">
       <div className="flex items-center justify-between">
         <span className="pl-1 text-[11px] font-semibold text-[#7d8ca3]">종목 {p.n}</span>
         {removeBtn}
