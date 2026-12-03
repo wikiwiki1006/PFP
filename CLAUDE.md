@@ -335,6 +335,10 @@ cd frontend && npm run build && cd .. && npx firebase-tools deploy --only hostin
 - `/api/**` 응답은 `Cache-Control: no-store` 다 (`firebase.json` + `main.py` 미들웨어 둘 다). Hosting 이 기본 10분 캐시를 해서 고친 뒤에도 옛 응답이 나가고 사용자 데이터가 섞일 수 있었다.
 - 배포 뒤 상태 확인은 `https://zoopzoop.ai.kr/api/health` (`{"status","db","snapshot_fresh"}`). `/health` 는 Hosting 이 Cloud Run 으로 넘기지 않아 밖에서는 404 다.
 - `deploy.sh` 는 운영 배포가 아니다 — 로컬 백엔드를 cloudflared 터널로 잠깐 공개하는 데모용이다.
+- **검색 노출 구조 (2026-12-04).** 라우트마다 정적 HTML(`frontend/scripts/postbuild.mjs` + `src/seo/prerender.tsx`)에 h1·본문·canonical·JSON-LD 가 들어간다 —
+  네이버는 JS 렌더링 전 정적 HTML 로 먼저 색인한다. **새 SPA 라우트**는 `seoRoutes.ts` ROUTE_META · `seoContent.ts` · `public/sitemap.xml` 에 넣어야 한다
+  (firebase.json 의 리라이트가 알려진 경로만 받으므로, 빠뜨리면 운영에서 404). `e2e/unit/seoStatic.test.mjs` 가 어긋남을 잡는다.
+  로그인 콜백은 `/auth/**` 아래에 둔다. `/assets` 파일 이름에 해시가 있어야 1년 immutable 캐시를 받는다. 없는 주소는 진짜 404(`404.html`, noindex)다.
 
 ---
 
