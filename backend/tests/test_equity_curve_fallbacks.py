@@ -1,5 +1,8 @@
 """
-에쿼티 곡선의 폴백 분기들 — 지금까지 한 번도 실행된 적이 없다.
+보유 종목 장부·지표의 폴백 분기들 — 지금까지 한 번도 실행된 적이 없다.
+
+(현금 삭제 2026-12-03 — 예전 자산곡선 `build_equity_curve` 는 원장 장부 `holdings_returns.build_book`
+으로 바뀌었다. 곡선 폴백·종목별 베타 시험은 같은 질문을 새 함수에 묻는다.)
 
 폴백 감사에서 `portfolio_calculator` 의 분기 10개가 **테스트에서 한 번도
 실행되지 않는 것**으로 나왔다. 그중 두 개가 `_fallback()` 을 돌려주는
@@ -31,9 +34,9 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
+from backend.services import holdings_returns as hr
 from backend.services.portfolio_calculator import (
     _trim_to_session,
-    build_equity_curve,
     calculate_metrics,
 )
 
@@ -52,7 +55,7 @@ _SHORT_UP = pd.DataFrame({"AAPL": [100.0, 110.0, 130.0, 145.0, 155.28]}, index=_
 
 def _implied_pct(metrics: dict) -> float | None:
     """응답 자신의 원가·평가액이 함의하는 수익률."""
-    cost, equity = metrics.get("total_cost"), metrics.get("total_equity")
+    cost, equity = metrics.get("total_cost"), metrics.get("holdings_value")
     if not cost or equity is None:
         return None
     return (equity / cost - 1) * 100
@@ -60,35 +63,28 @@ def _implied_pct(metrics: dict) -> float | None:
 
 # ── 한 번도 실행된 적 없던 폴백들 ──────────────────────────────────────────────
 
-def test_no_trade_log_still_produces_a_curve():
-    """매매 이력이 없으면 현재 수량을 전 구간에 적용한 곡선을 만든다.
+def test_no_trade_log_gives_an_empty_book_and_the_holdings_still_count():
+    """매매 이력이 없으면 장부(곡선·일별 수익률)는 비고, 보유 평가액·수익률은 그대로 나온다.
 
-    이력을 한 번도 입력하지 않은 사용자가 늘 타는 길인데, 감사에서 이 분기를
-    실행하는 테스트가 하나도 없었다.
-    """
-    curve = build_equity_curve(_HOLDINGS, [], _LONG_DOWN)
-
-    assert not curve.empty, "폴백이 빈 곡선을 돌려줬다 — 화면에 그릴 것이 없다"
-    assert curve.iloc[-1] == pytest.approx(1552.8), (
-        f"fallback curve ends at {curve.iloc[-1]} -- with 10 shares at 155.28 "
-        "it should be 1552.8. (현재 수량 × 가격이 아니다.)"
-    )
+    예전 곡선은 현재 수량을 전 구간에 적용한 합성 곡선을 그렸다 — 사용자가 그때 그것을 가졌다는
+    근거가 없다. 장부는 원장에서만 만든다 (첫 거래일부터)."""
+    book = hr.build_book([], _LONG_DOWN, "US")
+    assert book.dates == [] and book.trades == []
+    out = calculate_metrics(_HOLDINGS, _LONG_DOWN, trade_log=[])
+    assert out["holdings_value"] == pytest.approx(1552.8)
+    assert out["perf_1w"] is None and out["portfolio_beta"] is None
 
 
-def test_a_malformed_trade_log_falls_back_instead_of_raising():
-    """이력이 망가져 있어도 예외 대신 폴백으로 내려간다.
-
-    `except: return _fallback()` 경로다. 여기서 예외가 새면 포트폴리오 화면
-    전체가 뜨지 않는다 — 곡선 하나 때문에 나머지 지표까지 잃는다.
-    """
+def test_a_malformed_trade_log_does_not_raise():
+    """이력이 망가져 있어도 예외가 새지 않는다 — 장부 하나 때문에 나머지 지표까지 잃지 않는다.
+    읽을 수 없는 날짜는 마지막 행 뒤(다음 세션 몫)로, 읽을 수 없는 수량은 0 으로 읽힌다."""
     broken = [{"date": "not-a-date", "ticker": "AAPL", "type": "ADD", "q": "x"}]
 
-    curve = build_equity_curve(_HOLDINGS, broken, _LONG_DOWN)
+    book = hr.build_book(broken, _LONG_DOWN, "US")
+    out = calculate_metrics(_HOLDINGS, _LONG_DOWN, trade_log=broken)
 
-    assert not curve.empty, (
-        "a malformed trade log produced no curve at all -- the fallback exists "
-        "so one bad row cannot take the whole screen down."
-    )
+    assert isinstance(out, dict) and out["holdings_value"] == pytest.approx(1552.8)
+    assert all(r is None for r in book.daily_return)
 
 
 def test_trim_leaves_a_non_datetime_index_alone():
@@ -136,7 +132,7 @@ def test_an_unmeasurable_metric_is_not_filled_in(df, why):
     그래서 `{}` 든 `{"x": None}` 이든 `{"total_return_pct": -39.54}` 든
     통과하고, 채움값이 하나라도 실리면 실패한다.
     """
-    out = calculate_metrics(_HOLDINGS, df, build_equity_curve(_HOLDINGS, _BUY, df))
+    out = calculate_metrics(_HOLDINGS, df, trade_log=_BUY)
 
     filled = {k: v for k, v in _measurements(out).items() if v in _FILLER_CLAIMS}
     assert not filled, (
@@ -161,8 +157,7 @@ def test_a_price_fetch_failure_does_not_take_the_endpoint_down():
         "전제: 가격 조회 실패는 DatetimeIndex 가 아닌 프레임을 준다"
     )
 
-    out = calculate_metrics(_HOLDINGS, empty,
-                            build_equity_curve(_HOLDINGS, _BUY, empty))
+    out = calculate_metrics(_HOLDINGS, empty, trade_log=_BUY)
 
     assert isinstance(out, dict), (
         f"a failed price fetch did not produce a metric set: {out!r}"
@@ -181,8 +176,7 @@ def test_return_sign_agrees_when_the_window_covers_the_purchase(prices, expect_n
     대조군이 없으면 아래 검사는 "언제나 부호가 틀린다" 는 구현으로도, 또
     "총 수익률을 아예 안 준다" 는 구현으로도 통과한다.
     """
-    metrics = calculate_metrics(_HOLDINGS, prices,
-                                build_equity_curve(_HOLDINGS, _BUY, prices))
+    metrics = calculate_metrics(_HOLDINGS, prices, trade_log=_BUY)
     rtn = metrics["total_return_pct"]
     implied = _implied_pct(metrics)
 
@@ -200,28 +194,27 @@ def test_return_sign_agrees_when_the_window_covers_the_purchase(prices, expect_n
 # 후자를 '—' 로 그린다.
 
 def test_beta_is_none_when_there_is_nothing_to_measure():
-    """벤치마크와 맞댈 종목이 없으면 베타는 None 이다. 0.0 이 아니다."""
-    from backend.services.portfolio_calculator import calculate_portfolio_beta
-
-    only_cash = {"CASH": {"q": 1000.0, "avg": 1.0, "sector": "Cash"}}
+    """일별 수익률이 하루도 없으면(보유 없음) 베타는 None 이다. 0.0 이 아니다."""
     with_benchmark = pd.DataFrame(
         {"^GSPC": [4000.0 + i for i in range(len(_LONG_IDX))]}, index=_LONG_IDX)
 
-    assert calculate_portfolio_beta(only_cash, with_benchmark, "^GSPC") is None, (
+    book = hr.build_book([], with_benchmark, "US", benchmarks=["^GSPC"])
+    assert hr.risk_stats(book, "^GSPC")["portfolio_beta"] is None, (
         "beta came back as a number for a portfolio with no stocks -- 0.0 "
         "reads as 'moves independently of the market', which is a measurement, "
         "not an admission that nothing could be measured. (0 과 모름은 다르다.)"
     )
 
 
-def test_beta_is_none_when_the_computation_raises():
-    """계산이 터져도 예외가 아니라 None 이다 — 다른 지표까지 잃지 않는다."""
-    from backend.services.portfolio_calculator import calculate_portfolio_beta
+def test_beta_is_none_when_the_benchmark_is_unreadable():
+    """지수 열이 숫자가 아니어도 예외가 아니라 None 이다 — 다른 지표까지 잃지 않는다."""
+    junk = _LONG_DOWN.copy()
+    junk["^GSPC"] = ["a"] * len(_LONG_IDX)
 
-    junk = pd.DataFrame({"^GSPC": ["a"] * len(_LONG_IDX),
-                         "AAPL": ["b"] * len(_LONG_IDX)}, index=_LONG_IDX)
-
-    assert calculate_portfolio_beta(_HOLDINGS, junk, "^GSPC") is None
+    book = hr.build_book(_BUY, junk, "US", benchmarks=["^GSPC"])
+    stats = hr.risk_stats(book, "^GSPC")
+    assert stats["portfolio_beta"] is None and stats["beta_days"] == 0
+    assert stats["volatility_pct"] is not None, "지수와 무관한 변동성까지 잃었다"
 
 
 def test_live_badge_is_off_when_the_calendar_cannot_answer(monkeypatch):
@@ -247,7 +240,7 @@ def test_live_badge_is_off_when_the_calendar_cannot_answer(monkeypatch):
 
 @pytest.mark.parametrize("trades, why", [
     (_BUY, "매매 이력 있음"),
-    ([], "매매 이력 없음 — _fallback 경로"),
+    ([], "매매 이력 없음"),
 ])
 def test_return_does_not_contradict_cost_and_equity(trades, why):
     """수익률이 같은 응답의 원가·평가액과 반대 방향을 가리키면 안 된다.
@@ -256,14 +249,13 @@ def test_return_does_not_contradict_cost_and_equity(trades, why):
     **6% 손실 중인 포트폴리오가 상승으로 보고되는 것**은 어떤 정의로도 맞지
     않는다. 값을 못 구하겠으면 `None` 이 답이다.
     """
-    metrics = calculate_metrics(_HOLDINGS, _SHORT_UP,
-                                build_equity_curve(_HOLDINGS, trades, _SHORT_UP))
+    metrics = calculate_metrics(_HOLDINGS, _SHORT_UP, trade_log=trades)
     rtn = metrics["total_return_pct"]
     implied = _implied_pct(metrics)
 
     assert implied is not None and implied < 0, "전제: 원가 대비 손실 상태다"
     assert rtn is None or (rtn < 0) == (implied < 0), (
         f"{why}: total_return_pct={rtn:+.2f}% while this same response's "
-        f"total_cost/total_equity imply {implied:+.2f}% -- the number "
+        f"total_cost/holdings_value imply {implied:+.2f}% -- the number "
         "contradicts the two fields beside it. (응답이 자기 자신과 모순된다.)"
     )

@@ -1,14 +1,14 @@
 """
-포트폴리오 화면 후속 (2026-11 검토) — '시간외 가격' 은 값의 출처로 · 종목 확인 실패는 '없음' 이 아니다
-· 개발 DB 시드 표식 정정 스크립트.
+포트폴리오 화면 후속 (2026-11 검토) — '시간외 가격' 은 값의 출처로 · 종목 확인 실패는 '없음' 이 아니다.
 
 1) O-3 '시간외' 표시가 시계만 봤다. 시세 경로(FMP quote · yfinance 폴링)는 정규장 값만 주므로
    한국 16:00–18:00 KST · 미국 16:00–20:00 ET 의 실시간가는 대개 그날 정규장 종가인데 '시간외 ·
    확정 종가 아님' 이 붙었다. 이제 시간외 **체결**(스트림 source='ws' + 세션 pre/post)일 때만이다 —
-   `live_prices._is_extended_trade` → `_inject_live(extended_out=)` → `return_pct_to_records(extended=)`,
-   보유 행은 `extended_hours`.
+   `live_prices._is_extended_trade` → `_inject_live(extended_out=)` → `/equity-curve` 의 `session`
+   (`routers/portfolio._curve_session`), 보유 행은 `extended_hours`.
 2) /ticker-exists: yfinance 예외가 False('없음')로 1시간 캐시됐다 → 503, 짧은 실패 대기, 1시간 캐시 없음.
-3) scripts/mark_seed_origin — origin='seed' 가 생기기 전 'user' 로 남은 시드 행 (실DB, 이 사용자 행만).
+(예전 3) scripts/mark_seed_origin 시험은 지웠다 — 현금 삭제(2026-12-03)로 시드 입금과 그 스크립트가
+없어졌다.)
 """
 from __future__ import annotations
 
@@ -92,16 +92,15 @@ def test_equity_curve_marks_post_only_for_an_extended_trade(monkeypatch):
     idx = pd.DatetimeIndex(pd.to_datetime(["2026-11-20", "2026-11-23", "2026-11-24"]))
     frame = pd.DataFrame({"AAPL": [100.0, 101.0, 102.0], "^GSPC": [4000.0, 4001.0, 4002.0],
                           "^VIX": [15.0, 15.0, 15.0]}, index=idx)
-    log = [{"date": "2026-11-20", "ticker": "CASH", "type": "DEPOSIT", "q": 1000.0, "price": 1.0},
-           {"date": "2026-11-20", "ticker": "AAPL", "type": "ADD", "q": 5, "price": 100.0}]
+    log = [{"date": "2026-11-20", "ticker": "AAPL", "type": "ADD", "q": 5, "price": 100.0}]
     monkeypatch.setattr(prt, "get_holdings", lambda uid, market="US": {"AAPL": {"q": 5, "avg": 100.0}})
     monkeypatch.setattr(prt, "get_trade_log", lambda uid, market="US": log)
     monkeypatch.setattr(prt, "get_close_df", lambda tickers, **kw: frame.copy())
     monkeypatch.setattr(pc, "_trim_to_session", lambda df, market="US": df)
-    real_records = pc.return_pct_to_records
+    real_session = pc.last_point_session
     now = datetime(2026, 11, 24, 17, 30, tzinfo=ET)
-    monkeypatch.setattr(prt, "return_pct_to_records",
-                        lambda *a, **kw: real_records(*a, **{**kw, "now": now}))
+    monkeypatch.setattr(prt, "last_point_session",
+                        lambda d, m="US", _now=None, extended=False: real_session(d, m, now, extended=extended))
 
     def run(ext_cells):
         def fake_inject(df, market=None, extended_out=None):
@@ -109,7 +108,7 @@ def test_equity_curve_marks_post_only_for_an_extended_trade(monkeypatch):
                 extended_out.update(ext_cells)
             return df
         monkeypatch.setattr(prt, "_inject_live", fake_inject)
-        return prt.get_equity_curve(_auth={"uid": "u1"}, market="US")[-1]["session"]
+        return prt.get_equity_curve(_auth={"uid": "u1"}, market="US")["session"]
 
     assert run({}) == "closed"
     assert run({"AAPL": "2026-11-24"}) == "post"
@@ -210,83 +209,3 @@ def test_an_empty_answer_without_yahoos_word_is_unknown_not_missing(us_unlisted)
     with mock.patch("yfinance.Ticker", _yf_ticker(None)):
         with pytest.raises(HTTPException):
             prt.ticker_exists("ZZYF3", market="US")
-
-
-# ── 3) 시드 표식 정정 스크립트 (실DB) ─────────────────────────────────────────
-
-def _insert(uid, rows):
-    import backend.db as db
-    ids = []
-    with db.get_conn() as conn:
-        with conn.cursor() as cur:
-            for r in rows:
-                cur.execute(
-                    """INSERT INTO trade_log(user_id, market, trade_date, ticker, trade_type, qty, price,
-                                             memo, origin, created_at)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
-                    (uid, r.get("market", "US"), r["date"], r["ticker"], r["type"], r["q"],
-                     r.get("price", 1.0), r["memo"], r["origin"], r["at"]))
-                ids.append(cur.fetchone()[0])
-    return ids
-
-
-def _origins(uid):
-    import backend.db as db
-    with db.get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT id, origin FROM trade_log WHERE user_id=%s ORDER BY id", (uid,))
-            return dict(cur.fetchall())
-
-
-def test_seed_origin_script_marks_only_the_pre_marker_seed_rows(db_uid):
-    from backend.scripts import mark_seed_origin as mso
-    t0 = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
-    cutoff = t0 + timedelta(hours=1)
-    dep, early, setup_buy, user_dep, late_tag, kr_dep = _insert(db_uid, [
-        {"date": "2026-11-02", "ticker": "CASH", "type": "DEPOSIT", "q": 1750, "memo": "포트폴리오 등록",
-         "origin": "user", "at": t0},
-        {"date": "2026-10-05", "ticker": "AMZN", "type": "ADD", "q": 1, "price": 200,
-         "memo": "최초 입금에 포함", "origin": "user", "at": t0 + timedelta(minutes=5)},
-        {"date": "2026-11-02", "ticker": "MSFT", "type": "ADD", "q": 1, "price": 250,
-         "memo": "포트폴리오 등록", "origin": "user", "at": t0},                    # /setup 의 매수 — 'user' 가 맞다
-        {"date": "2026-11-10", "ticker": "CASH", "type": "DEPOSIT", "q": 100, "memo": "포트폴리오 등록 추가",
-         "origin": "user", "at": t0 + timedelta(minutes=10)},                      # 두 번째 = 사용자 입금
-        {"date": "2026-10-07", "ticker": "AAPL", "type": "ADD", "q": 1, "price": 100,
-         "memo": "최초 입금에 포함", "origin": "user", "at": cutoff + timedelta(minutes=1)},  # 상한 뒤
-        {"date": "2026-11-02", "ticker": "CASH", "type": "DEPOSIT", "q": 9, "memo": "포트폴리오 등록",
-         "origin": "user", "at": cutoff + timedelta(minutes=2), "market": "KR"},  # 상한 뒤 — 사용자 입금
-    ])
-    import backend.db as db
-    with db.get_conn() as conn:
-        with conn.cursor() as cur:
-            got = {r[0] for r in mso.find_targets(cur, cutoff, db_uid)}
-    assert got == {dep, early}
-
-    assert mso.main(["--before", cutoff.isoformat(), "--user", db_uid]) == 0      # 보기만
-    assert _origins(db_uid)[dep] == "user"
-    assert mso.main(["--before", cutoff.isoformat(), "--user", db_uid, "--apply"]) == 0
-    o = _origins(db_uid)
-    assert (o[dep], o[early]) == ("seed", "seed")
-    assert (o[setup_buy], o[user_dep], o[late_tag], o[kr_dep]) == ("user",) * 4
-    # 멱등 — 다시 돌려도 고칠 것이 없다
-    with db.get_conn() as conn:
-        with conn.cursor() as cur:
-            assert mso.find_targets(cur, cutoff, db_uid) == []
-
-
-def test_seed_origin_script_refuses_a_db_without_the_dev_marker(monkeypatch, capsys):
-    from backend.scripts import mark_seed_origin as mso
-    import backend.db as db
-    monkeypatch.setattr(db, "is_available", lambda: True)
-
-    class _Conn:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    monkeypatch.setattr(db, "get_conn", lambda: _Conn())
-    monkeypatch.setattr(db, "db_role", lambda conn: None)
-    assert mso.main(["--apply"]) == 1
-    assert "개발 DB 가 아닙니다" in capsys.readouterr().err

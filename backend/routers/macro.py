@@ -34,7 +34,7 @@ from backend.services.ai_analysis import (
 from backend.services.job_store import JobCancelled, JobStore
 from backend.db.reports_repo import save_report, list_reports, get_report_content
 from backend.services.market_data import get_close_df, get_sector_changes
-from backend.services.portfolio_calculator import calculate_metrics, build_equity_curve
+from backend.services.portfolio_calculator import calculate_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -371,8 +371,8 @@ def analyst_feedback_auto(
     tickers  = [t for t in holdings if t != "CASH"]
 
     # 보유 종목이 없으면 400 이 아니라 200 + 빈 값 + `is_empty` (§2.3, ISSUES L-2).
-    # 빈 포트폴리오는 실패가 아니다. 현금만 있는 계좌도 같다 — 섹터가 없어 모델에게
-    # 줄 것이 없는데 부르면 비용만 나간다. 캐시보다 먼저 본다: 장중에 보유를 다 지운
+    # 빈 포트폴리오는 실패가 아니다 — 섹터가 없어 모델에게 줄 것이 없는데 부르면 비용만
+    # 나간다. 캐시보다 먼저 본다: 장중에 보유를 다 지운
     # 사용자에게 지운 종목의 피드백을 재사용해 보여 주지 않게.
     if not tickers:
         return {"feedback": None, "is_empty": True, "metrics_snapshot": None,
@@ -390,7 +390,6 @@ def analyst_feedback_auto(
 
     close_df = get_close_df(tickers, period="5d", ttl=60)
 
-    equity_curve = build_equity_curve(holdings, trade_log, close_df, market=market)
     # raw_df(fill=False): 일변동률을 '마지막 두 실제 관측치'로 계산하도록 전달.
     # 넘기지 않으면 에쿼티 커브 위치 차분으로 폴백해 유령 행에서 0%가 나온다.
     raw_df = (
@@ -398,7 +397,7 @@ def analyst_feedback_auto(
         if tickers else None
     )
     # trade_log 를 그대로 넘긴다 (None 과 [] 의 의미가 다르다 — portfolio.py 참고).
-    metrics = calculate_metrics(holdings, close_df, equity_curve, raw_df=raw_df,
+    metrics = calculate_metrics(holdings, close_df, raw_df=raw_df,
                                 market=market, trade_log=trade_log)
 
     # 포트폴리오 보유 종목 섹터 비중 계산.

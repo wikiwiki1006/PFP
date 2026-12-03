@@ -71,9 +71,9 @@ def _trade(uid, market="KR", **kw):
     return prt.add_trade_endpoint(AddTradeRequest(**kw), _auth=_auth(uid), market=market)
 
 
-def _setup(uid, rows, cash=0.0, market="KR"):
+def _setup(uid, rows, market="KR"):
     return prt.setup_portfolio(
-        PortfolioSetupRequest(holdings=[SetupHolding(**r) for r in rows], cash=cash),
+        PortfolioSetupRequest(holdings=[SetupHolding(**r) for r in rows]),
         _auth=_auth(uid), market=market)
 
 
@@ -87,7 +87,7 @@ def _err(fn, status=400):
 # ── R-4: 문장은 이름으로 ───────────────────────────────────────────────────────
 
 def test_trade_delete_refusal_names_the_korean_stock(uid, no_name_source):
-    _setup(uid, [dict(ticker="000660.KS", q=3, price=700_000, date="2026-10-01")], cash=2_000_000)
+    _setup(uid, [dict(ticker="000660.KS", q=3, price=700_000, date="2026-10-01")])
     _trade(uid, ticker="000660.KS", type="SELL", q=1, price=1_158_000, date="2026-11-24")
     buy = next(t for t in get_trade_log(uid, market="KR") if t["type"] == "ADD")
     msg = _err(lambda: prt.delete_trade_endpoint(buy["id"], _auth=_auth(uid), market="KR"))
@@ -177,8 +177,6 @@ def test_pencil_edit_rejects_a_new_fractional_won_average(uid):
 
 
 def test_pencil_edit_keeps_fractional_dollars(uid):
-    prt.add_holding("CASH", HoldingItem(q=10_000, avg=1, date="2026-10-01"),
-                    _auth=_auth(uid), market="US")
     _trade(uid, market="US", ticker="AAPL", type="BUY", q=2, price=200, date="2026-10-02")
     prt.update_holding("AAPL", UpdateHoldingRequest(q=2, avg=200.1234), _auth=_auth(uid), market="US")
     assert float(get_holdings(uid, market="US")["AAPL"]["avg"]) == pytest.approx(200.1234)

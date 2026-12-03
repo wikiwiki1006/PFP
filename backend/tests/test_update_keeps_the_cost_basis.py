@@ -69,13 +69,8 @@ def account(live_db):
     # 새 종목의 섹터 자동 조회는 yfinance 를 부른다. 이 검사가 재려는 것과
     # 무관하고, 백그라운드 스레드라 실패해도 조용하다 — 아예 안 나가게 한다.
     with mock.patch.object(prt, "_fetch_sector", lambda t: "Technology"):
-        # 현금을 먼저 넣는다. 매수는 잔고를 확인하고 모자라면 400 이다 —
-        # 그 검사를 우회하면 이 파일이 실제 매수 경로를 안 지나게 된다.
-        prt._add_trade_locked(
-            AddTradeRequest(ticker="CASH", type="DEPOSIT", q=1_000_000, price=1,
-                            date="2026-08-01"),
-            UID, MARKET,
-        )
+        # 현금은 없다 (운영자 결정 2026-12-03) — 매수는 잔고 확인 없이 기록된다. 예전에는
+        # 여기서 현금을 먼저 넣었다.
         yield
     purge()
 

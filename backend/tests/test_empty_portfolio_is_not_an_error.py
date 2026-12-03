@@ -63,8 +63,7 @@ def _metrics(market="US"):
 
 def _a_real_response():
     """같은 계산기가 실제 보유로 내놓는 응답 — 모양을 비교할 상대."""
-    curve = pc.build_equity_curve(_HOLD, _LOG, _PRICES)
-    return pc.calculate_metrics(_HOLD, _PRICES, curve, trade_log=_LOG)
+    return pc.calculate_metrics(_HOLD, _PRICES, trade_log=_LOG)
 
 
 # ── 정상 상태를 오류라고 부르지 않는다 ─────────────────────────────────────────
@@ -105,11 +104,11 @@ def test_amounts_are_zero_and_unknowables_are_null(empty_account, market):
     """
     out = _metrics(market)
 
-    for key in ("total_equity", "stock_value", "cash_value", "total_cost"):
+    for key in ("holdings_value", "total_cost", "priced_value", "at_cost_value"):
         assert out[key] == 0.0, f"{key}={out[key]!r} — 금액은 0 이 참이다"
 
     for key in ("total_return_pct", "today_change_pct", "perf_1w", "perf_1m",
-                "portfolio_beta", "alpha_vs_benchmark"):
+                "portfolio_beta", "volatility_pct", "alpha_vs_benchmark"):
         assert out[key] is None, (
             f"{key}={out[key]!r} -- there is nothing to measure against, and a "
             "number here reads as a measurement. (§1.3 a)"

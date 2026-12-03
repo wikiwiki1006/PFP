@@ -1,0 +1,469 @@
+"""
+services/holdings_returns.py
+────────────────────────────
+**보유 종목 기준** 수익 계산 (운영자 결정 2026-12-03 — 현금 개념 삭제).
+
+현금이 없어지면서 '총자산 수익률' 도 없어졌다. 남는 것은 두 가지다.
+
+1. **평가손익률 곡선** — 첫 거래일부터 오늘까지 일별로
+       그날 보유 종목 평가액 − 그 종목들의 매입원가(이동평균) ÷ 매입원가 × 100
+   매수·매도한 날 선이 점프하는 것이 정상이다 (많이 오른 종목을 팔면 내려간다). 보유가 0 인 날은
+   None — 선이 끊긴다. 기준 지수 비교선은 없다 (평가손익률과 지수 누적수익은 같은 잣대가 아니다).
+
+2. **일별 시간가중 수익률 r_t** — 기간 막대(`period_returns`) · 1WEEK·1MONTH(`trailing_return`) ·
+   베타·변동성(`risk_stats`)이 같이 쓴다. 1DAY 카드는 같은 정의를 실제 관측치로 다시 잰다
+   (`price_series.portfolio_daily_change`).
+
+## r_t 의 정의 (그날 매수·매도로 생긴 점프를 빼고 가격 움직임만)
+
+세션 D 에 대해, P_{D−1}·P_D 를 전 세션·그 세션 종가(장중이면 실시간가)라 하면
+
+    분자  Σ_종목 q_{D−1} × (P_D − P_{D−1})          전 세션 마감 보유분의 가격 변화
+        + Σ_D매수 q × (P_D − 매수단가)              당일 매수분은 체결가부터
+        + Σ_D매도 q × (매도단가 − P_D)              당일 매도분은 체결가까지
+    분모  Σ_종목 q_{D−1} × P_{D−1}  +  Σ_D매수 q × 매수단가
+
+(전 세션 보유분을 판 경우 둘째 줄과 첫째 줄이 합쳐져 그 주식은 q × (매도단가 − P_{D−1}) 이 된다 —
+계약서의 '당일 매도분의 (매도단가 − 전일종가)'.) 분모가 0 이하(보유도 매수도 없는 날)면 r_t 는 None.
+기간 수익률 = Π(1 + r_t) − 1 (None 인 날은 건너뛴다).
+
+**기록**은 체결이 아니다 — 그날 손익도 분모도 없다: ✎ 보유 정정(ADJUST) · 옛 수량 정정(UPDATE) ·
+보유 등록 매수(origin 'registration' — '이미 갖고 있다' 는 신고라 평단은 그날 체결가가 아니다).
+그날 종가로 들어온 것으로 보고, 다음 세션부터 q_{D−1} 에 있다.
+
+**시세가 없는 종목**(그날 또는 전 세션 값이 없음)은 r_t 의 분자·분모에서 빠진다 — 원가로 평가하면
+0% 라는 단정이 섞인다 (§2.3). 곡선의 평가액에는 원가로 들어가고(총액이 줄지 않게) 평가손익률에서는
+빠진다 — `/metrics` 의 보유 평가액·보유 종목 수익과 같은 규칙이다 (ISSUES P-7).
+
+## 날짜
+
+가격 프레임의 평일 행이 세션이다 (`portfolio_calculator._trim_to_session` 으로 그 시장의 확정 세션까지
+— 장중이면 오늘 실시간 행까지, §2.5). 거래는 그 날짜 **이후 첫 세션**에 붙는다 (주말·휴장일 거래는
+다음 세션). 프레임 첫 행보다 이른 거래는 그 행 전에 이미 있던 보유로 본다 (기록과 같다 — 보관 범위
+5년 밖의 매수가 첫 행에서 수백 % 로 잡히지 않게). 마지막 행보다 늦은 거래(장 전에 적은 오늘 매매·
+주말 거래)는 **다음 세션 몫**이다 — r_t 에는 없고, 곡선의 마지막 점(지금 보유)에는 마지막 가격으로
+들어간다 (그래야 마지막 점이 지금 보유 종목 수익과 같다).
+"""
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass, field
+from datetime import date as _date, timedelta as _td
+
+import numpy as np
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+_DUST = 1e-6                       # cash_ledger.QTY_DUST 와 같은 값
+TRADING_DAYS = 252                 # 연율화 · 베타·변동성 창
+VOL_MIN_DAYS = 20                  # 변동성을 낼 최소 일수 (한 달)
+INTERVALS = ("1w", "1m", "3m", "6m")
+
+
+def _finite_pos(x) -> bool:
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(f) and f > 0
+
+
+def _is_record(row: dict) -> bool:
+    """체결이 아니라 기록인가 — ✎ 정정 · 옛 UPDATE · 보유 등록 매수."""
+    from backend.db.portfolio_repo import ORIGIN_REGISTRATION
+    typ = row.get("type")
+    if typ in ("ADJUST", "UPDATE"):
+        return True
+    return typ == "ADD" and row.get("origin") == ORIGIN_REGISTRATION
+
+
+@dataclass
+class _Pos:
+    qty: float = 0.0
+    cost: float = 0.0              # 원가 합계
+
+    @property
+    def avg(self) -> float:
+        return self.cost / self.qty if self.qty > _DUST else 0.0
+
+
+@dataclass
+class Book:
+    """일별 장부 — `build_book` 의 결과. 배열은 전부 `dates` 와 같은 길이다."""
+    dates: list = field(default_factory=list)                 # 'YYYY-MM-DD' (첫 거래 세션부터)
+    market_value: list = field(default_factory=list)          # 그날 마감 보유 평가액 (시세 없음 = 원가)
+    cost_basis: list = field(default_factory=list)            # 그날 마감 보유 원가 합계
+    return_pct: list = field(default_factory=list)            # 평가손익률 % — 시세 있는 종목만, 보유 0 이면 None
+    daily_return: list = field(default_factory=list)          # r_t (비율) — 없으면 None
+    trades: list = field(default_factory=list)                # 거래 표식 (`trade_markers` 모양, 이름 없음)
+    first_trade_date: "str | None" = None
+    bench_close: dict = field(default_factory=dict)           # {지수: [그날 종가, …]} — dates 와 같은 길이
+    bench_prev: dict = field(default_factory=dict)            # {지수: 첫 날 전 세션 종가 or None}
+    start_row: int = 0                                        # dates[0] 의 프레임 행 (표식 위치 환산)
+
+    @property
+    def as_of(self) -> "str | None":
+        return self.dates[-1] if self.dates else None
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.trades and not self.dates
+
+
+def _session_frame(close_df: "pd.DataFrame | None", market: str) -> pd.DataFrame:
+    """세션 행만 남긴 ffill 프레임 — 그 시장의 확정 세션까지(장중이면 오늘), 평일만."""
+    from backend.services.portfolio_calculator import _trim_to_session
+    if close_df is None or close_df.empty or not isinstance(close_df.index, pd.DatetimeIndex):
+        return pd.DataFrame()
+    df = _trim_to_session(close_df, market)
+    if df.empty:
+        return df
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df = df.loc[:, ~df.columns.duplicated()]
+    df = df.ffill()
+    return df[df.index.dayofweek < 5]
+
+
+def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market: str = "US",
+               benchmarks: "list[str] | None" = None) -> Book:
+    """원장 재생 + 일별 평가 (모듈 docstring 의 정의).
+
+    `trade_log` 는 `portfolio_repo.get_trade_log` 의 행 (CASH 행이 섞여 있어도 건너뛴다).
+    `close_df` 는 보유·매도 종목과 `benchmarks` 열을 담은 종가 프레임
+    (`routers/portfolio._portfolio_close_df` — 실시간가 주입 포함).
+    `benchmarks` 의 종가는 `bench_close`·`bench_prev` 로 같이 싣는다 — 기간 막대의 지수 쪽이
+    **같은 프레임·같은 세션 행**에서 잰다 (확정 전 봉·캘린더 규칙이 같다, §2.5/§2.6).
+    """
+    from backend.services.cash_ledger import effective_trade_log
+    from backend.services.portfolio_calculator import _price_matrix
+
+    book = Book()
+    sched = effective_trade_log(trade_log or [], market)
+    if not sched:
+        return book
+    book.first_trade_date = sched[0]["date"]
+    tickers = sorted({r["ticker"] for r in sched})
+
+    frame = _session_frame(close_df, market)
+    n = len(frame)
+    px = _price_matrix(frame, tickers) if n else np.zeros((0, len(tickers)))
+    col = {t: j for j, t in enumerate(tickers)}
+
+    # 사건 → 세션 위치. 첫 행보다 이른 것은 -1 (이미 있던 보유), 마지막 행보다 늦은 것은 n (다음 세션).
+    if n:
+        # 읽을 수 없는 날짜(NaT)는 마지막 행 뒤(다음 세션 몫)로 간다 — 재생의 문자열 정렬에서도 맨 뒤다.
+        dates_ts = pd.to_datetime([r["date"] for r in sched], format="%Y-%m-%d", errors="coerce")
+        pos = frame.index.searchsorted(dates_ts, side="left")
+        first_ts = frame.index[0]
+        where = [(-1 if (d is not pd.NaT and d < first_ts) else int(p)) for d, p in zip(dates_ts, pos)]
+    else:
+        where = [n] * len(sched)
+
+    by_pos: dict[int, list[dict]] = {}
+    for w, r in zip(where, sched):
+        by_pos.setdefault(w, []).append(r)
+
+    positions: dict[str, _Pos] = {t: _Pos() for t in tickers}
+    no_buy_px: set[str] = set()               # 매수 단가가 비어 평단을 모르는 종목 (실현손익 None)
+    markers: list[dict] = []
+
+    def _apply(r: dict, point: "int | None", p_now: "float | None", flows: "list | None") -> None:
+        """사건 하나를 상태에 반영하고 (체결이면) 그날 r_t 의 조각을 `flows` 에 더한다.
+        flows = [분자, 분모]. 표식은 체결·보유 등록만 (✎ 정정·UPDATE 는 표식이 없다)."""
+        t, typ, q = r["ticker"], r["type"], float(r["q"] or 0)
+        price = r["price"]
+        p = float(price) if price is not None else 0.0
+        pos = positions[t]
+        record = _is_record(r)
+        if typ == "ADD":
+            if price is None:
+                no_buy_px.add(t)
+            if not record and flows is not None and p_now is not None and q > 0 and p > 0:
+                flows[0] += q * (p_now - p)
+                flows[1] += q * p
+            pos.cost += q * p
+            pos.qty += q
+            if pos.qty <= _DUST:
+                pos.qty, pos.cost = 0.0, 0.0
+            markers.append(_marker(r, point, "BUY", q, price, None, None, record))
+        elif typ == "SOLD":
+            held = pos.qty
+            sold = min(q, held) if held > _DUST else 0.0
+            avg = pos.avg
+            realized = realized_pct = None
+            if sold > 0 and price is not None and t not in no_buy_px:
+                realized = (p - avg) * sold
+                realized_pct = (p / avg - 1) * 100 if avg > 0 else None
+            if flows is not None and p_now is not None and sold > 0 and price is not None:
+                flows[0] += sold * (p - p_now)
+            if q >= held - _DUST:
+                pos.qty, pos.cost = 0.0, 0.0
+            else:
+                pos.cost *= (1.0 - q / held)
+                pos.qty -= q
+            markers.append(_marker(r, point, "SELL", q, price, realized, realized_pct, False))
+        elif typ == "UPDATE":
+            if pos.qty > _DUST:
+                pos.cost = pos.cost / pos.qty * max(0.0, q)
+            pos.qty = max(0.0, q)
+        elif typ == "ADJUST":
+            pos.qty += q
+            pos.cost += p
+            if pos.qty <= _DUST:
+                pos.qty, pos.cost = 0.0, 0.0
+
+    def _value(i: int) -> tuple[float, float, float, float, bool]:
+        """(평가액, 원가, 시세 있는 평가액, 시세 있는 원가, 보유 있음) — 행 i 가격으로."""
+        mv = cost = pmv = pcost = 0.0
+        held = False
+        for t, pos_ in positions.items():
+            if pos_.qty <= _DUST:
+                continue
+            held = True
+            pr = px[i, col[t]] if i >= 0 else float("nan")
+            cost += pos_.cost
+            if _finite_pos(pr):
+                v = pos_.qty * float(pr)
+                mv += v
+                pmv += v
+                pcost += pos_.cost
+            else:
+                mv += pos_.cost
+        return mv, cost, pmv, pcost, held
+
+    # 첫 행 전의 사건 — 이미 있던 보유 (그날 손익·분모 없음)
+    for r in by_pos.get(-1, []):
+        _apply(r, 0 if n else None, None, None)
+
+    if n:
+        starts = [w for w in where if w < n]
+        s0 = max(0, min(starts)) if starts else n - 1
+        book.start_row = s0
+        for i in range(s0, n):
+            flows = [0.0, 0.0]
+            # 전 세션 마감 보유분의 가격 변화 (그날 사건 전 수량, 시세가 양쪽에 있는 종목만)
+            if i > 0:
+                for t, pos_ in positions.items():
+                    if pos_.qty <= _DUST:
+                        continue
+                    p0, p1 = px[i - 1, col[t]], px[i, col[t]]
+                    if _finite_pos(p0) and _finite_pos(p1):
+                        flows[0] += pos_.qty * (float(p1) - float(p0))
+                        flows[1] += pos_.qty * float(p0)
+            for r in by_pos.get(i, []):
+                p1 = px[i, col[r["ticker"]]]
+                _apply(r, i, float(p1) if _finite_pos(p1) else None, flows)
+            if i == n - 1:
+                # 마지막 행보다 늦은 사건 — 다음 세션 몫. r_t 에는 넣지 않고 지금 보유(마지막 점)에만.
+                for r in by_pos.get(n, []):
+                    _apply(r, i, None, None)
+            mv, cost, pmv, pcost, held = _value(i)
+            book.dates.append(frame.index[i].strftime("%Y-%m-%d"))
+            book.market_value.append(mv if held else 0.0)
+            book.cost_basis.append(cost if held else 0.0)
+            book.return_pct.append((pmv / pcost - 1) * 100 if held and pcost > 0 else None)
+            book.daily_return.append(flows[0] / flows[1] if flows[1] > 0 else None)
+        for b in benchmarks or []:
+            if b in frame.columns:
+                s = pd.to_numeric(frame[b], errors="coerce").to_numpy(dtype=float)
+                book.bench_close[b] = [float(v) if _finite_pos(v) else None for v in s[s0:]]
+                book.bench_prev[b] = float(s[s0 - 1]) if s0 > 0 and _finite_pos(s[s0 - 1]) else None
+            else:
+                book.bench_close[b] = [None] * (n - s0)
+                book.bench_prev[b] = None
+    else:
+        for r in by_pos.get(n, []):
+            _apply(r, None, None, None)
+
+    book.trades = markers
+    return book
+
+
+def _marker(r: dict, point: "int | None", side: str, q: float, price, realized, realized_pct,
+            registration: bool) -> dict:
+    amount = q * float(price) if price is not None else None
+    return {
+        "date": r["date"], "point": point, "ticker": r["ticker"], "side": side,
+        "qty": q, "price": None if price is None else float(price),
+        "amount": None if amount is None else round(amount, 2),
+        "realized_pnl": None if realized is None else round(realized, 2),
+        "realized_pct": None if realized_pct is None else round(realized_pct, 4),
+        "registration": registration, "id": r.get("id") or None,
+    }
+
+
+def curve_points(book: Book) -> list[dict]:
+    """곡선 점 — `[{date, return_pct, market_value, cost_basis}]`."""
+    out = []
+    for d, rp, mv, cb in zip(book.dates, book.return_pct, book.market_value, book.cost_basis):
+        out.append({
+            "date": d,
+            "return_pct": None if rp is None else round(rp, 4),
+            "market_value": round(mv, 2),
+            "cost_basis": round(cb, 2),
+        })
+    return out
+
+
+def trade_markers(book: Book, names: "dict | None" = None) -> list[dict]:
+    """거래 표식 — 계약서 모양 + `point_date`(곡선에서 그 거래가 붙는 점의 날짜. 주말·휴장일·
+    장 전에 적은 거래는 다음 세션, 곡선 끝보다 늦으면 마지막 점, 곡선이 없으면 None) ·
+    `registration`(보유 등록 — 체결이 아니라 '이미 갖고 있다' 는 신고) · `id`(거래 내역의 행)."""
+    names = names or {}
+    out = []
+    for m in book.trades:
+        pt = m["point"]
+        pdate = None
+        if pt is not None and book.dates:
+            pdate = book.dates[max(0, min(pt - book.start_row, len(book.dates) - 1))]
+        out.append({
+            "date": m["date"], "point_date": pdate, "ticker": m["ticker"],
+            "name": names.get(m["ticker"], m["ticker"]), "side": m["side"],
+            "qty": m["qty"], "price": m["price"], "amount": m["amount"],
+            "realized_pnl": m["realized_pnl"], "realized_pct": m["realized_pct"],
+            "registration": m["registration"], "id": m["id"],
+        })
+    return out
+
+
+# ── 기간 수익 ──────────────────────────────────────────────────────────────────
+
+def compound(rs) -> "float | None":
+    """Π(1 + r) − 1. 값이 하나도 없으면 None (0% 로 위장하지 않는다)."""
+    vals = [r for r in rs if r is not None]
+    if not vals:
+        return None
+    f = 1.0
+    for r in vals:
+        f *= (1.0 + r)
+    return f - 1.0
+
+
+def trailing_return(book: Book, sessions: int) -> "float | None":
+    """최근 `sessions` 세션의 시간가중 수익률 (비율). 그 창이 첫 거래 세션 전으로 넘어가면 None —
+    그때는 보유가 없었다 (1WEEK 가 사흘치 값을 '한 주' 라고 부르지 않게)."""
+    if len(book.daily_return) < sessions + 1:
+        return None
+    return compound(book.daily_return[-sessions:])
+
+
+def period_bounds(d: _date, interval: str) -> tuple[_date, _date]:
+    """날짜 d 가 든 기간의 [시작, 끝] — 1w 월~금 · 1m 달력 월 · 3m 분기 · 6m 반기."""
+    if interval == "1w":
+        mon = d - _td(days=d.weekday())
+        return mon, mon + _td(days=4)
+    months = {"1m": 1, "3m": 3, "6m": 6}[interval]
+    m0 = (d.month - 1) // months * months + 1
+    start = _date(d.year, m0, 1)
+    m1 = m0 + months
+    end = (_date(d.year + 1, 1, 1) if m1 > 12 else _date(d.year, m1, 1)) - _td(days=1)
+    return start, end
+
+
+def period_label(start: _date, interval: str) -> str:
+    """막대 이름 — 1w '11/03 주' · 1m '2026.10' · 3m '2026 Q4' · 6m '2026 H2'."""
+    if interval == "1w":
+        return f"{start.month:02d}/{start.day:02d} 주"
+    if interval == "1m":
+        return f"{start.year}.{start.month:02d}"
+    if interval == "3m":
+        return f"{start.year} Q{(start.month - 1) // 3 + 1}"
+    return f"{start.year} H{(start.month - 1) // 6 + 1}"
+
+
+def period_returns(book: Book, interval: str, today: _date,
+                   benchmarks: "list[str] | None" = None) -> list[dict]:
+    """기간별 막대 — 첫 거래 세션이 든 기간부터 `today` 가 든 기간까지.
+
+    · `portfolio_pct` — 그 기간 세션들의 Π(1 + r_t) − 1 (%). 보유가 없던 기간은 None.
+    · `benchmarks` — {지수: %}. 같은 프레임의 종가로, 기간 직전 세션 종가 → 기간 마지막 세션 종가
+      (진행 중이면 오늘 실시간가). 첫 기간은 첫 거래 세션 직전 종가부터 (포트폴리오와 같은 출발).
+      기준 종가가 없으면 None.
+    · `start` — 그 기간의 첫 날, 첫 기간은 첫 거래 세션. `end` — 그 기간의 끝, 진행 중이면 오늘.
+    · `partial` — 기간이 아직 안 끝났다 (끝 ≥ 오늘 — 끝나는 날 당일도 진행 중으로 본다).
+    """
+    if interval not in INTERVALS:
+        raise ValueError(f"모르는 간격: {interval!r}")
+    if not book.dates:
+        return []
+    days = [_date.fromisoformat(d) for d in book.dates]
+    first = days[0]
+    out: list[dict] = []
+    start, end = period_bounds(first, interval)
+    while start <= today:
+        idx = [i for i, d in enumerate(days) if start <= d <= end]
+        port = compound([book.daily_return[i] for i in idx])
+        bench: dict = {}
+        for b in benchmarks or []:
+            closes = book.bench_close.get(b) or []
+            val = None
+            if idx and closes:
+                last = closes[idx[-1]]
+                base = closes[idx[0] - 1] if idx[0] > 0 else book.bench_prev.get(b)
+                if last is not None and base:
+                    val = round((last / base - 1) * 100, 4)
+            bench[b] = val
+        # 끝나는 날이 오늘이면 아직 진행 중이다 — 오늘 세션이 끝났는지(장 마감·종가 확정)를 여기서
+        # 가르지 않는다. 다음 날부터 확정 막대다.
+        partial = end >= today
+        out.append({
+            "start": max(start, first).isoformat(),
+            "end": (today if partial else end).isoformat(),
+            "label": period_label(start, interval),
+            "partial": partial,
+            "portfolio_pct": None if port is None else round(port * 100, 4),
+            "benchmarks": bench,
+        })
+        start, end = period_bounds(end + _td(days=1 if interval != "1w" else 3), interval)
+    return out
+
+
+# ── 베타 · 변동성 · 알파 ─────────────────────────────────────────────────────────
+
+def risk_stats(book: Book, benchmark: str) -> dict:
+    """보유 종목 일별 수익률(r_t)로 잰 베타·변동성, 그리고 첫 거래 이후 알파.
+
+    · 변동성 — 최근 `TRADING_DAYS` 개 r_t 의 표준편차(표본) × √252, % (최소 `VOL_MIN_DAYS` 일)
+    · 베타 — 같은 날의 기준 지수 일수익률에 대한 회귀 기울기 cov(r, b)/var(b), 최근 252 쌍
+      (최소 `portfolio_calculator.BETA_MIN_OVERLAP` 쌍, 지수 분산 하한 `BETA_MIN_VARIANCE`)
+    · 알파 — 첫 거래 세션부터의 Π(1 + r_t) − 1 에서 같은 구간 지수 수익률을 뺀 %p
+    값을 못 내면 None — 일수가 모자란 것은 '모름' 이지 0 이 아니다 (§2.3).
+    """
+    from backend.services.portfolio_calculator import BETA_MIN_OVERLAP, BETA_MIN_VARIANCE
+    r = book.daily_return
+    out = {"volatility_pct": None, "volatility_days": 0, "portfolio_beta": None,
+           "beta_days": 0, "alpha_vs_benchmark": None}
+    vals = [x for x in r if x is not None][-TRADING_DAYS:]
+    out["volatility_days"] = len(vals)
+    if len(vals) >= VOL_MIN_DAYS:
+        sd = float(np.std(np.asarray(vals, dtype=float), ddof=1))
+        if math.isfinite(sd):
+            out["volatility_pct"] = round(sd * math.sqrt(TRADING_DAYS) * 100, 4)
+
+    closes = book.bench_close.get(benchmark) or []
+    if closes:
+        prevs = [book.bench_prev.get(benchmark)] + closes[:-1]
+        pairs = []
+        for ri, c, p in zip(r, closes, prevs):
+            if ri is None or c is None or not p:
+                continue
+            pairs.append((ri, c / p - 1))
+        pairs = pairs[-TRADING_DAYS:]
+        out["beta_days"] = len(pairs)
+        if len(pairs) >= BETA_MIN_OVERLAP:
+            a = np.asarray(pairs, dtype=float)
+            var_b = float(np.var(a[:, 1], ddof=1))
+            if math.isfinite(var_b) and var_b > BETA_MIN_VARIANCE:
+                beta = float(np.cov(a[:, 0], a[:, 1], ddof=1)[0, 1]) / var_b
+                if math.isfinite(beta):
+                    out["portfolio_beta"] = round(beta, 4)
+        port = compound(r)
+        base = book.bench_prev.get(benchmark) or closes[0]
+        last = next((c for c in reversed(closes) if c is not None), None)
+        if port is not None and base and last is not None and len(book.dates) >= 2:
+            a_val = (port - (last / base - 1)) * 100
+            if math.isfinite(a_val):
+                out["alpha_vs_benchmark"] = round(a_val, 4)
+    return out

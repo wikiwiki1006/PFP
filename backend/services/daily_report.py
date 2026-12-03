@@ -84,14 +84,17 @@ def _volatility_entry(market: str) -> dict | None:
 # 그대로 두고 **행동을 말하는 방식만** 바꾼다 — "검토해 볼 만합니다" · "살펴볼 여지가 있습니다".
 # (QA 2026-11-30 미국 브리핑: "현금 비중 34.3%를 활용한 AAPL 단기 모멘텀 추가 편입 … 을 검토할
 # 시점이다".) 법정 고지(`disclaimer.py`)는 그대로 붙는다. 규칙 문장은 두 프롬프트가 같이 쓴다 —
-# `ai_analysis._analyst_feedback_prompt` 가 이걸 import 한다.
+# `ai_analysis._analyst_feedback_prompt` 가 이걸 import 한다. 현금 개념이 없어진 뒤(2026-12-03)
+# 예시에서 현금 문장을 뺐고, 현금을 지어내지 말라는 줄을 더했다 (자료에 현금 줄이 없다).
 REVIEW_TONE_RULE = (
     "표현 규칙 — 매매를 직접 지시하거나 권유하지 마라. 사실·수치·근거는 그대로 두고, 행동은 "
     "'점검해 볼 거리' 로만 제시한다.\n"
-    "  나쁜 예: \"AAPL 비중 확대를 권장합니다\" · \"지금 매수하세요\" · \"현금을 편입하라\" · "
+    "  나쁜 예: \"AAPL 비중 확대를 권장합니다\" · \"지금 매수하세요\" · \"지금 팔아라\" · "
     "\"비중을 늘려라\" · \"포지션 조정을 권장\" · \"추가 매수할 시점이다\"\n"
-    "  좋은 예: \"AAPL 비중을 다시 확인해 보는 것도 방법입니다\" · \"현금 활용 여부를 살펴볼 여지가 "
+    "  좋은 예: \"AAPL 비중을 다시 확인해 보는 것도 방법입니다\" · \"섹터 쏠림 여부를 살펴볼 여지가 "
     "있습니다\" · \"금리 민감도 관점에서 점검해 볼 수 있습니다\" · \"분할 접근을 검토해 볼 만합니다\"\n"
+    "  포트폴리오 자료에는 현금(예수금)이 없다 — 보유 종목만 기록한다. 현금 비중·현금 활용을 지어내 "
+    "언급하지 마라.\n"
     "  네가 하는 제안은 '추천/권장/권고' 라는 말로 쓰지 마라 — 나쁜 예: \"분할 매수를 추천합니다\" "
     "→ 좋은 예: \"분할 접근을 검토해 볼 만합니다\".\n"
     "  다른 사람의 말(애널리스트 의견·당국 발표·기사 제목)은 고치지 말고 **누가 한 말인지 밝혀 원문 "
@@ -254,14 +257,12 @@ def _refetch_behind(raw, symbols: list[str], ref: date, market: str,
 
 
 def _session_holdings(holdings: dict, trade_log: list, market: str, ref: date) -> dict:
-    """기준 세션 `ref` **마감 시점의** 보유·현금 — 원장 재생을 그 날짜까지만 (§2.9).
+    """기준 세션 `ref` **마감 시점의** 보유 — 원장 재생을 그 날짜까지만 (§2.9).
 
     브리핑은 그 세션을 서술하는데 예전에는 **지금** 보유를 썼다: 11-30 에 산 NVDA 가 11-27
     브리핑에 들어가고, 11-30 에 판 뒤의 수량(삼성전자 15주)으로 11-27 손익을 쟀다 (QA
     2026-11-30 — 미국 브리핑 +$43.04/+0.73% · 카드 +0.48%, 한국은 20주 대신 15주).
-    날짜는 재생 일정(`effective_trade_log`)의 것이다 — 나중 입금이 앞선 매수를 치른 조각은
-    그 매수일로 당겨져 있어, 그날까지만 잘라 재생해도 현금이 음수가 되지 않는다.
-    종목 메타(섹터·이름)는 지금 보유에서 옮긴다.
+    현금은 없다 (운영자 결정 2026-12-03). 종목 메타(섹터·이름)는 지금 보유에서 옮긴다.
     """
     from backend.services.cash_ledger import effective_trade_log, replay_ledger
     cut = ref.isoformat()
@@ -271,7 +272,6 @@ def _session_holdings(holdings: dict, trade_log: list, market: str, ref: date) -
     for t, pos in st.held().items():
         meta = {k: v for k, v in (holdings.get(t) or {}).items() if k not in ("q", "avg")}
         out[t] = {**meta, "q": float(pos.qty), "avg": float(pos.avg)}
-    out["CASH"] = {"q": float(st.cash), "avg": 1.0}
     return out
 
 
@@ -303,8 +303,7 @@ def _fetch_price_data(holdings: dict, market: str = "US",
     `trade_log` 를 주면 **그 세션 마감의 보유**로 쓴다 (`_session_holdings`) — 세션 뒤에 산
     종목은 빠지고, 세션 뒤에 판 종목은 그때 수량으로 들어간다. 종목별 1일 손익과 합계는 화면
     1DAY 카드와 같은 정의(세션 하루의 TWRR, `price_series.portfolio_daily_change` — 그날 체결은
-    체결가로)이고, 합계는 `__pnl`, 그 세션 마감 현금은 `__cash` 에 싣는다. 안 주면 예전처럼
-    받은 보유 그대로다.
+    체결가로)이고, 합계는 `__pnl` 에 싣는다. 안 주면 예전처럼 받은 보유 그대로다.
 
     `now` 는 시간대가 붙은 시각이다 (없으면 지금). 측정·테스트 이음매.
     """
@@ -411,8 +410,6 @@ def _fetch_price_data(holdings: dict, market: str = "US",
             result["__VOL"] = vol
 
     result["__missing"] = missing
-    if trade_log is not None:
-        result["__cash"] = float(holdings.get("CASH", {}).get("q", 0) or 0)
     result["__date"] = session_label(ref)
     result["__session"] = ref.isoformat()      # 기계용 — 뉴스 마감 컷 (`_collect_news`)
     return result
@@ -1356,9 +1353,7 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
     date_str   = price_data.get("__date", datetime.now().strftime("%Y년 %m월 %d일"))
     total_val  = sum(price_data[t]["pos_val"] for t in stock_keys)
     total_pnl  = sum(price_data[t]["day_pnl"]  for t in stock_keys)
-    # 현금은 그 세션 마감의 것 (`_fetch_price_data(trade_log=)` 가 `__cash` 로 싣는다). 없으면
-    # 받은 보유의 현금 — 원장을 모르는 호출자.
-    cash_val   = price_data.get("__cash", holdings.get("CASH", {}).get("q", 0))
+    # 현금은 없다 (운영자 결정 2026-12-03) — 프롬프트에 현금 줄을 싣지 않는다.
     session_pnl = price_data.get("__pnl")
 
     def _trade_note(row: dict) -> str:
@@ -1380,18 +1375,18 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
 
     if missing:
         miss_names = ", ".join(_lbl(t) for t in missing)
-        total_lines = (f"전체 주식 평가액: {miss_names} 의 평가액이 없어 합산 불가  현금: {_money(cash_val)}\n"
+        total_lines = (f"전체 주식 평가액: {miss_names} 의 평가액이 없어 합산 불가\n"
                        f"전일 총 P&L: {miss_names} 데이터 없음 — 합산 불가")
     elif session_pnl and session_pnl.get("pct") is not None:
-        # 화면 1DAY 카드와 같은 값 — 그 세션 하루의 TWRR (그날 체결은 체결가로, 입출금 제외).
-        # 비율을 같이 준다: 모델이 '평가액 대비' 같은 다른 분모로 % 를 지어냈다 (QA 2026-11-30:
-        # 미국 +0.73% · 카드 +0.48%, 한국 '주식 평가액 기준 +5.78%').
-        total_lines = (f"전체 주식 평가액: {_money(total_val)}  현금: {_money(cash_val)}\n"
+        # 화면 1DAY 카드와 같은 값 — 그 세션 하루의 보유 종목 시간가중 수익률 (그날 체결은
+        # 체결가로). 비율을 같이 준다: 모델이 '평가액 대비' 같은 다른 분모로 % 를 지어냈다
+        # (QA 2026-11-30: 미국 +0.73% · 카드 +0.48%, 한국 '주식 평가액 기준 +5.78%').
+        total_lines = (f"전체 주식 평가액: {_money(total_val)}\n"
                        f"전일 총 P&L: {_signed(session_pnl['val'])} ({session_pnl['pct']:+.2f}% — "
-                       "전 세션 마감 총자산 대비 세션 하루 수익률. 이 비율만 인용하고 다른 분모로 "
-                       "새 % 를 만들지 마라)")
+                       "보유 종목의 세션 하루 수익률(그날 매매는 체결가 기준). 이 비율만 인용하고 "
+                       "다른 분모로 새 % 를 만들지 마라)")
     else:
-        total_lines = (f"전체 주식 평가액: {_money(total_val)}  현금: {_money(cash_val)}\n"
+        total_lines = (f"전체 주식 평가액: {_money(total_val)}\n"
                        f"전일 총 P&L: {_signed(total_pnl)}")
 
     if is_kr:

@@ -64,13 +64,15 @@ _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 # 시드할 포트폴리오. 두 시장 모두 넣는다 — 한쪽만 있으면 시장 전환 뒤 화면이
 # 비어서 "전환이 안 된 것" 과 구별되지 않는다.
 #
+# 현금은 없다 (운영자 결정 2026-12-03 — 현금 개념 삭제). 예전에는 미국 $10,000 · 한국 ₩5,000,000
+# 현금과 '매수금 + 현금' 시드 입금을 함께 넣었다.
+#
 # 섹터는 고정값이다. 등록 API 는 yfinance 로 섹터를 채우는데(백그라운드), 시드는
 # 결정적이어야 하고 네트워크에 나가서도 안 된다 — yfinance 는 IP 단위로 막아
 # 한 창이 걸리면 다섯 창이 같이 죽는다 (§7.7).
 FIRST_DATE = "2026-01-05"
 SEED_PORTFOLIOS: dict[str, dict[str, Any]] = {
     "US": {
-        "cash": 10_000.0,
         "holdings": [
             # (티커, 수량, 매수단가, 섹터)
             ("AAPL", 10, 180.0, "Technology"),
@@ -80,7 +82,6 @@ SEED_PORTFOLIOS: dict[str, dict[str, Any]] = {
         ],
     },
     "KR": {
-        "cash": 5_000_000.0,
         "holdings": [
             ("005930.KS", 20, 70_000.0,  "Technology"),              # 삼성전자
             ("000660.KS", 5,  180_000.0, "Technology"),              # SK하이닉스
@@ -179,49 +180,32 @@ def _seed_portfolio(uid: str, market: str, spec: dict[str, Any]) -> dict:
     """POST /api/portfolio/setup (replace=true) 와 같은 순서로 기록한다.
 
     routers/portfolio.py setup_portfolio 가 부르는 함수들을 같은 순서로 부른다 —
-    쓰기 락 → 비우기 → ① 시드 입금(매수금 + 현금) → ② 종목 매수 → ③ 현금 확정.
+    쓰기 락 → 비우기 → 종목 매수 (현금 없음, 2026-12-03).
     raw SQL 로 넣지 않는 이유: 그 경로가 바뀌면(컬럼·잔고 규칙) 시드만 옛 모양으로
     남아 "시드 계정에서만 나는 버그" 가 된다.
 
     지우는 범위는 **이 계정의 이 시장**뿐이다 (wipe_portfolio 가 user_id·market
     으로 좁힌다). 다른 사용자·다른 시장은 건드리지 않는다.
     """
-    cash = float(spec["cash"])
     rows = [{"ticker": t, "q": float(q), "price": float(p), "sector": s}
             for t, q, p, s in spec["holdings"]]
-    invested = sum(r["q"] * r["price"] for r in rows)
 
     with user_write_lock(uid):
         wiped = wipe_portfolio(uid, market=market)
-
-        # ① 시드 입금 — 매수금 전액 + 남은 현금. 이게 없으면 매수마다 잔고가 음수다.
-        # 출처 표식은 /setup 과 같다 — 시드 입금은 메모가 아니라 origin='seed' 로 알아본다.
-        add_trade({"date": FIRST_DATE, "ticker": "CASH", "type": "DEPOSIT",
-                   "q": round(invested + cash, 2), "price": 1.0,
-                   "memo": "포트폴리오 등록", "origin": "seed"}, uid, market=market)
-        save_holding("CASH", round(invested + cash, 2), 1.0, "Cash", uid, market=market)
-
-        # ② 종목 매수
         for r in rows:
             add_trade({"date": FIRST_DATE, "ticker": r["ticker"], "type": "ADD",
                        "q": r["q"], "price": r["price"], "memo": "포트폴리오 등록"},
                       uid, market=market)
             save_holding(r["ticker"], r["q"], r["price"], r["sector"], uid, market=market)
-
-        # ③ 현금은 입력값 그대로
-        save_holding("CASH", round(cash, 2), 1.0, "Cash", uid, market=market)
     return wiped
 
 
 def _fmt_holdings(holdings: dict) -> str:
     parts = []
-    for t in sorted(holdings, key=lambda k: (k == "CASH", k)):
+    for t in sorted(holdings):
         h = holdings[t] or {}
         q = float(h.get("q", 0) or 0)
-        if t == "CASH":
-            parts.append(f"CASH {q:,.2f}")
-        else:
-            parts.append(f"{t} {q:g} @ {float(h.get('avg', 0) or 0):,.2f}")
+        parts.append(f"{t} {q:g} @ {float(h.get('avg', 0) or 0):,.2f}")
     return ", ".join(parts) if parts else "(없음)"
 
 

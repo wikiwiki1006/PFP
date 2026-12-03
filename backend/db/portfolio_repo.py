@@ -72,16 +72,27 @@ def _num_out(x):
 
 # 거래 행의 출처 (`trade_log.origin`). 서버가 만든 행을 메모가 아니라 이 값으로 가른다.
 ORIGIN_USER = "user"
-ORIGIN_REGISTRATION = "registration"     # 보유 등록의 현금 중립 짝 (입금 + 매수)
+# 보유 등록 (POST /holdings/{티커}) 의 매수 — '이미 갖고 있다' 는 신고라 그날 체결가 손익이 없다
+# (`holdings_returns` 가 기록으로 다룬다). 예전에는 같은 금액의 입금과 짝이었다 (현금 삭제로 입금은 없다).
+ORIGIN_REGISTRATION = "registration"
 ORIGIN_RECONCILE = "reconcile"           # 옛 계정 정합화 (`cash_ledger.reconciliation_records`)
-ORIGIN_SEED = "seed"                     # /setup 최초 입금 + 그 입금이 함께 치른 이른 매수 (routers/portfolio)
+# 예전 /setup 최초 입금이 함께 치른 이른 매수. 현금이 없어진 뒤(2026-12-03) 새로 만들지 않는다 —
+# 이미 있는 행의 값으로만 남는다 (보통 매수와 같다).
+ORIGIN_SEED = "seed"
 TRADE_ORIGINS = (ORIGIN_USER, ORIGIN_REGISTRATION, ORIGIN_RECONCILE, ORIGIN_SEED)
+
+# 예전 현금 기록의 행. 읽기는 이 행을 돌려주지 않는다 — 현금은 없다 (운영자 결정 2026-12-03).
+# 남은 행은 `db/schema.py` 의 정리 문장(`purge_cash_records`)이 같은 조건으로 지운다. 그 전에
+# (정리가 실패했을 때) 읽어도 화면·계산에 현금이 되살아나지 않게 읽는 쪽에서 한 번 더 거른다.
+# 비교는 재생의 정규화(`str.upper().strip()`)와 같은 모양 — 앞뒤 공백·탭·줄바꿈(\x0b 포함)을 걷는다.
+CASH_ROW_SQL = r"upper(btrim(ticker, E' \t\r\n\f\x0b')) = 'CASH'"
+_NOT_CASH = f"NOT ({CASH_ROW_SQL})"
 
 
 # ── Holdings ───────────────────────────────────────────────────────────────────
 
 def get_holdings(user_id: "str | None" = None, market: str = "US") -> dict:
-    """{ ticker: {q, avg, sector} } 반환. 해당 시장 보유분만.
+    """{ ticker: {q, avg, sector} } 반환. 해당 시장 보유분만 — 예전 현금 행(CASH)은 빼고.
 
     market 을 안 주면 미국이다. 프론트가 시장을 보내지 않는 옛 요청도
     기존과 똑같이 동작하게 하기 위한 기본값이다.
@@ -96,7 +107,7 @@ def get_holdings(user_id: "str | None" = None, market: str = "US") -> dict:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT ticker, qty, avg_cost, sector "
-                "FROM holdings WHERE user_id=%s AND market=%s",
+                f"FROM holdings WHERE user_id=%s AND market=%s AND {_NOT_CASH}",
                 (user_id, market),
             )
             rows = cur.fetchall()
@@ -345,8 +356,8 @@ def get_trade_log(user_id: "str | None" = None, market: str = "US") -> list[dict
     `origin` 은 행의 출처(`TRADE_ORIGINS`) — 표식이 생기기 전의 행은 None 이다.
 
     get_holdings 와 같다 — DB 를 못 읽으면 빈 목록 대신 예외를 올린다.
-    거래 이력이 비어 보이면 그 위에서 계산하는 현금 원장·수익률이 전부
-    조용히 틀어진다."""
+    거래 이력이 비어 보이면 그 위에서 계산하는 보유 재생·수익률이 전부
+    조용히 틀어진다. 예전 현금 행(CASH)은 돌려주지 않는다 (`CASH_ROW_SQL`)."""
     user_id = require_uid(user_id)
     if not is_available():
         raise RuntimeError("DB 미연결 — 거래 이력을 읽을 수 없다")
@@ -354,8 +365,8 @@ def get_trade_log(user_id: "str | None" = None, market: str = "US") -> list[dict
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                """SELECT id, trade_date, ticker, trade_type, qty, price, memo, origin
-                   FROM trade_log WHERE user_id=%s AND market=%s
+                f"""SELECT id, trade_date, ticker, trade_type, qty, price, memo, origin
+                   FROM trade_log WHERE user_id=%s AND market=%s AND {_NOT_CASH}
                    ORDER BY trade_date ASC, id ASC""",
                 (user_id, market),
             )
@@ -444,7 +455,7 @@ def add_trade(record: dict, user_id: "str | None" = None, market: str = "US") ->
     """거래 1건 추가. 새 행의 id 를 돌려준다. DB 를 못 쓰면 예외를 올린다.
 
     save_holding 과 같은 이유다 — 조용히 반환하면 기록되지 않은 매매가 200 을
-    받는다. 그 뒤 현금 원장·보유 재계산이 없는 거래 위에서 돈다.
+    받는다. 그 뒤 보유 재계산이 없는 거래 위에서 돈다.
 
     id 를 돌려주는 이유: 원장 재생은 같은 날짜 안에서 id 순으로 정렬한다
     (`cash_ledger.replay_ledger`). 방금 넣은 거래가 재생 순서의 어디에 서는지

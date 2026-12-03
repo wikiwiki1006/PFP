@@ -331,8 +331,8 @@ def compute_optimizer_context(
     # ── 현재 비중 (평가금액 기준) ─────────────────────────────────────────
     last = px.iloc[-1]
     values = {t: _f(holdings.get(t, {}).get("q")) * _f(last.get(t)) for t in cols if t in holdings}
-    cash = _f((holdings.get("CASH") or {}).get("q"))
-    total = sum(values.values()) + cash
+    # 분모는 보유 종목 평가액뿐이다 — 현금 개념이 없다 (운영자 결정 2026-12-03).
+    total = sum(values.values())
     # 평가액 합이 0 이면 비중이 정의되지 않는다 — 0% 로 돌려주면 "보유하지 않음"과
     # 구별되지 않는다. 미보유 종목의 0.0 은 진짜 0% 라서 그대로 둔다.
     current = round(values.get(ticker, 0.0) / total * 100, 2) if total > 0 else None

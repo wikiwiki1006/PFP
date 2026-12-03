@@ -43,8 +43,7 @@ def _frame(stock: str, stock_px: float, bench: str) -> pd.DataFrame:
 
 
 def _metrics(holdings: dict, frame: pd.DataFrame, market: str) -> dict:
-    curve = pc.build_equity_curve(holdings, [], frame, market=market)
-    return pc.calculate_metrics(holdings, frame, curve, market=market)
+    return pc.calculate_metrics(holdings, frame, market=market, trade_log=[])
 
 
 @pytest.fixture(autouse=True)

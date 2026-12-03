@@ -26,7 +26,7 @@ from backend.db import transaction
 from backend.db.portfolio_repo import (
     get_holdings, delete_holding, update_holding_sector, user_write_lock,
     get_trade_log, add_trade, wipe_portfolio,
-    update_trade_by_id, delete_trade_by_id, ORIGIN_SEED, ORIGIN_USER,
+    update_trade_by_id, delete_trade_by_id, ORIGIN_REGISTRATION, ORIGIN_USER,
 )
 from backend.models.portfolio import (
     HoldingItem, AddTradeRequest, UpdateHoldingRequest, PortfolioSetupRequest,
@@ -35,19 +35,20 @@ from backend.services.market_data import get_close_df
 from backend.services.portfolio_calculator import (
     calculate_metrics,
     get_holdings_detail,
-    build_return_pct_curve,
-    return_pct_to_records,
+    last_point_session,
     realized_pnl_from_log,
 )
+from backend.services import holdings_returns
 
-# ─── 시세·현금·섹터 로직은 services 로 분리 ──────────────────────────────────
+# ─── 시세·섹터 로직은 services 로 분리 ───────────────────────────────────────
 from backend.services.live_prices import (
     _get_live_prices, _ensure_prev_close, _inject_live, _live_extended,
 )
-# 보유·현금은 원장 재생으로만 만든다 (ISSUES P-1~P-15). 규칙은 cash_ledger 한 곳.
+# 보유는 원장 재생으로만 만든다 (ISSUES P-1~P-15). 규칙은 cash_ledger 한 곳.
+# 현금은 없다 (운영자 결정 2026-12-03) — 입출금·현금 잔고·현금 부족 검사를 지웠다.
 from backend.services.cash_ledger import (
-    LedgerState, QTY_DUST, _cash_event_delta, cash_quantum, cash_tolerance, dec,
-    new_violations, reconciliation_records, replay_ledger, round_cash, sync_holdings,
+    LedgerState, QTY_DUST, dec, money_tolerance, new_violations,
+    reconciliation_records, replay_ledger, round_money, sync_holdings,
 )
 from backend.services.sector_lookup import _fetch_sector
 # 조사는 한 곳의 규칙으로 (한글 받침 · 숫자는 읽는 소리 · 라틴은 '은(는)'). 예전에는 이 파일에
@@ -80,7 +81,10 @@ def _portfolio_close_df(
     벤치마크는 **시장을 따라간다** (US→^GSPC, KR→^KS11). 예전에는 ^GSPC 가
     하드코딩이라 한국 포트폴리오의 프레임에 ^KS11 이 없었고, 베타·알파가
     계산 자체를 못 해 영구히 null 이었다 — 응답은 benchmark_label 로
-    "코스피" 라고 말하면서 값은 비어 있는 상태였다.
+    "코스피" 라고 말하면서 값은 비어 있는 상태였다. 기간별 수익 막대의 비교 지수
+    (`markets.period_benchmarks_for` — US S&P 500·NASDAQ · KR 코스피·코스닥)도 같이 넣는다:
+    세 엔드포인트(metrics·equity-curve·period-returns)가 같은 프레임(같은 캐시 키)을 쓰고,
+    지수 막대가 보유 종목과 같은 세션 행·같은 확정 규칙으로 잰다.
 
     **프레임에는 그 시장의 것만 넣는다** — 보유·매도 종목 + 기준 지수 + 그 시장의
     변동성 지수(야후에 있을 때만: 미국 ^VIX. 한국 VKOSPI 는 야후에 없어 계산기가
@@ -92,13 +96,14 @@ def _portfolio_close_df(
     얹히므로 매도가 그날의 성과로 셌다 빠졌다 했다. 실시간 주입도 이 시장 종목만
     새 행을 만들게 한다 (`_inject_live(market=)`).
     """
-    from backend.services.markets import benchmark_for, get_market
+    from backend.services.markets import benchmark_for, get_market, period_benchmarks_for
     vol = get_market(market).volatility_index or {}
     vol_sym = [vol["symbol"]] if vol.get("source") == "yahoo" and vol.get("symbol") else []
     tickers = sorted(set(
-        [t for t in holdings if t != "CASH"]
+        list(holdings)
         + (extra_tickers or [])
-        + [benchmark_for(market)] + vol_sym
+        + [benchmark_for(market)] + [b["symbol"] for b in period_benchmarks_for(market)]
+        + vol_sym
     ))
     df = get_close_df(tickers, period=period, ttl=ttl, include_market=False)
     # extended_out: 시간외 체결을 넣은 칸 {종목: 날짜} — 자산곡선 마지막 점의 '시간외 가격' 판정 (O-3).
@@ -113,18 +118,17 @@ def _portfolio_close_df(
 
 
 def _period_covering_first_trade(trade_log: list, minimum: str = "2y") -> str:
-    """첫 거래일(입금 포함)까지 포함하는 최소 가격 기간을 고른다 — 최대 "5y".
+    """첫 거래일까지 포함하는 최소 가격 기간을 고른다 — 최대 "5y".
 
     period 를 "2y" 로 고정하면 그보다 오래된 계좌는 그래프 왼쪽이 잘려
-    "최초 입금일부터" 보이지 않는다. 첫 거래일까지의 경과 연수를 보고
+    "첫 거래일부터" 보이지 않는다. 첫 거래일까지의 경과 연수를 보고
     이를 덮는 가장 짧은 구간을 고른다 (길게 받으면 조회·계산 비용만 는다).
 
     **상한은 5년이다.** 일봉 DB 는 최근 5년만 둔다(price_source.RETENTION_YEARS)
     — "10y"/"max" 를 달라고 해도 DB 에는 그 앞이 없고, FMP 도 보관 기간 앞은
     요청하지 않는다. 첫 거래가 5년보다 오래된 계좌는 곡선이 보관 범위 첫날에서
-    시작한다: build_equity_curve 는 그 앞의 거래를 첫 날짜에 몰아서 재생하므로
-    (searchsorted side="left") 첫 점의 보유·현금은 맞고, 누적 수익률은 그 날을
-    기준(0%)으로 잰다.
+    시작한다: `holdings_returns.build_book` 은 그 앞의 거래를 첫 날 전에 이미 있던 보유로
+    재생하므로 첫 점의 보유·원가는 맞고, 일별 수익률은 그 날부터 잰다.
     """
     from datetime import date
     dates = []
@@ -148,30 +152,39 @@ def _period_covering_first_trade(trade_log: list, minimum: str = "2y") -> str:
 
 # ── 원장 쓰기: 검증 → 기록 → 재생 → 검사 → 보유 갱신 (한 트랜잭션) ─────────────
 #
-# 운영자 결정 (2026-11-23, ISSUES "원장 단일화"): 보유·현금은 거래 원장(trade_log)을
+# 운영자 결정 (2026-11-23, ISSUES "원장 단일화"): 보유는 거래 원장(trade_log)을
 # 재생한 결과로만 만든다. 모든 쓰기 엔드포인트가 같은 순서를 밟는다.
 #
 #   ① 입력 검증 — 유형·수량·가격·날짜·티커. 느린 확인(티커 존재)은 **락 밖에서**.
 #   ② 락 + 트랜잭션 (`user_write_lock` — 락 커넥션이 곧 이 요청의 트랜잭션이다)
-#   ③ 옛 데이터 정합화 — 재생 결과가 지금 보유·현금과 다르면 정정 거래를 먼저 적는다
+#   ③ 옛 데이터 정합화 — 재생 결과가 지금 보유와 다르면 정정 거래(ADJUST)를 먼저 적는다
 #      (`cash_ledger.reconciliation_records`). 사용자가 보던 값을 지킨다.
 #   ④ 거래 기록 (add / update / delete)
-#   ⑤ 원장 전체 재생 → "모든 시점에서 보유 ≥ 0, 현금 ≥ 0" — 쓰기 전에 없던 위반이
-#      생겼으면 400 + 롤백 (`cash_ledger.new_violations`)
+#   ⑤ 원장 전체 재생 → "모든 시점에서 보유 ≥ 0" — 쓰기 전에 없던 위반이 생겼으면
+#      400 + 롤백 (`cash_ledger.new_violations`)
 #   ⑥ 재생 결과로 holdings 다시 쓰기 (`cash_ledger.sync_holdings`)
 #
-# 예전에는 엔드포인트마다 holdings 를 증분으로 고쳤다 (`_adjust_cash`, `save_holding`
-# 의 수량 계산). 그래서 거래 수정이 돈을 만들었고(P-1), ✎ 수정이 다음 재생 때
-# 되돌아갔고(P-2), 등록 마법사의 같은 종목 두 줄이 보유를 틀었고(P-3), 중간에 끊기면
-# 반쪽이 남았다(P-9).
+# 예전에는 엔드포인트마다 holdings 를 증분으로 고쳤다 (`save_holding` 의 수량 계산).
+# 그래서 거래 수정이 주식을 되살렸고(P-1), ✎ 수정이 다음 재생 때 되돌아갔고(P-2),
+# 등록 마법사의 같은 종목 두 줄이 보유를 틀었고(P-3), 중간에 끊기면 반쪽이 남았다(P-9).
+#
+# **현금은 없다** (운영자 결정 2026-12-03). 입금·출금 유형과 CASH 티커는 400 으로 거절하고,
+# 매수는 현금과 무관하게 언제든 기록된다 — 남은 검사는 보유 ≥ 0 하나다.
 
-_USER_TYPES = frozenset({"ADD", "SOLD", "DEPOSIT", "WITHDRAW"})
+_USER_TYPES = frozenset({"ADD", "SOLD"})
 _SERVER_TYPES = frozenset({"ADJUST", "UPDATE"})     # 서버만 만든다 — 사용자 입력으로 받지 않는다
-_CASH_TYPES = frozenset({"DEPOSIT", "WITHDRAW"})
+_CASH_TYPES = frozenset({"DEPOSIT", "WITHDRAW"})    # 예전 현금 유형 — 받지 않는다
 _TYPE_ALIASES = {"BUY": "ADD", "SELL": "SOLD"}
 _ADJUST_MEMO = "보유 정정"
 _DATE_RE = _re.compile(r"\d{4}-\d{2}-\d{2}")
-_TYPE_HINT = "거래 유형을 확인해 주세요 (매수·매도·입금·출금)."
+_TYPE_HINT = "거래 유형을 확인해 주세요 (매수·매도)."
+_NO_CASH = "현금 입금·출금은 기록하지 않습니다. 보유 종목의 매수·매도만 기록해 주세요."
+
+
+def _reject_cash(trade_type: str = "", ticker: str = "") -> None:
+    """현금 유형·CASH 티커면 400 — 현금 개념이 없다 (운영자 결정 2026-12-03)."""
+    if trade_type in _CASH_TYPES or str(ticker or "").upper().strip() == "CASH":
+        raise _bad(_NO_CASH)
 
 
 def _bad(msg: str) -> HTTPException:
@@ -246,8 +259,8 @@ def _parse_qty(raw, label: str = "") -> float:
 
 
 def _whole_won(f: float, what: str, label: str = "") -> None:
-    """원화는 1원 단위다. 245,000.5 원 평단·500,000.5 원 입금이 저장되고 화면은
-    반올림해 보여 줬다 (ISSUES P-15)."""
+    """원화는 1원 단위다. 245,000.5 원 평단이 저장되고 화면은 반올림해 보여 줬다
+    (ISSUES P-15)."""
     if abs(f - round(f)) > 1e-9:
         raise _bad(f"{label}원화 {josa(what, '은는')} 1원 단위로 입력해 주세요 (소수점 없이).")
 
@@ -266,21 +279,6 @@ def _parse_price(raw, market: str, *, required: bool, label: str = "",
         _whole_won(f, what, label)
         f = float(round(f))
     return f
-
-
-def _parse_cash(raw, market: str, *, allow_zero: bool = False, label: str = "") -> float:
-    """현금 금액 — 0 이상(입출금은 0 초과). 원화는 1원 단위, 달러는 센트로 반올림
-    (ROUND_HALF_UP — 화면의 `toFixed` 와 같다)."""
-    f = _finite(raw, "금액", label)
-    if f < 0:
-        # 서버가 음수 현금을 받았다 — PUT /holdings/CASH q=-100 → 잔고 −$100 (ISSUES P-14)
-        raise _bad(f"{label}현금은 0 이상이어야 합니다.")
-    if market == "KR":
-        _whole_won(f, "금액", label)
-    v = float(round_cash(f, market))
-    if v <= 0 and not allow_zero:
-        raise _bad(f"{label}금액은 0보다 커야 합니다.")
-    return v
 
 
 def _ledger_tickers(uid: str, market: str) -> set:
@@ -391,7 +389,7 @@ def _resolve_ticker(raw, market: str, known=frozenset(), label: str = "") -> str
     if not t:
         raise _bad(f"{label}종목 코드를 입력해 주세요.")
     if t == "CASH":
-        return t
+        raise _bad(f"{label}{_NO_CASH}")
     hit = _match_known(t, set(known))
     if hit is not None:
         return hit
@@ -610,16 +608,8 @@ def _ticker_label(ticker: str) -> str:
 
 
 def _violation_message(v, market: str) -> str:
-    """재생이 찾은 위반 → 사용자 문장. 현금 부족은 '현금이 부족' 으로 시작한다
-    (화면이 그 문구로 경고 상자를 고른다 — AlphaTerminal tradeMut). 종목은
-    `_ticker_label` 로 적는다 (한국은 이름)."""
-    from backend.services.markets import get_market
-    from backend.services.report_writer import _fmt_price
-    cur = get_market(market).currency
-    if v.kind == "cash":
-        what = "출금" if v.trade_type == "WITHDRAW" else f"{_ticker_label(v.trade_ticker)} 매수"
-        return (f"현금이 부족합니다. {v.date} {what}에 필요 {_fmt_price(v.trade_amount, cur)} · "
-                f"그 시점 보유 {_fmt_price(v.held, cur)}")
+    """재생이 찾은 위반(보유보다 많이 팔았다·정정했다) → 사용자 문장. 종목은
+    `_ticker_label` 로 적는다 (한국은 이름). 현금 부족 문장은 없다 — 현금 개념이 없다."""
     name = _ticker_label(v.ticker)
     if v.trade_type == "ADJUST":
         return (f"{name} 보유 수량이 부족합니다. {v.date} 보유 정정({_qty_text(v.trade_q)}주) "
@@ -641,7 +631,6 @@ class _LedgerCtx:
     trades: list                      # 정합화 뒤의 원장
     before: LedgerState
     sectors: dict = field(default_factory=dict)
-    keep_cash_row: bool = False
     new_tickers: list = field(default_factory=list)
     trades_after: "list | None" = None
     after: "LedgerState | None" = None
@@ -674,7 +663,7 @@ def _ledger_write(uid: str, market: str, apply, *, reconcile: bool = True,
                 for r in recs:
                     add_trade(r, uid, market=market)
                 logger.warning(
-                    "원장 정정 — 보유·현금이 거래 내역의 재생 결과와 달라 정정 거래 %d건을 "
+                    "원장 정정 — 보유가 거래 내역의 재생 결과와 달라 정정 거래 %d건을 "
                     "먼저 기록했다 (uid=%s, market=%s, 종목=%s)",
                     len(recs), uid, market, sorted({r["ticker"] for r in recs}))
                 trades = get_trade_log(uid, market=market)
@@ -689,8 +678,7 @@ def _ledger_write(uid: str, market: str, apply, *, reconcile: bool = True,
         bad = new_violations(before, after, market)
         if bad:
             raise _bad(_violation_message(bad[0], market))
-        sync_holdings(uid, market, after, get_holdings(uid, market=market),
-                      keep_cash_row=ctx.keep_cash_row, sectors=ctx.sectors)
+        sync_holdings(uid, market, after, get_holdings(uid, market=market), sectors=ctx.sectors)
         ctx.trades_after, ctx.after = trades_after, after
     return result, ctx
 
@@ -727,14 +715,15 @@ def get_holdings_endpoint(_auth: dict = Depends(current_user), market: str = Dep
 
     한국 종목은 '034020.KS' 처럼 숫자 코드라 목록에서 어느 회사인지 알 수 없다.
     이름을 프론트가 따로 조회하게 하면 종목 수만큼 왕복이 생기므로 여기서 채운다.
+    CASH 행은 없다 (현금 개념 삭제, 2026-12-03 — `portfolio_repo.get_holdings` 가 거른다).
     """
     from backend.services.markets import name_map_for
 
     holdings = get_holdings(_auth["uid"], market=market)
-    tickers = [t for t in holdings if t != "CASH"]
+    tickers = list(holdings)
     names = name_map_for(tickers, market) if tickers else {}
     for t, row in holdings.items():
-        if t != "CASH" and isinstance(row, dict):
+        if isinstance(row, dict):
             row["name"] = names.get(t, t)
     return holdings
 
@@ -748,72 +737,55 @@ def update_holding(
 ):
     """✎ 보유 수정. **정정 거래로 기록한다** (운영자 결정 2026-11-23, ISSUES P-2).
 
-    · 현금 — 차이만큼 입금/출금 (사용자가 고른 날짜).
-    · 종목 — ADJUST 1건: 수량 차이, 원가 합계 차이 (현금과 무관). 날짜는 시장 기준 오늘.
+    ADJUST 1건: 수량 차이, 원가 합계 차이. 날짜는 시장 기준 오늘.
     예전에는 holdings 행만 고쳐서 거래 내역에 안 남았고, 그 종목의 무관한 거래를
     하나 고치면 재생이 돌아 27주 @$185.78 로 조용히 되돌아갔다.
+    현금(CASH)은 고칠 것이 없다 — 400 (현금 개념 삭제, 2026-12-03).
     """
     uid = _auth["uid"]
     ticker = ticker.upper().strip()
-    if ticker == "CASH":
-        new_cash = _parse_cash(body.q, market, allow_zero=True)
-        event_date = _parse_date(body.date, market)
-    else:
-        new_q = _parse_qty(body.q)
-        # 원화 평단은 **지금 평단 그대로일 때만** 소수를 받는다 — 매수 평균이라 원 단위가
-        # 아닐 수 있고(166,666.6667), 화면은 수량만 고칠 때도 지금 평단을 다시 보낸다.
-        # 새로 정하는 평단은 다른 원화 입력처럼 1원 단위다 (아래 apply, 지금 값과 비교).
-        new_avg = _finite(body.avg, "평균 단가")
-        if new_avg < 0:
-            raise _bad("평균 단가는 0 이상이어야 합니다.")
+    _reject_cash(ticker=ticker)
+    new_q = _parse_qty(body.q)
+    # 원화 평단은 **지금 평단 그대로일 때만** 소수를 받는다 — 매수 평균이라 원 단위가
+    # 아닐 수 있고(166,666.6667), 화면은 수량만 고칠 때도 지금 평단을 다시 보낸다.
+    # 새로 정하는 평단은 다른 원화 입력처럼 1원 단위다 (아래 apply, 지금 값과 비교).
+    new_avg = _finite(body.avg, "평균 단가")
+    if new_avg < 0:
+        raise _bad("평균 단가는 0 이상이어야 합니다.")
 
     def apply(ctx: _LedgerCtx):
         # 읽기부터 쓰기까지 전부 락 안이다. 밖에서 읽으면 두 요청이 같은 old_q 를 읽고
-        # 같은 delta 를 계산해 DEPOSIT 이 두 번 남는다 (제출 버튼 더블클릭으로 재현).
+        # 같은 delta 를 계산해 정정이 두 번 남는다 (제출 버튼 더블클릭으로 재현).
         if ticker not in ctx.holdings:
             raise HTTPException(status_code=404, detail=f"{_ticker_label(ticker)} 미보유")
-        if ticker == "CASH":
-            old = round_cash(ctx.holdings["CASH"].get("q") or 0, market)
-            delta = round_cash(new_cash, market) - old
-            if abs(delta) >= cash_quantum(market):
-                add_trade({
-                    "date":   event_date,
-                    "ticker": "CASH",
-                    "type":   "DEPOSIT" if delta > 0 else "WITHDRAW",
-                    "q":      float(abs(delta)),
-                    "price":  1.0,
-                    "memo":   None,
-                }, uid, market=market)
-            ctx.keep_cash_row = True
-        else:
-            # 차이는 **재생 결과**(정확한 원가 합계)에서 잰다. holdings 의 평단은 4자리로
-            # 반올림된 표시값이라, 그걸로 빼면 8주 @200 정정이 @200.0001 이 됐다. 정합화
-            # 뒤라 재생은 사용자가 보던 값과 같다.
-            pos = ctx.before.positions.get(ticker)
-            cur_q = pos.qty if pos is not None else float(ctx.holdings[ticker].get("q") or 0)
-            cur_cost = (pos.cost if pos is not None
-                        else cur_q * float(ctx.holdings[ticker].get("avg") or 0))
-            if market == "KR" and abs(new_avg - round(new_avg)) > 1e-9:
-                # 소수 원 평단: 지금 평단(화면이 다시 보낸 저장값, 또는 재생 원가 ÷ 수량의
-                # 4자리 반올림)과 같을 때만 통과. API 로 직접 245,000.5 원을 넣으면 저장됐다.
-                stored = ctx.holdings[ticker].get("avg")
-                unchanged = ((stored is not None and abs(new_avg - float(stored)) <= 1e-6)
-                             or (cur_q > 0 and abs(new_avg - cur_cost / cur_q) <= 5e-5 + 1e-9))
-                if not unchanged:
-                    _whole_won(new_avg, "평균 단가")
-            dq = round(new_q - cur_q, 6)
-            dcost = new_q * new_avg - cur_cost
-            if abs(dq) > QTY_DUST or abs(dcost) > float(cash_tolerance(market)):
-                add_trade({
-                    "date":   ctx.last_date,
-                    "ticker": ticker,
-                    "type":   "ADJUST",
-                    "q":      dq,
-                    "price":  dcost,          # 원가 합계의 변화량 (cash_ledger 의 ADJUST)
-                    "memo":   _ADJUST_MEMO,
-                }, uid, market=market)
-            if body.sector:
-                ctx.sectors[ticker] = body.sector
+        # 차이는 **재생 결과**(정확한 원가 합계)에서 잰다. holdings 의 평단은 반올림된
+        # 표시값이라, 그걸로 빼면 8주 @200 정정이 @200.0001 이 됐다. 정합화 뒤라 재생은
+        # 사용자가 보던 값과 같다.
+        pos = ctx.before.positions.get(ticker)
+        cur_q = pos.qty if pos is not None else float(ctx.holdings[ticker].get("q") or 0)
+        cur_cost = (pos.cost if pos is not None
+                    else cur_q * float(ctx.holdings[ticker].get("avg") or 0))
+        if market == "KR" and abs(new_avg - round(new_avg)) > 1e-9:
+            # 소수 원 평단: 지금 평단(화면이 다시 보낸 저장값, 또는 재생 원가 ÷ 수량의
+            # 4자리 반올림)과 같을 때만 통과. API 로 직접 245,000.5 원을 넣으면 저장됐다.
+            stored = ctx.holdings[ticker].get("avg")
+            unchanged = ((stored is not None and abs(new_avg - float(stored)) <= 1e-6)
+                         or (cur_q > 0 and abs(new_avg - cur_cost / cur_q) <= 5e-5 + 1e-9))
+            if not unchanged:
+                _whole_won(new_avg, "평균 단가")
+        dq = round(new_q - cur_q, 6)
+        dcost = new_q * new_avg - cur_cost
+        if abs(dq) > QTY_DUST or abs(dcost) > float(money_tolerance(market)):
+            add_trade({
+                "date":   ctx.last_date,
+                "ticker": ticker,
+                "type":   "ADJUST",
+                "q":      dq,
+                "price":  dcost,          # 원가 합계의 변화량 (cash_ledger 의 ADJUST)
+                "memo":   _ADJUST_MEMO,
+            }, uid, market=market)
+        if body.sector:
+            ctx.sectors[ticker] = body.sector
         return {"ok": True, "ticker": ticker}
 
     with user_write_lock(uid):
@@ -828,51 +800,38 @@ def add_holding(
     _auth: dict = Depends(current_user),
     market: str = Depends(market_param),
 ):
+    """보유 등록 — "이미 이만큼 갖고 있다" 를 매수 1건(origin 'registration')으로 남긴다.
+
+    체결이 아니라 신고다: 평단은 그날의 체결가가 아니므로 일별 수익률(`holdings_returns`)은 그날
+    평단→종가 차이를 하루 수익으로 세지 않는다 (그날 종가로 들어온 기록). 예전에는 같은 금액의
+    입금과 짝으로 남겨 현금 중립이었다 — 현금이 없어진 뒤(2026-12-03) 매수 한 건뿐이다.
+    """
     uid = _auth["uid"]
     raw = ticker.upper().strip()
-    if raw == "CASH":
-        amount = _parse_cash(item.q, market, allow_zero=True)
-        event_date = _parse_date(item.date, market)
-        resolved = "CASH"
-    else:
-        q = _parse_qty(item.q)
-        # 평단이 없으면 받지 않는다. 원장이 유일한 출처라 근거 없는 보유를 둘 수 없고,
-        # `price=0` 인 매수는 실현손익에서 무상취득으로 읽혀 **100% 이익을 지어낸다.**
-        avg = _parse_price(item.avg, market, required=True, what="평균 단가")
-        event_date = _parse_date(item.date, market)
-        resolved = _resolve_ticker(raw, market, _ledger_tickers(uid, market))   # 락 밖
+    _reject_cash(ticker=raw)
+    q = _parse_qty(item.q)
+    # 평단이 없으면 받지 않는다. 원장이 유일한 출처라 근거 없는 보유를 둘 수 없고,
+    # `price=0` 인 매수는 실현손익에서 무상취득으로 읽혀 **100% 이익을 지어낸다.**
+    avg = _parse_price(item.avg, market, required=True, what="평균 단가")
+    event_date = _parse_date(item.date, market)
+    resolved = _resolve_ticker(raw, market, _ledger_tickers(uid, market))   # 락 밖
 
     def apply(ctx: _LedgerCtx):
         # 존재 검사가 락 밖에 있으면 TOCTOU 다. 동시 두 요청이 모두 "없음" 을 보고
-        # 통과해 DEPOSIT 만 두 번 남는다.
+        # 통과해 등록이 두 번 남는다.
         if any(str(k).upper() == resolved for k in ctx.holdings):
             # 사용자 문장 — 한국은 이름, 할 일은 화면의 말로 (예전: "… 이미 존재. PUT으로 수정하세요.")
             _lbl = _ticker_label(resolved)
             raise HTTPException(status_code=409, detail=(
                 f"{josa(_lbl, '은는')} 이미 보유 중입니다. "
                 f"보유 목록의 ✎ 로 수량·평단을 고치거나 매수로 기록해 주세요."))
-        if resolved == "CASH":
-            if amount > 0:
-                add_trade({"date": event_date, "ticker": "CASH", "type": "DEPOSIT",
-                           "q": amount, "price": 1.0, "memo": None}, uid, market=market)
-            ctx.keep_cash_row = True
-        else:
-            # "이미 갖고 있다" = 밖에서 그만큼 들어와 그 종목이 됐다. 입금과 매수를 같은
-            # 금액으로 남겨 **현금 중립**이다 (/setup 과 같은 형태). 입금은 반올림하지
-            # 않는다 — 반올림하면 매수 차감과 어긋나 현금이 1센트씩 움직인다.
-            # 1DAY 분모는 이 짝을 `origin='registration'`(portfolio_repo.ORIGIN_REGISTRATION)
-            # 으로 알아본다 (price_series._registration_deposit_ids). 메모는 화면용이다.
-            add_trade({"date": event_date, "ticker": "CASH", "type": "DEPOSIT",
-                       "q": float(dec(q) * dec(avg)), "price": 1.0,
-                       "memo": f"{resolved} 보유 등록", "origin": "registration"},
-                      uid, market=market)
-            add_trade({"date": event_date, "ticker": resolved, "type": "ADD",
-                       "q": q, "price": avg, "memo": "보유 등록", "origin": "registration"},
-                      uid, market=market)
-            sector = (item.sector or "").strip()
-            ctx.sectors[resolved] = sector or "Other"
-            if sector in ("", "Other", "기타"):
-                ctx.new_tickers.append(resolved)
+        add_trade({"date": event_date, "ticker": resolved, "type": "ADD",
+                   "q": q, "price": avg, "memo": "보유 등록", "origin": ORIGIN_REGISTRATION},
+                  uid, market=market)
+        sector = (item.sector or "").strip()
+        ctx.sectors[resolved] = sector or "Other"
+        if sector in ("", "Other", "기타"):
+            ctx.new_tickers.append(resolved)
         return {"ok": True, "ticker": resolved}
 
     with user_write_lock(uid):
@@ -892,18 +851,12 @@ def delete_holding_endpoint(
         return _delete_holding_locked(ticker.upper().strip(), uid, market)
 
 
-def _delete_effect(before_trades: list, after_trades: list, ticker: str, market: str,
-                   before: "LedgerState | None" = None,
-                   after: "LedgerState | None" = None) -> dict:
+def _delete_effect(before_trades: list, after_trades: list, ticker: str) -> dict:
     """보유 삭제가 무엇을 바꾸는가 — 삭제와 미리보기가 **같은 함수**로 잰다."""
-    before = before or replay_ledger(before_trades, market)
-    after = after or replay_ledger(after_trades, market)
-    restored = round_cash(after.cash, market) - round_cash(before.cash, market)
     rb, ra = realized_pnl_from_log(before_trades), realized_pnl_from_log(after_trades)
     removed_pnl = (round(rb.pnl - ra.pnl, 2)
                    if rb.pnl is not None and ra.pnl is not None else None)
     return {
-        "cash_restored":        float(restored),
         # 모르면 None — 그 종목 때문에 실현손익을 계산할 수 없는 상태였으면 얼마가
         # 사라지는지도 모른다.
         "realized_pnl_removed": removed_pnl,
@@ -915,26 +868,18 @@ def _delete_effect(before_trades: list, after_trades: list, ticker: str, market:
 def _delete_holding_locked(ticker: str, uid: str, market: str):
     """보유 삭제 = **그 종목의 거래 기록을 전부 지운다** ("처음부터 없었던 것처럼").
 
-    운영자 결정 (2026-11-23): 동작은 그대로 두고 의미를 명확히 한다. 그 종목의 매수가
-    쓴 현금은 돌아오고(평가액이 아니라 순원가 — ISSUES P-16), 그 종목의 매도가 남긴
-    실현손익은 사라진다. 화면은 지우기 전에 `/delete-preview` 로 그 숫자를 보여 준다.
-    재생 검사는 여기에도 걸린다 — 그 종목의 매도 대금으로 산 다른 주식이 있으면
-    그 시점 현금이 음수가 되므로 거부된다.
+    운영자 결정 (2026-11-23): 동작은 그대로 두고 의미를 명확히 한다. 그 종목의 매도가
+    남긴 실현손익은 사라진다. 화면은 지우기 전에 `/delete-preview` 로 그 숫자를 보여 준다.
+    (예전 응답의 `cash_restored` — 돌려받는 현금 — 은 현금 삭제로 없어졌다.)
     """
     def apply(ctx: _LedgerCtx):
         if ticker not in ctx.holdings:
             raise HTTPException(status_code=404, detail=f"{_ticker_label(ticker)} 미보유")
-        removed = [t for t in ctx.trades if str(t.get("ticker", "")).upper() == ticker]
         delete_holding(ticker, uid, with_trades=True, market=market)
-        # 최초 입금에 포함됐던 이른 매수를 지웠으면 최초 입금도 되돌린다 — 안 그러면
-        # 그 매수금만큼 없던 현금이 생긴다.
-        if any(_is_early_buy(t) for t in removed):
-            _resync_seed_deposit(uid, market)
         return None
 
     _none, ctx = _ledger_write(uid, market, apply)
-    eff = _delete_effect(ctx.trades, ctx.trades_after, ticker, market,
-                         before=ctx.before, after=ctx.after)
+    eff = _delete_effect(ctx.trades, ctx.trades_after, ticker)
     return {"ok": True, "ticker": ticker, **eff}
 
 
@@ -946,10 +891,9 @@ def delete_holding_preview(
 ):
     """보유를 지우면 무엇이 바뀌는지 — 지우지 않고 계산만 한다 (ISSUES P-16).
 
-    `cash_restored` 돌려받는 현금 · `realized_pnl_removed` 사라지는 실현손익(모르면
-    None) · `trades_removed` 지워지는 거래 수 · `blocked_reason` 삭제가 거부될
-    경우 그 문장(아니면 None). 실제 삭제와 같은 규칙(정합화 → 그 종목 거래 제거 →
-    최초 입금 재계산 → 재생)을 메모리에서 돌린다.
+    `realized_pnl_removed` 사라지는 실현손익(모르면 None) · `trades_removed` 지워지는
+    거래 수 · `blocked_reason` 삭제가 거부될 경우 그 문장(아니면 None). 실제 삭제와 같은
+    규칙(정합화 → 그 종목 거래 제거 → 재생)을 메모리에서 돌린다.
     """
     uid = _auth["uid"]
     ticker = ticker.upper().strip()
@@ -960,14 +904,9 @@ def delete_holding_preview(
     recs = reconciliation_records(trades, holdings, market, _market_today(market).isoformat())
     next_id = max([int(t.get("id") or 0) for t in trades] + [0]) + 1
     base = list(trades) + [{**r, "id": next_id + i} for i, r in enumerate(recs)]
-    removed = [t for t in base if str(t.get("ticker", "")).upper() == ticker]
     after = [t for t in base if str(t.get("ticker", "")).upper() != ticker]
-    if any(_is_early_buy(t) for t in removed):
-        plan = _seed_resync_plan(after)
-        if plan is not None:
-            after = [{**t, **plan["record"]} if t.get("id") == plan["id"] else t for t in after]
     b, a = replay_ledger(base, market), replay_ledger(after, market)
-    eff = _delete_effect(base, after, ticker, market, before=b, after=a)
+    eff = _delete_effect(base, after, ticker)
     bad = new_violations(b, a, market)
     return {"ticker": ticker, **eff,
             "blocked_reason": _violation_message(bad[0], market) if bad else None}
@@ -988,17 +927,16 @@ def add_trade_endpoint(
 ):
     uid = _auth["uid"]
     # 유형 화이트리스트 — 'FOO' 가 200 으로 저장됐다 (ISSUES P-8). 보유 정정(ADJUST)과
-    # 옛 수량 정정(UPDATE)은 서버만 만든다.
+    # 옛 수량 정정(UPDATE)은 서버만 만든다. 입금·출금은 없다 (2026-12-03).
     trade_type = _norm_type(body.type)
+    _reject_cash(trade_type, body.ticker)
     if trade_type not in _USER_TYPES:
         if trade_type in _SERVER_TYPES:
             raise _bad("보유 정정은 거래로 직접 기록할 수 없습니다. 보유 목록의 ✎ 로 "
                        "수량·평단을 고쳐 주세요.")
         raise _bad(_TYPE_HINT)
     raw = str(body.ticker or "").upper().strip()
-    if trade_type in _CASH_TYPES:
-        ticker = raw or "CASH"
-    elif trade_type == "ADD":
+    if trade_type == "ADD":
         # 새 종목이면 상장 확인 — 네트워크라 락 밖에서 (user_write_lock docstring)
         ticker = _resolve_ticker(raw, market, _ledger_tickers(uid, market))
     else:
@@ -1014,193 +952,10 @@ def add_trade_endpoint(
     return result
 
 
-# ── 최초 입금(시드 입금) 재계산 ──────────────────────────────────────────────
-#
-# 포트폴리오 등록(/setup)은 '최초 입금 = 매수금 전액 + 현금' 을 가장 이른 매수일에
-# 메모 '포트폴리오 등록' 으로 기록한다. 그 뒤 원래 입금일(**등록일** — `_seed_origin`,
-# 이미 당겨진 날짜가 아니다)보다 **이른 매수**를 넣었는데 **그 시점까지 기록된 실제
-# 입금으로는 치를 수 없으면**, 그 매수도 최초 입금이 충당한 것으로 본다 — 최초 입금을
-# 그 날짜로 당기고 금액을 매수금만큼 늘린다(등록 때와 같은 규칙). 현금 잔고는 그대로다.
-# 등록 화면의 현금은 '등록일 현재 현금' 이라, 그 전에 산 주식값은 이미 빠져 있다.
-#
-# 실제 입금이 치를 수 있으면 **보통 매수**다 — 현금이 준다 (`_funded_before_seed`).
-# 예전에는 등록일보다 이르기만 하면 무조건 최초 입금에 넣어, 10-01 에 $20,000 을 입금해
-# 두고 10-05·10-20 에 산 주식이 현금을 한 푼도 줄이지 않았다 (ISSUES N3: 현금
-# $21,752.60 그대로, 최초 입금 1,750 → 7,950).
-#
-# 되돌릴 수 있어야 한다. 날짜를 잘못 넣은 매수를 지우면 최초 입금도 원래대로 돌아가야
-# 하고, 안 그러면 없던 현금이 생긴다. 그래서 상태를 원장 안에 적어 둔다:
-#   · 포함된 매수의 메모에 _EARLY_TAG
-#   · 시드 입금 메모 끝에 '(원래 입금 날짜 · 금액)'
-# 매수를 추가·수정·삭제할 때마다 `_resync_seed_deposit` 이 표시된 매수들로 시드 입금을
-# 다시 계산한다 (원래 금액 + 포함 매수금, 날짜는 원래 입금일과 포함 매수일 중 가장 이른 날).
-# 현금은 따로 고치지 않는다 — 원장 재생이 입금 변화와 매수 차감을 함께 반영한다.
-#
-# 대상은 등록 시드 입금뿐이다. 실제 입금(add_holding CASH)이나 '○○ 보유 등록' 입금을
-# 고치면 그 돈이 실제로 들어온 날이 장부에서 사라진다.
-#
-# **무엇이 시드인지는 출처 표식이 정한다** (`trade_log.origin = 'seed'`, portfolio_repo.ORIGIN_SEED).
-# 시드 입금과 그 입금이 함께 치른 이른 매수가 이 표식을 단다. 메모는 사용자가 고칠 수 있고
-# 같은 글자를 직접 쓸 수도 있다 — 예전에는 '포트폴리오 등록' 메모의 입금이 전부 시드였고,
-# 시드 입금의 메모를 고치면 시드가 사라졌다. 메모로 판정하는 것은 표식이 생기기 전의 행
-# (origin NULL)뿐이다. 이른 매수의 _EARLY_TAG 는 표식과 **함께** 본다 — 표식은 바꿀 수 없고
-# (update_trade_by_id 는 origin 을 그대로 둔다), 날짜를 고쳐 더는 이르지 않은 매수는 꼬리표를
-# 떼어 빠진다 (PUT /trades). 그래서 표식만으로도, 꼬리표만으로도 이른 매수가 아니다.
+# /setup 이 만든 매수의 메모. 예전에는 같은 메모의 '최초 입금'(시드 입금)이 함께 있었고, 등록일보다
+# 이른 매수를 그 입금이 치른 것으로 당기는 장치(`_resync_seed_deposit` 등)가 이 파일에 있었다 —
+# 현금이 없어지면서(2026-12-03) 그 장치도 없어졌다.
 _SEED_MEMO = "포트폴리오 등록"
-_EARLY_TAG = "최초 입금에 포함"
-# 금액은 지수 표기도 받는다 — 예전 메모가 `{:g}` 로 적혀 '1.23457e+06' 이 있을 수 있다.
-_ORIG_RE = _re.compile(r"\s*\(원래 입금 (\d{4}-\d{2}-\d{2}) · (-?[\d.]+(?:e[+-]?\d+)?)\)\s*$")
-
-
-def _num_text(x: float) -> str:
-    """메모에 적을 금액 — 지수 표기 없이, 정밀도를 잃지 않게.
-
-    예전에는 `{:g}` 였다. 유효숫자 6자리라 15,075.625 가 '15075.6' 으로,
-    1,234,567.89 가 '1.23457e+06' 으로 적혀 원래 금액을 되살릴 수 없었다."""
-    s = format(Decimal(repr(float(x))), "f")
-    return s.rstrip("0").rstrip(".") if "." in s else s
-
-
-def _is_seed_row(t: dict) -> bool:
-    """/setup 이 만든 시드 행인가 — 출처 표식으로, 표식 없는 옛 행만 메모로."""
-    origin = t.get("origin")
-    if origin is not None:
-        return origin == ORIGIN_SEED
-    return str(t.get("memo") or "").startswith(_SEED_MEMO)
-
-
-def _seed_deposit(trades: list) -> "dict | None":
-    """등록 시드 입금. 표식(origin='seed') 행이면 **가장 먼저 기록된**(id 가 가장 작은) 것 —
-    /setup 이 처음 쓴 그 입금이다. 날짜로 고르면 시드 표식이 남은 다른 행을 더 이른 날짜의
-    입금으로 바꿨을 때 그 행이 시드를 가로챘다 (2026-11-30 검토: 이른 매수를 09-01 입금 $100 으로
-    고치자 시드가 그 행으로 바뀌어 현금 +$200). 표식 없는 옛 행은 예전처럼 가장 이른 날짜."""
-    seeds = [t for t in trades
-             if str(t.get("ticker", "")).upper() == "CASH"
-             and str(t.get("type", "")).upper() == "DEPOSIT"
-             and _is_seed_row(t)]
-    if not seeds:
-        return None
-    marked = [t for t in seeds if t.get("origin") == ORIGIN_SEED and t.get("id") is not None]
-    if marked:
-        return min(marked, key=lambda t: t["id"])
-    return min(seeds, key=lambda t: (str(t["date"])[:10], t.get("id") or 0))
-
-
-def _seed_origin(seed: dict) -> "tuple[str, float, str]":
-    """(원래 입금일, 원래 금액, 꼬리표를 뗀 메모)."""
-    memo = str(seed.get("memo") or "")
-    m = _ORIG_RE.search(memo)
-    if m:
-        return m.group(1), float(m.group(2)), memo[:m.start()]
-    return str(seed["date"])[:10], float(seed.get("q") or 0), memo
-
-
-def _is_early_buy(t: dict) -> bool:
-    """최초 입금이 함께 치른 이른 매수인가. 표식(origin='seed')과 꼬리표(_EARLY_TAG)를 같이 본다 —
-    사용자가 메모에 꼬리표 글자를 써도(origin='user') 이른 매수가 아니다. 옛 행(NULL)은 꼬리표만."""
-    if not (str(t.get("type", "")).upper() == "ADD"
-            and str(t.get("ticker", "")).upper() != "CASH"
-            and _EARLY_TAG in str(t.get("memo") or "")):
-        return False
-    origin = t.get("origin")
-    return origin is None or origin == ORIGIN_SEED
-
-
-def _seed_resync_plan(trades: list) -> "dict | None":
-    """표시된 이른 매수로 시드 입금을 다시 계산한 결과. 바뀔 것이 없으면 None.
-
-    순수 함수다 — 보유 삭제 미리보기(`delete-preview`)가 DB 를 건드리지 않고 같은
-    규칙을 돌린다."""
-    seed = _seed_deposit(trades)
-    if seed is None:
-        return None
-    orig_date, base_q, base_memo = _seed_origin(seed)
-    early = [t for t in trades if _is_early_buy(t)]
-    if early:
-        new_date = min([orig_date] + [str(t["date"])[:10] for t in early])
-        # 반올림하지 않는다(부동소수 잡음만 걷는다) — 센트로 자르면 늘어난 입금과
-        # 매수 차감이 어긋나 현금이 1센트씩 움직인다.
-        new_q = float(dec(base_q) + sum((dec(t["q"]) * dec(t.get("price")) for t in early),
-                                        Decimal(0)))
-        new_memo = f"{base_memo} (원래 입금 {orig_date} · {_num_text(base_q)})"
-    else:
-        new_date, new_q, new_memo = orig_date, round(base_q, 6), base_memo
-    old_date, old_q = str(seed["date"])[:10], float(seed.get("q") or 0)
-    if new_date == old_date and abs(new_q - old_q) < 1e-6 and new_memo == (seed.get("memo") or ""):
-        return None
-    return {
-        "id": int(seed["id"]),
-        "record": {"date": new_date, "ticker": "CASH", "type": "DEPOSIT",
-                   "q": new_q, "price": 1.0, "memo": new_memo},
-        "date": new_date, "q": new_q, "previous_date": old_date, "previous_q": old_q,
-    }
-
-
-def _resync_seed_deposit(uid: str, market: str) -> "dict | None":
-    """표시된 이른 매수로 시드 입금을 다시 계산해 기록한다. 현금은 재생이 맞춘다.
-
-    바뀐 것이 없으면 None, 바뀌었으면
-    {date, q, previous_date, previous_q, original_date, original_q}.
-    `previous_*` 는 **이번 쓰기 직전**의 입금(이미 당겨졌을 수 있다), `original_*` 는
-    등록 때의 입금(= 등록일)이다. 화면이 '등록일보다 이른 매수' 라고 말할 때 쓰는 날짜는
-    `original_date` 다 — 예전 화면은 `previous_date` 를 썼고, 두 번째 이른 매수부터는
-    이미 당겨진 날짜(10-05)를 '최초 입금일' 이라 불러 10-20 매수를 "10-05 보다 이른
-    매수" 라고 적었다 (ISSUES N3).
-    """
-    trades = get_trade_log(uid, market=market)
-    plan = _seed_resync_plan(trades)
-    if plan is None:
-        return None
-    ok = update_trade_by_id(plan["id"], plan["record"], uid, market=market)
-    if not ok:
-        # 방금 읽은 입금 행이 사라졌다 (동시 삭제). 성공처럼 넘기지 않는다 (§1.3).
-        logger.error("최초 입금 재계산 실패 — 입금 행(id=%s)을 찾지 못함 (uid=%s, market=%s)",
-                     plan["id"], uid, market)
-        raise HTTPException(status_code=409,
-                            detail="최초 입금 기록을 갱신하지 못했습니다. 거래 내역을 새로고침해 확인해 주세요.")
-    out = {k: plan[k] for k in ("date", "q", "previous_date", "previous_q")}
-    seed = next((t for t in trades if t.get("id") == plan["id"]), None)
-    if seed is not None:
-        out["original_date"], out["original_q"], _memo = _seed_origin(seed)
-    return out
-
-
-def _funded_before_seed(trades: list, seed: dict, origin: str, buy: dict, market: str) -> bool:
-    """등록일 **전** 구간을 등록 입금 없이 재생했을 때, 이 매수를 실제 입금으로 치를 수 있는가.
-
-    재생 규칙은 원장 검증과 같다 (`replay_ledger` — 나중 입금이 앞선 부족분을 메운다).
-    빼는 것: 등록 입금 자체, 이미 최초 입금에 포함된 이른 매수(그 돈은 등록 입금이
-    냈다), 등록일 이후의 모든 사건(등록 입금이 치르는 구간이다). 이 구간에 새로 현금
-    위반이 생기면 실제 입금으로는 못 치른 것이다. 일부만 치를 수 있어도 전부 최초 입금에
-    넣는다 — 한 매수를 두 돈으로 나누면 되돌리기(`_seed_resync_plan`)가 금액을 알 수 없다.
-    """
-    window = [t for t in trades
-              if str(t.get("date", ""))[:10] < origin
-              and t.get("id") != seed.get("id")
-              and not _is_early_buy(t)]
-    probe = {**buy, "id": max([int(t.get("id") or 0) for t in trades] + [0]) + 1}
-    before = replay_ledger(window, market)
-    after = replay_ledger(window + [probe], market)
-    return not any(v.kind == "cash" for v in new_violations(before, after, market))
-
-
-def _early_buy_message(adj: dict, buy_date: str, amount: float, market: str) -> str:
-    """'최초 입금에 포함' 안내 문장 — 화면이 그대로 보여 준다 (`initial_deposit_adjusted.message`)."""
-    from backend.services.markets import get_market
-    from backend.services.report_writer import _fmt_price
-    cur = get_market(market).currency
-
-    def _m(x) -> str:
-        # 화면 금액 표기와 같은 반올림 (사사오입, §2.4) 뒤에 통화 표기
-        return _fmt_price(float(round_cash(x, market)), cur)
-
-    origin = adj.get("original_date") or adj["previous_date"]
-    return (f"{buy_date} 매수는 포트폴리오 등록일({origin})보다 이르고, 그때까지 기록된 입금으로는 "
-            f"이 매수금({_m(amount)})을 치를 수 없어 등록 때의 최초 입금이 함께 치른 것으로 "
-            f"봤습니다.\n"
-            f"최초 입금 {adj['previous_date']} · {_m(adj['previous_q'])} → "
-            f"{adj['date']} · {_m(adj['q'])}\n"
-            f"현금 잔고는 그대로입니다.")
 
 
 def _add_trade_locked(body: AddTradeRequest, uid: str, market: str, *,
@@ -1208,11 +963,12 @@ def _add_trade_locked(body: AddTradeRequest, uid: str, market: str, *,
     """거래 1건 — 검증 → 기록 → 재생 → 검사 → 보유 갱신. 응답 dict 를 돌려준다.
 
     티커는 이미 정규화·상장 확인됐다고 본다 (네트워크는 락 밖 — `add_trade_endpoint`).
-    유형은 사용자 유형 + 옛 서버 유형 UPDATE 를 받는다 — 엔드포인트가 UPDATE/ADJUST
+    유형은 사용자 유형(매수·매도) + 옛 서버 유형 UPDATE 를 받는다 — 엔드포인트가 UPDATE/ADJUST
     를 먼저 거르므로 사용자는 못 보낸다. UPDATE 를 여기서 막지 않는 것은 그 재생
     규칙(평단 유지)을 재는 검사가 이 경로로 기록하기 때문이다.
     `ctx_out` 을 주면 쓰기 상태(_LedgerCtx)를 담아 준다 — 커밋 뒤 섹터 조회용."""
     trade_type = _norm_type(body.type)
+    _reject_cash(trade_type, body.ticker)
     if trade_type not in _USER_TYPES | {"UPDATE"}:
         raise _bad(_TYPE_HINT)
     ticker = str(body.ticker or "").upper().strip()
@@ -1220,73 +976,27 @@ def _add_trade_locked(body: AddTradeRequest, uid: str, market: str, *,
         raise _bad("종목 코드를 입력해 주세요.")
 
     # ── 입력 검증 ────────────────────────────────────────────────────────────
-    # 수량이 양수가 아니면 받지 않는다 — 음수 출금이 잔고를 늘리고(test_cash_events_agree),
-    # 음수 매수가 현금을 만든다 (ISSUES P-1 "KO ADD -5" → 현금 +$900).
-    if trade_type in _CASH_TYPES:
-        if ticker != "CASH":
-            raise _bad("입금·출금은 현금(CASH)으로만 기록합니다.")
-        qty = _parse_cash(body.q, market)
-        price = 1.0
-    else:
-        if ticker == "CASH":
-            raise _bad("현금은 입금·출금으로 기록해 주세요.")
-        qty = _parse_qty(body.q)
-        price = _parse_price(body.price, market, required=trade_type in ("ADD", "SOLD"))
+    # 수량이 양수가 아니면 받지 않는다 — 음수 매수가 보유를 줄이는 길이 된다
+    # (ISSUES P-1 "KO ADD -5").
+    qty = _parse_qty(body.q)
+    price = _parse_price(body.price, market, required=trade_type in ("ADD", "SOLD"))
     trade_date = _parse_date(body.date, market)
-    # 입출금이 현금을 얼마나 옮겨야 하는가 — 재생 결과와 대조한다 (아래 검산)
-    expected_move = _cash_event_delta(trade_type, qty) if ticker == "CASH" else None
 
     def apply(ctx: _LedgerCtx):
-        memo = body.memo
-        initial_deposit = None
-        if ticker != "CASH" and trade_type == "ADD":
-            # ── 등록일보다 이른 매수 ─────────────────────────────────────────────
-            # 그 시점까지의 실제 입금으로 치를 수 없을 때만 최초 입금이 충당한 것으로 본다
-            # (위 `_resync_seed_deposit` 주석). 비교는 **원래 등록일**(`_seed_origin`)과 —
-            # 이미 당겨진 입금 날짜와 비교하면 두 번째 이른 매수부터 기준이 흔들린다.
-            # 예전에는 이르기만 하면 무조건 넣어, 실제로 입금해 둔 돈으로 산 매수가 현금을
-            # 줄이지 않았다 (ISSUES N3).
-            seed = _seed_deposit(ctx.trades)
-            if seed is not None:
-                origin = _seed_origin(seed)[0]
-                buy = {"date": trade_date, "ticker": ticker, "type": "ADD",
-                       "q": qty, "price": price}
-                if trade_date < origin and not _funded_before_seed(ctx.trades, seed, origin,
-                                                                   buy, market):
-                    initial_deposit = seed
-                    memo = f"{memo} · {_EARLY_TAG}" if (memo or "").strip() else _EARLY_TAG
-            if not any(str(k).upper() == ticker for k in ctx.holdings):
-                ctx.new_tickers.append(ticker)
+        if trade_type == "ADD" and not any(str(k).upper() == ticker for k in ctx.holdings):
+            ctx.new_tickers.append(ticker)
         record = {
             "date":   trade_date,
             "ticker": ticker,
             "type":   trade_type,
             "q":      qty,
             "price":  price,
-            "memo":   memo,
+            "memo":   body.memo,
         }
-        if initial_deposit is not None:
-            record["origin"] = ORIGIN_SEED          # 최초 입금이 치른 매수 (`_is_early_buy`)
         record["id"] = add_trade(record, uid, market=market)
-        adjusted = _resync_seed_deposit(uid, market) if initial_deposit is not None else None
-        if adjusted is not None:
-            # 화면 안내의 계약: `message` 를 그대로 보여 준다. 구조 필드도 함께 싣는다 —
-            # `original_date` 가 등록일, `previous_*` 는 이번 쓰기 직전 값이다.
-            amount = dec(qty) * dec(price)
-            adjusted = {**adjusted, "buy_date": trade_date,
-                        "buy_amount": float(round_cash(amount, market)),
-                        "message": _early_buy_message(adjusted, trade_date, amount, market)}
-        return {"ok": True, "record": record, "initial_deposit_adjusted": adjusted}
+        return {"ok": True, "record": record}
 
     result, ctx = _ledger_write(uid, market, apply)
-
-    if expected_move is not None:
-        # 검산 — 입출금은 재생 순서와 무관하게 현금을 정확히 그만큼 옮긴다. 어긋나면
-        # 재생 규칙과 기록이 갈린 것이다 (예: 음수 수량 관례가 바뀜). 응답은 막지 않는다.
-        moved = float(ctx.after.cash - ctx.before.cash)
-        if abs(moved - expected_move) > float(cash_tolerance(market)):
-            logger.error("입출금 검산 불일치 — 기록 %s, 재생 %s (uid=%s, market=%s)",
-                         expected_move, moved, uid, market)
     if ctx_out is not None:
         ctx_out.append(ctx)
     return result
@@ -1311,8 +1021,9 @@ def update_trade_endpoint(
     uid = _auth["uid"]
     # 거래를 다른 **새** 종목의 매수로 바꾸면 상장 확인이 필요하다 — 락 밖에서.
     new_type = _norm_type(body.type)
+    _reject_cash(new_type, body.ticker)
     raw = str(body.ticker or "").upper().strip()
-    if raw and raw != "CASH" and new_type == "ADD":
+    if raw and new_type == "ADD":
         body = body.model_copy(update={
             "ticker": _resolve_ticker(raw, market, _ledger_tickers(uid, market))})
     with user_write_lock(uid):
@@ -1332,11 +1043,12 @@ def _update_trade_locked(trade_id: int, body: "UpdateTradeRequest", uid: str, ma
     """거래 수정 — 새 값을 검증하고 원장을 다시 재생해 **모든 시점**을 검사한다.
 
     예전에는 검증이 없었다 (ISSUES P-1): 매도일을 매수일 앞으로 당기면 KO 10주가
-    돌아오고 현금 $5,869 도 그대로였고, 매수 수량을 −5 로 바꾸면 현금이 +$900 이
-    됐다. 지금은 그 수정들이 '그 시점 보유·현금' 위반으로 거부된다.
+    돌아왔고, 매수 수량을 −5 로 바꾸면 보유가 줄었다. 지금은 그 수정들이 '그 시점 보유'
+    위반으로 거부된다.
     """
     new_type = _norm_type(body.type)
     new_ticker = str(body.ticker or "").upper().strip()
+    _reject_cash(new_type, new_ticker)
 
     def apply(ctx: _LedgerCtx):
         all_trades = ctx.trades
@@ -1364,62 +1076,28 @@ def _update_trade_locked(trade_id: int, body: "UpdateTradeRequest", uid: str, ma
             }, uid, market=market)
             if not ok:
                 raise HTTPException(status_code=404, detail="거래 내역 없음")
-            return {"ok": True, "initial_deposit_adjusted": None}
+            return {"ok": True}
 
         # ── 새 값 검증 (POST /trades 와 같은 규칙) ───────────────────────────────
         if new_type not in _USER_TYPES:
             raise _bad(_TYPE_HINT)
         if not new_ticker:
             raise _bad("종목 코드를 입력해 주세요.")
-        if new_type in _CASH_TYPES:
-            if new_ticker != "CASH":
-                raise _bad("입금·출금은 현금(CASH)으로만 기록합니다.")
-            q, price = _parse_cash(body.q, market), 1.0
-        else:
-            if new_ticker == "CASH":
-                raise _bad("현금은 입금·출금으로 기록해 주세요.")
-            q = _parse_qty(body.q)
-            price = _parse_price(body.price, market, required=True)
+        q = _parse_qty(body.q)
+        price = _parse_price(body.price, market, required=True)
         payload = {"date": _parse_date(body.date, market), "ticker": new_ticker,
                    "type": new_type, "q": q, "price": price, "memo": body.memo}
-        # 유형·종목을 바꾼 행은 **사용자의 새 거래**다 — 서버가 만든 행의 표식(시드·등록 짝 등)을
-        # 이어받지 않는다. 예전에는 표식이 남아, 이른 매수(origin='seed')를 더 이른 날짜의 입금으로
-        # 고치면 그 행이 시드 입금으로 읽혔다 (2026-11-30 검토, 현금 +$200).
+        # 유형·종목을 바꾼 행은 **사용자의 새 거래**다 — 서버가 만든 행의 표식(보유 등록 등)을
+        # 이어받지 않는다. 예전에는 표식이 남아 다른 행으로 읽혔다 (2026-11-30 검토).
         if (old_trade.get("origin") != ORIGIN_USER
                 and (new_type != old_type
                      or new_ticker != str(old_trade.get("ticker", "")).upper())):
             payload["origin"] = ORIGIN_USER
 
-        # 시드 입금 자체를 고쳤으면 그 금액이 '포함 매수까지 더한 총액' 이라고 보고 원래
-        # 금액을 다시 적는다 — 안 그러면 아래 재계산이 사용자가 고친 금액을 옛 기준으로
-        # 덮어쓴다.
-        if (str(old_trade.get("ticker", "")).upper() == "CASH"
-                and _is_seed_row(old_trade)
-                and _ORIG_RE.search(str(old_trade.get("memo") or ""))):
-            early_sum = sum(float(t["q"] or 0) * float(t.get("price") or 0)
-                            for t in all_trades if _is_early_buy(t))
-            orig_date = _seed_origin(old_trade)[0]
-            memo_in = _ORIG_RE.sub("", str(payload.get("memo") or old_trade.get("memo") or "")).rstrip()
-            payload["memo"] = (f"{memo_in} (원래 입금 {orig_date} · "
-                               f"{_num_text(float(payload['q']) - early_sum)})")
-
-        # 최초 입금에 포함된 매수였는데 더는 '원래 입금일보다 이른 매수' 가 아니게 고쳤으면
-        # 표시를 뗀다 — 그러면 아래 재계산이 최초 입금에서 그 금액을 뺀다.
-        _seed = _seed_deposit(all_trades)
-        if _is_early_buy(old_trade):
-            still_early = (payload["type"] == "ADD" and payload["ticker"] != "CASH" and _seed is not None
-                           and str(payload.get("date") or "")[:10] < _seed_origin(_seed)[0])
-            memo_now = str(payload.get("memo") or "")
-            if still_early and _EARLY_TAG not in memo_now:
-                payload["memo"] = f"{memo_now} · {_EARLY_TAG}" if memo_now.strip() else _EARLY_TAG
-            elif not still_early and _EARLY_TAG in memo_now:
-                payload["memo"] = memo_now.replace(f" · {_EARLY_TAG}", "").replace(_EARLY_TAG, "").strip() or None
-
         ok = update_trade_by_id(trade_id, payload, uid, market=market)
         if not ok:
             raise HTTPException(status_code=404, detail="거래 내역 없음")
-        adjusted = _resync_seed_deposit(uid, market)
-        return {"ok": True, "initial_deposit_adjusted": adjusted}
+        return {"ok": True}
 
     result, _ctx = _ledger_write(uid, market, apply)
     return result
@@ -1471,14 +1149,13 @@ def _delete_trade_locked(trade_id: int, uid: str, market: str):
         ok = delete_trade_by_id(trade_id, uid, market=market)
         if not ok:
             raise HTTPException(status_code=404, detail="거래 내역 없음")
-        # 보유·현금은 재생이 맞춘다 — 그 종목의 마지막 거래였으면 보유도 사라진다
-        # (근거 없는 보유를 남기지 않는다). 최초 입금에 포함됐던 매수를 지웠으면
-        # 최초 입금도 그만큼 되돌린다.
-        adjusted = _resync_seed_deposit(uid, market) if _is_early_buy(trade) else None
-        return {"ok": True, "initial_deposit_adjusted": adjusted}
+        # 보유는 재생이 맞춘다 — 그 종목의 마지막 거래였으면 보유도 사라진다
+        # (근거 없는 보유를 남기지 않는다).
+        return {"ok": True}
 
     result, _ctx = _ledger_write(uid, market, apply)
     return result
+
 
 
 # 시총 순 미국 상장 주요 티커 (rank 낮을수록 대형주)
@@ -1993,8 +1670,6 @@ def auto_sector(_auth: dict = Depends(current_user), market: str = Depends(marke
     holdings = get_holdings(uid, market=market)
     updated  = []
     for ticker, info in holdings.items():
-        if ticker == "CASH":
-            continue
         current_sector = info.get("sector", "Other")
         if current_sector and current_sector != "Other":
             continue
@@ -2008,65 +1683,66 @@ def auto_sector(_auth: dict = Depends(current_user), market: str = Depends(marke
 
 
 # ── 분석 데이터 ─────────────────────────────────────────────────────────────────
+#
+# 현금이 없어진 뒤(운영자 결정 2026-12-03) 세 엔드포인트가 **보유 종목 기준**으로 같은 장부를 쓴다
+# (`holdings_returns.build_book`): 같은 가격 프레임(`_ledger_frame`), 같은 원장 재생, 같은 r_t.
+#   /metrics         보유 평가액 · 보유 종목 수익 · 1D/1W/1M · 베타 · 변동성 · 실현 손익
+#   /equity-curve    일별 평가손익률 곡선 + 거래 표식
+#   /period-returns  기간별(1w·1m·3m·6m) 보유 종목 수익률 + 비교 지수
+
+
+def _traded_tickers(trade_log: list) -> list:
+    """원장에 나온 종목 (매도 완료 포함) — 가격 프레임에 넣어야 과거 날짜를 평가한다."""
+    return sorted({str(tr.get("ticker", "")).upper() for tr in (trade_log or [])}
+                  - {"", "CASH"})
+
+
+def _ledger_frame(holdings: dict, trade_log: list, market: str,
+                  extended_out: "dict | None" = None) -> pd.DataFrame:
+    """장부용 종가 프레임 — 첫 거래까지 덮는 기간, 보유·매도 종목 + 기준·비교 지수, 실시간가 주입.
+    세 엔드포인트가 같은 인자로 부른다 (두 번째부터는 메모리 캐시)."""
+    return _portfolio_close_df(holdings, period=_period_covering_first_trade(trade_log), ttl=300,
+                               extra_tickers=_traded_tickers(trade_log), market=market,
+                               extended_out=extended_out)
+
+
+def _book(close_df: pd.DataFrame, trade_log: list, market: str):
+    from backend.services.markets import benchmark_for, period_benchmarks_for
+    benches = list(dict.fromkeys([benchmark_for(market)]
+                                 + [b["symbol"] for b in period_benchmarks_for(market)]))
+    return holdings_returns.build_book(trade_log, close_df, market, benchmarks=benches)
+
 
 @router.get("/metrics")
 def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(market_param)):
+    """상단 지표 — 전부 **보유 종목 기준**이다 (현금 없음, 운영자 결정 2026-12-03).
+
+    `holdings_value` 보유 평가액 · `total_return_pct` 보유 종목 수익(지금 평가손익률) ·
+    `today_change_pct`·`perf_1w`·`perf_1m` 보유 종목 시간가중 수익률 · `portfolio_beta`·
+    `volatility_pct` 보유 종목 일별 수익률로 잰 베타·연율 변동성 · `realized_*` 실현 손익.
+    키 목록과 정의는 `portfolio_calculator.calculate_metrics`.
+    """
     uid = _auth["uid"]
     holdings  = get_holdings(uid, market=market)
     trade_log = get_trade_log(uid, market=market)
     if not holdings and not trade_log:
-        # 보유가 없는 것은 **새 사용자의 정상 상태**다 (§1.3 마지막 항목).
-        # 예전에는 400 을 던졌는데, 그러면 서버가 정상 상태를 클라이언트
-        # 오류라고 부르고 그 사용자는 화면을 열 때마다 콘솔에 400 을 둘씩
-        # 쌓는다. 같은 파일의 /holdings-detail·/sector-weights·/refresh 는
-        # 이미 200 + 빈 값을 준다.
-        #
-        # **값을 여기서 조립하지 않는다.** 한동안 그렇게 했고, 계산기가 필드를
-        # 늘릴 때마다 이 분기만 안 따라왔다 — market_open · realized_* 다섯 ·
-        # beta_* 셋 · priced_* 둘. 빈 계정은 아무도 개발하지 않아서 그 어긋남이
-        # 화면에 안 나타나고, 프론트는 **빈 계정에서만** `undefined` 를 만난다.
-        #
-        # 계산기가 빈 입력을 직접 처리하므로 그냥 부른다. 빈 프레임을 넘기는
-        # 것이 요점이다 — 아무것도 없는 사용자를 위해 가격을 받아올 이유가
-        # 없고, 그 조회가 이 경로에서 제일 비싼 부분이다.
-        #
-        # `trade_log` 는 `[]` 다. `None` 은 "호출자가 안 알려줬다" 라는 다른
-        # 뜻이고 실현손익 사유가 `no_trade_log` 로 갈린다.
-        metrics = calculate_metrics(
-            {}, pd.DataFrame(), pd.Series(dtype=float),
-            live={}, market=market, trade_log=[],
-        )
-        # 라우터가 더하는 것은 이것 하나다. 소비자가 0 을 보고 "빈 포트폴리오"
-        # 와 "전량 매도해 평가액이 0" 을 구별할 수 없다 — 후자는 trade_log 가
-        # 있어 이 분기로 오지 않지만, 그 구별을 값 추론에 맡기면 조건이 바뀔 때
-        # 조용히 틀린다.
+        # 보유가 없는 것은 **새 사용자의 정상 상태**다 (§2.3 마지막 항목) — 400 이 아니라
+        # 200 + 빈 값 + `is_empty`. **값을 여기서 조립하지 않는다** — 계산기가 필드를 늘릴 때마다
+        # 이 분기만 안 따라왔다. 빈 프레임을 넘기는 것이 요점이다 (가격 조회가 가장 비싸다).
+        # `trade_log` 는 `[]` 다 — `None` 은 "호출자가 안 알려줬다" 라는 다른 뜻이다.
+        metrics = calculate_metrics({}, pd.DataFrame(), live={}, market=market, trade_log=[])
         return {**metrics, "is_empty": True}
-    # 과거 매도 종목 포함 → 전량 매도 이후에도 수익률 계산 가능
-    traded_tickers = list({
-        str(tr.get("ticker", "")).upper()
-        for tr in (trade_log or [])
-        if str(tr.get("ticker", "")).upper() not in ("CASH", "")
-    })
-    _period = _period_covering_first_trade(trade_log)
-    close_df = _portfolio_close_df(holdings, period=_period, ttl=300,
-                                   extra_tickers=traded_tickers, market=market)
+    close_df = _ledger_frame(holdings, trade_log, market)
     if close_df.empty:
         raise HTTPException(status_code=400, detail="가격 데이터 없음")
-    # 원장을 **한 번만** 재생한다. TWRR 곡선(기간 수익률·1D 폴백·알파)과 그 자산
-    # 시계열을 같이 얻어 둘 다 넘긴다 — 예전에는 자산곡선(build_equity_curve)을 여기서,
-    # TWRR 곡선을 calculate_metrics 안에서 따로 재생했다 (날짜 × 종목 루프 두 번).
-    # 지표가 자산 시계열에서 읽는 것은 거래일 인덱스와 '총자산이 0 일 때의 대체값'
-    # 뿐이라 어느 재생의 자산이어도 같은 답이다.
-    _rp, _hbd, _init, _cf, equity_curve = build_return_pct_curve(
-        holdings, trade_log, close_df, market=market)
+    book = _book(close_df, trade_log, market)
 
-    # 1일 변동은 곡선의 위치 기반 차분(iloc[-1]-iloc[-2])이 아니라
-    # 종목별 '마지막 두 실제 관측치'의 합으로 계산한다 →
-    # 화면의 종목별 행 합계와 정의상 일치하고, 유령 행에 영향받지 않는다.
-    _1d_tickers = [t for t in holdings if t != "CASH"]
-    # 최근에 다 판 종목도 넣는다 — 1DAY 는 세션 하루의 TWRR 이라 오늘 판 종목의 장중 등락과
-    # 체결가 대비 손익이 들어간다 (`price_series.portfolio_daily_change`, 2026-11-30). 보유
-    # 목록에만 기대면 그 종목의 전일 종가가 없어 그만큼 분모·분자가 빠진다.
+    # 1일 변동은 장부의 마지막 걸음이 아니라 종목별 '마지막 두 실제 관측치'로 다시 잰다 —
+    # 같은 정의(r_t)를 희소 프레임·실시간가로 재므로 ffill 로 복제된 유령 행에 속지 않고,
+    # 화면의 종목별 행과 합이 맞는다 (`price_series.portfolio_daily_change`).
+    _1d_tickers = list(holdings)
+    # 최근에 다 판 종목도 넣는다 — 1DAY 는 세션 하루의 시간가중 수익률이라 오늘 판 종목의 체결가
+    # 대비 손익이 들어간다 (2026-11-30). 보유 목록에만 기대면 그 종목의 전일 종가가 없어 빠진다.
     from datetime import timedelta as _td
     from backend.services.price_series import _RECENT_TRADE_DAYS
     _recent_from = (_market_today(market) - _td(days=_RECENT_TRADE_DAYS)).isoformat()
@@ -2074,135 +1750,113 @@ def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(marke
         str(tr.get("ticker", "")).upper() for tr in (trade_log or [])
         if str(tr.get("type", "")).upper() in ("ADD", "BUY", "SOLD", "SELL")
         and str(tr.get("date", ""))[:10] >= _recent_from
-        and str(tr.get("ticker", "")).upper() not in ("CASH", "")
-    } - set(_1d_tickers))
+    } - set(_1d_tickers) - {"", "CASH"})
     raw_df = (
         get_close_df(_1d_tickers, period="1mo", ttl=1800, include_market=False, fill=False)
         if _1d_tickers else pd.DataFrame()
     )
-    # /holdings-detail 과 동일하게 얇은 종목을 보완한다. 빠뜨리면 그 종목만
-    # daily_change 가 None 이 되어 변동액에서는 빠지고 분모에는 그대로 남아
-    # 포트폴리오 변동률이 실제보다 작게 나온다.
+    # /holdings-detail 과 동일하게 얇은 종목을 보완한다. 빠뜨리면 그 종목만 변동액에서
+    # 빠지고 분모에는 남아 1DAY 가 실제보다 작게 나온다.
     if _1d_tickers and not raw_df.empty:
         raw_df = _ensure_prev_close(raw_df, _1d_tickers)
-    # 개장 여부로 미리 거르지 않는다. _is_market_open() 은 **미국** 하나만
-    # 답하는데 보유 목록에는 시장이 섞인다 — KRX 정규장(ET 20:00~02:30)에는
-    # False 라 한국 종목의 실시간이 통째로 막혔다. 반대로 미국장 시간에는
-    # True 라 KRX 가 닫힌 한국 종목까지 계속 조회했다.
-    # 가격이 변할 수 있는지는 _get_live_prices 가 티커별로 판단한다
-    # (market_calendar.price_can_move).
+    # 가격이 변할 수 있는지는 _get_live_prices 가 티커별로 판단한다 (market_calendar.price_can_move).
     live = _get_live_prices(_1d_tickers) if _1d_tickers else {}
-    # trade_log 를 **그대로** 넘긴다. `or []` 로 뭉개면 안 된다 —
-    # None 은 "호출자가 안 알려줬다", [] 는 "거래 이력이 실제로 없다" 로
-    # 의미가 다르고, calculate_metrics 가 그 둘을 갈라 판정한다.
-    metrics = calculate_metrics(holdings, close_df, equity_curve, raw_df=raw_df,
-                                live=live, market=market, trade_log=trade_log,
-                                twrr_curve=(_rp, equity_curve), curve_frame=True)
-
-    # total_return_pct 를 곡선 마지막 점으로 덮어쓰던 블록을 지웠다.
-    #
-    # 그 보정은 "calculate_metrics 가 equity_curve 를 쓰므로 추가 입금 시
-    # 왜곡된다" 는 전제에서 나왔다. **그 전제가 낡았다.** 지금은
-    # portfolio_calculator:640 이 취득원가 기준으로 계산하고 곡선을 쓰지
-    # 않는다 — 입금은 현금을 바꾸지 주식 평가액도 원가도 안 바꾸므로
-    # 구조적으로 입금에 면역이다. 고치려던 왜곡이 사라졌는데 보정만 남았다.
-    #
-    # 그래서 **맞는 값이 다른 정의의 값으로 교체되고 있었다.** 곡선 마지막
-    # 점은 창(window)에 의존하는 시간가중수익률이고, 원가 기준과는 기준일만
-    # 다른 게 아니라 다른 양이다. 합성 이력에서 575.82 대 6.60 이 나온다.
-    # 그 결과 화면의 세 숫자(총자산·원가·누적수익)로 서로를 검산할 수 없었다.
-    #
-    # dropna() 가드도 함께 지웠다. 그건 **곡선 값을 쓰는 동안** NaN 이 응답에
-    # 새는 것을 막는 가드였다 — 곡선 값을 안 쓰면 지킬 대상이 없다. 조각만
-    # 남기면 다음 사람이 왜 있는지 모른다.
-    #
-    # 남는 트레이드오프: 원가 기준은 **매도로 실현한 손익을 포함하지 않는다**
-    # (현금에 남고 현금은 이 계산에서 빠진다). 매도가 많은 사용자에게는 누적
-    # 수익이 과소 표시된다. 그 답은 실현손익 별도 필드지, 옆 두 숫자와 기준이
-    # 다른 필드가 아니다.
-    # `calculate_metrics` 는 프레임이 비었거나 **행이 2개 미만**이면 `{}` 를
-    # 돌려준다 (portfolio_calculator:697·703). 위의 `close_df.empty` 가드는
-    # 그중 앞의 절반만 막는다 — 행이 정확히 1개면 통과해서 `{}` 가 200 으로
-    # 나간다.
-    #
-    # 그러면 화면이 **아무 말 없이 빈다.** 프론트는 `isError` 도 아니고
-    # `is_empty` 도 아니라서 오류도 "보유 없음" 도 못 띄우고, 지표 바의
-    # 게이트(`typeof m.total_equity === 'number'`)만 조용히 거짓이 된다.
-    # 실패가 성공처럼 보이는 자리다 (§1.3).
-    #
-    # 바로 위 `close_df.empty` 와 같은 답을 준다 — 원인이 같기 때문이다
-    # (지표를 낼 만큼의 가격 이력이 없다).
+    # trade_log 를 **그대로** 넘긴다 — None 과 [] 의 뜻이 다르다 (calculate_metrics).
+    metrics = calculate_metrics(holdings, close_df, raw_df=raw_df, live=live, market=market,
+                                trade_log=trade_log, book=book, curve_frame=True)
     if not metrics:
+        # 계산기가 빈 dict 를 주는 경로는 없지만, 생기면 '가격 데이터 없음' 과 같은 원인이다.
         raise HTTPException(status_code=400, detail="가격 데이터 부족")
-
     return metrics
 
 
 @router.get("/equity-curve")
-def get_equity_curve(
-    benchmark: Optional[str] = "sp500",
-    _auth: dict = Depends(current_user),
-    market: str = Depends(market_param),
-):
+def get_equity_curve(_auth: dict = Depends(current_user), market: str = Depends(market_param)):
+    """보유 종목 평가손익률 곡선 (운영자 결정 2026-12-03).
+
+    응답 `{points, trades, is_empty, as_of, session}`:
+      · points  `[{date, return_pct, market_value, cost_basis}]` — 첫 거래 세션부터 오늘까지 일별.
+                return_pct = (그날 보유 평가액 − 매입원가) ÷ 매입원가 × 100, 보유 0 이면 null.
+      · trades  `[{date, point_date, ticker, name, side, qty, price, amount, realized_pnl,
+                realized_pct, registration, id}]` — 매도의 실현 손익은 평균단가 기준.
+      · session 마지막 점의 가격 세션 ('pre'·'regular'·'post'·'closed') — 시간외 체결가면 화면이
+                '시간외 가격' 으로 표시한다 (O-3, `last_point_session`).
+    기준 지수 비교선은 없다 — 비교는 `/period-returns`.
+    """
     uid = _auth["uid"]
     holdings  = get_holdings(uid, market=market)
     trade_log = get_trade_log(uid, market=market)
     if not holdings and not trade_log:
-        # /metrics 와 같은 이유로 200 + 빈 목록이다. 곡선은 원래 레코드
-        # 목록이므로 "그릴 점이 없다" 가 그대로 `[]` 다 — 별도 표식이
-        # 필요 없고, /holdings-detail 이 이미 같은 모양을 쓴다.
-        return []
+        # /metrics 와 같은 이유로 200 + 빈 값이다.
+        return {"points": [], "trades": [], "is_empty": True, "as_of": None, "session": None}
 
-    # 과거 매도 종목도 가격 데이터 포함 — close_df에 없으면 해당 기간 수익률이 0으로 계산됨
-    traded_tickers = list({
-        str(tr.get("ticker", "")).upper()
-        for tr in (trade_log or [])
-        if str(tr.get("ticker", "")).upper() not in ("CASH", "")
-    })
-    _period = _period_covering_first_trade(trade_log)
     extended: dict = {}
-    close_df = _portfolio_close_df(holdings, period=_period, ttl=300,
-                                   extra_tickers=traded_tickers, market=market,
-                                   extended_out=extended)
+    close_df = _ledger_frame(holdings, trade_log, market, extended_out=extended)
+    book = _book(close_df, trade_log, market)
 
-    return_pct, holdings_by_date, initial_equity, cash_events, equity = build_return_pct_curve(
-        holdings, trade_log, close_df, market=market)
+    from backend.services.markets import name_map_for
+    tickers = sorted({m["ticker"] for m in book.trades})
+    names = name_map_for(tickers, market) if tickers else {}
+    points = holdings_returns.curve_points(book)
+    session = _curve_session(points[-1]["date"], holdings, extended, market) if points else None
+    return {"points": points, "trades": holdings_returns.trade_markers(book, names),
+            "is_empty": False, "as_of": book.as_of, "session": session}
 
-    # 주식 매매 포인트 마커 (매수/매도 날짜에 점 표시용)
-    trade_markers = [
-        tr for tr in (trade_log or [])
-        if str(tr.get("ticker", "")).upper() not in ("CASH", "")
-        and tr.get("type", "") in ("ADD", "BUY", "SOLD", "SELL")
-        and float(tr.get("price") or 0) > 0
-    ]
 
-    # market 을 넘겨야 비교선이 그 시장의 기준 지수가 된다 (US ^GSPC · KR ^KS11).
-    # 안 넘기면 기본값 "US" 로 한국 차트에도 S&P 500 이 그려진다.
-    # extended: 마지막 점의 '시간외 가격' 은 시계가 아니라 시간외 체결이 실제로 들어간 칸으로 (O-3)
-    return return_pct_to_records(return_pct, holdings_by_date, close_df, trade_markers,
-                                 initial_equity, cash_events, equity, market=market,
-                                 extended=extended)
+def _curve_session(last_date: str, held, extended: "dict | None", market: str, now=None) -> str:
+    """곡선 마지막 점의 가격 세션 (O-3, `portfolio_calculator.last_point_session`). 시간외 표시는
+    **보유 중인 종목**의 그 날 칸에 시간외 체결이 실제로 들어갔을 때만 — 시계만 보면 정규장 종가에
+    '시간외' 가 붙는다 (2026-11 검토). `extended` 는 `_inject_live(extended_out=)` 의 {종목: 날짜}."""
+    held_ext = any((extended or {}).get(t) == last_date for t in held)
+    return last_point_session(last_date, market, now, extended=held_ext)
+
+
+@router.get("/period-returns")
+def get_period_returns(
+    interval: str = "1m",
+    _auth: dict = Depends(current_user),
+    market: str = Depends(market_param),
+):
+    """기간별 보유 종목 수익률 막대 + 같은 기간 비교 지수 (운영자 결정 2026-12-03).
+
+    `interval` — 1w(월~금 달력 주) · 1m(달력 월) · 3m(분기) · 6m(반기).
+    응답 `{interval, benchmarks, periods, is_empty, as_of}`:
+      · benchmarks `[{symbol, label}]` — `markets.period_benchmarks_for` (US S&P 500·NASDAQ ·
+                   KR 코스피·코스닥)
+      · periods    `[{start, end, label, partial, portfolio_pct, benchmarks: {심볼: %}}]` — 첫 거래
+                   세션이 든 기간부터 오늘이 든 기간까지. 라벨은 1w '11/03 주'(그 주 월요일) · 1m
+                   '2026.10' · 3m '2026 Q4' · 6m '2026 H2'. 진행 중인 기간은 partial=true, end=오늘.
+                   첫 기간의 start 는 첫 거래 세션. 값이 없으면 null.
+    portfolio_pct 는 그 기간 세션들의 Π(1 + r_t) − 1 (r_t: `holdings_returns` docstring) — 매수·매도로
+    생긴 점프는 빠지고 보유 종목 가격 움직임만 이어 붙인 시간가중 수익률이다.
+    """
+    from backend.services.markets import period_benchmarks_for
+    iv = str(interval or "").lower().strip()
+    if iv not in holdings_returns.INTERVALS:
+        raise _bad("기간 간격은 1w · 1m · 3m · 6m 중에서 골라 주세요.")
+    benches = period_benchmarks_for(market)
+    uid = _auth["uid"]
+    holdings  = get_holdings(uid, market=market)
+    trade_log = get_trade_log(uid, market=market)
+    if not holdings and not trade_log:
+        return {"interval": iv, "benchmarks": benches, "periods": [], "is_empty": True,
+                "as_of": None}
+    close_df = _ledger_frame(holdings, trade_log, market)
+    book = _book(close_df, trade_log, market)
+    periods = holdings_returns.period_returns(book, iv, _market_today(market),
+                                              [b["symbol"] for b in benches])
+    return {"interval": iv, "benchmarks": benches, "periods": periods, "is_empty": False,
+            "as_of": book.as_of}
 
 
 @router.get("/holdings-detail")
 def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: str = Depends(market_param)):
+    """보유 종목 표. 비중은 **종목만으로** 100% 다 (현금 칸 없음, 2026-12-03)."""
     uid = _auth["uid"]
     holdings = get_holdings(uid, market=market)
     if not holdings:
         return []
-    tickers = [t for t in holdings if t != "CASH"]
-    # 현금만 있는 경우: 가격 조회 없이 CASH 행 직접 반환
-    if not tickers:
-        cash_q = float(holdings.get("CASH", {}).get("q", 0))
-        return [{
-            "ticker": "CASH", "sector": "Cash",
-            "qty": round(cash_q, 2), "avg_cost": 1.0,
-            "current_price": 1.0, "chg_pct": 0.0,
-            "pnl_pct": 0.0, "pnl": 0.0,
-            "market_value": round(cash_q, 2), "weight": 1.0,
-            "price_source": None, "session": None,
-            "ex_dividend": None, "ex_dividend_amount": None,
-        }]
+    tickers = list(holdings)
     # fill=False: 실제 관측치만 담은 희소 프레임.
     # ffill 된 프레임을 쓰면 유령 행이 '마지막 종가'로 잡혀 변동률이 0%가 된다.
     # period="1mo": 연휴+공휴일이 겹쳐도 모든 종목에 실제 관측치가 2개 이상 남도록 넉넉히.
@@ -2218,7 +1872,7 @@ def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: st
     ext_hours = _live_extended(live)
 
     # 희소 프레임(raw_df)에 관측치가 없는 종목을 채울 **ffill 된 종가 프레임**.
-    # 안 넘기면 그 종목이 가격 ₩0 행으로 표시되고, 표 합계가 총자산과
+    # 안 넘기면 그 종목이 가격 ₩0 행으로 표시되고, 표 합계가 보유 평가액과
     # 어긋난다 (실측 차이 1,500,000). 채운 행은 마지막 확정 종가를 쓰고
     # chg_pct·as_of 는 null 로 둔다 — 0.0 을 넣으면 '보합' 이 된다.
     _period = _period_covering_first_trade(get_trade_log(uid, market=market))
@@ -2230,29 +1884,25 @@ def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: st
     # 목록만 보고는 어느 회사인지 알 수 없다.
     from backend.services.markets import name_map_for
     from backend.services.market_calendar import market_session
-    names = name_map_for([r["ticker"] for r in rows if r.get("ticker") != "CASH"], market)
+    names = name_map_for([r["ticker"] for r in rows], market)
     for r in rows:
         t = r.get("ticker")
-        if t and t != "CASH":
-            r["name"] = names.get(t, t)
-            # 평단은 화면이 반올림한다 (`formatPrice` = toLocaleString, 가장 짧은 십진 표현 기준).
-            # 계산기의 `round(avg, 2)` 는 파이썬 float 반올림이라 사용자가 친 180.255 가
-            # 180.25 로 내려갔다 — 화면 규칙(§2.4)이면 $180.26 이다 (QA 2026-11-30).
-            r["avg_cost"] = _avg_cost_for_display(holdings.get(t, {}).get("avg"), r.get("avg_cost"))
-            # 그 종목 거래소의 **지금** 세션 (pre/open/post/closed). 티커별이다: 한 포트폴리오에
-            # 두 시장이 섞일 수 있고 두 장은 겹치지 않는다 (CLAUDE.md §2.7).
-            try:
-                r["session"] = market_session(t)
-            except Exception:
-                logger.warning("세션 판정 실패 (%s) — session 을 비운다", t, exc_info=True)
-                r["session"] = None
-            # '시간외 가격' 표시는 시계가 아니라 **값의 출처**로 (ISSUES O-3, 2026-11 검토) —
-            # 실시간가가 시간외 체결일 때만 (`live_prices._is_extended_trade`). 장 마감 뒤의
-            # 실시간가는 대개 그날 정규장 종가다.
-            r["extended_hours"] = bool(r.get("is_live")) and t in ext_hours
-        elif t == "CASH":
+        r["name"] = names.get(t, t)
+        # 평단은 화면이 반올림한다 (`formatPrice` = toLocaleString, 가장 짧은 십진 표현 기준).
+        # 계산기의 `round(avg, 2)` 는 파이썬 float 반올림이라 사용자가 친 180.255 가
+        # 180.25 로 내려갔다 — 화면 규칙(§2.4)이면 $180.26 이다 (QA 2026-11-30).
+        r["avg_cost"] = _avg_cost_for_display(holdings.get(t, {}).get("avg"), r.get("avg_cost"))
+        # 그 종목 거래소의 **지금** 세션 (pre/open/post/closed). 티커별이다: 한 포트폴리오에
+        # 두 시장이 섞일 수 있고 두 장은 겹치지 않는다 (CLAUDE.md §2.7).
+        try:
+            r["session"] = market_session(t)
+        except Exception:
+            logger.warning("세션 판정 실패 (%s) — session 을 비운다", t, exc_info=True)
             r["session"] = None
-            r["extended_hours"] = False
+        # '시간외 가격' 표시는 시계가 아니라 **값의 출처**로 (ISSUES O-3, 2026-11 검토) —
+        # 실시간가가 시간외 체결일 때만 (`live_prices._is_extended_trade`). 장 마감 뒤의
+        # 실시간가는 대개 그날 정규장 종가다.
+        r["extended_hours"] = bool(r.get("is_live")) and t in ext_hours
     _attach_ex_dividend(rows)
     return rows
 
@@ -2285,8 +1935,8 @@ def _attach_ex_dividend(rows: list[dict]) -> None:
 
     행의 일변동은 수정 종가(배당 포함 총수익)라 배당락일에는 종목 상세의 체결가 등락과
     배당만큼 다르다 — 값은 그대로 두고 화면이 '배당락' 표시를 단다. 날짜는 그 종목
-    거래소의 날짜(`as_of`: 미국 ET · 한국 KST)다. 등락이 없는 행(시세 없음·지난 종가 채움·
-    CASH)은 설명할 등락이 없어 None. 모르면 None 이다 — 표시가 없을 뿐 지어내지 않는다.
+    거래소의 날짜(`as_of`: 미국 ET · 한국 KST)다. 등락이 없는 행(시세 없음·지난 종가 채움)은
+    설명할 등락이 없어 None. 모르면 None 이다 — 표시가 없을 뿐 지어내지 않는다.
     """
     from backend.services.ex_dividend import ex_dividend_entries, ex_dividend_on
     for r in rows:
@@ -2311,23 +1961,23 @@ def _attach_ex_dividend(rows: list[dict]) -> None:
 
 @router.get("/sector-weights")
 def get_sector_weights(_auth: dict = Depends(current_user), market: str = Depends(market_param)):
+    """섹터 비중 — **종목만으로** 100% (현금 칸 없음, 2026-12-03)."""
     uid = _auth["uid"]
     holdings = get_holdings(uid, market=market)
     if not holdings:
         return {}
-    tickers = [t for t in holdings if t != "CASH"]
+    tickers = list(holdings)
     # holdings-detail 과 동일 캐시키 공유 (5d, include_market=False, 같은 tickers)
-    close_df = _inject_live(get_close_df(tickers, period="5d", ttl=1800, include_market=False)) if tickers else None
+    close_df = _inject_live(get_close_df(tickers, period="5d", ttl=1800, include_market=False),
+                            market=market)
     rows: dict[str, float] = {}
     for t, info in holdings.items():
-        price = 1.0
-        if t != "CASH":
-            # 시세가 없으면 취득원가로 친다 — 총자산·보유 표와 같은 규칙 (ISSUES P-7).
-            # 0 으로 치면 그 종목의 섹터가 비중에서 사라진다.
-            col = (close_df[t].dropna() if close_df is not None and t in close_df.columns
-                   else pd.Series(dtype=float))
-            last = float(col.iloc[-1]) if len(col) else 0.0
-            price = last if last > 0 else float(info.get("avg") or 0)
+        # 시세가 없으면 취득원가로 친다 — 보유 평가액·보유 표와 같은 규칙 (ISSUES P-7).
+        # 0 으로 치면 그 종목의 섹터가 비중에서 사라진다.
+        col = (close_df[t].dropna() if close_df is not None and t in close_df.columns
+               else pd.Series(dtype=float))
+        last = float(col.iloc[-1]) if len(col) else 0.0
+        price = last if last > 0 else float(info.get("avg") or 0)
         val = price * info["q"]
         sector = info.get("sector", "Other")
         rows[sector] = rows.get(sector, 0) + val
@@ -2351,31 +2001,23 @@ class _SetupConflict(Exception):
 def setup_portfolio(body: PortfolioSetupRequest, _auth: dict = Depends(current_user), market: str = Depends(market_param)):
     """포트폴리오 최초 등록 / 새로 등록.
 
-    사용자는 "지금 이만큼 갖고 있다"를 입력하는 것이지 거래를 하는 게 아니다.
-    그런데 내부 장부는 거래의 누적으로 잔고를 만든다. 그 간극을 여기서 메운다.
-
-      ① 최초 거래일에 (매수금 합계 + 현재 현금) 을 입금한 것으로 기록한다.
-         이 입금이 없으면 매수 시점마다 현금이 모자라 잔고가 음수가 된다.
-      ② 각 종목을 입력한 매수일·단가로 매수 처리한다.
-      ③ 보유·현금은 그 원장을 재생해 만든다 — 현금은 입력값과 정확히 같다.
+    사용자는 "이만큼을 이 날 이 값에 샀다" 를 입력한다. 각 줄을 그 매수일·단가의 매수
+    한 건으로 기록하고, 보유는 그 원장을 재생해 만든다. 현금 입력은 없다 (운영자 결정
+    2026-12-03 — 예전에는 '매수금 + 현금' 을 가장 이른 매수일에 입금한 것으로 함께 적었다).
 
     같은 종목을 두 줄 넣으면 매수 두 건이다 — AAPL 20@180 + 5@220 → 25주 @188
     (재생 결과). 예전에는 보유를 티커 키로 덮어써 5주 @220 이 남고 원장은 25주였다
     (ISSUES P-3). 전부 한 트랜잭션이라 중간에 실패하면 아무것도 남지 않는다 (P-9).
-
-    그래프와 이력에는 ①의 입금이 시작점으로 보이므로, 수익률이 "입금 이후의
-    성과"로 올바르게 계산된다.
     """
     uid = _auth["uid"]
 
     # ── 검증: 저장을 시작하기 전에 전부 확인한다 ────────────────────────────
-    cash = _parse_cash(body.cash or 0, market, allow_zero=True, label="현금: ")
-
     parsed = []
     for h in body.holdings:
         name = (h.ticker or "").upper().strip()
-        if not name or name == "CASH":
+        if not name:
             raise _bad("종목 코드를 확인해 주세요")
+        _reject_cash(ticker=name)
         # 행 라벨도 한국은 이름으로 — 마법사가 보내는 것은 정식 티커(005930.KS)라
         # "005930.KS: 매수 단가를…" 로 나갔다 (ISSUES R-4). 캐시만 본다.
         label = f"{_ticker_label(name)}: "
@@ -2386,8 +2028,8 @@ def setup_portfolio(body: PortfolioSetupRequest, _auth: dict = Depends(current_u
         d = _parse_date(h.date, market, label)
         parsed.append((name, q, price, d))
 
-    if not parsed and cash <= 0:
-        raise _bad("보유 종목이나 현금 중 하나는 입력해 주세요")
+    if not parsed:
+        raise _bad("보유 종목을 하나 이상 입력해 주세요")
 
     # 티커 정규화·상장 확인 — 네트워크라 락 밖에서. 접미사 없는 한국 코드(035420)와
     # 없는 종목이 그대로 저장됐다 (ISSUES P-8). 새로 등록이면 옛 원장은 지워지므로
@@ -2399,45 +2041,29 @@ def setup_portfolio(body: PortfolioSetupRequest, _auth: dict = Depends(current_u
     rows = [{"ticker": resolved[n], "q": q, "price": p, "date": d} for n, q, p, d in parsed]
 
     # 금액은 **사용자가 친 십진수**로 정확히 곱하고 더한 뒤 사사오입한다 — 화면의
-    # 미리보기(`lib/portfolioInput.moneyTotal`)와 같은 값에 같은 규칙이다. 예전에는
-    # 부동소수로 더해 파이썬 `round` (짝수 쪽)로 잘라 $15,075.63 vs $15,075.62 가 됐고
-    # (ISSUES P-15), 이진수 값을 그대로 쓰면 993.107 × $385 + $195.20 이 미리보기
-    # $382,541.40 · 서버 $382,541.39 로 갈린다. 시드 입금은 자르지 않고 그대로 적는다 —
-    # 자르면 매수 차감과 어긋나 입력한 현금과 1센트가 달라진다.
+    # 미리보기(`lib/portfolioInput.moneyTotal`)와 같은 값에 같은 규칙이다 (ISSUES P-15).
     invested = sum((dec(r["q"]) * dec(r["price"]) for r in rows), Decimal(0))
-    seed = invested + dec(cash)
-    first_date = min((r["date"] for r in rows), default=None) or _market_today(market).isoformat()
+    first_date = min(r["date"] for r in rows)
 
     def apply(ctx: _LedgerCtx):
-        existing = ctx.holdings
-        has_holdings = (any(str(k).upper() != "CASH" for k in existing)
-                        or float((existing.get("CASH") or {}).get("q", 0) or 0) != 0)
         if not body.replace:
-            if has_holdings:
+            if ctx.holdings:
                 raise _SetupConflict(
                     "portfolio_exists",
                     "이미 등록된 포트폴리오가 있습니다. 새로 등록하려면 기존 정보를 삭제해야 합니다.")
             if ctx.trades:
-                # 보유는 비었는데 거래 기록이 남아 있다 (전량 매도 + 전액 출금). 그 위에
-                # 등록하면 옛 거래 28건과 '포트폴리오 등록' 입금 두 건이 섞였다 (P-6).
+                # 보유는 비었는데 거래 기록이 남아 있다 (전량 매도). 그 위에 등록하면 옛 거래와
+                # 등록 매수가 섞였다 (P-6).
                 raise _SetupConflict(
                     "history_exists",
                     "이전 거래 기록이 남아 있습니다. '새로 등록'으로 기존 기록을 지우고 다시 등록하세요.")
         if body.replace:
             wipe_portfolio(uid, market=market)
-
-        # ① 시드 입금 — 매수금 전액 + 남은 현금. 시드는 출처 표식으로 알아본다 (`_is_seed_row`).
-        if seed > 0:
-            add_trade({"date": first_date, "ticker": "CASH", "type": "DEPOSIT",
-                       "q": float(seed), "price": 1.0,
-                       "memo": _SEED_MEMO, "origin": ORIGIN_SEED}, uid, market=market)
-        # ② 종목 매수 — 매수일 순서대로 기록해 이력이 시간순으로 읽히게 한다
+        # 종목 매수 — 매수일 순서대로 기록해 이력이 시간순으로 읽히게 한다
         for r in sorted(rows, key=lambda x: x["date"]):
             add_trade({"date": r["date"], "ticker": r["ticker"], "type": "ADD",
                        "q": r["q"], "price": r["price"], "memo": _SEED_MEMO}, uid,
                       market=market)
-        # ③ 현금 행은 0 이어도 둔다 — 등록한 포트폴리오의 현금 칸이다
-        ctx.keep_cash_row = True
         return None
 
     try:
@@ -2454,11 +2080,10 @@ def setup_portfolio(body: PortfolioSetupRequest, _auth: dict = Depends(current_u
     return {
         "ok": True,
         "holdings": len(rows),
-        "invested": float(round_cash(invested, market)),
-        "cash": cash,
-        "seed_deposit": float(round_cash(seed, market)),
+        "invested": float(round_money(invested, market)),
         "first_date": first_date,
     }
+
 
 
 # ── 사용자 관리 ─────────────────────────────────────────────────────────────────

@@ -7,9 +7,9 @@
   ② `/ticker-price` — 상장 목록에 있는데 시세만 못 받았으면 **503**, 목록에 없으면 404.
      문장의 종목은 한국이면 이름이다 (코드가 아니라).
   ③ 조사는 `korean_text.josa` 한 곳의 규칙이다 — 숫자는 읽는 소리, 라틴은 '은(는)'.
-  ④ /setup 의 시드 입금은 메모가 아니라 `origin='seed'` 로 알아본다 (메모는 옛 NULL 행만).
+  ④ 등록(/setup · 보유 등록)은 매수만 남긴다 — 현금 삭제(2026-12-03)로 시드·짝 입금이 없다.
 
-네트워크·DB 없이 잰다 (④ 의 실DB 왕복은 test_seed_origin_live 에 있다).
+네트워크·DB 없이 잰다.
 """
 from __future__ import annotations
 
@@ -203,68 +203,40 @@ def test_already_held_uses_the_shared_josa(monkeypatch, label, expected):
     assert e.value.detail.startswith(expected), e.value.detail
 
 
-# ── ④ 시드는 출처 표식으로 ─────────────────────────────────────────────────────
+# ── ④ 등록은 매수만 남긴다 (현금 삭제 2026-12-03) ──────────────────────────────
+#
+# 예전 ④ 는 '/setup 의 시드 입금은 origin=seed 로 알아본다' 였다. 현금이 없어지면서 시드 입금과
+# 그 재계산 장치(`_seed_deposit` · `_is_early_buy` · `_seed_resync_plan`)가 없어졌다.
 
-def _dep(id_, memo, origin, date="2026-11-02", q=1_750.0):
-    return {"id": id_, "date": date, "ticker": "CASH", "type": "DEPOSIT", "q": q, "price": 1.0,
-            "memo": memo, "origin": origin}
-
-
-def _buy(id_, memo, origin, date="2026-10-05"):
-    return {"id": id_, "date": date, "ticker": "AMZN", "type": "ADD", "q": 1.0, "price": 200.0,
-            "memo": memo, "origin": origin}
-
-
-def test_a_user_deposit_with_the_seed_memo_is_not_the_seed():
-    """사용자가 입금 메모에 '포트폴리오 등록' 이라고 써도 시드가 아니다 (표식 'user')."""
-    trades = [_dep(1, "포트폴리오 등록", "user", date="2026-09-01"), _dep(2, "포트폴리오 등록", "seed")]
-    assert prt._seed_deposit(trades)["id"] == 2
-
-
-def test_a_seed_with_an_edited_memo_is_still_the_seed():
-    """시드 입금의 메모를 고쳐도(update_trade_by_id 는 origin 을 그대로 둔다) 시드다."""
-    seed = _dep(7, "내가 고친 메모 (원래 입금 2026-11-02 · 1750)", "seed", date="2026-10-05", q=1_950.0)
-    assert prt._seed_deposit([seed])["id"] == 7
-    assert prt._seed_origin(seed)[:2] == ("2026-11-02", 1750.0)
-
-
-def test_legacy_rows_without_a_marker_still_use_the_memo():
-    assert prt._seed_deposit([_dep(3, "포트폴리오 등록", None)])["id"] == 3
-    assert prt._seed_deposit([_dep(4, "그냥 입금", None)]) is None
-    assert prt._is_early_buy(_buy(5, "최초 입금에 포함", None)) is True
-
-
-def test_an_early_buy_needs_the_marker_and_the_tag():
-    assert prt._is_early_buy(_buy(1, "최초 입금에 포함", "seed")) is True
-    # 사용자가 메모에 꼬리표 글자를 직접 쓴 보통 매수 — 시드 입금을 부풀리면 없던 현금이 생긴다
-    assert prt._is_early_buy(_buy(2, "최초 입금에 포함", "user")) is False
-    # 날짜를 고쳐 꼬리표가 떨어진 이른 매수 (표식은 남는다) — 더는 시드가 치르지 않는다
-    assert prt._is_early_buy(_buy(3, "메모", "seed")) is False
-
-
-def test_a_spoofed_early_tag_does_not_inflate_the_seed():
-    seed = _dep(1, "포트폴리오 등록", "seed")
-    assert prt._seed_resync_plan([seed, _buy(2, "최초 입금에 포함", "user")]) is None
-    plan = prt._seed_resync_plan([seed, _buy(3, "최초 입금에 포함", "seed")])
-    assert plan is not None and plan["q"] == pytest.approx(1_950.0) and plan["date"] == "2026-10-05"
-
-
-def test_setup_writes_the_seed_marker(monkeypatch):
-    """/setup 의 시드 입금은 origin='seed' 로 기록된다 (매수는 사용자 행 'user')."""
-    from backend.models.portfolio import PortfolioSetupRequest, SetupHolding
-    written = []
+def _ledger_stub(monkeypatch, written):
     monkeypatch.setattr(prt, "_resolve_ticker", lambda raw, market, known=frozenset(), label="": str(raw).upper())
+    monkeypatch.setattr(prt, "_ledger_tickers", lambda uid, market: set())
     monkeypatch.setattr(prt, "add_trade", lambda rec, uid, market="US": written.append(dict(rec)) or len(written))
     monkeypatch.setattr(prt, "user_write_lock", lambda uid: contextlib.nullcontext())
     monkeypatch.setattr(prt, "_start_sector_lookup", lambda *a, **k: None)
-    monkeypatch.setattr(prt, "_ledger_write",
-                        lambda uid, market, apply, **kw: (apply(SimpleNamespace(holdings={}, trades=[],
-                                                                                keep_cash_row=False)), None))
-    prt.setup_portfolio(PortfolioSetupRequest(holdings=[SetupHolding(ticker="MSFT", q=1, price=250,
-                                                                    date="2026-11-02")], cash=1_500),
-                        _auth={"uid": "u"}, market="US")
-    dep = [r for r in written if r["ticker"] == "CASH"]
-    assert len(dep) == 1 and dep[0]["origin"] == "seed"
-    assert all(r.get("origin") in (None, "user") for r in written if r["ticker"] != "CASH")
-    from backend.db.portfolio_repo import TRADE_ORIGINS
-    assert "seed" in TRADE_ORIGINS
+    def _write(uid, market, apply, **kw):
+        ctx = SimpleNamespace(holdings={}, trades=[], sectors={}, new_tickers=[])
+        return apply(ctx), ctx
+    monkeypatch.setattr(prt, "_ledger_write", _write)
+
+
+def test_setup_writes_only_buys(monkeypatch):
+    """/setup 은 줄마다 매수 한 건 — 시드 입금이 없다. 보내 온 `cash` 는 읽지 않는다."""
+    from backend.models.portfolio import PortfolioSetupRequest, SetupHolding
+    written: list = []
+    _ledger_stub(monkeypatch, written)
+    out = prt.setup_portfolio(PortfolioSetupRequest(holdings=[SetupHolding(ticker="MSFT", q=1, price=250,
+                                                                          date="2026-11-02")],
+                                                    cash=1_500),
+                              _auth={"uid": "u"}, market="US")
+    assert [(r["ticker"], r["type"]) for r in written] == [("MSFT", "ADD")]
+    assert all(r.get("origin") in (None, "user") for r in written)
+    assert out["invested"] == pytest.approx(250.0) and "seed_deposit" not in out
+
+
+def test_registering_a_holding_writes_one_marked_buy(monkeypatch):
+    """보유 등록은 origin='registration' 매수 한 건 — 예전의 같은 금액 입금 짝이 없다."""
+    written: list = []
+    _ledger_stub(monkeypatch, written)
+    prt.add_holding("NVDA", HoldingItem(q=2, avg=120, date="2026-11-02"), _auth={"uid": "u"}, market="US")
+    assert [(r["ticker"], r["type"], r["origin"]) for r in written] == [("NVDA", "ADD", "registration")]
