@@ -25,7 +25,12 @@ import { likelySignedIn, SIGNED_IN_HINT_KEY, type ReadableStore } from './authHi
 
 const firebaseConfig = {
   apiKey:            import.meta.env.VITE_FIREBASE_API_KEY            || 'AIzaSyCSjie4HV_Z8zEnlowZDW33qTRdpstTIVE',
-  authDomain:        import.meta.env.VITE_FIREBASE_AUTH_DOMAIN        || 'personalfinancialplatform.firebaseapp.com',
+  // 로그인 팝업이 우리 도메인(zoopzoop.ai.kr/__/auth/handler — Firebase Hosting 예약 경로)으로 열린다
+  // (운영자 결정 2026-12-04). 예전 기본값 personalfinancialplatform.firebaseapp.com 은 구글 로그인 창에
+  // 'firebaseapp.com 으로 이동' 이 보였다. 앱 도메인과 같아서 브라우저의 제3자 저장소 차단에도 덜 걸린다.
+  // 전제: Google Cloud OAuth 클라이언트의 승인된 리디렉션 URI 에 https://zoopzoop.ai.kr/__/auth/handler 가 있어야 한다
+  // (없으면 구글 로그인이 redirect_uri_mismatch 로 깨진다).
+  authDomain:        import.meta.env.VITE_FIREBASE_AUTH_DOMAIN        || 'zoopzoop.ai.kr',
   projectId:         import.meta.env.VITE_FIREBASE_PROJECT_ID         || 'personalfinancialplatform',
   storageBucket:     import.meta.env.VITE_FIREBASE_STORAGE_BUCKET     || 'personalfinancialplatform.firebasestorage.app',
   messagingSenderId: import.meta.env.VITE_FIREBASE_SENDER_ID          || '725974651480',
