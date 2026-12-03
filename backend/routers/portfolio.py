@@ -25,7 +25,7 @@ from pydantic import BaseModel
 from backend.db import transaction
 from backend.db.portfolio_repo import (
     get_holdings, delete_holding, update_holding_sector, user_write_lock,
-    get_trade_log, add_trade, wipe_portfolio,
+    get_trade_log, get_ledger, add_trade, wipe_portfolio,
     update_trade_by_id, delete_trade_by_id, ORIGIN_REGISTRATION, ORIGIN_USER,
 )
 from backend.models.portfolio import (
@@ -98,15 +98,7 @@ def _portfolio_close_df(
     얹히므로 매도가 그날의 성과로 셌다 빠졌다 했다. 실시간 주입도 이 시장 종목만
     새 행을 만들게 한다 (`_inject_live(market=)`).
     """
-    from backend.services.markets import benchmark_for, get_market, period_benchmarks_for
-    vol = get_market(market).volatility_index or {}
-    vol_sym = [vol["symbol"]] if vol.get("source") == "yahoo" and vol.get("symbol") else []
-    tickers = sorted(set(
-        list(holdings)
-        + (extra_tickers or [])
-        + [benchmark_for(market)] + [b["symbol"] for b in period_benchmarks_for(market)]
-        + vol_sym
-    ))
+    tickers = _close_frame_tickers(holdings, extra_tickers, market)
     df = get_close_df(tickers, period=period, ttl=ttl, include_market=False)
     # extended_out: 시간외 체결을 넣은 칸 {종목: 날짜} — 자산곡선 마지막 점의 '시간외 가격' 판정 (O-3).
     # 묻는 호출자(자산곡선)만 넘긴다 — 나머지 호출은 예전 호출 모양 그대로.
@@ -117,6 +109,19 @@ def _portfolio_close_df(
     # '마지막 두 실제 관측치' primitive 가 담당한다. 예전의 유령행 제거 휴리스틱은
     # 전 종목 값 일치를 요구하고 한 행만 지워 실제로 동작하지 않았으므로 제거했다.
     return df
+
+
+def _close_frame_tickers(holdings, extra_tickers, market: str) -> list:
+    """`_portfolio_close_df` 의 열 — 보유·추가 종목 + 기준·비교 지수 + 그 시장의 변동성 지수(야후에 있을 때)."""
+    from backend.services.markets import benchmark_for, get_market, period_benchmarks_for
+    vol = get_market(market).volatility_index or {}
+    vol_sym = [vol["symbol"]] if vol.get("source") == "yahoo" and vol.get("symbol") else []
+    return sorted(set(
+        list(holdings)
+        + (extra_tickers or [])
+        + [benchmark_for(market)] + [b["symbol"] for b in period_benchmarks_for(market)]
+        + vol_sym
+    ))
 
 
 def _period_covering_first_trade(trade_log: list, minimum: str = "2y") -> str:
@@ -712,6 +717,8 @@ def _ledger_write(uid: str, market: str, apply, *, reconcile: bool = True,
             raise _bad(_violation_message(bad[0], market))
         sync_holdings(uid, market, after, get_holdings(uid, market=market), sectors=ctx.sectors)
         ctx.trades_after, ctx.trades_after_adj, ctx.after = trades_after, trades_after_adj, after
+    # 장부 캐시는 원장 내용을 키로 쓰므로 비우지 않아도 옛 장부를 내지 않는다 — 메모리만 바로 돌려준다.
+    _book_forget(uid, market)
     unknown = [t for t in info.unavailable
                if any(str(r.get("ticker", "")).upper() == t for r in trades_after)]
     if unknown:
@@ -1742,6 +1749,7 @@ def auto_sector(_auth: dict = Depends(current_user), market: str = Depends(marke
             # 섹터만 UPDATE — save_holding 으로 스냅샷을 되쓰면, yfinance 응답을
             # 기다리는 수 초 사이에 사용자가 체결한 매매가 되돌아간다.
             if update_holding_sector(ticker, sector, uid, market=market):
+                _book_forget(uid, market)
                 updated.append({"ticker": ticker, "sector": sector})
     return {"updated": updated, "count": len(updated)}
 
@@ -1825,6 +1833,155 @@ def _book(close_df: pd.DataFrame, trade_log: list, market: str):
     return holdings_returns.build_book(trade_log, close_df, market, benchmarks=benches)
 
 
+# ── 장부 공유 (2026-12-04 성능) ──────────────────────────────────────────────────
+#
+# 포트폴리오 화면은 /metrics · /equity-curve · /period-returns 를 **동시에** 부른다. 셋은 같은 원장·같은
+# 프레임·같은 장부를 쓴다 (위 '분석 데이터'). 예전에는 엔드포인트마다 분할 환산 → 프레임(일봉 DB 읽기 ·
+# 실시간가 · 체결가 5년치) → 장부를 따로 만들었고, 그날 첫 조회면 셋이 같은 출처 호출을 나란히 기다렸다.
+#
+# 이제 (사용자, 시장, 원장 내용, 분) 을 키로 장부를 **한 번만** 만들어 나눠 쓴다:
+#   · 사용자 전용 프로세스 메모리다 — 공용 캐시(`shared_cache`·`common_cache`)에 넣지 않는다 (§2.2·§3).
+#     키에 uid 와 시장이 있다 (§2.1).
+#   · 원장 내용(보유 캐시 + 거래 기록 전부)의 해시가 키다 — 다른 인스턴스에서 거래를 고쳐도 다음 읽기가
+#     새 해시라 옛 장부를 내지 않는다. 이 인스턴스의 쓰기는 `_book_forget` 이 바로 비운다(메모리 정리).
+#   · 분이 바뀌면 새 키다 — 실시간가 캐시(60초, `live_prices`)보다 오래 묵지 않는다.
+#   · 같은 키를 동시에 물으면 하나만 만들고 나머지는 기다린다 (사용자·시장별 락).
+# 값은 엔드포인트가 따로 만들던 것과 같다 — 같은 함수에 같은 입력이다. 읽기 전용으로만 쓴다.
+
+_BOOK_BUCKET_SECONDS = 60
+_BOOK_MAX_ENTRIES = 256
+_book_cache: dict = {}            # (uid, market, 원장 해시, 분) → _SharedBook
+_book_locks: dict = {}            # (uid, market) → Lock
+_book_guard = threading.Lock()
+
+
+@dataclass
+class _SharedBook:
+    """한 원장의 장부 묶음 — 엔드포인트들이 **읽기만** 한다."""
+    holdings: dict                 # 지금 단위 보유 (`splits.view`)
+    trades: "list | None"          # 지금 단위 거래 (환산된 사본)
+    split_unavailable: list
+    close_df: "pd.DataFrame | None" = None
+    book: object = None            # 프레임이 비면 None — 호출자가 예전처럼 직접 만든다
+    basis: dict = field(default_factory=dict)
+    extended: dict = field(default_factory=dict)
+    _names: "dict | None" = None
+    _names_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.holdings and not self.trades
+
+    def names(self, market: str) -> dict:
+        """장부에 나온 종목(거래 표식 · 곡선 보유)의 이름 — /equity-curve 와 /period-returns 가 같은 목록을
+        묻는다. 한 번만 찾는다."""
+        with self._names_lock:
+            if self._names is None:
+                from backend.services.markets import name_map_for
+                tickers = sorted({m["ticker"] for m in self.book.trades}
+                                 | set(holdings_returns.curve_tickers(self.book)))
+                self._names = name_map_for(tickers, market) if tickers else {}
+            return self._names
+
+
+def _ledger_fingerprint(holdings: dict, trade_log: list) -> str:
+    import hashlib
+    import json as _json
+    payload = _json.dumps([sorted((str(k), v) for k, v in (holdings or {}).items()), trade_log or []],
+                          sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _book_lock(uid: str, market: str) -> threading.Lock:
+    with _book_guard:
+        lk = _book_locks.get((uid, market))
+        if lk is None:
+            if len(_book_locks) > 4 * _BOOK_MAX_ENTRIES:
+                # 쥐고 있지 않은 락만 버린다 — 쥔 락을 버리면 같은 키에 락이 둘이 된다.
+                for k in [k for k, v in _book_locks.items() if not v.locked()]:
+                    _book_locks.pop(k, None)
+            lk = _book_locks[(uid, market)] = threading.Lock()
+        return lk
+
+
+def _book_forget(uid: str, market: str) -> None:
+    """그 사용자·시장의 장부를 버린다 (원장 쓰기 뒤)."""
+    with _book_guard:
+        for k in [k for k in _book_cache if k[0] == uid and k[1] == market]:
+            _book_cache.pop(k, None)
+
+
+def _book_clear() -> None:
+    """전부 버린다 (시험용 — 테스트마다 프레임 대역이 다르다)."""
+    with _book_guard:
+        _book_cache.clear()
+
+
+def _shared_book(uid: str, market: str, holdings: dict, trade_log: list) -> _SharedBook:
+    """(보유 캐시, 거래 기록) — DB 에서 방금 읽은 원본 — 으로 장부 묶음을 만들거나 같은 분에 만든 것을 준다."""
+    import time as _time
+    key = (uid, market, _ledger_fingerprint(holdings, trade_log), int(_time.time() // _BOOK_BUCKET_SECONDS))
+    with _book_guard:
+        hit = _book_cache.get(key)
+    if hit is not None:
+        return hit
+    with _book_lock(uid, market):
+        with _book_guard:
+            hit = _book_cache.get(key)
+        if hit is not None:
+            return hit
+        sb = _build_shared_book(holdings, trade_log, market)
+        with _book_guard:
+            for k in [k for k in _book_cache if k[3] != key[3]]:
+                _book_cache.pop(k, None)              # 지난 분의 장부
+            if len(_book_cache) >= _BOOK_MAX_ENTRIES:
+                _book_cache.clear()
+            _book_cache[key] = sb
+        return sb
+
+
+def _build_shared_book(holdings: dict, trade_log: list, market: str) -> _SharedBook:
+    """분할 환산 · 장부 프레임 · 장부. 그날 첫 조회의 느린 출처 호출 셋을 **나란히** 돌린다:
+      ① 분할 이력 (`splits.view` — 공용 캐시 12시간)
+      ② 체결가 종가 5년치 (`unadjusted_closes` — 공용 캐시, 확정 세션마다 새 키)
+      ③ 장부 프레임 (일봉 DB · 실시간가 주입 → ②를 읽어 체결가로)
+    예전에는 ①→③(→②) 순서라 셋의 합만큼 기다렸다.
+
+    ③을 ①과 나란히 돌릴 수 있는 이유: 프레임은 원장의 **종목 집합과 날짜**만 본다 (`_ledger_frame` —
+    열 = 보유 ∪ 거래 종목 + 지수, 기간 = 첫 거래일). 분할 환산은 수량·단가만 바꾸고 날짜·종목은 그대로이며,
+    `splits.view` 가 바로잡는 보유 종목도 거래 기록에 있는 종목이다 — 환산 전 원장으로 만든 프레임이
+    환산 뒤 원장으로 만든 프레임과 같다. ②는 공용 캐시를 미리 채우기만 한다(③의 `_traded_basis` 가 같은
+    키를 읽는다). 실패는 ③이 다시 받으며 원래 규칙대로 알린다 — 여기서는 경고만."""
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.services.market_data import traded_close_eligible
+    if not holdings and not trade_log:
+        sv = _splits.view(holdings, market, trade_log=trade_log)
+        return _SharedBook(holdings=sv.holdings, trades=sv.trades, split_unavailable=sv.unavailable)
+    traded = _traded_tickers(trade_log)
+    raw_cands = [t for t in sorted(set(holdings or {}) | set(traded)) if traded_close_eligible(t)]
+
+    def _warm_raw():
+        try:
+            unadjusted_closes(raw_cands)
+        except Exception:
+            logger.warning("체결가 종가 미리 받기 실패 — 장부 프레임이 다시 받는다 (%s)", raw_cands, exc_info=True)
+
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="book")
+    try:
+        f_split = pool.submit(_splits.view, holdings, market, trade_log=trade_log)
+        if raw_cands:
+            pool.submit(_warm_raw)
+        extended: dict = {}
+        basis: dict = {}
+        close_df = _ledger_frame(holdings, trade_log, market, extended_out=extended, basis_out=basis)
+        sv = f_split.result()
+    finally:
+        pool.shutdown(wait=False)
+    book = _book(close_df, sv.trades, market) if not close_df.empty else None
+    return _SharedBook(holdings=sv.holdings, trades=sv.trades, split_unavailable=sv.unavailable,
+                       close_df=close_df, book=book, basis=basis, extended=extended)
+
+
 @router.get("/metrics")
 def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(market_param)):
     """상단 지표 — 전부 **보유 종목 기준**이다 (현금 없음, 운영자 결정 2026-12-03).
@@ -1836,11 +1993,10 @@ def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(marke
     (1W·1M·베타·변동성의 가격 단위, `_ledger_frame`)를 덧붙인다.
     """
     uid = _auth["uid"]
-    holdings  = get_holdings(uid, market=market)
-    trade_log = get_trade_log(uid, market=market)
     # 분할 전 거래는 지금 단위로 (운영자 결정 2026-12-04, `splits.view`) — 보유·원장 둘 다.
-    sv = _splits.view(holdings, market, trade_log=trade_log)
-    holdings, trade_log = sv.holdings, sv.trades
+    # 장부는 /equity-curve · /period-returns 와 나눠 쓴다 (`_shared_book`).
+    sb = _shared_book(uid, market, *get_ledger(uid, market=market))
+    holdings, trade_log = sb.holdings, sb.trades
     if not holdings and not trade_log:
         # 보유가 없는 것은 **새 사용자의 정상 상태**다 (§2.3 마지막 항목) — 400 이 아니라
         # 200 + 빈 값 + `is_empty`. **값을 여기서 조립하지 않는다** — 계산기가 필드를 늘릴 때마다
@@ -1848,11 +2004,11 @@ def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(marke
         # `trade_log` 는 `[]` 다 — `None` 은 "호출자가 안 알려줬다" 라는 다른 뜻이다.
         metrics = calculate_metrics({}, pd.DataFrame(), live={}, market=market, trade_log=[])
         return {**metrics, "is_empty": True}
-    basis: dict = {}
-    close_df = _ledger_frame(holdings, trade_log, market, basis_out=basis)
+    basis = dict(sb.basis)
+    close_df = sb.close_df
     if close_df.empty:
         raise HTTPException(status_code=400, detail="가격 데이터 없음")
-    book = _book(close_df, trade_log, market)
+    book = sb.book
 
     # 1일 변동은 장부의 마지막 걸음이 아니라 종목별 '마지막 두 실제 관측치'로 다시 잰다 —
     # 같은 정의(r_t)를 희소 프레임·실시간가로 재므로 ffill 로 복제된 유령 행에 속지 않고,
@@ -1887,7 +2043,7 @@ def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(marke
     # 1W·1M·베타·변동성(r_t)의 가격 단위 — `_ledger_frame` docstring. 1DAY 는 이 표지와 무관하다.
     metrics.update(basis)
     # 분할 이력을 몰라 환산 없이 계산한 종목 (§2.3 — '분할 없음' 으로 위장하지 않는다)
-    metrics["split_unavailable"] = sv.unavailable
+    metrics["split_unavailable"] = list(sb.split_unavailable)
     return metrics
 
 
@@ -1913,30 +2069,32 @@ def get_equity_curve(_auth: dict = Depends(current_user), market: str = Depends(
     기준 지수 비교선은 없다 — 비교는 `/period-returns`.
     """
     uid = _auth["uid"]
-    holdings  = get_holdings(uid, market=market)
-    trade_log = get_trade_log(uid, market=market)
-    sv = _splits.view(holdings, market, trade_log=trade_log)
-    holdings, trade_log = sv.holdings, sv.trades
+    sb = _shared_book(uid, market, *get_ledger(uid, market=market))
+    holdings, trade_log = sb.holdings, sb.trades
     if not holdings and not trade_log:
         # /metrics 와 같은 이유로 200 + 빈 값이다.
         return {"points": [], "trades": [], "holding_tickers": [], "is_empty": True, "as_of": None,
                 "session": None}
 
-    extended: dict = {}
-    basis: dict = {}
-    close_df = _ledger_frame(holdings, trade_log, market, extended_out=extended, basis_out=basis)
-    book = _book(close_df, trade_log, market)
+    extended = sb.extended
+    basis = sb.basis
+    close_df = sb.close_df
+    if sb.book is None:
+        book = _book(close_df, trade_log, market)
+        from backend.services.markets import name_map_for
+        _tk = sorted({m["ticker"] for m in book.trades} | set(holdings_returns.curve_tickers(book)))
+        names = name_map_for(_tk, market) if _tk else {}
+    else:
+        book = sb.book
+        names = sb.names(market)
 
-    from backend.services.markets import name_map_for
     held = holdings_returns.curve_tickers(book)
-    tickers = sorted({m["ticker"] for m in book.trades} | set(held))
-    names = name_map_for(tickers, market) if tickers else {}
     points = holdings_returns.curve_points(book, holdings=True)
     session = _curve_session(points[-1]["date"], holdings, extended, market) if points else None
     return {"points": points, "trades": holdings_returns.trade_markers(book, names),
             "holding_tickers": [{"ticker": t, "name": names.get(t, t)} for t in held],
             "is_empty": False, "as_of": book.as_of, "session": session, **basis,
-            "split_unavailable": sv.unavailable}
+            "split_unavailable": list(sb.split_unavailable)}
 
 
 def _curve_session(last_date: str, held, extended: "dict | None", market: str, now=None) -> str:
@@ -1976,39 +2134,39 @@ def get_period_returns(
         raise _bad("기간 간격은 1w · 1m · 3m · 6m 중에서 골라 주세요.")
     benches = period_benchmarks_for(market)
     uid = _auth["uid"]
-    holdings  = get_holdings(uid, market=market)
-    trade_log = get_trade_log(uid, market=market)
-    sv = _splits.view(holdings, market, trade_log=trade_log)
-    holdings, trade_log = sv.holdings, sv.trades
+    sb = _shared_book(uid, market, *get_ledger(uid, market=market))
+    holdings, trade_log = sb.holdings, sb.trades
     if not holdings and not trade_log:
         return {"interval": iv, "benchmarks": benches, "periods": [], "is_empty": True,
                 "as_of": None}
-    basis: dict = {}
-    close_df = _ledger_frame(holdings, trade_log, market, basis_out=basis)
-    book = _book(close_df, trade_log, market)
-    from backend.services.markets import name_map_for
-    tickers = sorted({m["ticker"] for m in book.trades} | set(holdings_returns.curve_tickers(book)))
-    names = name_map_for(tickers, market) if tickers else {}
+    basis = sb.basis
+    if sb.book is None:
+        book = _book(sb.close_df, trade_log, market)
+        from backend.services.markets import name_map_for
+        tickers = sorted({m["ticker"] for m in book.trades} | set(holdings_returns.curve_tickers(book)))
+        names = name_map_for(tickers, market) if tickers else {}
+    else:
+        book = sb.book
+        names = sb.names(market)
     periods = holdings_returns.period_returns(book, iv, _market_today(market),
                                               [b["symbol"] for b in benches], names=names)
     return {"interval": iv, "benchmarks": benches, "periods": periods, "is_empty": False,
-            "as_of": book.as_of, **basis, "split_unavailable": sv.unavailable}
+            "as_of": book.as_of, **basis, "split_unavailable": list(sb.split_unavailable)}
 
 
 @router.get("/holdings-detail")
 def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: str = Depends(market_param)):
     """보유 종목 표. 비중은 **종목만으로** 100% 다 (현금 칸 없음, 2026-12-03)."""
     uid = _auth["uid"]
-    holdings = get_holdings(uid, market=market)
+    # 보유와 거래 기록을 한 커넥션으로 읽는다 — 거래 기록은 아래 기간 계산에 늘 쓴다.
+    holdings, _log = get_ledger(uid, market=market)
     if not holdings:
         return []
-    # 분할 뒤의 캐시는 지금 단위로 (`splits.view`). 거래 기록은 아래 기간 계산에도 쓴다.
-    _log_box: list = []
+    # 분할 뒤의 캐시는 지금 단위로 (`splits.view`). 거래 기록은 분할 이력이 있을 때만 넘긴다
+    # (`load_trade_log` — 예전과 같은 규칙).
 
     def _load_log():
-        if not _log_box:
-            _log_box.append(get_trade_log(uid, market=market))
-        return _log_box[0]
+        return _log
     holdings = _splits.view(holdings, market, load_trade_log=_load_log).holdings
     tickers = list(holdings)
     # fill=False: 실제 관측치만 담은 희소 프레임.

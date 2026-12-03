@@ -211,6 +211,9 @@ def test_holdings_detail_sends_unrounded_avg_cost(monkeypatch):
     monkeypatch.setattr(prt, "_get_live_prices", lambda t: {})
     monkeypatch.setattr(prt, "_live_extended", lambda live: set())
     monkeypatch.setattr(prt, "get_trade_log", lambda uid, market: [])
+    # 분석 엔드포인트는 보유·거래 기록을 한 커넥션으로 읽는다 (`get_ledger`, 2026-12-04)
+    monkeypatch.setattr(prt, "get_ledger",
+                        lambda uid, market="US": (prt.get_holdings(uid, market), prt.get_trade_log(uid, market)))
     monkeypatch.setattr(prt, "_period_covering_first_trade", lambda log: "1y")
     monkeypatch.setattr(prt, "_portfolio_close_df", lambda *a, **k: pd.DataFrame())
     monkeypatch.setattr(prt, "get_holdings_detail", lambda h, df, live=None, fallback_df=None: [

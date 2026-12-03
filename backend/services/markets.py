@@ -304,6 +304,12 @@ def name_map_for(tickers, market: str | None = None) -> dict[str, str]:
             if t not in out:
                 out[t] = display_name(t, "KR")
 
-    for t in us:
-        out[t] = display_name(t, "US")
+    if us:
+        # 한 번에 묻는다 — 종목마다 `display_name` 을 부르면 종목 수만큼 DB 왕복이다. 규칙은
+        # `display_name(t, "US")` 와 같다 (이름이 비었거나 목록에 없으면 티커 그대로).
+        from backend.services.ticker_universe import lookup_many as _us_lookup_many
+        rows = _us_lookup_many(us)
+        for t in us:
+            name = ((rows.get((t or "").upper().strip()) or {}).get("name") or "").strip()
+            out[t] = name or t
     return out

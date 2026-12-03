@@ -19,6 +19,7 @@ from typing import Any, Mapping
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 
 # ── 환경 설정 ─────────────────────────────────────────────────────────────────
@@ -165,6 +166,16 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 
+# ── 응답 압축 ─────────────────────────────────────────────────────────────────
+#
+# 자산곡선(/api/portfolio/equity-curve)은 점마다 그날 보유 종목을 싣는다 — 미국 7종목 57KB, 분할 계정
+# 145KB, 기간별 1주 막대 33~80KB. JSON 은 반복이 많아 gzip 으로 1/5~1/10 이 된다 (휴대폰 회선에서 체감).
+# 아래 no-store 미들웨어보다 **먼저** 더한다(= 안쪽) — 바깥에 두면 BaseHTTPMiddleware 가 본문을 조각으로
+# 넘겨 크기 기준(1KB)이 먹지 않고 작은 응답까지 압축했다. 헤더는 바깥 미들웨어가 그대로 덧붙인다.
+# 작은 응답(1KB 미만)은 압축 비용이 이득보다 커 그대로 보낸다. 클라이언트가 Accept-Encoding: gzip 을 보낼 때만 압축한다.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
 # ── API 응답 캐시 금지 ────────────────────────────────────────────────────────
 #
 # Firebase Hosting 이 /api/** 응답을 기본값으로 10분 캐시한다. 그래서 코드를
@@ -180,6 +191,7 @@ async def _no_cache_api(request, call_next):
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store, max-age=0"
     return response
+
 
 
 # ── 라우터 등록 ────────────────────────────────────────────────────────────────

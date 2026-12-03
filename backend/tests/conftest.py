@@ -334,6 +334,21 @@ def _no_kr_etf_listing_fetch_by_default(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fresh_shared_book():
+    """포트폴리오 장부 공유 캐시(`routers/portfolio._shared_book`, 프로세스 메모리 · 분 단위)를 테스트마다
+    비운다 — 키가 (사용자, 시장, 원장 내용, 분)이라 같은 대역 원장에 다른 가격 대역을 쓰는 뒤 테스트가
+    앞 테스트의 장부를 받는다. 라우터를 import 하지 않은 테스트는 건드리지 않는다."""
+    import sys
+    prt = sys.modules.get("backend.routers.portfolio")
+    if prt is not None:
+        prt._book_clear()
+    yield
+    prt = sys.modules.get("backend.routers.portfolio")
+    if prt is not None:
+        prt._book_clear()
+
+
+@pytest.fixture(autouse=True)
 def _no_db_auto_reconnect(monkeypatch):
     """DB 자동 재연결은 앱 기동(`main.on_startup`)이 켠다. 기동 경로를 직접
     부르는 테스트가 있어서, 그대로 두면 이후 테스트의 `is_available()` 이

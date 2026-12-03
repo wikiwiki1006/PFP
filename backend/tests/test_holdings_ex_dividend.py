@@ -149,6 +149,9 @@ def _endpoint_rows(monkeypatch, market: str, holdings: dict, closes: dict, as_of
     monkeypatch.setattr(pr, "_get_live_prices", lambda t: {})
     monkeypatch.setattr(pr, "_live_extended", lambda live: set())
     monkeypatch.setattr(pr, "get_trade_log", lambda uid, market="US": [])
+    # 분석 엔드포인트는 보유·거래 기록을 한 커넥션으로 읽는다 (`get_ledger`, 2026-12-04)
+    monkeypatch.setattr(pr, "get_ledger",
+                        lambda uid, market="US": (pr.get_holdings(uid, market), pr.get_trade_log(uid, market)))
     monkeypatch.setattr(pr, "_portfolio_close_df", lambda *a, **k: raw)
     import backend.services.markets as mkts
     import backend.services.market_calendar as cal

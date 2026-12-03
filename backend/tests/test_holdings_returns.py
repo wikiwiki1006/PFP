@@ -321,6 +321,9 @@ def api(monkeypatch):
     state = {"holdings": {"AAPL": {"q": 2, "avg": 96.0, "sector": "Tech"}}, "log": list(_US_LOG)}
     monkeypatch.setattr(prt, "get_holdings", lambda uid, market="US": dict(state["holdings"]))
     monkeypatch.setattr(prt, "get_trade_log", lambda uid, market="US": list(state["log"]))
+    # 분석 엔드포인트는 보유·거래 기록을 한 커넥션으로 읽는다 (`get_ledger`, 2026-12-04)
+    monkeypatch.setattr(prt, "get_ledger",
+                        lambda uid, market="US": (prt.get_holdings(uid, market), prt.get_trade_log(uid, market)))
     monkeypatch.setattr(prt, "get_close_df", lambda tickers, **kw: _US.copy())
     # 체결가 종가 이력 — 이 시나리오는 배당이 없어 수정 종가와 같다 (배당 시나리오는 아래 따로)
     monkeypatch.setattr(prt, "unadjusted_closes",

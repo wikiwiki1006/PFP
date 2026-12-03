@@ -95,6 +95,9 @@ def test_equity_curve_marks_post_only_for_an_extended_trade(monkeypatch):
     log = [{"date": "2026-11-20", "ticker": "AAPL", "type": "ADD", "q": 5, "price": 100.0}]
     monkeypatch.setattr(prt, "get_holdings", lambda uid, market="US": {"AAPL": {"q": 5, "avg": 100.0}})
     monkeypatch.setattr(prt, "get_trade_log", lambda uid, market="US": log)
+    # 분석 엔드포인트는 보유·거래 기록을 한 커넥션으로 읽는다 (`get_ledger`, 2026-12-04)
+    monkeypatch.setattr(prt, "get_ledger",
+                        lambda uid, market="US": (prt.get_holdings(uid, market), prt.get_trade_log(uid, market)))
     monkeypatch.setattr(prt, "get_close_df", lambda tickers, **kw: frame.copy())
     # 장부의 체결가 종가 이력 (2026-12-04) — 배당 없는 시나리오라 프레임과 같다
     monkeypatch.setattr(prt, "unadjusted_closes",
@@ -111,6 +114,7 @@ def test_equity_curve_marks_post_only_for_an_extended_trade(monkeypatch):
                 extended_out.update(ext_cells)
             return df
         monkeypatch.setattr(prt, "_inject_live", fake_inject)
+        prt._book_clear()        # 장부 공유 캐시(분 단위) — 실시간 대역을 바꿨으니 새로 만든다
         return prt.get_equity_curve(_auth={"uid": "u1"}, market="US")["session"]
 
     assert run({}) == "closed"

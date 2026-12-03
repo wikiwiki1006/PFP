@@ -105,7 +105,17 @@ def collect_prices(
         purge_orphan_user_rows()
     except Exception as e:
         logger.warning(f"고아 users 행 정리 실패 (다음 주기에 다시): {e}")
-    return {**result, "market": mkt}
+
+    # 보유 종목 장부의 체결가 종가·분할 이력을 미리 받는다 — 장이 확정된 뒤 첫 사용자가 출처 호출을
+    # 기다리지 않게 (services/ledger_prewarm, 2026-12-04). 공용 시세 데이터만 채운다(종목 기호 키).
+    # 수집 결과와 무관하므로 실패해도 응답 코드를 바꾸지 않는다 (함수가 로그를 남긴다).
+    prewarm = None
+    try:
+        from backend.services.ledger_prewarm import prewarm as _ledger_prewarm
+        prewarm = _ledger_prewarm(mkt)
+    except Exception as e:
+        logger.warning(f"[{mkt}] 장부 미리 받기 실패 (다음 주기에 다시): {e}")
+    return {**result, "market": mkt, "ledger_prewarm": prewarm}
 
 
 # 한 호출의 전체 시간 한도. Cloud Run 요청 한도(600초)와 스케줄러 attempt-deadline 보다 짧게.
