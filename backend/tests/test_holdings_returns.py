@@ -322,6 +322,9 @@ def api(monkeypatch):
     monkeypatch.setattr(prt, "get_holdings", lambda uid, market="US": dict(state["holdings"]))
     monkeypatch.setattr(prt, "get_trade_log", lambda uid, market="US": list(state["log"]))
     monkeypatch.setattr(prt, "get_close_df", lambda tickers, **kw: _US.copy())
+    # 체결가 종가 이력 — 이 시나리오는 배당이 없어 수정 종가와 같다 (배당 시나리오는 아래 따로)
+    monkeypatch.setattr(prt, "unadjusted_closes",
+                        lambda tickers: {t: _US[t].copy() for t in tickers if t in _US.columns})
     monkeypatch.setattr(prt, "_inject_live", lambda df, market=None, extended_out=None: df)
     monkeypatch.setattr(prt, "_get_live_prices", lambda tickers: {})
     monkeypatch.setattr(prt, "_ensure_prev_close", lambda df, tickers: df)
@@ -335,7 +338,9 @@ def api(monkeypatch):
 def test_equity_curve_response_shape(api):
     prt, _ = api
     out = prt.get_equity_curve(_auth={"uid": "u"}, market="US")
-    assert set(out) == {"points", "trades", "is_empty", "as_of", "session"}
+    assert set(out) == {"points", "trades", "is_empty", "as_of", "session",
+                        "price_basis", "adjusted_tickers"}
+    assert out["price_basis"] == "traded" and out["adjusted_tickers"] == []
     assert out["is_empty"] is False and out["as_of"] == "2026-11-10"
     assert out["points"] == hr.curve_points(_us_book())
     assert set(out["points"][0]) == {"date", "return_pct", "market_value", "cost_basis"}

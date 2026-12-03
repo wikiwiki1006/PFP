@@ -11,8 +11,10 @@ services/close_on.py
   · 오늘이고 아직 확정 전 (미국 16:00 ET · 조기 폐장 13:00 ET / 한국 16:00 KST,
     `market_calendar`) → 실시간가 (`live_quotes`), settled=False. 화면은 '현재가 (장중)'.
   · 휴장일 → 그 날 이전 마지막 종가. date_used 가 요청일과 다르다 — 화면이 '11/28 종가' 로 말한다.
-  · 확정된 날인데 출처에 그날 봉이 아직 없다(마감 직후 출처 지연) — 오늘이면 실시간가로,
-    지난날이면 그 앞 종가를 date_used 와 함께 그대로 말한다(위조하지 않는다).
+  · 확정된 날인데 출처에 그날 봉이 아직 없다(마감 직후 출처 지연 · 야후의 NaN 종가) — 그날이
+    **마지막 확정 세션**이면 market_prices 의 확정 종가로 답한다(그 세션은 수정 종가 = 체결가, 캐시는
+    30분). 그 밖에는 오늘이면 실시간가로, 지난날이면 그 앞 종가를 date_used 와 함께 그대로 말한다
+    (위조하지 않는다). 앞 종가로 답하면 `gap` 이 이유를 말한다 ('holiday' · 'source_missing').
   · 못 받음 → 예외. 0 이나 지어낸 값을 돌려주지 않는다 (§2.3).
 
 값은 **수정주가가 아니다.** market_prices·화면 차트는 배당 반영 수정주가라 지난 종가가 실제
@@ -137,30 +139,89 @@ def _raw_closes(sym: str, start: date, end: date) -> pd.Series:
     return s[~s.index.duplicated(keep="last")].sort_index()
 
 
-def _last_close_on_or_before(sym: str, day: date) -> Optional[dict]:
+def _last_settled_session(sym: str, now: datetime) -> date:
+    """그 종목 거래소의 마지막 확정 세션 (한국 16:00 KST · 미국 마감 뒤에 오늘이 든다)."""
+    from backend.services import market_calendar as mc
+    if _is_kr(sym):
+        return mc.last_settled_kr_session(now)
+    return mc.last_completed_session(now)
+
+
+# 마지막 확정 세션 대신 답할 때, market_prices 의 직전 관측이 체결가와 이만큼 넘게 다르면 그 뒤에
+# 배당 조정이 들어 있다는 뜻이다 — 그날 값도 수정 종가일 수 있어 쓰지 않는다.
+_DB_MATCH_TOL = 0.002
+
+
+def _db_close_on(sym: str, day: date, raw_before: pd.Series) -> Optional[float]:
+    """market_prices 의 그날 확정 종가 — **그날이 마지막 확정 세션**일 때만 부른다. 그 뒤로 배당락이
+    없으니 수정 종가 = 체결가다. 다만 오늘이 배당락일이고 DB 가 이미 다시 조정됐으면 그날 값도
+    배당만큼 낮다 — 직전 관측(`raw_before` 의 마지막 날)을 체결가와 대조해 어긋나면 None.
+    DB 를 못 쓰거나 그날 행이 없어도 None (호출자가 예전처럼 앞 종가로 답한다)."""
+    from backend.db.market_cache import get_prices_from_db
+    try:
+        df = get_prices_from_db([sym], period="1mo", fill=False)
+    except Exception:
+        logger.warning("[close-on] %s market_prices 조회 실패 — 앞 종가로 답한다", sym, exc_info=True)
+        return None
+    if df is None or sym not in df.columns:
+        return None
+    col = pd.to_numeric(df[sym], errors="coerce").dropna()
+    col.index = pd.DatetimeIndex(col.index).normalize()
+    col = col[~col.index.duplicated(keep="last")]
+    v = col.get(pd.Timestamp(day))
+    if v is None or not (float(v) > 0):
+        return None
+    if raw_before is not None and not raw_before.empty:
+        prev_day = pd.Timestamp(raw_before.index[-1]).normalize()
+        db_prev = col.get(prev_day)
+        if db_prev is None or abs(float(db_prev) / float(raw_before.iloc[-1]) - 1) > _DB_MATCH_TOL:
+            logger.warning("[close-on] %s %s 출처에 그날 봉이 없고, market_prices 의 %s 값(%s)이 체결가(%s)와 "
+                           "어긋나 그날 DB 값도 믿지 않는다 — 앞 종가로 답한다",
+                           sym, day, prev_day.date(), db_prev, float(raw_before.iloc[-1]))
+            return None
+    return float(v)
+
+
+def _last_close_on_or_before(sym: str, day: date, now: Optional[datetime] = None) -> Optional[dict]:
     """day 이전(포함) 마지막 종가 {'date_used', 'close'} — 창 안에 없으면 {'date_used': None}.
-    출처 실패는 예외 (호출자가 실패로 기억한다)."""
+    출처 실패는 예외 (호출자가 실패로 기억한다).
+
+    출처에 그날 봉이 없는데 그날이 **마지막 확정 세션**이면 market_prices 의 확정 종가로 답한다
+    (`_db_close_on`, 'from': 'market_prices' — 캐시는 짧게). 야후 한국 일봉은 확정 뒤 몇 시간 동안
+    그날 Close 가 NaN 인 때가 있다 (검증 2026-12-04 KR F3: 035420.KS 12-03 이 NaN 이라 12-02 종가
+    166,200 을 줬고, 그날 매수가 2% 낮은 단가로 기록됐다 — DB 12-03 = 169,600)."""
     s = _raw_closes(sym, day - timedelta(days=_WINDOW_DAYS), day)
     if not s.empty:
         # 빈 계열은 RangeIndex 라 날짜와 비교할 수 없다 (상장 전 날짜 — yfinance 가 빈 표를 준다)
         s = s[pd.DatetimeIndex(s.index) <= pd.Timestamp(day)]
+    has_day = (not s.empty) and s.index[-1].date() == day
+    if (not has_day and now is not None and _session_day(sym, day)
+            and day == _last_settled_session(sym, now)):
+        v = _db_close_on(sym, day, s)
+        if v is not None:
+            logger.warning("[close-on] %s %s 출처에 그날 봉이 없어 market_prices 의 확정 종가로 답한다 "
+                           "(마지막 확정 세션 — 수정 종가 = 체결가)", sym, day)
+            return {"date_used": day.isoformat(), "close": v, "from": "market_prices"}
     if s.empty:
         return {"date_used": None, "close": None}
     return {"date_used": s.index[-1].date().isoformat(), "close": float(s.iloc[-1])}
 
 
-def _cached_close(sym: str, day: date, today: date) -> Optional[dict]:
+def _cached_close(sym: str, day: date, today: date, now: Optional[datetime] = None) -> Optional[dict]:
     """공용 캐시를 거친 `_last_close_on_or_before`. 받지 못하면 None."""
     from backend.services import shared_cache as sc
     key = f"close_on:{sc.ticker_market(sym)}:{sym}:{day.isoformat()}"
 
     def ttl_of(v: dict) -> float:
+        if v.get("from") == "market_prices":
+            # 출처 구멍을 DB 로 메웠다 — 출처가 채우면 그 값으로 바뀌게 짧게.
+            return _TTL_GAP_RECENT
         if v.get("date_used") == day.isoformat():
             return _TTL_SETTLED
         # 앞 종가로 답했다 — 휴장일이면 그대로 맞다. 최근이면 출처 지연일 수 있어 짧게.
         return _TTL_GAP_RECENT if (today - day).days <= _GAP_RECENT_DAYS else _TTL_SETTLED
 
-    return sc.get_or_fetch(key, lambda: _last_close_on_or_before(sym, day),
+    return sc.get_or_fetch(key, lambda: _last_close_on_or_before(sym, day, now),
                            ttl=_TTL_SETTLED, ttl_of=ttl_of, neg_ttl=60, label=f"그날 종가 {sym} {day}")
 
 
@@ -213,7 +274,7 @@ def close_on(sym: str, day: date, *, label: str = "", now: Optional[datetime] = 
     if day == today and _today_is_session(sym, n) and not settled:
         return live("확정 전")
 
-    got = _cached_close(sym, day, today)
+    got = _cached_close(sym, day, today, now=n)
     if got is None:
         raise CloseOnError(503, f"{who} {_md(day, today)} 종가를 지금 받아오지 못했습니다 — 단가를 직접 입력해 주세요")
     used = got.get("date_used")
@@ -222,7 +283,13 @@ def close_on(sym: str, day: date, *, label: str = "", now: Optional[datetime] = 
         return live("확정 뒤인데 오늘 봉이 아직 없다")
     if used is None or got.get("close") is None:
         raise CloseOnError(404, f"{_md(day, today)} 이전 2주 안에 {who} 종가가 없습니다 — 단가를 직접 입력해 주세요")
-    if used != day.isoformat() and _session_day(sym, day):
-        # 개장일인데 그날 봉이 없다 (출처 구멍) — 앞 종가를 쓰되 흔적을 남긴다. 화면은 날짜로 말한다.
-        logger.warning("[close-on] %s %s 개장일인데 그날 봉이 없어 %s 종가로 답한다", sym, day, used)
-    return {**base, "date_used": used, "close": round_price(float(got["close"]), sym), "source": "close"}
+    out = {**base, "date_used": used, "close": round_price(float(got["close"]), sym), "source": "close"}
+    if used != day.isoformat():
+        # 앞 종가로 답한 이유 — 'holiday' 휴장일 · 'source_missing' 개장일인데 출처에 그날 봉이 없다.
+        # 화면이 '(직전 거래일)' 이라고 말해도 되는지 가른다 (출처 구멍을 휴장일로 부르지 않게).
+        if _session_day(sym, day):
+            logger.warning("[close-on] %s %s 개장일인데 그날 봉이 없어 %s 종가로 답한다", sym, day, used)
+            out["gap"] = "source_missing"
+        else:
+            out["gap"] = "holiday"
+    return out

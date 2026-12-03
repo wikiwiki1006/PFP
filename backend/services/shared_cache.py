@@ -209,7 +209,9 @@ SHARED_PREFIXES = ["ticker_recent_bars", "ticker_long_hist", "ticker_raw_year", 
                    # services/portfolio_optimizer._us_treasury_3y (최적화 무위험이자율)
                    "us_treasury",
                    # services/close_on (거래 입력의 그날 종가 — 티커·날짜마다 한 행)
-                   "close_on"]
+                   "close_on",
+                   # market_data.unadjusted_closes (보유 종목 장부의 체결가 종가 — 티커·확정 세션마다 한 행)
+                   "raw_close"]
 # 이 모듈을 거치지 않는 종목·조합별 캐시 — 키 수가 종목 수만큼 늘고, 한 번 보고 다시 안 보는 종목의
 # 행은 만료된 채 남는다 (개발 DB 실측 2026-11-27: 두 달 전 만료된 pairs_precomputed 47행, ohlc_df 99행,
 # sector_info 62행). 넣는 조건: **그 키의 모든 읽기가 만료를 지킨다** — market_cache.get_common /
