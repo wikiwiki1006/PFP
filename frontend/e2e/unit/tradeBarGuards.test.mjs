@@ -1,9 +1,7 @@
 /**
- * 거래 바의 두 가드 — `lib/portfolioInput.ts` (2026-11-25 적대적 검토 → 검증자 재현).
+ * 거래 바의 가드 — `lib/portfolioInput.ts` (2026-11-25 적대적 검토 → 검증자 재현).
  *
- * ① 현금 입출금은 **금액**을 보낸다 (`cashFlowTrade`). 예전에는 '화면 잔고 ± 금액' 을 새 잔고로
- *    `PUT /holdings/CASH` 에 보냈고, 화면 잔고가 낡았으면(다른 기기에서 매도) $500 입금이
- *    $3,000 출금으로 남았다. 서버 쪽은 backend/tests/test_cash_flow_by_amount.py 가 잰다.
+ * (① 현금 입출금을 금액으로 보내는 `cashFlowTrade` 검사는 현금 개념과 함께 지웠다 — 2026-12-03.)
  *
  * ② 종목칸 현재가 조회는 모든 경로가 순번을 넘긴다 (`blurShouldAskPrice` · `isCurrentPriceAnswer`).
  *    예전에는 칸을 떠날 때 순번·'APPLE' 처리 없이 다시 물어, Enter 직후 Tab 이면 두 번째 404 가
@@ -23,22 +21,6 @@ let P
 before(async () => {
   resolveExtensionlessTs()
   P = await import('../../src/lib/portfolioInput.ts')
-})
-
-describe('cashFlowTrade — 금액 그대로 거래 한 건', () => {
-  test('입금·출금 유형과 친 금액·날짜를 그대로 싣는다 (잔고를 만들지 않는다)', () => {
-    assert.deepEqual(P.cashFlowTrade('deposit', 500, '2026-11-24'),
-      { ticker: 'CASH', type: 'DEPOSIT', q: 500, date: '2026-11-24' })
-    assert.deepEqual(P.cashFlowTrade('withdraw', 2_000, '2026-11-24'),
-      { ticker: 'CASH', type: 'WITHDRAW', q: 2_000, date: '2026-11-24' })
-  })
-  test('몸체에 화면 잔고가 들어갈 자리가 없다 — 낡은 잔고가 기록을 바꿀 수 없다', () => {
-    const body = P.cashFlowTrade('deposit', 500, '2026-11-24')
-    assert.deepEqual(Object.keys(body).sort(), ['date', 'q', 'ticker', 'type'])
-  })
-  test('원화도 금액 그대로 (1원 단위 검사는 서버 · 입력칸)', () => {
-    assert.equal(P.cashFlowTrade('deposit', 1_000_000, '2026-11-25').q, 1_000_000)
-  })
 })
 
 describe('isCurrentPriceAnswer · blurShouldAskPrice', () => {

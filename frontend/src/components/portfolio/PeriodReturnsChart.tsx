@@ -1,0 +1,210 @@
+/**
+ * components/portfolio/PeriodReturnsChart.tsx
+ * ───────────────────────────────────────────
+ * 포트폴리오 화면의 '기간별 수익' 막대 그래프 — recharts (이 화면의 섹터 도넛과 같은 라이브러리).
+ * (포트폴리오 v2, 운영자 결정 2026-12-03.)
+ *
+ *   · 기간 하나 = 막대 묶음 하나: 내 보유 종목 수익률(초록/빨강) + 같은 기간 벤치마크 둘(무채색).
+ *     벤치마크 이름·심볼은 응답에서 읽는다 (미국 S&P 500·NASDAQ / 한국 코스피·코스닥 — 지어내지 않는다).
+ *   · 값이 없는 칸은 막대 없이 '—' (0 은 보합이라는 단정이다 — §2.3).
+ *   · 진행 중인 기간(partial)은 옅게 + 축 글자 아래 '진행 중'.
+ *   · 묶음이 많으면 최근 N개(데스크탑 12 · 휴대폰 6)만 보이고 '이전'·'다음' 으로 넘긴다 —
+ *     가로 스크롤로 두면 세로축이 같이 밀려 값을 읽을 기준이 사라진다.
+ *   · 마우스를 올리면 그 기간의 세 값(툴팁). 휴대폰은 막대 묶음을 톡 치면 차트 위 고정 칸에 그 기간의
+ *     세 값 — 처음에는 가장 최근 기간. 손가락 밑 툴팁은 손에 가리고, 터치 뒤 따라오는 mouseleave 에
+ *     바로 닫혔다 (실측, 크롬 터치 에뮬레이션).
+ *   · 처음 보일 때 한 번 막대가 0 에서 자란다 (도넛과 같은 규칙 — 움직임 줄이기면 처음부터 다 그린다).
+ */
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  BarChart, Bar, Cell, LabelList, XAxis, YAxis, CartesianGrid, Tooltip, ReferenceLine, ReferenceArea, ResponsiveContainer,
+} from 'recharts'
+import { ChevronLeft, ChevronRight } from 'lucide-react'
+import { cn } from '@/lib/utils'
+import { motionEnabled, whenVisible } from '@/lib/revealObserver'
+import {
+  periodBarRows, periodPage, barScale, periodRangeText, periodTooltipLines,
+  toneOf, toneColor, benchBarColors, type PeriodBarRow,
+} from '@/lib/portfolioCharts'
+import type { PeriodReturns } from '@/types'
+
+type Props = {
+  data: PeriodReturns
+  theme: 'light' | 'dark'
+  compact?: boolean
+  height?: number
+}
+
+export default function PeriodReturnsChart({ data, theme, compact = false, height = 260 }: Props) {
+  const rows = useMemo(() => periodBarRows(data), [data])
+  const pageSize = compact ? 6 : 12
+  // 0 = 최근 쪽. 간격·시장이 바뀌면 부모가 key 로 새로 만들어 0 부터 (같은 간격의 재조회는 쪽을 지킨다).
+  const [page, setPage] = useState(0)
+  // 휴대폰: 톡 친 막대 묶음 (보이는 쪽 안의 순번). null = 가장 최근 칸.
+  const [tapIdx, setTapIdx] = useState<number | null>(null)
+  const turn = (d: number) => { setPage(p => Math.max(0, p + d)); setTapIdx(null) }
+  const win = periodPage(rows.length, pageSize, page)
+  const shown = rows.slice(win.from, win.to)
+  const { domain, ticks } = barScale(shown)
+  const bench = data.benchmarks.slice(0, 2)
+  const bc = benchBarColors(theme)
+  const light = theme === 'light'
+  const axis = light ? '#64748b' : '#64748b'
+  const grid = light ? '#e3e9f2' : '#111827'
+
+  // 처음 보일 때 한 번만 자란다. 그 뒤(간격·쪽 넘김)에는 바로 그린다 — 넘길 때마다 다시 자라면 산만하다.
+  const boxRef = useRef<HTMLDivElement>(null)
+  const [grow, setGrow] = useState<'wait' | 'run' | 'done'>(() => (motionEnabled() ? 'wait' : 'done'))
+  useEffect(() => {
+    if (grow !== 'wait' || !boxRef.current) return
+    return whenVisible(boxRef.current, () => setGrow('run'))
+  }, [grow])
+  useEffect(() => {
+    if (grow !== 'run') return
+    const t = window.setTimeout(() => setGrow('done'), 900)
+    return () => window.clearTimeout(t)
+  }, [grow])
+
+  const firstLabel = shown[0]?.label, lastLabel = shown[shown.length - 1]?.label
+  const picked = compact ? shown[tapIdx != null && tapIdx < shown.length ? tapIdx : shown.length - 1] : undefined
+
+  // 축 글자 — 기간 이름, 진행 중이면 그 아래 한 줄.
+  const Tick = ({ x, y, payload }: { x?: number; y?: number; payload?: { value: string } }) => {
+    const r = shown.find(s => s.key === payload?.value)
+    if (!r || x == null || y == null) return <g />
+    return (
+      <g transform={`translate(${x},${y})`}>
+        <text dy={12} textAnchor="middle" fill={axis} fontSize={compact ? 10 : 11}>{r.label}</text>
+        {r.partial && <text dy={25} textAnchor="middle" fill={light ? '#b45309' : '#f59e0b'} fontSize={10}>진행 중</text>}
+      </g>
+    )
+  }
+
+  // 값이 없는 칸 — 막대 자리(0 선)에 '—'.
+  const naLabel = (props: { x?: number | string; y?: number | string; width?: number | string; value?: unknown }) => {
+    const { x, y, width, value } = props
+    if (value != null) return null
+    const cx = Number(x) + Number(width) / 2
+    return <text x={cx} y={Number(y) - 4} textAnchor="middle" fill={axis} fontSize={10}>—</text>
+  }
+
+  const renderTip = ({ active, payload }: { active?: boolean; payload?: { payload?: PeriodBarRow }[] }) => {
+    const r = active ? payload?.[0]?.payload : undefined
+    if (!r) return null
+    const dot = { mine: toneColor(toneOf(r.mine), 'dark'), b0: benchBarColors('dark').b0, b1: benchBarColors('dark').b1 }
+    return (
+      <div style={{ background: '#0b1220', border: '1px solid #1e2d40', borderRadius: 4, padding: '8px 10px', fontSize: 12, minWidth: 180 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, marginBottom: 2 }}>
+          <span style={{ color: '#e2e8f0', fontWeight: 700 }}>{r.label}</span>
+          {r.partial && <span style={{ color: '#f59e0b', fontSize: 10 }}>진행 중</span>}
+        </div>
+        <div style={{ color: '#94a3b8', fontSize: 10, marginBottom: 6 }}>{periodRangeText(r)}</div>
+        {periodTooltipLines(r, bench).map(l => (
+          <div key={l.key} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, marginTop: 2 }}>
+            <span style={{ color: '#cbd5e1', fontSize: 11 }}>
+              <span style={{ color: dot[l.key], marginRight: 4 }}>■</span>{l.name}
+            </span>
+            <span style={{ fontFamily: 'monospace', fontWeight: 700, color: toneColor(l.tone, 'dark') }}>{l.text}</span>
+          </div>
+        ))}
+      </div>
+    )
+  }
+
+  const animate = grow === 'run'
+  return (
+    <div ref={boxRef} data-testid="period-returns-chart">
+      {/* 범례 — 내 막대는 부호에 따라 초록·빨강이라 표본도 둘을 반씩 */}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-1 pb-2 text-[12px] text-[#94a3b8]">
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <span aria-hidden className="inline-flex h-2.5 w-2.5 overflow-hidden">
+            <span className="h-full w-1/2" style={{ background: toneColor('up', theme) }} />
+            <span className="h-full w-1/2" style={{ background: toneColor('down', theme) }} />
+          </span>
+          <span className="text-[#e2e8f0] font-semibold">내 보유 종목</span>
+        </span>
+        {bench.map((b, i) => (
+          <span key={b.symbol} className="inline-flex items-center gap-1.5 whitespace-nowrap">
+            <span aria-hidden className="inline-block h-2.5 w-2.5" style={{ background: i === 0 ? bc.b0 : bc.b1 }} />
+            {b.label}
+          </span>
+        ))}
+      </div>
+      {/* 휴대폰: 고른 기간(처음에는 최근)의 세 값 — 막대 묶음을 톡 치면 바뀐다 */}
+      {picked && (
+        <div data-testid="period-picked" className="mx-1 mb-1 rounded border border-[#1e2d40] px-2.5 py-1.5">
+          <div className="flex flex-nowrap items-baseline justify-between gap-2">
+            <span className="text-[13px] font-bold text-[#e2e8f0] whitespace-nowrap">{picked.label}</span>
+            <span className="min-w-0 truncate text-[11px] text-[#94a3b8]">{periodRangeText(picked)}</span>
+          </div>
+          <div className="mt-0.5 grid grid-cols-[repeat(3,minmax(0,1fr))] gap-1">
+            {periodTooltipLines(picked, bench).map(l => (
+              <div key={l.key} className="min-w-0">
+                <div className="truncate text-[11px] text-[#94a3b8]">{l.name}</div>
+                <div className="font-mono text-[13px] font-bold tabular-nums" style={{ color: toneColor(l.tone, theme) }}>{l.text}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      <div style={{ width: '100%', height }}>
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={shown} margin={{ top: 14, right: 8, left: 0, bottom: 4 }}
+            onClick={(st: { activeTooltipIndex?: number } | null) => {
+              if (compact && st?.activeTooltipIndex != null) setTapIdx(st.activeTooltipIndex)
+            }}
+            barCategoryGap={compact ? '18%' : '24%'} barGap={2}>
+            <CartesianGrid strokeDasharray="1 6" stroke={grid} vertical={false} />
+            <XAxis dataKey="key" tick={Tick} tickLine={false} axisLine={false} interval={0} height={34} />
+            <YAxis domain={domain} ticks={ticks} interval={0} tick={{ fill: axis, fontSize: compact ? 10 : 11 }} tickLine={false} axisLine={false}
+              width={compact ? 40 : 48}
+              tickFormatter={(v: number) => `${Number.isInteger(v) ? v : +v.toFixed(2)}%`} />
+            <ReferenceLine y={0} stroke={light ? '#94a3b8' : '#334155'} />
+            {!compact && (
+              <Tooltip content={renderTip} cursor={{ fill: light ? 'rgba(100,116,139,0.10)' : 'rgba(148,163,184,0.08)' }}
+                position={{ y: 0 }} allowEscapeViewBox={{ x: false, y: true }} isAnimationActive={false} />
+            )}
+            {picked && (
+              <ReferenceArea x1={picked.key} x2={picked.key} ifOverflow="visible"
+                fill={light ? 'rgba(100,116,139,0.10)' : 'rgba(148,163,184,0.08)'} />
+            )}
+            <Bar dataKey="mine" name="내 보유 종목" isAnimationActive={animate} animationDuration={750}
+              onAnimationEnd={() => setGrow('done')}>
+              {shown.map(r => (
+                <Cell key={r.key} fill={toneColor(toneOf(r.mine), theme)} fillOpacity={r.partial ? 0.55 : 1} />
+              ))}
+              <LabelList dataKey="mine" content={naLabel} />
+            </Bar>
+            {bench[0] && (
+              <Bar dataKey="b0" name={bench[0].label} fill={bc.b0} isAnimationActive={animate} animationDuration={750}>
+                {shown.map(r => <Cell key={r.key} fillOpacity={r.partial ? 0.55 : 1} />)}
+                <LabelList dataKey="b0" content={naLabel} />
+              </Bar>
+            )}
+            {bench[1] && (
+              <Bar dataKey="b1" name={bench[1].label} fill={bc.b1} isAnimationActive={animate} animationDuration={750}>
+                {shown.map(r => <Cell key={r.key} fillOpacity={r.partial ? 0.55 : 1} />)}
+                <LabelList dataKey="b1" content={naLabel} />
+              </Bar>
+            )}
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      {win.pages > 1 && (
+        <div className="flex flex-nowrap items-center justify-between gap-2 px-1 pt-1">
+          <button type="button" onClick={() => turn(1)} disabled={win.page >= win.pages - 1}
+            className="btn-secondary min-h-10 md:min-h-0 gap-0.5 px-2.5 py-1 text-[11px]">
+            <ChevronLeft className="h-3.5 w-3.5" />이전
+          </button>
+          <span className={cn('min-w-0 truncate text-[11px] text-[#94a3b8] font-mono')}>
+            {firstLabel}{firstLabel !== lastLabel ? ` ~ ${lastLabel}` : ''}
+          </span>
+          <button type="button" onClick={() => turn(-1)} disabled={win.page === 0}
+            className="btn-secondary min-h-10 md:min-h-0 gap-0.5 px-2.5 py-1 text-[11px]">
+            다음<ChevronRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}

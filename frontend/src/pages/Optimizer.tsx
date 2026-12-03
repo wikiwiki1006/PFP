@@ -1334,7 +1334,8 @@ export default function Optimizer() {
       setLoadingPortfolio(true)
       try {
         const holdings = await getHoldings()
-        const list = Object.keys(holdings).filter(t => t !== 'CASH')
+        // 보유는 종목뿐이다 — 현금 행(CASH)은 2026-12-03 현금 개념과 함께 없앴다.
+        const list = Object.keys(holdings)
         // 보유가 없으면 입력해 둔 종목을 지우지 않고 알린다.
         if (list.length) {
           const first = chipSeq.current + 1

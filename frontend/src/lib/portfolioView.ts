@@ -13,8 +13,8 @@ import type { HoldingDeletePreview } from '../types'
 // ── 통화 ─────────────────────────────────────────────────────────────────────
 
 /** 이 티커의 금액을 어느 통화로 적을지. 통화는 화면 시장이 아니라 **티커**가
- *  정한다 (CLAUDE.md §2.4). 현금(CASH)은 티커에 시장이 없으니 그 포트폴리오의
- *  시장을 따른다 — 시장별로 갈린 포트폴리오라 현금 통화는 화면 시장과 같다. */
+ *  정한다 (CLAUDE.md §2.4). 'CASH' 는 옛 현금 행 — 현금 개념은 2026-12-03 에 없앴지만
+ *  옛 응답이 남아 있어도 통화가 어긋나지 않게 포트폴리오 시장을 따른다. */
 export const moneyMarketOf = (ticker: string, portfolioMarket: Market): Market =>
   ticker === 'CASH' ? portfolioMarket : priceMarketOf(ticker)
 
@@ -35,13 +35,13 @@ const signedQty = (q: number) => (q > 0 ? '+' : '') + fmtQty(q)
 
 // ── 거래 유형 ─────────────────────────────────────────────────────────────────
 
-/** 거래 내역의 유형 이름. 예전에는 원시 코드(ADD·SOLD·DEPOSIT)를 그대로 그렸다
- *  (ISSUES P-17). 모르는 코드는 지어내지 않고 받은 그대로 보인다. */
+/** 거래 내역의 유형 이름. 예전에는 원시 코드(ADD·SOLD)를 그대로 그렸다
+ *  (ISSUES P-17). 모르는 코드는 지어내지 않고 받은 그대로 보인다.
+ *  입금·출금(DEPOSIT·WITHDRAW)은 현금 개념과 함께 없앴다 (2026-12-03 — 서버가 지운다). */
 export const TRADE_TYPE_LABEL: Record<string, string> = {
   ADD: '매수', BUY: '매수',
   SOLD: '매도', SELL: '매도',
-  DEPOSIT: '입금', WITHDRAW: '출금',
-  // ✎ 보유 수정이 남기는 정정 거래 — q 는 수량 변화, price 는 원가 변화 (현금 영향 없음).
+  // ✎ 보유 수정이 남기는 정정 거래 — q 는 수량 변화, price 는 원가 변화.
   ADJUST: '정정',
   // 옛 기록에 남은 수량 정정.
   UPDATE: '수량 정정',
@@ -51,16 +51,13 @@ export const tradeTypeLabel = (type: string) => TRADE_TYPE_LABEL[type] ?? type
 export const isBuyType  = (type: string) => type === 'ADD' || type === 'BUY'
 export const isSellType = (type: string) => type === 'SOLD' || type === 'SELL'
 
-/** 거래 유형 색. 매수 초록 · 매도 빨강 · 입금 주황 · 출금 장미색 · 정정 보라 · 그 밖 회색.
+/** 거래 유형 색. 매수 초록 · 매도 빨강 · 정정 보라 · 그 밖 회색.
  *
- *  예전에는 매수가 아니면 전부 빨강이라 **입금이 매도와 같은 색**이었다. 입출금 색은
- *  자산 곡선의 입금·출금 표식(◆)과 같다. 정정은 돈이 오가지 않는 기록이라 손익
- *  색(초록·빨강)을 쓰지 않는다. */
+ *  예전에는 매수가 아니면 전부 빨강이라 매도가 아닌 기록도 매도 색이었다. 정정은 돈이
+ *  오가지 않는 기록이라 손익 색(초록·빨강)을 쓰지 않는다. */
 export function tradeTypeColor(type: string): string {
   if (isBuyType(type))  return '#10b981'
   if (isSellType(type)) return '#ef4444'
-  if (type === 'DEPOSIT')  return '#f59e0b'
-  if (type === 'WITHDRAW') return '#f43f5e'
   if (type === 'ADJUST' || type === 'UPDATE') return '#a78bfa'
   return '#94a3b8'
 }
@@ -184,25 +181,21 @@ export function sortFromChoice(value: string): { key: HoldingSortKey; dir: SortD
 
 // ── 보유 '기록에서 지우기' 미리보기 ───────────────────────────────────────────
 
-/** 확인 창 본문. 보유 삭제는 '팔았다' 가 아니라 **기록을 지운다** — 평가액이 아니라
- *  순원가가 현금으로 돌아오고, 그 종목의 과거 매도와 실현손익도 같이 사라진다
- *  (ISSUES P-16). 실제로 판 것이면 매도로 기록하라고 안내한다. */
+/** 확인 창 본문. 보유 삭제는 '팔았다' 가 아니라 **기록을 지운다** — 그 종목의 거래 기록이
+ *  모두 사라지고 과거 매도와 실현손익도 같이 사라진다 (ISSUES P-16). 실제로 판 것이면 매도로
+ *  기록하라고 안내한다. (현금으로 돌려받는 금액 줄은 현금 개념과 함께 없앴다 — 2026-12-03.) */
 export function deletePreviewMessage(p: HoldingDeletePreview | null, market: Market, failed = false): string {
   const tail =
     '실제로 판 것이라면 지우지 말고 \'매도\' 로 기록하세요. ' +
     '기록에서 지우면 이 종목을 산 적이 없던 것으로 수익률·그래프가 다시 계산됩니다.'
   if (!p) {
     return (failed
-      ? '돌려받는 현금을 미리 계산하지 못했습니다. 지우면 이 종목의 거래 기록이 모두 사라지고 사용한 현금(순원가)이 되돌아옵니다.'
-      : '이 종목의 거래 기록이 모두 사라지고 사용한 현금(순원가)이 되돌아옵니다.') + '\n\n' + tail
+      ? '사라지는 실현손익을 미리 계산하지 못했습니다. 지우면 이 종목의 거래 기록이 모두 사라집니다.'
+      : '이 종목의 거래 기록이 모두 사라집니다.') + '\n\n' + tail
   }
-  const cash = p.cash_restored
-  const cashLine = cash != null && Number.isFinite(cash) && cash < 0
-    ? `현금에서 빠지는 금액 ${formatMoney(Math.abs(cash), market)}`
-    : `현금으로 돌려받는 금액 ${formatMoney(cash, market)}`
   const pnlLine = `함께 사라지는 실현손익 ${
     p.realized_pnl_removed == null ? '— (계산 불가)' : signedMoney(p.realized_pnl_removed, market)}`
-  return `${cashLine}\n${pnlLine}\n지워지는 거래 ${p.trades_removed}건\n\n${tail}`
+  return `${pnlLine}\n지워지는 거래 ${p.trades_removed}건\n\n${tail}`
 }
 
 // ── 등록(/setup) 충돌 ─────────────────────────────────────────────────────────
@@ -229,45 +222,7 @@ export function conflictDetail(err: unknown): string | null {
   return typeof s === 'string' && s.trim() ? s.trim() : null
 }
 
-// ── 최초 입금 재계산 안내 (ISSUES N3) ─────────────────────────────────────────
-
-/** 서버의 `initial_deposit_adjusted` — 모르는 서버(옛 버전·다른 경로)도 받도록 전부 선택. */
-export interface DepositAdjusted {
-  /** 서버가 쓴 안내 문장. **있으면 그대로 보인다** (routers/portfolio.py `_early_buy_message`). */
-  message?: unknown
-  date?: unknown
-  q?: unknown
-  previous_date?: unknown
-  previous_q?: unknown
-}
-
-const isDay = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v)
-const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
-
-/**
- * 최초 입금을 다시 계산했다는 안내 본문. 없으면(`null`·빈 응답) null — 안내를 띄우지 않는다.
- *
- * 사고(N3): 화면이 "최초 입금일(`previous_date`)보다 이른 매수라…" 를 **스스로 지어** 적었다.
- * `previous_date` 는 이번 쓰기 직전의 입금일이라 두 번째 이른 매수부터는 이미 당겨진
- * 날짜였고, 10-20 매수를 "10-05 보다 이른 매수" 라고 말했다. 어느 날짜가 '등록일' 인지,
- * 현금이 그대로인지는 서버만 안다. 그래서
- *   · 서버가 문장(`message`)을 주면 그것만 보인다.
- *   · 안 주면 서버가 준 **값**(입금 날짜·금액의 전→후)만 옮기고, 이유·날짜 비교·현금에
- *     대한 서술은 붙이지 않는다. 값이 모자라면 날짜 없는 한 줄만.
- */
-export function depositNoticeText(adj: DepositAdjusted | null | undefined, market: Market): string | null {
-  if (!adj || typeof adj !== 'object') return null
-  if (typeof adj.message === 'string' && adj.message.trim()) return adj.message.trim()
-  // 응답이 왔다는 것(= 서버가 최초 입금 기록을 고쳤다)만 말하고, 바뀐 값은 서버 값 그대로.
-  if (isDay(adj.previous_date) && isDay(adj.date) && isNum(adj.previous_q) && isNum(adj.q)) {
-    return '최초 입금 기록이 바뀌었습니다.\n' +
-      `${adj.previous_date.slice(0, 10)} · ${formatMoney(adj.previous_q, market)} → ` +
-      `${adj.date.slice(0, 10)} · ${formatMoney(adj.q, market)}`
-  }
-  return '거래 내역에서 바뀐 최초 입금 기록을 확인해 주세요.'
-}
-
-// ── 자산곡선 머리말 (운영자 결정 O-1 · O-3) ───────────────────────────────────
+// ── 종목 수익률 그래프 머리말 (운영자 결정 O-1 · O-3) ───────────────────────────────────
 
 /** `/metrics` 의 곡선 시작 필드 (서버 `portfolio_calculator.history_window`). */
 export interface HistoryWindow {
@@ -284,9 +239,9 @@ export function historyNoteText(h: HistoryWindow | null | undefined): string | n
   if (!h?.history_truncated || !h.history_start) return null
   const years = h.history_years ?? 5
   if (h.history_reason === 'no_prices') {
-    return `총자산 수익률은 ${h.history_start}부터 계산합니다 — 첫 거래일부터 그날 전까지의 일봉이 없습니다`
+    return `종목 수익률 그래프는 ${h.history_start}부터 그립니다 — 첫 거래일부터 그날 전까지의 일봉이 없습니다`
   }
-  return `총자산 수익률은 최근 ${years}년(${h.history_start}~) 기준입니다 — 일봉은 최근 ${years}년만 보관합니다`
+  return `종목 수익률 그래프는 최근 ${years}년(${h.history_start}~)만 그립니다 — 일봉은 최근 ${years}년만 보관합니다`
 }
 
 /** 곡선 마지막 점의 '시간외 가격' 표시 — 서버가 그 점에 시간외 **체결**이 들어갔다고 할 때만

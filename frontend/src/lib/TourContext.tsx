@@ -47,7 +47,7 @@ export const TOUR_STEPS: TourStep[] = [
   {
     route: '/terminal', anchor: 'metrics',
     title: '핵심 지표',
-    body: '총 자산과 기간별 수익률입니다. 옆으로 밀면 더 많은 지표를 볼 수 있습니다.',
+    body: '보유 평가액과 기간별 수익률, 실현 손익입니다. 모두 지금 들고 있는 종목 기준입니다.',
   },
   {
     route: '/terminal', anchor: 'search',
@@ -56,9 +56,9 @@ export const TOUR_STEPS: TourStep[] = [
   },
   {
     route: '/terminal', anchor: 'equity',
-    title: '자산 추이',
+    title: '수익률 그래프',
     // 한국 화면의 비교 지수는 코스피·코스닥이다. 예전엔 한국에서도 'S&P 500·나스닥' 이라고 했다.
-    body: m => `내 포트폴리오와 ${m === 'KR' ? '코스피·코스닥' : 'S&P 500·나스닥'}을 같은 기간으로 비교합니다.`,
+    body: m => `보유 종목 수익률의 흐름과 거래한 날을 보고, '기간별 수익' 에서 ${m === 'KR' ? '코스피·코스닥' : 'S&P 500·나스닥'}과 기간마다 비교합니다.`,
   },
   {
     route: '/terminal', anchor: 'holdings',
@@ -93,7 +93,7 @@ export const TOUR_STEPS: TourStep[] = [
   {
     route: '/terminal', anchor: 'setup',
     title: '이제 포트폴리오를 등록해 볼까요',
-    body: '보유 종목과 현금을 넣으면 자산 추이·손익과 전날 브리핑이 내 보유 종목으로 채워집니다. 한 단계씩 안내해 드릴게요.',
+    body: '보유 종목을 넣으면 수익률 그래프·손익과 전날 브리핑이 내 보유 종목으로 채워집니다. 한 단계씩 안내해 드릴게요.',
   },
 ]
 

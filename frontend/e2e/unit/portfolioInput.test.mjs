@@ -2,7 +2,7 @@
  * 포트폴리오 입력 규칙 — `lib/portfolioInput.ts` (ISSUES P-3 · P-8 · P-12 · P-15).
  *
  * 반올림은 파이썬 `Decimal(str(x)) … .quantize(…, ROUND_HALF_UP)` 과 같아야 한다
- * (서버의 최초 입금액과 미리보기가 같은 숫자를 말하도록). 무작위 4,001건을 node 와
+ * (서버가 기록하는 금액과 미리보기가 같은 숫자를 말하도록 — 그때는 '최초 입금액' 이었다). 무작위 4,001건을 node 와
  * 실제 파이썬(3.12, venv)에 같이 물어 0건 불일치를 확인했다 (2026-11-23). 여기
  * 고정 사례는 그때 파이썬이 낸 값이다 — 손으로 옮긴 값이 아니다.
  *
@@ -41,7 +41,7 @@ describe('marketToday — 시장 현지 날짜 (P-12)', () => {
 
 describe('roundMoney / moneyTotal — 서버와 같은 사사오입 (P-15)', () => {
   test('15,075.625 는 $15,075.63 — 옛 서버 round() 는 .62 였다', () => {
-    assert.equal(P.moneyTotal([{ q: 12.5, price: 1206.05 }], 0, 'US'), 15075.63)
+    assert.equal(P.moneyTotal([{ q: 12.5, price: 1206.05 }], 'US'), 15075.63)
   })
   test('십진 표기 기준 — 부동소수 오차로 경계를 넘지 않는다', () => {
     // 1.005 의 이진값은 1.00499999… 라 toFixed(2) 는 "1.00" 이다. 사용자가 친 수는 1.005.
@@ -57,9 +57,9 @@ describe('roundMoney / moneyTotal — 서버와 같은 사사오입 (P-15)', () 
   })
   test('합은 곱한 뒤 더하고 마지막에 한 번 반올림', () => {
     // 0.1 × 3 + 0.2 × 3 = 0.9 정확히 (부동소수면 0.9000000000000001)
-    assert.equal(P.moneyTotal([{ q: 3, price: 0.1 }, { q: 3, price: 0.2 }], 0, 'US'), 0.9)
-    assert.equal(P.moneyTotal([{ q: 3, price: 71917 }], 500000, 'KR'), 715751)
-    assert.equal(P.moneyTotal([], 0, 'US'), 0)
+    assert.equal(P.moneyTotal([{ q: 3, price: 0.1 }, { q: 3, price: 0.2 }], 'US'), 0.9)
+    assert.equal(P.moneyTotal([{ q: 3, price: 71917 }], 'KR'), 215751)
+    assert.equal(P.moneyTotal([], 'US'), 0)
   })
   test('exactSum — 수량 합에 부동소수 찌꺼기가 없다', () => {
     assert.equal(0.1 + 0.2, 0.30000000000000004)

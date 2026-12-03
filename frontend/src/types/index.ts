@@ -1,32 +1,15 @@
 // Portfolio Types
 export interface PortfolioMetrics {
-  total_equity: number
-  /** `total_equity` 의 분해. 서버가 **검산용으로** 함께 싣는다:
-   *
-   *      total_equity     == stock_value + cash_value
-   *      total_return_pct == stock_value / total_cost - 1
-   *
-   *  `total_equity` 는 현금을 포함하는데 `total_cost` 는 증권 원가뿐이라,
-   *  이 둘만으로 수익률을 재현하면 틀린다 (실측: 528.29% 대 표시값 429.03%,
-   *  표시값이 맞다). 증권분을 따로 받아야 검산이 성립한다.
-   *
-   *  nullable 이 아니다 — 둘 다 `_safe_or(..., 0.0)` 을 거쳐 항상 유한한
-   *  수로 내려온다 (portfolio_calculator:589·786). `total_return_pct` 처럼
-   *  `_round_keep_none` 을 타지 않으므로 `| null` 을 붙이지 않는다. */
-  stock_value: number
-  cash_value: number
+  /** 보유 평가액 — 지금 들고 있는 종목의 평가액 합 (시세가 없는 종목은 원가). 현금 개념은
+   *  2026-12-03 에 없앴다 (운영자 결정 — 예전 `total_equity`·`cash_value`·`stock_value` 자리).
+   *  빈 포트폴리오면 0 (아무것도 없는 사용자의 평가액은 실제로 0 이다). */
+  holdings_value: number
+  /** 보유 종목의 매입원가 합. `total_return_pct` 의 분모. */
   total_cost: number
-  /** 원가 기준 수익률. `stock_value / total_cost - 1` 로 재현된다.
+  /** 보유 종목 수익률 = 지금 평가손익률 (`holdings_value / total_cost - 1`).
    *
-   *  null = 취득원가가 0 이라 기준점이 없음 (portfolio_calculator:640).
-   *  0% 는 "본전" 이라는 단정이므로 그 자리에 쓰지 않는다.
-   *
-   *  **매도로 실현한 손익은 들어오지 않는다** — 매도 대금은 현금으로 가고
-   *  현금은 이 계산에서 빠진다. 그건 realized_* 필드가 답할 문제다.
-   *
-   *  (예전 주석은 "TWRR 보정에 실패하면 null" 이었다. 그 덮어쓰기는
-   *  6ceb29e 에서 지웠는데 주석만 남아 있었다 — 없어진 동작을 설명하는
-   *  주석은 틀린 코드보다 오래 산다.) */
+   *  null = 취득원가가 0 이라 기준점이 없음. 0% 는 "본전" 이라는 단정이므로 그 자리에 쓰지 않는다.
+   *  **매도로 실현한 손익은 들어오지 않는다** — 그건 realized_* 필드가 답할 문제다. */
   total_return_pct: number | null
   /** 매도로 **확정된** 손익 금액. `total_return_pct` 가 답하지 않는 쪽이다.
    *
@@ -57,13 +40,17 @@ export interface PortfolioMetrics {
    *  반드시 구별해야 하는데, 그 구별을 `isError` 에 걸어 두면 서버가 정상
    *  상태를 오류라고 부르는 동안만 동작한다. 이제 응답 안에 있다.
    *
-   *  금액 필드는 이때 0 이다 — 아무것도 없는 사용자의 자산은 실제로 0 이다.
+   *  금액 필드는 이때 0 이다 — 아무것도 없는 사용자의 평가액은 실제로 0 이다.
    *  비율 필드는 분모가 없어 null 이다. */
   is_empty?: boolean
-  /** null = VIX 를 읽지 못함. 20 같은 기본값으로 메우면 '변동성 정상'이라는
-   *  실측 판단이 되어 버린다. */
+  /** 그 시장의 내재 변동성 지수(미국 VIX · 한국 VKOSPI). 포트폴리오 v2 부터 화면 칸은
+   *  `volatility_pct`(보유 종목 변동성)이고 이 값은 AI 피드백 입력이 쓴다.
+   *  null = 읽지 못함. 20 같은 기본값으로 메우면 '변동성 정상'이라는 실측 판단이 되어 버린다. */
   vix: number | null
-  /** 포트폴리오가 해당 기간보다 짧으면 null (계산 불가와 보합을 구분) */
+  /** 보유 종목 변동성 — 보유 종목 일별 수익률의 연율 표준편차(%). 이력이 짧으면 null. */
+  volatility_pct?: number | null
+  /** 보유 종목 기준 시간가중 수익률 — 기간 중 매수·매도로 생긴 점프는 빼고 가격 움직임만.
+   *  포트폴리오가 해당 기간보다 짧으면 null (계산 불가와 보합을 구분) */
   perf_1w: number | null
   perf_1m: number | null
   /** 베타·알파의 기준 지수 티커 (예: '^GSPC' · '^KS11'). */
@@ -75,7 +62,7 @@ export interface PortfolioMetrics {
    *  계산이 ^KS11 로 바뀐 뒤에도 이름이 거짓말을 계속했다. */
   alpha_vs_benchmark: number | null
   portfolio_beta_unavailable?: boolean
-  /** 자산곡선이 첫 거래보다 늦게 시작하는가 — 그러면 곡선은 `history_start` 에서 0% 로
+  /** 수익률 그래프가 첫 거래보다 늦게 시작하는가 — 그러면 곡선은 `history_start` 에서
    *  시작한다 (서버 `history_window`, 운영자 결정 O-1). 이유는 `history_reason`:
    *  'retention' 첫 거래가 일봉 보관 범위(최근 `history_years` 년)보다 이르다 ·
    *  'no_prices' 보관 범위 안인데 그 앞 일봉이 없다. */
@@ -90,7 +77,7 @@ export interface PortfolioMetrics {
    *  숫자를 낸다 — 10종목이 전부 +10% 오른 날 1종목만 계산되면 +0.92% 가
    *  나오고, 유한하고 범위도 그럴듯해 어떤 가드에도 걸리지 않는다. */
   change_counted?: number
-  /** 보유 종목 수 (CASH 제외). counted 와 다르면 일부만 반영된 것이다. */
+  /** 보유 종목 수. counted 와 다르면 일부만 반영된 것이다. */
   change_holdings?: number
   /** 자기 시장의 마지막 확정 세션보다 뒤처진 **종목 티커 목록**.
    *
@@ -103,35 +90,86 @@ export interface PortfolioMetrics {
   market_open?: boolean
 }
 
-/** `/api/portfolio/equity-curve` 의 한 포인트.
+/** `/api/portfolio/equity-curve` 의 한 점 — 그날의 **보유 종목 평가손익률** (포트폴리오 v2,
+ *  운영자 결정 2026-12-03). 현금이 없다. 매수·매도한 날 선이 점프하는 것이 정상이다
+ *  (많이 오른 종목을 팔면 내려간다).
  *
- *  예전 선언은 `{ date, value, benchmark_value }` 였는데 **서버는 그런 키를
- *  보낸 적이 없다.** 공통 키가 `date` 하나였다. 그런데 build 가 안 깨졌다 —
- *  AlphaTerminal 이 `curveQ.data || []` 를 `any[]` 로 캐스팅해 타입체크를
- *  건너뛰었기 때문이다. 틀린 선언만으로는 조용하고, `any` 캐스트가 겹쳐야
- *  이렇게 된다.
- *
- *  그 사이 DEMO_EQUITY_CURVE 가 **틀린 선언을 성실히 따랐다.** 그래서
- *  비로그인 방문자의 미리보기 자산곡선이 통째로 비어 있었다 — 타입이
- *  계약이 아니라 서버·컴포넌트와 다른 세 번째 진실이 돼 있었다.
- *
- *  어느 쪽이 맞는지는 서버가 정한다 (portfolio_calculator.py:1162-1175). */
+ *  선언은 서버 응답을 따른다 — 예전 선언이 서버와 다른 키를 들고 있었는데 `any` 캐스트가
+ *  겹쳐 build 가 안 깨졌고, 데모 데이터가 그 틀린 선언을 따라 미리보기 곡선이 통째로 비었다. */
 export interface EquityCurvePoint {
   date: string
-  /** 기준일 대비 누적 수익률(%). */
-  port: number | null
-  /** 벤치마크 누적 수익률(%). 어느 지수인지는 /metrics 의 benchmark_label. */
-  benchmark_pct: number | null
-  /** 그날의 총 평가액. */
-  total_equity: number | null
-  /** 양수=입금, 음수=출금. 없으면 null. */
-  cash_flow: number | null
-  trades: { ticker: string; type: string; q: number; price: number }[]
-  holdings: { ticker: string; return_pct: number | null; price: number | null }[]
+  /** (그날 보유 평가액 − 그 종목들의 매입원가) ÷ 매입원가 × 100. **% 단위**(12.34 = +12.34%).
+   *  null = 계산 불가 · 보유가 0 인 날 (선을 끊는다 — 0 으로 채우지 않는다). */
+  return_pct: number | null
+  /** 그날 보유 평가액 (포트폴리오 시장 통화). */
+  market_value: number | null
+  /** 그날 보유 종목의 매입원가. */
+  cost_basis: number | null
   /** **마지막 점에만** 실린다 — 그 값이 어느 세션 시점의 것인가 (포트폴리오 시장의 시계).
    *  'pre'·'post' 는 그 칸에 시간외 **체결가**가 실제로 들어갔을 때만이다 — 장 마감 뒤라도
    *  정규장 종가면 'closed' (운영자 결정 O-3, 서버 `last_point_session`). */
   session?: 'pre' | 'regular' | 'post' | 'closed'
+}
+
+/** 종목 수익률 그래프의 거래 한 건 — 세로 점선과 그날 툴팁에 쓴다. */
+export interface EquityCurveTrade {
+  /** 거래를 적은 날 (주말·휴장일일 수 있다). */
+  date: string
+  /** 곡선에서 이 거래가 붙는 점의 날짜 — 주말·휴장일·장 전에 적은 거래는 다음 세션. 곡선이
+   *  없으면 null. 점선·툴팁은 이 날짜로 묶는다 (없으면 `date`). */
+  point_date?: string | null
+  ticker: string
+  /** 화면용 종목명 (서버가 채운다). 없으면 화면이 이름 사전·티커로 떨어진다. */
+  name?: string | null
+  side: 'BUY' | 'SELL'
+  qty: number
+  /** 체결 단가 — 통화는 티커가 정한다 (§2.4). 모르면 null. */
+  price: number | null
+  /** qty × price. 모르면 null. */
+  amount: number | null
+  /** 보유 등록 — 체결이 아니라 '이미 갖고 있다' 는 신고 (등록 마법사). 화면은 '보유 등록'. */
+  registration?: boolean
+  /** 거래 내역의 행 번호. */
+  id?: number | null
+  /** 매도만 — 평균단가 기준 실현 수익금. 매수 · 계산 불가는 null. */
+  realized_pnl: number | null
+  /** 매도만 — 실현 수익률(%). 매수 · 계산 불가는 null. */
+  realized_pct: number | null
+}
+
+/** `GET /api/portfolio/equity-curve` 응답. 빈 포트폴리오는 200 + 빈 배열 + `is_empty`. */
+export interface EquityCurve {
+  points: EquityCurvePoint[]
+  trades: EquityCurveTrade[]
+  is_empty: boolean
+  as_of?: string | null
+  /** 마지막 점의 가격 세션 — 'pre'·'post' 면 시간외 체결가 (운영자 결정 O-3, `last_point_session`).
+   *  서버는 점 안이 아니라 여기 한 번 싣는다. */
+  session?: EquityCurvePoint['session'] | null
+}
+
+/** 기간별 수익 막대의 간격 — 1w 달력 주(월~금) · 1m 달력 월 · 3m 분기 · 6m 반기. */
+export type PeriodInterval = '1w' | '1m' | '3m' | '6m'
+
+/** 기간 하나 — 내 보유 종목 수익률(시간가중)과 같은 기간 벤치마크 수익률. 값 없음은 null. */
+export interface PeriodReturn {
+  start: string
+  end: string
+  /** 서버가 정한 표시 이름 ('11/03 주' · '2026.10' · '2026 Q4' · '2026 H2'). */
+  label: string
+  /** 진행 중인 기간 (오늘까지). */
+  partial: boolean
+  portfolio_pct: number | null
+  /** 벤치마크 심볼 → 수익률(%). 심볼·이름은 응답의 `benchmarks` (시장마다 다르다 — §2.1). */
+  benchmarks: Record<string, number | null>
+}
+
+/** `GET /api/portfolio/period-returns?interval=…` 응답. */
+export interface PeriodReturns {
+  interval: PeriodInterval
+  benchmarks: { symbol: string; label: string }[]
+  periods: PeriodReturn[]
+  is_empty: boolean
 }
 
 export interface Holding {
@@ -160,7 +198,8 @@ export interface HoldingDetail {
   /** null = 취득단가가 없거나 시세가 없어 수익률 계산 불가 (0%와 구분해야 함). */
   pnl_pct: number | null
   sector: string
-  /** null = 총 평가액이 0이라 비중 계산 불가 (0%와 구분해야 함). */
+  /** 보유 평가액 대비 비중 (종목만으로 100% — 현금 칸이 없다).
+   *  null = 보유 평가액이 0이라 비중 계산 불가 (0%와 구분해야 함). */
   weight: number | null
   /** 일변동률(%). null = 관측치 부족으로 계산 불가 (0%와 구분해야 함). */
   chg_pct: number | null
@@ -172,7 +211,7 @@ export interface HoldingDetail {
    *  마지막 DB 종가 · 'cost' 시세가 아예 없어 **원가로 평가** (이때 수익률·손익은 null).
    *  예전에는 가격이 없으면 0 으로 쳐서 −100% 로 보였다 (ISSUES P-7). */
   price_source?: 'live' | 'close' | 'last_close' | 'cost'
-  /** 이 종목 거래소의 지금 세션 (market_calendar.market_session). 현금은 null.
+  /** 이 종목 거래소의 지금 세션 (market_calendar.market_session). 모르면 null.
    *  시계일 뿐이다 — 값이 시간외 체결인지는 `extended_hours` 가 말한다. */
   session?: 'pre' | 'open' | 'post' | 'closed' | null
   /** 실시간가가 시간외 **체결**인가 (서버 `live_prices._is_extended_trade`, ISSUES O-3).
@@ -190,12 +229,10 @@ export interface HoldingDetail {
  *  무엇이 바뀌는지 (ISSUES P-16). */
 export interface HoldingDeletePreview {
   ticker: string
-  /** 이 종목 거래를 지우면 현금에 더해지는 금액 (순원가). 음수면 현금이 줄어든다. */
-  cash_restored: number
   /** 같이 사라지는 실현손익. null = 계산 불가. */
   realized_pnl_removed: number | null
   trades_removed: number
-  /** 지우면 원장이 깨져(남은 거래의 현금 부족 등) 서버가 거부할 경우 그 문장. 아니면 null. */
+  /** 지우면 원장이 깨져 서버가 거부할 경우 그 문장. 아니면 null. */
   blocked_reason?: string | null
 }
 
@@ -207,8 +244,9 @@ export interface Trade {
   id?: number
   date: string
   ticker: string
-  /** ADJUST = ✎ 보유 정정 (q 수량 변화 ±, price 총원가 변화 ±, 현금 영향 없음). */
-  type: 'ADD' | 'SOLD' | 'UPDATE' | 'BUY' | 'SELL' | 'DEPOSIT' | 'WITHDRAW' | 'ADJUST'
+  /** ADJUST = ✎ 보유 정정 (q 수량 변화 ±, price 총원가 변화 ±). 입금·출금(DEPOSIT·WITHDRAW)은
+   *  현금 개념과 함께 없앴다 (2026-12-03 — 서버가 400 으로 거절한다). */
+  type: 'ADD' | 'SOLD' | 'UPDATE' | 'BUY' | 'SELL' | 'ADJUST'
   q: number
   price: number | null
   memo?: string | null
