@@ -37,8 +37,9 @@ backend/
     korea_macro.py     한국은행 ECOS      korea_universe.py  KOSPI200+KOSDAQ150 · 종목명
     ticker_universe.py NASDAQ/NYSE 상장 목록 (NASDAQ Trader SymDir)
     trading_signals.py SMA/MACD/RSI 스캔 · 기술 차트 · 페어 탐색 · ER 국면
-    portfolio_calculator.py  자산곡선·수익률·베타     quant_metrics.py  퀀트/패닉 점수
-    portfolio_optimizer.py   Black-Litterman + AI 뷰  cash_ledger.py    현금 원장·보유 재계산
+    portfolio_calculator.py  지표·보유 표           holdings_returns.py  보유 종목 평가손익 곡선·일별 수익률·기간 막대
+    quant_metrics.py  퀀트/패닉 점수               splits.py         분할 이력·재생 환산
+    portfolio_optimizer.py   Black-Litterman + AI 뷰  cash_ledger.py    원장 재생·보유 재계산 (현금 없음)
     report_writer.py   종목·산업 리포트   ai_analysis.py  매크로 시나리오 에이전트 · 브리핑 프롬프트
     daily_report.py    전날 브리핑        perplexity.py   뉴스 검색   disclaimer.py  법정 고지
     job_store.py       잡 상태 (DB, 소유자 검사, 취소)   auth.py  토큰 검증 · 기능 게이트
@@ -148,21 +149,26 @@ DB 를 채우는 쪽은 `services/price_source.refresh_prices` 다 (수집기·`
 `live_quotes._can_move(ticker)` / `market_calendar.price_can_move(ticker)`:
 미국 주식 04:00–20:00 ET · 한국 `.KS/.KQ/^KS11` 08:30–18:00 KST 평일 · 환율은 주말 휴장(금 17:00 → 일 17:00 ET) 밖 · 암호화폐·선물 항상.
 두 장은 겹치지 않는다(KRX 09:00 KST = 20:00 ET). "미국이냐 아니냐" 로만 가르면 한국 종목이 24시간 자산 취급을 받아 밤새 yfinance 를 두드린다. 게이트는 **티커별**로 건다 — 포트폴리오 하나에 두 시장이 섞일 수 있다.
-자산곡선 프레임에 실시간가를 넣는 `live_prices._inject_live` 도 티커별이다: 한국 종목은 KST 날짜 칸, 그 밖은 ET 날짜 칸에, 그 칸만 덮는다 (행 전체를 지우면 같은 날짜의 다른 시장 종가까지 날아간다). 프레임 전체를 미국 장중 여부로 막던 버그가 있었다.
+장부 프레임에 실시간가를 넣는 `live_prices._inject_live` 도 티커별이다: 한국 종목은 KST 날짜 칸, 그 밖은 ET 날짜 칸에, 그 칸만 덮는다 (행 전체를 지우면 같은 날짜의 다른 시장 종가까지 날아간다). 프레임 전체를 미국 장중 여부로 막던 버그가 있었다.
 
 ### 2.8 비동기 함수에서 블로킹 I/O 금지
 
 `async def` 는 이벤트 루프에서 돈다. 그 안에서 `verify_id_token`·yfinance·DB 를 부르면 서버 전체가 멈춘다 (실측 동시 100명 10.6s → 1.3s). 인증 의존성은 전부 동기 `def` 다. 무거운 일은 `def` 엔드포인트(스레드풀) 또는 잡 스레드에서.
 
-### 2.9 보유·현금은 거래 내역을 재생한 결과다 (원장 단일화, 2026-11-23)
+### 2.9 보유는 거래 내역을 재생한 결과다 (원장 단일화 2026-11-23 · 현금 삭제 2026-12-03)
 
-`holdings` 테이블은 **캐시**다. 진실은 `trade_log` 이고, 보유·현금은 `cash_ledger` 의 재생 함수 하나로만 만든다.
-모든 포트폴리오 쓰기는 "입력 검증 → 거래 기록 → 전체 재생 → **모든 시점에** 보유 ≥ 0 · 현금 ≥ 0 검사 → holdings 동기화" 를
+`holdings` 테이블은 **캐시**다. 진실은 `trade_log` 이고, 보유는 `cash_ledger` 의 재생 함수 하나로만 만든다.
+**현금 개념은 없다** (운영자 결정 2026-12-03) — 입출금·현금 잔고·현금 부족 검사가 없고, 옛 현금 기록은 `schema.purge_cash_records`(`_DDL` 과 분리, 기동 시 1회)가 지웠다.
+모든 포트폴리오 쓰기는 "입력 검증 → 거래 기록 → 전체 재생 → **모든 시점에** 보유 ≥ 0 검사 → holdings 동기화" 를
 한 트랜잭션(§2.2 의 락 블록)으로 한다. 재생이 새 위반을 만들면 전부 되돌리고 400 이다.
 예전에는 엔드포인트마다 holdings 를 증분으로 고쳐, 거래 날짜를 고치면 현금이 생기고 ✎ 수정이 다음 재생 때 조용히 되돌아갔다 (ISSUES P-1·P-2·P-3).
-- ✎ 수정은 `ADJUST` 거래(수량 Δ, `price` = 원가 Δ 합계, 현금 영향 없음)로 남긴다. 사용자는 ADJUST/UPDATE 를 직접 만들 수 없다.
-- holdings 에 직접 `save_holding`·`_adjust_cash` 로 수량·현금을 쓰지 않는다. 옛 계정은 첫 쓰기 때 재생과 다른 만큼을 '원장 정정' 거래로 먼저 메운다 (화면 값 유지).
-- 기간 수익률(1D·1W·1M·차트 헤더)은 **TWRR** 이다 — 입출금·정정은 성과가 아니다.
+- ✎ 수정은 `ADJUST` 거래(수량 Δ, `price` = 원가 Δ 합계)로 남긴다. 사용자는 ADJUST/UPDATE 를 직접 만들 수 없다.
+- holdings 에 직접 `save_holding` 으로 수량을 쓰지 않는다. 옛 계정은 첫 쓰기 때 재생과 다른 만큼을 '원장 정정' 거래로 먼저 메운다 (화면 값 유지).
+- **수익률은 보유 종목만** 본다. 선 그래프는 그날 보유 종목 평가손익률(매매한 날 점프하는 게 정상), 1D·1W·1M·기간 막대·베타·변동성은
+  보유 종목 일별 시간가중 수익률 r_t(매수·매도 점프 제외) — 정의는 `holdings_returns` docstring.
+- **가격 단위는 체결가**(배당 미반영·분할 반영 종가, `raw_close`) 다. `market_prices` 의 수정 종가를 그대로 쓰면 배당주에서 가짜 손익이 생긴다(2026-12-04 검증).
+- **거래는 그날 단위로 기록하고, 재생 때 `services/splits` 로 지금 단위로 환산한다**(수량×R, 단가÷R, R = 거래일 뒤 분할 누적 비율). close-on 은 그날 실제 가격을 준다.
+  분할 이력을 못 받으면 '분할 없음' 으로 위장하지 않고 응답 `split_unavailable` 에 싣는다.
 - 가격을 못 받은 보유는 마지막 DB 종가, 없으면 원가로 평가하고(`price_source`) 수익률은 `None`.
 - 최적화는 종목당 비중 **최대 70%** (`portfolio_optimizer.MAX_SINGLE_WEIGHT`, 운영자 결정) — 모든 카드 공통.
 - 최적화 BL 출발점은 **기준 지수 대비 CAPM 균형수익률** π = rf + (0.67β+0.33)·ERP (ERP 미국 5.0% · 한국 5.5%, `_EQUITY_RISK_PREMIUM`, 2026-12-02).
@@ -258,7 +264,7 @@ cd frontend && npm run build                       # 타입체크는 tsc -b 로�
 - **브라우저로 확인한다.** 코드만 봐서는 안 보이는 버그가 반복됐다(전환 시 재조회 0건, 5일 묵은 지수). Playwright 는 devDependency 이고 **브라우저 바이너리는 받지 않는다** — `chromium.launch({ channel: 'chrome' })` 로 설치된 Chrome 을 쓴다. 스크립트는 `NODE_PATH=frontend/node_modules` 로 돌린다.
 - 일괄 치환은 구문을 깨뜨린다. 바꾼 뒤 `python -c "import ast; ast.parse(open(f).read())"` 로 확인한다. BSD `sed` 는 `\b` 가 없다.
 - 운영 DB 에 직접 붙지 않는다. 스키마 변경은 `schema.py` 에 넣어 기동 시 적용한다.
-- 로컬 로그인은 **인증 에뮬레이터**의 고정 계정 `dev@pfp.local` 만 쓴다. Firebase 프로젝트가 운영과 같아서 에뮬레이터 없이 계정을 만들면 실서비스 계정이 된다 (`seed_test_user.py` 는 에뮬레이터가 없으면 거부한다). 비밀번호는 리포에 없다 — Secret Manager `TEST_USER_PASSWORD` 를 `./seed-test-user.sh` 가 받아 넘기고, 브라우저 검사는 `export E2E_PASSWORD="$(gcloud secrets versions access latest --secret=TEST_USER_PASSWORD --project=personalfinancialplatform)"`. 시드는 미국(AAPL·MSFT·NVDA·AMZN)·한국(삼성전자·SK하이닉스·LG에너지솔루션·NAVER) 각 4종목 + 현금을 `POST /api/portfolio/setup` 과 같은 함수로 넣는다.
+- 로컬 로그인은 **인증 에뮬레이터**의 고정 계정 `dev@pfp.local` 만 쓴다. Firebase 프로젝트가 운영과 같아서 에뮬레이터 없이 계정을 만들면 실서비스 계정이 된다 (`seed_test_user.py` 는 에뮬레이터가 없으면 거부한다). 비밀번호는 리포에 없다 — Secret Manager `TEST_USER_PASSWORD` 를 `./seed-test-user.sh` 가 받아 넘기고, 브라우저 검사는 `export E2E_PASSWORD="$(gcloud secrets versions access latest --secret=TEST_USER_PASSWORD --project=personalfinancialplatform)"`. 시드는 미국(AAPL·MSFT·NVDA·AMZN)·한국(삼성전자·SK하이닉스·LG에너지솔루션·NAVER) 각 4종목(첫날 실제 종가, 현금 없음)을 `POST /api/portfolio/setup` 과 같은 함수로 넣는다.
 - 종목 상세의 `quant.optimizer.note_level`('info' | 'error' | null)이 안내와 실패를 가르는 계약이다. 화면은 문장을 대조하지 않고 이 값으로 색을 고른다.
 
 ### 함정
