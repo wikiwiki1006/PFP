@@ -107,6 +107,41 @@ describe('종목 수익률 — 거래한 날', () => {
     assert.equal(C.nearestTradeDay(130, days, 6), null)
     assert.equal(C.nearestTradeDay(130, days, 20), 'd2')
   })
+  test('점 색과 범례 — tradeDayKind 가 낼 수 있는 종류마다 색과 범례 항목이 하나씩 (US3-4: 주황 설명이 없었다)', () => {
+    const kinds = ['buy', 'sell', 'both']
+    assert.deepEqual(Object.keys(C.TRADE_DAY_COLOR).sort(), [...kinds].sort())
+    assert.deepEqual(C.TRADE_DAY_LEGEND.map(it => it.kind), kinds)
+    assert.deepEqual(C.TRADE_DAY_LEGEND.map(it => it.label), ['매수', '매도', '매수·매도'])
+    // 색은 사이트 규칙 — 매수 초록 · 매도 빨강 · 둘 다 주황
+    assert.deepEqual(C.TRADE_DAY_COLOR, { buy: '#10b981', sell: '#ef4444', both: '#f59e0b' })
+  })
+  test('흡착 허용치 — 마우스는 봉 간격의 절반, 톡은 1.5칸, 최대 6·16px (US3-5)', () => {
+    // 1440 전체 기간: 봉 4.31px → 마우스 2.155px. 예전 고정 6px 은 한 봉을 넘어 06-18 을 가리켜도 06-22 툴팁.
+    assert.equal(C.snapTolerance(4.31, false), 2.155)
+    // 휴대폰 전체 기간: 봉 1.8px → 2.7px (예전 16px 은 약 9봉 — 거래 없는 날을 톡으로 볼 수 없었다)
+    assert.ok(Math.abs(C.snapTolerance(1.8, true) - 2.7) < 1e-9)
+    // 확대해 봉이 넓으면 예전 상한 그대로
+    assert.equal(C.snapTolerance(40, false), 6)
+    assert.equal(C.snapTolerance(40, true), 16)
+    // 봉 간격을 모르면 예전 고정값
+    assert.equal(C.snapTolerance(null, false), 6)
+    assert.equal(C.snapTolerance(Number.NaN, true), 16)
+    assert.equal(C.snapTolerance(0, false), 6)
+  })
+  test('흡착은 자기 칸 안에서만 — 반 칸 허용치면 이웃 날을 가리킨 커서가 거래일로 끌려가지 않는다', () => {
+    const bar = 4.31
+    const days = [{ date: '2026-06-22', x: 100 }]
+    const tol = C.snapTolerance(bar, false)
+    assert.equal(C.nearestTradeDay(100 - bar, days, tol), null)          // 바로 앞 봉(06-18) 자리
+    assert.equal(C.nearestTradeDay(100 - bar * 0.4, days, tol), '2026-06-22')
+  })
+  test('가로축 첫 눈금 — 그래프 첫 날이면 달을 붙인다, 아니면 라이브러리 기본 (US3-6 · KR F6)', () => {
+    assert.equal(C.firstDayTickLabel('2026-04-06', '2026-04-06'), '4월 6일')
+    assert.equal(C.firstDayTickLabel({ year: 2026, month: 4, day: 7 }, '2026-04-07'), '4월 7일')
+    assert.equal(C.firstDayTickLabel('2026-04-13', '2026-04-06'), null)
+    assert.equal(C.firstDayTickLabel(1775433600, '2026-04-06'), null)    // 모르는 모양은 기본 글자
+    assert.equal(C.firstDayTickLabel('2026-11-04', '2026-11-04'), '11월 4일')
+  })
   test('툴팁 줄 — 수량·단가·금액, 매도만 실현 수익률·수익금(색은 부호)', () => {
     const [buy, sell] = C.tradeLines(TRADES, 'US', t => `name:${t}`)
     assert.deepEqual(buy, {

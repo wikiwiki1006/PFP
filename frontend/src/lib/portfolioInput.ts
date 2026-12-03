@@ -483,8 +483,8 @@ export function priceLookupOutcome<T>(
  *  · "확인할 수 없는 종목입니다" 가 떠 있는 행도, 접미사 없는 `035420` 도 그대로
  *    저장됐다 (ISSUES P-8) — 확인에 실패했다는 표시가 등록을 막지 않았다.
  *  · 단가를 빠뜨린 행은 등록에서 사라졌는데 아무도 말해 주지 않았다 (§2.3).
- *  · 같은 종목 두 줄은 서버가 뒤 줄로 덮어썼다 (ISSUES P-3) — 그건
- *    `duplicateTickers` 가 따로 잡는다. */
+ *
+ *  같은 종목 여러 줄은 막지 않는다 — 줄마다 그 매수일·단가의 매수 한 건이다 (`duplicateTickers`). */
 export function setupBlockers(rows: readonly SetupRowLike[]): string[] {
   const out: string[] = []
   for (const r of rows) {
@@ -505,8 +505,23 @@ export function setupBlockers(rows: readonly SetupRowLike[]): string[] {
   return out
 }
 
-/** 같은 티커가 두 줄 이상인 것. `{ ticker, rows: [행 번호…] }` */
-export function duplicateTickers(rows: readonly SetupRowLike[]): { ticker: string; label: string; rows: number[] }[] {
+// ── 같은 종목 여러 줄 ─────────────────────────────────────────────────────────
+//
+// 같은 종목을 다른 날 나눠 샀으면 줄마다 따로 넣는다 — 서버(/setup)는 줄마다 그 매수일·단가의
+// 매수 한 건을 기록한다 (routers/portfolio.py setup_portfolio).
+//
+// 예전에는 두 줄을 막고 '한 줄로 합치기'(수량 합 · 가중평균 단가 · **가장 이른 매수일**)를 강제했다.
+// 막은 이유는 옛 서버가 보유를 티커 키로 덮어써 앞 줄이 사라진 것이었는데 (ISSUES P-3), 원장 재생
+// 뒤로는 그 일이 없다. 합치기는 나중에 산 주식을 첫 매수일부터 들고 있던 것으로 바꾼다 — 그 사이
+// 종목 수익률 곡선에 없던 수량이 잡히고, 첫날 (종가 − 가중평균 단가) 만큼 가짜 점프가 생겨 기간 수익·
+// 변동성·베타까지 틀어졌다 (2026-12-04 시나리오 검증 KR F2: 04-07 하루 −1.88% 가 −7.53% 로).
+// 그래서 이제 막지 않고 "N줄 → 매수 N건" 으로 알리기만 한다. 합치기는 **모든 줄의 매수일이 같을 때만**
+// 고를 수 있다 — 그때는 매수 N건과 가중평균 한 건이 같은 날 같은 수량이라, 평단 반올림 차이 말고는 같은 기록이다.
+
+/** 같은 티커가 두 줄 이상인 것. `rows` 는 행 번호, `sameDate` 는 그 줄들의 매수일이 모두 같은가. */
+export function duplicateTickers(rows: readonly SetupRowLike[]): {
+  ticker: string; label: string; rows: number[]; sameDate: boolean
+}[] {
   const seen = new Map<string, number[]>()
   rows.forEach((r, i) => {
     const t = r.ticker.trim().toUpperCase()
@@ -515,13 +530,21 @@ export function duplicateTickers(rows: readonly SetupRowLike[]): { ticker: strin
   })
   return [...seen.entries()]
     .filter(([, idx]) => idx.length > 1)
-    .map(([ticker, idx]) => ({ ticker, label: rowLabel(rows[idx[0]]), rows: idx }))
+    .map(([ticker, idx]) => ({
+      ticker, label: rowLabel(rows[idx[0]]), rows: idx,
+      sameDate: new Set(idx.map(i => rows[i].date)).size === 1,
+    }))
 }
+
+/** 같은 종목 여러 줄의 안내 — '삼성전자 2줄 → 매수 2건으로 기록됩니다'. */
+export const duplicateRowsNote = (d: { label: string; rows: readonly number[] }): string =>
+  `${d.label} ${d.rows.length}줄 → 매수 ${d.rows.length}건으로 기록됩니다`
 
 /** 시장의 단가 자리 — 원화 0 (호가 1원), 달러 4 (평단을 2자리로 자르면 원가가 어긋난다). */
 const priceDigits = (market: Market) => (market === 'KR' ? 0 : 4)
 
-/** 같은 티커의 줄들을 하나로 합친다. 수량은 합, 단가는 가중평균, 매수일은 가장 이른 날.
+/** 매수일이 같은 같은 티커의 줄들을 하나로 합친다. 수량은 합, 단가는 가중평균.
+ *  매수일이 다른 줄은 합치지 않는다 — `{ rows: 그대로, note: '' }` (위 설명: 수량이 다른 날로 옮겨간다).
  *
  *  자리를 맞춘 평단 × 합계 수량은 원래 매수금과 최대 반 자리만큼 다를 수 있다
  *  (원화 평단은 1원 단위라야 한다). 그래서 **합친 결과를 줄에 그대로 보여 주고**
@@ -535,17 +558,14 @@ export function mergeDuplicateRows<R extends SetupRowLike>(
   const idx = rows.map((r, i) => (r.ticker.trim().toUpperCase() === t && !isBlankRow(r) ? i : -1)).filter(i => i >= 0)
   if (idx.length < 2) return { rows: [...rows], note: '' }
   const group = idx.map(i => rows[i])
+  if (new Set(group.map(r => r.date)).size !== 1) return { rows: [...rows], note: '' }
   const q = exactSum(group.map(r => r.q || 0))
   const cost = group.reduce((s, r) => s + (r.q || 0) * (r.price || 0), 0)
   const price = q > 0 ? roundDec(dec(cost / q), priceDigits(market)) : 0
-  const dates = group.map(r => r.date).filter(Boolean).sort()
-  const date = dates[0] ?? group[0].date
-  const sameDate = new Set(dates).size <= 1
-  const merged: R = { ...group[0], q, price, date }
+  const merged: R = { ...group[0], q, price }
   const out = rows.filter((_, i) => !idx.slice(1).includes(i)).map((r, i) => (i === idx[0] ? merged : r))
   const note =
     `${rowLabel(group[0])} ${idx.length}줄을 한 줄로 합쳤습니다 — 수량 ${q} · ` +
-    `평단 ${formatPrice(price, market)} (가중평균) · 매수일 ${date}` +
-    (sameDate ? '' : ' (가장 이른 날)') + '. 맞는지 확인해 주세요.'
+    `평단 ${formatPrice(price, market)} (가중평균) · 매수일 ${group[0].date}. 맞는지 확인해 주세요.`
   return { rows: out, note }
 }

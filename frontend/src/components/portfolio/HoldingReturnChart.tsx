@@ -7,9 +7,14 @@
  *   · 값 = 그날 **보유 종목 평가손익률**(%). 0% 위는 초록, 아래는 빨강 (사이트 색 규칙).
  *     매수·매도한 날 선이 점프하는 것이 정상이다 — 많이 오른 종목을 팔면 내려간다.
  *     보유가 0 인 날은 값이 없어 선이 끊긴다 (0 으로 채우지 않는다 — §2.3).
- *   · 거래가 있었던 날: 세로 점선 + 선 위 점(매수 초록 · 매도 빨강 · 둘 다 주황).
- *   · 마우스를 점선 근처(±6px)에 올리면 툴팁에 그날 거래 목록 — 종목·매수/매도·수량·단가·금액,
- *     매도는 실현 수익률·수익금을 색으로. 휴대폰은 톡 치면(±16px) 같은 내용을 차트 위쪽에 고정해 보인다.
+ *   · 거래가 있었던 날: 세로 점선 + 선 위 점(매수 초록 · 매도 빨강 · 둘 다 주황 — 색은 lib/portfolioCharts 의
+ *     TRADE_DAY_COLOR 하나를 범례와 같이 쓴다).
+ *   · 마우스를 점선 근처에 올리면 툴팁에 그날 거래 목록 — 종목·매수/매도·수량·단가·금액,
+ *     매도는 실현 수익률·수익금을 색으로. 휴대폰은 톡 치면 같은 내용을 차트 위쪽에 고정해 보인다.
+ *     '근처' 는 봉 간격으로 정한다 (`snapTolerance` — 마우스는 반 칸, 톡은 1.5칸까지, 최대 6·16px).
+ *   · 십자선은 선에 붙는다(Magnet) — 오른쪽 축의 값 글자가 마우스 높이가 아니라 그날 값이고, 툴팁과 같은
+ *     글자(+13.00%)다. 값이 없는 날은 가로선을 숨긴다. 아래 날짜 글자도 툴팁과 같은 YYYY-MM-DD.
+ *   · 가로축 첫 눈금에 달을 붙인다('6일' → '4월 6일', `firstDayTickLabel`).
  *   · 기준 지수 비교선은 없다 — 평가손익률과 지수 누적수익은 같은 잣대가 아니다 (계약서 3번).
  *     비교는 '기간별 수익' 막대에서 한다.
  *
@@ -17,14 +22,15 @@
  */
 import { useEffect, useRef } from 'react'
 import {
-  createChart, createSeriesMarkers, BaselineSeries, LineStyle, ColorType,
-  type IChartApi, type IChartApiBase, type MouseEventParams, type Time, type SeriesMarker,
+  createChart, createSeriesMarkers, BaselineSeries, LineStyle, ColorType, CrosshairMode, TickMarkType,
+  type IChartApi, type IChartApiBase, type MouseEventParams, type Time, type SeriesMarker, type Logical,
   type ISeriesPrimitive, type IPrimitivePaneView, type IPrimitivePaneRenderer, type SeriesAttachedParameter,
 } from 'lightweight-charts'
 import type { Market } from '@/lib/market'
 import { afterHoursLabel } from '@/lib/portfolioView'
 import {
-  tradesByDate, tradeDayKind, nearestTradeDay, tradeLines, curvePointSummary, toneColor,
+  tradesByDate, tradeDayKind, nearestTradeDay, tradeLines, curvePointSummary, toneColor, pctText,
+  TRADE_DAY_COLOR, snapTolerance, firstDayTickLabel,
 } from '@/lib/portfolioCharts'
 import type { EquityCurvePoint, EquityCurveTrade } from '@/types'
 
@@ -93,8 +99,6 @@ class TradeDayLines implements ISeriesPrimitive<Time> {
 
 const esc = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!))
 
-const KIND_COLOR = { buy: '#10b981', sell: '#ef4444', both: '#f59e0b' } as const
-
 export default function HoldingReturnChart({
   points, trades, market, nameOf, theme, compact = false, height = 300,
 }: Props) {
@@ -105,18 +109,29 @@ export default function HoldingReturnChart({
     const host = hostRef.current
     if (!host || !points.length) return
     const light = theme === 'light'
-    // 휴대폰: 축 폭은 가장 긴 글자로 정해진다. 10% 이상은 소수 없이. 정확한 값은 툴팁에 있다.
+    // 휴대폰: 축 폭은 가장 긴 글자로 정해진다. 10% 이상은 소수 없이 — 눈금도 십자선 글자도. 정확한 값은 툴팁에 있다.
+    // 데스크탑: 눈금은 소수 한 자리, 십자선 글자는 툴팁과 같은 '+13.00%' (라이브러리는 십자선 글자에 시리즈
+    // 형식을, 눈금에 tickmarksPriceFormatter 를 쓴다).
+    const tick = (v: number) => `${v.toFixed(1)}%`
     const fmt = compact
       ? { type: 'custom' as const, minMove: 0.01, formatter: (v: number) => `${v.toFixed(Math.abs(v) >= 10 ? 0 : 1)}%` }
-      : { type: 'custom' as const, minMove: 0.01, formatter: (v: number) => `${v.toFixed(1)}%` }
+      : { type: 'custom' as const, minMove: 0.01, formatter: (v: number) => pctText(v, 2) }
+    const firstDate = points[0].date
     const chart: IChartApi = createChart(host, {
       autoSize: true,
       layout: { background: { type: ColorType.Solid, color: light ? '#f6f8fb' : '#0b0f1a' }, textColor: '#64748b', fontSize: compact ? 10 : 11 },
-      localization: { locale: 'ko-KR' },
+      localization: {
+        locale: 'ko-KR', dateFormat: 'yyyy-MM-dd',
+        ...(compact ? {} : { tickmarksPriceFormatter: (vs: number[]) => vs.map(tick) }),
+      },
       grid: { vertLines: { visible: false }, horzLines: { color: light ? '#e3e9f2' : '#111827', style: LineStyle.Dotted } },
       rightPriceScale: { borderVisible: false },
-      timeScale: { borderVisible: false, fixLeftEdge: true, fixRightEdge: true },
-      crosshair: { mode: 0 },
+      timeScale: {
+        borderVisible: false, fixLeftEdge: true, fixRightEdge: true,
+        tickMarkFormatter: (t: Time, type: TickMarkType) =>
+          (type === TickMarkType.DayOfMonth ? firstDayTickLabel(t, firstDate) : null),
+      },
+      crosshair: { mode: CrosshairMode.Magnet },
       // 세로 스와이프는 페이지 스크롤로 — 휴대폰에서 그래프 위에서도 화면이 내려가야 한다.
       handleScroll: { vertTouchDrag: false },
     })
@@ -144,7 +159,7 @@ export default function HoldingReturnChart({
 
     const hasValue = new Set(points.filter(p => p.return_pct != null && Number.isFinite(p.return_pct)).map(p => p.date))
     const markers: SeriesMarker<Time>[] = days.filter(d => hasValue.has(d)).map(d => ({
-      time: d as Time, position: 'inBar', shape: 'circle', size: 1, color: KIND_COLOR[tradeDayKind(byDay.get(d)!)],
+      time: d as Time, position: 'inBar', shape: 'circle', size: 1, color: TRADE_DAY_COLOR[tradeDayKind(byDay.get(d)!)],
     }))
     // 마지막 점이 시간외 **체결가**면 그 점에 '시간외 가격' (운영자 결정 O-3). 서버가 값의 출처로 정한다.
     const lastPt = points[points.length - 1]
@@ -196,9 +211,23 @@ export default function HoldingReturnChart({
       return h
     }
     const hide = () => { const el = tipRef.current; if (el) el.style.display = 'none' }
-    /** 커서·손가락 x 근처의 거래일이 있으면 그날, 없으면 커서가 가리키는 날. */
-    const pick = (time: Time | undefined, x: number, tol: number) =>
-      nearestTradeDay(x, lines.coordinates(), tol) ?? (time != null ? String(time) : null)
+    /** 지금 화면의 봉 간격(px) — 확대·이동·기간 칩에 따라 바뀐다. 옵션의 barSpacing 은 fitContent·확대를
+     *  따라가지 않아(5.2.1) 좌표로 잰다. */
+    const barPx = () => {
+      const ts = chart.timeScale()
+      const a = ts.logicalToCoordinate(0 as Logical), b = ts.logicalToCoordinate(1 as Logical)
+      return a != null && b != null ? Math.abs(b - a) : null
+    }
+    /** 커서·손가락 x 근처(`snapTolerance`)의 거래일이 있으면 그날, 없으면 커서가 가리키는 날. */
+    const pick = (time: Time | undefined, x: number, touch: boolean) =>
+      nearestTradeDay(x, lines.coordinates(), snapTolerance(barPx(), touch)) ?? (time != null ? String(time) : null)
+    // 값이 없는 날(보유 0)은 선에 붙을 점이 없어 가로선이 마우스 높이로 돌아간다 — 그날은 가로선·축 글자를 숨긴다.
+    let horzOn = true
+    const setHorz = (on: boolean) => {
+      if (on === horzOn) return
+      horzOn = on
+      chart.applyOptions({ crosshair: { horzLine: { visible: on, labelVisible: on } } })
+    }
     const place = (el: HTMLDivElement, x: number, y: number) => {
       const W = host.clientWidth, H = host.clientHeight
       const tw = el.offsetWidth, th = el.offsetHeight
@@ -226,7 +255,9 @@ export default function HoldingReturnChart({
     const onMove = (p: MouseEventParams<Time>) => {
       if (compact) return   // 휴대폰은 톡(onTap)으로만 — 끌어서 옮기는 손가락이 툴팁을 흔들지 않게
       if (!p.point || p.time == null) { hide(); return }
-      show(pick(p.time, p.point.x, 6), p.point.x, p.point.y)
+      const day = pick(p.time, p.point.x, false)
+      setHorz(day != null && hasValue.has(day))
+      show(day, p.point.x, p.point.y)
     }
     chart.subscribeCrosshairMove(onMove)
     // 휴대폰: 한 번 톡 치면 그날(근처에 거래일이 있으면 그 거래일)에 십자선을 세우고 툴팁을 보인다.
@@ -235,7 +266,7 @@ export default function HoldingReturnChart({
     const onTap = (p: MouseEventParams<Time>) => {
       if (!compact) return
       if (!p.point) { hide(); tapped = null; return }
-      const day = pick(p.time, p.point.x, 16)
+      const day = pick(p.time, p.point.x, true)
       if (!day || day === tapped) { hide(); tapped = null; chart.clearCrosshairPosition(); return }
       tapped = day
       const v = byDate.get(day)?.return_pct

@@ -136,6 +136,15 @@ describe('확인창 문장', () => {
       + '· 삼성전자 ₩60,000 — 2026-11-20 종가 ₩71,900 보다 16.6% 낮음\n\n'
       + '이대로 등록할까요?')
   })
+  test('등록 마법사 — 같은 종목을 다른 날 나눠 산 줄들은 줄마다 묻고, 거래 N건으로 센다', () => {
+    const a = D.checkTradePrice('BUY', 250000, kr(196500, { date_requested: '2026-04-07', date_used: '2026-04-07' }), '삼성전자')
+    const b = D.checkTradePrice('BUY', 200000, kr(260680, { date_requested: '2026-05-06', date_used: '2026-05-06' }), '삼성전자')
+    assert.equal(D.priceWarnMessage([a, b], '이대로 등록할까요?'),
+      '매수가가 그날 종가와 10% 이상 다른 거래가 2건 있습니다.\n\n'
+      + '· 삼성전자 ₩250,000 — 2026-04-07 종가 ₩196,500 보다 27.2% 높음\n'
+      + '· 삼성전자 ₩200,000 — 2026-05-06 종가 ₩260,680 보다 23.3% 낮음\n\n'
+      + '이대로 등록할까요?')
+  })
   test('넘지 않으면 확인할 거래가 없다', () => {
     assert.equal(D.checkTradePrice('BUY', 230, us(220)), null)
     assert.equal(D.priceWarnMessage([], '이대로 기록할까요?'), '')

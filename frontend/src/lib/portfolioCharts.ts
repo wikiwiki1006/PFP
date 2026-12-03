@@ -132,6 +132,55 @@ export function tradeDayKind(list: readonly EquityCurveTrade[]): 'buy' | 'sell' 
   return b && s ? 'both' : s ? 'sell' : 'buy'
 }
 
+/** 거래한 날 점의 색 — 매수만 초록 · 매도만 빨강 · 같은 날 둘 다 주황. 그래프의 점과 범례가 **이 값 하나**를 쓴다
+ *  (예전에는 그래프에만 주황이 있고 범례는 매수·매도 둘뿐이었다 — 시나리오 검증 US3-4). */
+export const TRADE_DAY_COLOR: Record<ReturnType<typeof tradeDayKind>, string> = {
+  buy: '#10b981', sell: '#ef4444', both: '#f59e0b',
+}
+
+/** 범례 항목 — `tradeDayKind` 가 낼 수 있는 종류 전부, 이 순서로. */
+export const TRADE_DAY_LEGEND: { kind: ReturnType<typeof tradeDayKind>; label: string; title: string }[] = [
+  { kind: 'buy', label: '매수', title: '매수만 있었던 날' },
+  { kind: 'sell', label: '매도', title: '매도만 있었던 날' },
+  { kind: 'both', label: '매수·매도', title: '같은 날 매수와 매도가 함께 있었던 날' },
+]
+
+/**
+ * 거래일 흡착 허용치(px) — 커서·손가락이 점선에서 이만큼 안이면 그 거래일의 툴팁을 보인다.
+ *
+ * 예전에는 고정 ±6px(마우스)·±16px(톡)이었다. 전체 기간처럼 봉이 촘촘하면(1440 에서 봉 4.3px · 휴대폰 1.8px)
+ * 6px 은 한 봉을 넘어, 십자선의 날짜는 06-18 인데 툴팁은 06-22 였다. 휴대폰 16px 은 9봉이라 전체 기간에서
+ * 거래가 없는 날은 톡으로 볼 수 없었다 (시나리오 검증 US3-5).
+ *  · 마우스: 봉 간격의 **절반**을 넘지 않는다 — 흡착은 그 거래일 자기 칸 안에서만 일어나므로 십자선의 날짜와
+ *    툴팁의 날짜가 언제나 같다.
+ *  · 톡: 봉 1.5칸까지 — 손가락은 커서보다 무디다. 톡은 십자선을 고른 날로 옮기므로(setCrosshairPosition)
+ *    십자선과 툴팁이 어긋나지 않고, 두 칸 이상 떨어진 날은 그날 값을 볼 수 있다.
+ * `barPx` 는 지금 화면의 봉 간격(px) — 모르면(null·0·NaN) 예전 고정값.
+ */
+export function snapTolerance(barPx: number | null | undefined, touch: boolean): number {
+  const cap = touch ? 16 : 6
+  if (barPx == null || !Number.isFinite(barPx) || barPx <= 0) return cap
+  return Math.min(cap, touch ? barPx * 1.5 : barPx / 2)
+}
+
+/**
+ * 가로축 첫 눈금 — 그래프 첫 날이 '날' 눈금(라이브러리 기본 '6일')으로 찍히면 '4월 6일' 처럼 달을 붙인다.
+ * 첫 날이 달 중간이면 그 달 이름이 축에 한 번도 나오지 않아 '6일 · 5월 · 6월 …' 로 읽혔다 (US3-6 · KR F6).
+ * 첫 날이 아니면 null — 라이브러리 기본 글자를 그대로 쓴다. `time` 은 setData 에 넘긴 'YYYY-MM-DD' 문자열이
+ * 오지만, 영업일 객체({year, month, day})로 와도 같은 날로 읽는다.
+ */
+export function firstDayTickLabel(time: unknown, firstDate: string): string | null {
+  let s: string | null = null
+  if (typeof time === 'string') s = time.slice(0, 10)
+  else if (time && typeof time === 'object' && 'year' in time && 'month' in time && 'day' in time) {
+    const t = time as { year: number; month: number; day: number }
+    s = `${t.year}-${String(t.month).padStart(2, '0')}-${String(t.day).padStart(2, '0')}`
+  }
+  if (!s || s !== firstDate.slice(0, 10)) return null
+  const [, m, d] = s.split('-').map(Number)
+  return `${m}월 ${d}일`
+}
+
 /** 커서 x 에서 가장 가까운 거래일 — `tolerance` 픽셀 안에 있을 때만. 점선 '근처' 의 판정.
  *  같은 거리면 앞(이른) 날을 고른다. 좌표를 모르는 날(화면 밖)은 null 로 들어온다. */
 export function nearestTradeDay(
