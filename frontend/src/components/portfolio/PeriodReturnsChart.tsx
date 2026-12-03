@@ -12,8 +12,9 @@
  *     가로 스크롤로 두면 세로축이 같이 밀려 값을 읽을 기준이 사라진다.
  *   · 마우스를 올리면 그 기간의 세 값(툴팁) + 그 기간 **종목별** 수익률(그 종목만 떼어 잰 시간가중)·기여도·
  *     '일부 기간'(기간 중에 사거나 다 판 종목) — `periodTickerLines`, 길면 상위 N 줄 + '외 k종목' (2026-12-04).
- *     휴대폰은 막대 묶음을 톡 치면 차트 위 고정 칸에 같은 내용 — 처음에는 가장 최근 기간. 손가락 밑 툴팁은 손에 가리고, 터치 뒤 따라오는 mouseleave 에
- *     바로 닫혔다 (실측, 크롬 터치 에뮬레이션).
+ *     휴대폰은 막대 묶음을 톡 치면 **차트 아래 칸**(`ChartDetailPanel`)에 같은 내용 — 종목은 전부. 같은 막대를 다시
+ *     톡 치거나 × 로 닫는다. 톡 하기 전에는 칸이 없다 (2026-12-04 — 예전에는 차트 위에 늘 떠 있는 고정 칸이었다).
+ *     손가락 밑 툴팁은 손에 가리고, 터치 뒤 따라오는 mouseleave 에 바로 닫혔다 (실측, 크롬 터치 에뮬레이션).
  *   · 처음 보일 때 한 번 막대가 0 에서 자란다 (도넛과 같은 규칙 — 움직임 줄이기면 처음부터 다 그린다).
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -29,6 +30,7 @@ import {
 } from '@/lib/portfolioCharts'
 import type { Market } from '@/lib/market'
 import type { PeriodReturns } from '@/types'
+import ChartDetailPanel from './ChartDetailPanel'
 
 type Props = {
   data: PeriodReturns
@@ -41,10 +43,10 @@ type Props = {
   height?: number
 }
 
-/** 그 기간 종목별 줄 — 툴팁(데스크탑, 늘 어두운 바탕 → 색을 직접)과 고정 칸(휴대폰, 페이지 바탕 → 테마가
+/** 그 기간 종목별 줄 — 툴팁(데스크탑, 늘 어두운 바탕 → 색을 직접)과 아래 칸(휴대폰, 페이지 바탕 → 테마가
  *  바꾸는 클래스 색)이 같이 쓴다. */
 function TickerRows({ row, market, nameOf, limit, theme, panel = false }: {
-  row: PeriodBarRow; market: Market; nameOf: (t: string) => string; limit: number; theme: 'light' | 'dark'
+  row: PeriodBarRow; market: Market; nameOf: (t: string) => string; limit?: number; theme: 'light' | 'dark'
   panel?: boolean
 }) {
   const { lines, more } = periodTickerLines(row.tickers, market, nameOf, limit)
@@ -78,7 +80,7 @@ export default function PeriodReturnsChart({ data, market, nameOf, theme, compac
   const pageSize = compact ? 6 : 12
   // 0 = 최근 쪽. 간격·시장이 바뀌면 부모가 key 로 새로 만들어 0 부터 (같은 간격의 재조회는 쪽을 지킨다).
   const [page, setPage] = useState(0)
-  // 휴대폰: 톡 친 막대 묶음 (보이는 쪽 안의 순번). null = 가장 최근 칸.
+  // 휴대폰: 톡 친 막대 묶음 (보이는 쪽 안의 순번). null = 아래 칸 닫힘.
   const [tapIdx, setTapIdx] = useState<number | null>(null)
   const turn = (d: number) => { setPage(p => Math.max(0, p + d)); setTapIdx(null) }
   const win = periodPage(rows.length, pageSize, page)
@@ -104,7 +106,7 @@ export default function PeriodReturnsChart({ data, market, nameOf, theme, compac
   }, [grow])
 
   const firstLabel = shown[0]?.label, lastLabel = shown[shown.length - 1]?.label
-  const picked = compact ? shown[tapIdx != null && tapIdx < shown.length ? tapIdx : shown.length - 1] : undefined
+  const picked = compact && tapIdx != null ? shown[tapIdx] : undefined
 
   // 축 글자 — 기간 이름, 진행 중이면 그 아래 한 줄.
   const Tick = ({ x, y, payload }: { x?: number; y?: number; payload?: { value: string } }) => {
@@ -169,29 +171,13 @@ export default function PeriodReturnsChart({ data, market, nameOf, theme, compac
           </span>
         ))}
       </div>
-      {/* 휴대폰: 고른 기간(처음에는 최근)의 세 값 — 막대 묶음을 톡 치면 바뀐다 */}
-      {picked && (
-        <div data-testid="period-picked" className="mx-1 mb-1 rounded border border-[#1e2d40] px-2.5 py-1.5">
-          <div className="flex flex-nowrap items-baseline justify-between gap-2">
-            <span className="text-[13px] font-bold text-[#e2e8f0] whitespace-nowrap">{picked.label}</span>
-            <span className="min-w-0 truncate text-[11px] text-[#94a3b8]">{periodRangeText(picked)}</span>
-          </div>
-          <div className="mt-0.5 grid grid-cols-[repeat(3,minmax(0,1fr))] gap-1">
-            {periodTooltipLines(picked, bench).map(l => (
-              <div key={l.key} className="min-w-0">
-                <div className="truncate text-[11px] text-[#94a3b8]">{l.name}</div>
-                <div className="font-mono text-[13px] font-bold tabular-nums" style={{ color: toneColor(l.tone, theme) }}>{l.text}</div>
-              </div>
-            ))}
-          </div>
-          <TickerRows row={picked} market={market} nameOf={nameOf} limit={TIP_PERIOD_TICKERS_LIMIT.mobile} theme={theme} panel />
-        </div>
-      )}
       <div style={{ width: '100%', height }}>
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={shown} margin={{ top: 14, right: 8, left: 0, bottom: 4 }}
             onClick={(st: { activeTooltipIndex?: number } | null) => {
-              if (compact && st?.activeTooltipIndex != null) setTapIdx(st.activeTooltipIndex)
+              // 같은 막대를 다시 톡 치면 닫는다.
+              const i = st?.activeTooltipIndex
+              if (compact && i != null) setTapIdx(prev => (prev === i ? null : i))
             }}
             barCategoryGap={compact ? '18%' : '24%'} barGap={2}>
             <CartesianGrid strokeDasharray="1 6" stroke={grid} vertical={false} />
@@ -244,6 +230,25 @@ export default function PeriodReturnsChart({ data, market, nameOf, theme, compac
             다음<ChevronRight className="h-3.5 w-3.5" />
           </button>
         </div>
+      )}
+      {/* 휴대폰: 톡 친 기간의 세 값 + 종목별 — 차트(와 쪽 넘김) 아래에 펼친다. 쪽 넘김 단추는 차트 바로 밑에 둔다
+          — 칸이 길어도 넘김 단추가 밀려 내려가지 않게. */}
+      {picked && (
+        <ChartDetailPanel testId="period-picked" onClose={() => setTapIdx(null)}
+          title={<>
+            <span className="text-[13px] font-bold text-[#e2e8f0] whitespace-nowrap">{picked.label}</span>
+            <span className="min-w-0 truncate text-[11px] text-[#94a3b8]">{periodRangeText(picked)}</span>
+          </>}>
+          <div className="grid grid-cols-[repeat(3,minmax(0,1fr))] gap-1">
+            {periodTooltipLines(picked, bench).map(l => (
+              <div key={l.key} className="min-w-0">
+                <div className="truncate text-[11px] text-[#94a3b8]">{l.name}</div>
+                <div className="font-mono text-[13px] font-bold tabular-nums" style={{ color: toneColor(l.tone, theme) }}>{l.text}</div>
+              </div>
+            ))}
+          </div>
+          <TickerRows row={picked} market={market} nameOf={nameOf} theme={theme} panel />
+        </ChartDetailPanel>
       )}
     </div>
   )
