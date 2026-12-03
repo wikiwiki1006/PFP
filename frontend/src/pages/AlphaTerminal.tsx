@@ -5,7 +5,7 @@ import ReactMarkdown from 'react-markdown'
 import {
   MessageSquare, RefreshCw,
   Plus, Trash2, Edit3, Check, X, Play, FileText, ChevronRight, ChevronLeft, ChevronDown,
-  Download, History, Search, Briefcase, Newspaper,
+  Download, History, Search, Briefcase, Newspaper, Loader2,
 } from 'lucide-react'
 import {
   getPortfolioMetrics, getEquityCurve, getPeriodReturns, getHoldingsDetail, getSectorWeights,
@@ -86,8 +86,9 @@ import {
 import type {
   EquityCurve, EquityCurveTrade, HoldingDeletePreview, PeriodInterval, PortfolioMetrics,
 } from '@/types'
-import { activeStep, visibleSteps, allStepsReady, isAskableDate, closeSourceLabel, type TradeStep } from '@/lib/tradeEntry'
-import { useCloseFill } from '@/lib/useCloseFill'
+import { activeStep, visibleSteps, allStepsReady, isAskableDate, closeSourceLabel, closeKey, type TradeStep } from '@/lib/tradeEntry'
+import { useCloseFill, useCloseRef } from '@/lib/useCloseFill'
+import { checkTradePrice, priceWarnMessage, PRICE_WARN_TITLE, type PriceWarn } from '@/lib/priceDeviation'
 import { StepSummary, CloseNote, NextButton, STEP_LABEL } from '@/components/portfolio/TradeSteps'
 
 // 표시용 포맷터는 계산 불가를 '—'로 그린다. 0으로 위장하지 않는다.
@@ -471,6 +472,8 @@ function Pill({ label, value, compactValue, color, title, info, className, phone
 }
 
 const TRADE_OPEN_LABEL = '종목 추가 매수/매도'
+/** 직접 친 가격(보유 행 매도 · 거래 수정)의 그날 종가를 못 받았을 때 — 기록 전 가격 확인 없이 기록된다. */
+const CLOSE_REF_FAIL_NOTE = '그날 종가를 불러오지 못했습니다 — 가격을 한 번 더 확인해 주세요'
 
 // ── 휴대폰 입력 화면 ─────────────────────────────────────────────────────────
 // 매수/매도·매도·거래 수정을 휴대폰에서는 **화면 전체**로 연다 (md 이상은 각자 인라인).
@@ -860,6 +863,29 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
     { title: string; message?: string; confirmText?: string; onOk: () => void } | null
   >(null)
 
+  // ── 기록 전 가격 확인 (lib/priceDeviation, 운영자 요청 2026-12-04) ─────────────
+  // 입력한 가격이 그날 종가와 10% 이상 다르면 기록 전에 묻는다. 서버는 막지 않는다 — 확인만.
+  // onOk 는 그 순간의 입력을 그대로 기록하고, onFix 는 가격 칸으로 돌아가 포커스를 준다.
+  type PriceCheck = { warns: PriceWarn[]; ask: string; okText: string; onOk: () => void; onFix: () => void }
+  const [priceCheck, setPriceCheck] = useState<PriceCheck | null>(null)
+  // 답은 한 번만 — Enter(창의 키 처리)와 버튼 click 이 겹쳐도 거래가 두 번 기록되지 않게.
+  const priceCheckLive = useRef<PriceCheck | null>(null)
+  const askPriceCheck = (a: PriceCheck) => { priceCheckLive.current = a; setPriceCheck(a) }
+  const answerPriceCheck = (ok: boolean) => {
+    const a = priceCheckLive.current
+    priceCheckLive.current = null
+    setPriceCheck(null)
+    if (a) (ok ? a.onOk : a.onFix)()
+  }
+  // 가격 칸 — '가격 고치기' 가 포커스를 줄 곳. 인라인(데스크탑)과 휴대폰 입력 화면이 따로 있다.
+  const sellPriceRef = useRef<HTMLInputElement>(null)
+  const sellPriceRefMobile = useRef<HTMLInputElement>(null)
+  const editPriceRef = useRef<HTMLInputElement>(null)
+  const editPriceRefMobile = useRef<HTMLInputElement>(null)
+  /** 확인창을 닫은 뒤 가격 칸에 포커스 — 닫히는 창의 버튼이 포커스를 가져가지 않게 한 박자 뒤에. */
+  const focusLater = (r: React.RefObject<HTMLInputElement>) =>
+    setTimeout(() => { r.current?.focus(); r.current?.select?.() }, 0)
+
   // ── 보유 표 정렬 (ISSUES P-17) ─────────────────────────────────────────
   const [sort, setSort] = useState<{ key: HoldingSortKey; dir: SortDir } | null>(null)
   // 이름은 오름차순, 숫자는 큰 것부터가 첫 클릭. 같은 열을 다시 누르면 뒤집고, 한 번 더 누르면 해제.
@@ -1077,6 +1103,22 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
     onSuccess: () => { setSellTicker(null); _invalidateAll() },
     onError: (e: any) => setAlertMsg(errorText(e)),
   })
+  // 보유 행 '매도' — 매도가는 직접 친다(자동 입력 없음). 그날 종가는 기록 전 가격 확인에만 쓴다.
+  const sellClose = useCloseRef(sellTicker ?? '', sellVals.date, todayStr)
+  /** 보유 행 매도 기록 — 데스크탑 인라인과 휴대폰 화면이 같이 쓴다. 종가와 10% 이상 다르면 먼저 묻는다. */
+  const submitSell = () => {
+    const v = sellValsRef.current
+    const t = sellTicker
+    if (!(t && v.q > 0 && v.price > 0) || sellMut.isPending || sellClose.loading) return
+    const go = () => sellMut.mutate({ ticker: t, q: v.q, price: v.price, date: v.date })
+    const w = sellClose.key === closeKey(t, v.date, todayStr)
+      ? checkTradePrice('SELL', v.price, sellClose.answer) : null
+    if (!w) { go(); return }
+    askPriceCheck({
+      warns: [w], ask: '이대로 기록할까요?', okText: '이대로 기록', onOk: go,
+      onFix: () => focusLater(isMobile ? sellPriceRefMobile : sellPriceRef),
+    })
+  }
   const updateTradeMut = useMutation({
     mutationFn: ({ id, ticker, type, vals }: any) => updateTrade(id, {
       date: vals.date, ticker, type, q: vals.q, price: vals.price, memo: vals.memo,
@@ -1359,6 +1401,26 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
     onOk: () => deleteTradeMut.mutate(t.id),
   })
   const editingTrade = editTradeId == null ? null : trades.find((t: any) => t.id === editTradeId) ?? null
+  // 거래 ✎ 수정도 같은 가격 확인을 받는다 — 단, 가격이나 날짜를 바꿨을 때만 (메모만 고치는데
+  // 원래부터 종가와 먼 거래라고 묻지 않는다). 매수·매도 거래만 (정정 ADJUST 는 고치지 않는다).
+  const editSide = (type: string) => (type === 'SELL' || type === 'SOLD' ? 'SELL' : 'BUY')
+  const editPriced = !!editingTrade && ['BUY', 'SELL', 'ADD', 'SOLD'].includes(editingTrade.type)
+  const editMoved = !!editingTrade && editPriced
+    && (Number(editTradeVals.price) !== Number(editingTrade.price || 0) || editTradeVals.date !== editingTrade.date)
+  const editClose = useCloseRef(editMoved ? editingTrade.ticker : '', editTradeVals.date, todayStr)
+  /** 거래 수정 저장 — 데스크탑 표 행과 휴대폰 화면이 같이 쓴다. 종가와 10% 이상 다르면 먼저 묻는다. */
+  const saveTradeEdit = (t: any) => {
+    if (updateTradeMut.isPending || editClose.loading) return
+    const vals = editTradeVals
+    const go = () => updateTradeMut.mutate({ id: t.id, ticker: t.ticker, type: t.type, vals })
+    const w = editMoved && editClose.key === closeKey(t.ticker, vals.date, todayStr)
+      ? checkTradePrice(editSide(t.type), vals.price, editClose.answer) : null
+    if (!w) { go(); return }
+    askPriceCheck({
+      warns: [w], ask: '이대로 저장할까요?', okText: '이대로 저장', onOk: go,
+      onFix: () => focusLater(isMobile ? editPriceRefMobile : editPriceRef),
+    })
+  }
 
   // 보유 표의 행 — 머리글을 눌렀으면 그 순서로 (값 없음은 늘 맨 아래).
   const stockRows: any[] = holdQ.data || []
@@ -1370,8 +1432,25 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
   // 예전에는 onPointerDown 으로 보냈다(종목 칸 blur 보다 먼저 발화하려고). 터치에서는 스크롤하려고
   // 버튼 위에서 시작한 손가락이 그대로 거래를 보냈다 (모바일 감사 T-06). 이제 onClick 으로 보내고,
   // blur 경주는 onMouseDown 의 preventDefault 로 막는다 — 누르는 동안 종목 칸이 포커스를 잃지 않는다.
-  const canSubmitTrade = !!form.ticker && !!form.q && !!form.price && !tradeMut.isPending
-  const submitTrade = () => { if (canSubmitTrade) tradeMut.mutate(form) }
+  // 그날 종가를 받는 중에는 기다린다 — 받기 전에 기록하면 가격 확인(아래)이 조용히 빠진다.
+  const canSubmitTrade = !!form.ticker && !!form.q && !!form.price && !tradeMut.isPending && !closeFill.loading
+  /** 기록 전에 가격이 그날 종가와 10% 이상 다르면 묻는다 (lib/priceDeviation). 종가를 모르면(조회 실패)
+   *  묻지 않고 기록한다 — 그 사실은 단가 단계의 안내 줄(closeFailNote)이 이미 말했다. */
+  const submitTrade = () => {
+    if (!canSubmitTrade) return
+    const f = form
+    const w = checkTradePrice(f.type, f.price, closeFill.answer)
+    if (!w) { tradeMut.mutate(f); return }
+    askPriceCheck({
+      warns: [w], ask: '이대로 기록할까요?', okText: '이대로 기록',
+      onOk: () => tradeMut.mutate(f),
+      // 단가 단계를 다시 연다 — 새로 그린 칸이 포커스를 받고(autoFocus) 값이 선택된다.
+      onFix: () => editTradeStep('price'),
+    })
+  }
+  const tradeSubmitLabel = tradeMut.isPending ? '기록 중…'
+    : closeFill.loading && !!form.q ? '종가 확인 중…'
+    : form.type === 'SELL' ? '매도 기록' : '매수 기록'
 
   const renderTickerInput = (inMobilePopup: boolean) => (
         <div className={cn('relative', inMobilePopup && 'w-full')}>
@@ -1529,7 +1608,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           onClick={submitTrade}
           disabled={!canSubmitTrade}
           className="btn-primary h-11 w-full text-[15px]">
-          {tradeMut.isPending ? '기록 중…' : form.type === 'SELL' ? '매도 기록' : '매수 기록'}
+          {tradeSubmitLabel}
         </button>
       </>
     ) : (
@@ -1543,7 +1622,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           onClick={submitTrade}
           disabled={!canSubmitTrade}
           className="btn-primary whitespace-nowrap px-3 py-1.5 text-sm">
-          {tradeMut.isPending ? '기록 중…' : form.type === 'SELL' ? '매도 기록' : '매수 기록'}
+          {tradeSubmitLabel}
         </button>
       </span>
     )
@@ -1994,24 +2073,23 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                             className="btn-secondary px-1.5 py-1 text-[10px] font-bold">
                             전량
                           </button>
-                          <input {...amountInputProps(sellVals.price || '', price => setSellVals(v => ({ ...v, price })), mk)}
-                            placeholder="매도가"
+                          <input ref={sellPriceRef} {...amountInputProps(sellVals.price || '', price => setSellVals(v => ({ ...v, price })), mk)}
+                            placeholder="매도가" aria-label="매도가"
                             className="w-28 bg-[#1e2d40] border border-[#334155] text-sm text-[#e2e8f0] rounded px-2 py-1" />
                           <input type="date" value={sellVals.date}
                             onChange={e => setSellVals(v => ({ ...v, date: e.target.value }))}
                             max={todayStr}
                             className="bg-[#1e2d40] border border-[#334155] text-sm text-[#cbd5e1] rounded px-2 py-1 [color-scheme:dark]" />
-                          <button type="button"
-                            onClick={() => {
-                              const v = sellValsRef.current
-                              if (v.q > 0 && v.price > 0 && !sellMut.isPending)
-                                sellMut.mutate({ ticker: h.ticker, q: v.q, price: v.price, date: v.date })
-                            }}
+                          {/* 그날 종가를 받는 동안은 기다린다 — 기록 전 가격 확인(submitSell)이 그 값을 쓴다. */}
+                          <button type="button" data-testid="sell-submit"
+                            onClick={() => submitSell()}
+                            disabled={sellMut.isPending || sellClose.loading}
                             className="btn-primary px-3 py-1 text-[12px]">
-                            {sellMut.isPending ? '…' : '확인'}
+                            {sellMut.isPending || sellClose.loading ? '…' : '확인'}
                           </button>
                           <button type="button" onClick={() => setSellTicker(null)}
                             className="text-[#94a3b8] hover:text-[#cbd5e1] text-[12px]">취소</button>
+                          {sellClose.failed && <CloseNote failed note={CLOSE_REF_FAIL_NOTE} />}
                         </div>
                       </td>
                     </tr>
@@ -2086,7 +2164,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
             </div>
           </SheetField>
           <SheetField label={`매도가 (${sellCur})`}>
-            <input {...amountInputProps(sellVals.price || '', price => setSellVals(v => ({ ...v, price })), sellMk)}
+            <input ref={sellPriceRefMobile} {...amountInputProps(sellVals.price || '', price => setSellVals(v => ({ ...v, price })), sellMk)}
               placeholder="0"
               className={cn(SHEET_INPUT, 'font-mono')} />
           </SheetField>
@@ -2096,19 +2174,15 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
               max={todayStr}
               className={cn(SHEET_INPUT, 'font-mono [color-scheme:dark]')} />
           </SheetField>
+          {sellClose.failed && <CloseNote failed note={CLOSE_REF_FAIL_NOTE} className="-mt-1" />}
           <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2 pt-1">
             <button type="button" onClick={() => setSellTicker(null)}
               className="btn-secondary h-11 text-[14px]">취소</button>
-            <button type="button"
-              onClick={() => {
-                const v = sellValsRef.current
-                const t = sellTicker
-                if (t && v.q > 0 && v.price > 0 && !sellMut.isPending)
-                  sellMut.mutate({ ticker: t, q: v.q, price: v.price, date: v.date })
-              }}
-              disabled={sellMut.isPending || !(sellVals.q > 0) || !(sellVals.price > 0)}
+            <button type="button" data-testid="sell-submit-mobile"
+              onClick={() => submitSell()}
+              disabled={sellMut.isPending || sellClose.loading || !(sellVals.q > 0) || !(sellVals.price > 0)}
               className="btn-primary h-11 text-[14px]">
-              {sellMut.isPending ? '처리 중…' : '매도 기록'}
+              {sellMut.isPending ? '처리 중…' : sellClose.loading ? '종가 확인 중…' : '매도 기록'}
             </button>
           </div>
         </MobileSheet>
@@ -2190,10 +2264,11 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                       className={cn(SHEET_INPUT, 'font-mono')} />
                   </SheetField>
                   <SheetField label={`가격 (${tmk === 'KR' ? 'KRW' : 'USD'})`}>
-                    <input {...amountInputProps(editTradeVals.price, price => setEditTradeVals(v => ({ ...v, price })), tmk)}
+                    <input ref={editPriceRefMobile} {...amountInputProps(editTradeVals.price, price => setEditTradeVals(v => ({ ...v, price })), tmk)}
                       className={cn(SHEET_INPUT, 'font-mono')} />
                   </SheetField>
                 </div>
+                {editClose.failed && <CloseNote failed note={CLOSE_REF_FAIL_NOTE} className="-mt-1" />}
                 <SheetField label="메모">
                   <input value={editTradeVals.memo}
                     onChange={e => setEditTradeVals(v => ({ ...v, memo: e.target.value }))}
@@ -2205,11 +2280,11 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                 <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2 pt-1">
                   <button type="button" onClick={() => setEditTradeId(null)}
                     className="btn-secondary h-11 text-[14px]">취소</button>
-                  <button type="button"
-                    onClick={() => updateTradeMut.mutate({ id: t.id, ticker: t.ticker, type: t.type, vals: editTradeVals })}
-                    disabled={updateTradeMut.isPending}
+                  <button type="button" data-testid="trade-edit-save-mobile"
+                    onClick={() => saveTradeEdit(t)}
+                    disabled={updateTradeMut.isPending || editClose.loading}
                     className="btn-primary h-11 text-[14px]">
-                    {updateTradeMut.isPending ? '저장 중…' : '저장'}
+                    {updateTradeMut.isPending ? '저장 중…' : editClose.loading ? '종가 확인 중…' : '저장'}
                   </button>
                 </div>
               </MobileSheet>
@@ -2247,8 +2322,13 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           className="w-14 bg-[#1e2d40] border border-[#334155] text-[12px] text-[#e2e8f0] rounded px-1 py-1" />
                       </td>
                       <td className="py-1.5 px-2">
-                        <input {...amountInputProps(editTradeVals.price, price => setEditTradeVals(v => ({ ...v, price })), moneyMarketOf(t.ticker, tradeMarket))}
+                        <input ref={editPriceRef} {...amountInputProps(editTradeVals.price, price => setEditTradeVals(v => ({ ...v, price })), moneyMarketOf(t.ticker, tradeMarket))}
+                          aria-label="가격"
                           className="w-18 bg-[#1e2d40] border border-[#334155] text-[12px] text-[#e2e8f0] rounded px-1 py-1" />
+                        {/* 좁은 칸이라 짧게 — 전체 문장은 title 로 */}
+                        {editClose.failed && (
+                          <p className="mt-0.5 whitespace-nowrap text-[10px] text-[#f59e0b]" title={CLOSE_REF_FAIL_NOTE}>종가 확인 못 함</p>
+                        )}
                       </td>
                       <td className="py-1.5 px-2">
                         <input value={editTradeVals.memo}
@@ -2257,11 +2337,13 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                       </td>
                       <td className="py-1.5 px-2">
                         <div className="flex gap-1.5">
-                          <button
+                          <button data-testid="trade-edit-save"
                             onMouseDown={e => e.preventDefault()}
-                            onClick={() => updateTradeMut.mutate({ id: t.id, ticker: t.ticker, type: t.type, vals: editTradeVals })}
-                            className="text-[#10b981] hover:text-[#34d399]">
-                            <Check className="w-3.5 h-3.5" />
+                            onClick={() => saveTradeEdit(t)}
+                            disabled={updateTradeMut.isPending || editClose.loading}
+                            title={editClose.loading ? '그날 종가 확인 중…' : '저장'} aria-label="저장"
+                            className="text-[#10b981] hover:text-[#34d399] disabled:opacity-40">
+                            {editClose.loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
                           </button>
                           <button
                             onMouseDown={e => e.preventDefault()}
@@ -2332,6 +2414,19 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           </button>
         </div>
       )}
+
+      {/* 기록 전 가격 확인 — 휴대폰 입력 화면(MobileSheet, 같은 z) 위에 떠야 해서 그것들 **뒤에** 그린다.
+          Esc·바깥 누름도 '가격 고치기' 와 같다 (기록하지 않는다). */}
+      <ConfirmDialog
+        open={!!priceCheck}
+        tone="warn"
+        title={PRICE_WARN_TITLE}
+        message={priceCheck ? priceWarnMessage(priceCheck.warns, priceCheck.ask) : ''}
+        confirmText={priceCheck?.okText ?? '이대로 기록'}
+        cancelText="가격 고치기"
+        onConfirm={() => answerPriceCheck(true)}
+        onCancel={() => answerPriceCheck(false)}
+      />
     </div>
   )
 }
