@@ -176,6 +176,7 @@ export default function UserMenu() {
         title="정말 탈퇴하시겠습니까?"
         message={'보유 종목, 거래 이력, 생성한 리포트가 모두 삭제됩니다.\n삭제된 데이터는 되돌릴 수 없습니다.'}
         confirmText="탈퇴하기"
+        requireText="탈퇴"
         onConfirm={() => { setConfirm(null); void withdraw() }}
         onCancel={() => setConfirm(null)}
       />

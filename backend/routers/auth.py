@@ -36,6 +36,7 @@ from backend.db import users_repo
 from backend.routers._errors import hidden_http_error
 from backend.services.auth import (
     current_user, verified_user, init_firebase, is_registered, forget_registration,
+    forget_verified_tokens,
     _IS_MANAGED_RUNTIME, _LOCAL_MAY_DELETE_AUTH, _USING_AUTH_EMULATOR,
 )
 from backend.services.credentials import (
@@ -259,6 +260,9 @@ def delete_me(user: dict = Depends(current_user)):
         # 결과' 라고 부르는 바로 그 상태다.
         logger.error(f"Firebase 계정 삭제 실패 {uid}: {e}")
         raise HTTPException(status_code=503, detail=_WITHDRAW_FAILED)
+    # 인증 계정이 사라졌다 — 이 uid 의 폐기 확인 기억(최대 60초)을 바로 지운다. DB 삭제를
+    # 다시 시도하는 동안에도 같은 토큰이 캐시로 통과하지 않게, forget_registration 보다 먼저.
+    forget_verified_tokens(uid)
 
     # ② 짧게 다시 시도한다. 'error' 가 없는 deleted=False 는 행이 원래 없었다는 뜻(성공)이다.
     result = users_repo.delete_user(uid)

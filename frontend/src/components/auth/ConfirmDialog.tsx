@@ -6,8 +6,9 @@
  * 브라우저 기본 confirm() 은 앱과 생김새가 따로 놀고 문구도 꾸밀 수 없어
  * 직접 만든다. 되돌릴 수 없는 동작(탈퇴)에는 tone="danger" 를 준다.
  */
-import { useEffect, useRef } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { AlertTriangle, CheckCircle2, LogOut } from 'lucide-react'
+import { confirmPhraseMatches, enterMayConfirm, objectParticle } from '@/lib/confirmPhrase'
 
 // warn — 되돌릴 수 있지만 한 번 더 볼 만한 입력 (거래 가격이 그날 종가와 많이 다름). 주황 경고 아이콘 + 주요 버튼.
 type Tone = 'default' | 'danger' | 'success' | 'warn'
@@ -23,6 +24,9 @@ interface Props {
   alert?: boolean
   /** 본문이 목록이면 'left' — 가운데 정렬된 목록은 줄머리가 들쭉날쭉하다. 휴대폰은 늘 왼쪽이다. */
   align?: 'center' | 'left'
+  /** 주면 이 글자를 그대로 입력해야 확인 버튼이 열린다 (되돌릴 수 없는 동작 — 회원 탈퇴).
+   *  Enter 도 글자가 맞을 때만 확인한다. 창을 닫으면 입력은 비워진다. */
+  requireText?: string
   onConfirm: () => void
   onCancel: () => void
 }
@@ -57,8 +61,14 @@ const labelFit = (label: string) =>
 
 export default function ConfirmDialog({
   open, title, message, confirmText = '확인', cancelText = '취소',
-  tone = 'default', alert = false, align = 'center', onConfirm, onCancel,
+  tone = 'default', alert = false, align = 'center', requireText, onConfirm, onCancel,
 }: Props) {
+  const [typed, setTyped] = useState('')
+  const inputId = useId()
+  // 닫히면 비운다 — 다음에 열 때 지난번 입력으로 버튼이 이미 열려 있으면 안 된다.
+  useEffect(() => { if (!open) setTyped('') }, [open])
+  const ready = confirmPhraseMatches(typed, requireText)
+
   // 창을 **연** 키는 받지 않는다. 입력칸의 Enter 가 창을 열면(거래 기록 전 가격 확인), React 18 은
   // 그 키로 생긴 렌더의 효과를 이벤트가 window 까지 올라오기 전에 돌려 — 막 단 아래 처리기가 같은
   // Enter 를 받아 곧바로 '확인' 했다 (실측 2026-12-04: 확인창이 보이지도 않고 기록 요청이 나갔다).
@@ -70,11 +80,12 @@ export default function ConfirmDialog({
     const onKey = (e: KeyboardEvent) => {
       if (e.timeStamp <= openedAt.current) return
       if (e.key === 'Escape') onCancel()
-      if (e.key === 'Enter') onConfirm()
+      // 글자 확인이 걸린 창은 맞을 때만, 한글 조합을 확정하는 Enter 는 빼고.
+      if (e.key === 'Enter' && enterMayConfirm(typed, requireText, e.isComposing)) onConfirm()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, onCancel, onConfirm])
+  }, [open, onCancel, onConfirm, typed, requireText])
 
   if (!open) return null
 
@@ -106,6 +117,31 @@ export default function ConfirmDialog({
           )}
         </div>
 
+        {/* 글자 입력 확인. 휴대폰: 16px 글자(iOS 가 작은 입력칸에 들어가며 화면을 확대한다) · 자동 대문자·
+            자동 고침·맞춤법 끔 · 44px 높이. 색은 기존 입력칸과 같은 클래스라 라이트 테마가 따라온다. */}
+        {requireText && (
+          <div className="mt-4 text-left">
+            <label htmlFor={inputId} className="block break-keep text-sm text-[#94a3b8]">
+              확인을 위해 <strong className="font-semibold text-[#e2e8f0]">{requireText}</strong>
+              {objectParticle(requireText)} 입력해 주세요.
+            </label>
+            <input
+              id={inputId}
+              value={typed}
+              onChange={(e) => setTyped(e.target.value)}
+              autoFocus
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              enterKeyHint="done"
+              placeholder={requireText}
+              aria-invalid={typed !== '' && !ready}
+              className="mt-2 min-h-[44px] w-full rounded-lg border border-[#1e2d40] bg-[#0d1526] px-3 py-2.5 text-base text-[#e2e8f0] placeholder:text-[#374151] outline-none transition focus:border-[#ef4444] focus:ring-1 focus:ring-[#ef4444]/40 md:text-sm"
+            />
+          </div>
+        )}
+
         {/* 두 버튼은 글자가 한 줄에 들어가면 나란히, 안 들어가면 위아래로 쌓는다(wrap-reverse —
             확인이 위, 취소가 아래). 글자는 줄바꿈하지 않는다 — 버튼 안에서 '지우고 / 등록' 으로 접혔다.
             `!` 는 mobile.css 의 `main .flex { flex-wrap: wrap }` 보다 앞서기 위해서다
@@ -122,8 +158,9 @@ export default function ConfirmDialog({
             </button>
           )}
           <button
-            onClick={onConfirm}
-            autoFocus
+            onClick={() => { if (ready) onConfirm() }}
+            disabled={!ready}
+            autoFocus={!requireText}
             className={`${CONFIRM_BG[tone]} flex-1 ${labelFit(confirmText)} px-4 py-2.5 text-sm`}
           >
             {confirmText}
