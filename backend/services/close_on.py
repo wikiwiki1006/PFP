@@ -31,9 +31,14 @@ R 은 date_used(앞 종가로 답한 날)가 아니라 **요청일**의 것이�
 `close_split_adjusted` 가 출처 값(지금 단위)이다. 분할 이력을 모르면(`splits` 가 unavailable) 지난날은
 503 — 지금 단위 값을 그날 가격인 양 줄 수 없다 (§2.3).
 
+**스핀오프 전 날짜도 그날의 실제 가격으로** (2026-12-04, `services/splits` docstring '스핀오프'). 출처는
+스핀오프일 전 가격을 남는 비율 f 로 조정해 둔다 (GE 2024-03-28 실제 $175.52 → 출처 $139.99, f = 5000/6269).
+    R = 분할 비율 R ÷ Π f (요청일 **뒤**의 스핀오프)
+`split_ratio` 는 이 합친 R 이다 (주식 수는 스핀오프로 안 바뀌지만, '출처 값 × R = 그날 가격' 이라는 뜻은 같다).
+
 캐시: 확정된 날의 답은 공용 캐시(`close_on:{시장}:{티커}:{날짜}`)에 둔다 — 모두에게 같은
 값이고(§3) 키에 시장이 들어 있다(§2.1). 값은 출처 값(지금 단위)이라 분할이 나면 단위가 바뀐다 —
-분할 이력이 있는 종목은 키 끝에 마지막 분할일(`:s{날짜}`)을 붙여, 새 분할을 알면 새로 받는다.
+분할·스핀오프 이력이 있는 종목은 키 끝에 마지막 분할·스핀오프일(`:s{날짜}`)을 붙여, 새 사건을 알면 새로 받는다.
 확정 전 실시간가는 캐시하지 않는다(`live_quotes` 의 60초 캐시만).
 """
 from __future__ import annotations
@@ -259,7 +264,8 @@ def _md(d: date, today: date) -> str:
 
 
 def _split_ratio(sym: str, day: date, today: date, who: str) -> tuple[float, str]:
-    """(요청일의 분할 누적 비율 R, 마지막 분할일 또는 ''). 오늘은 언제나 1 (뒤의 분할이 없다).
+    """(요청일의 환산 비율 R, 마지막 분할·스핀오프일 또는 ''). 오늘은 언제나 1 (뒤의 사건이 없다).
+    R = 분할 누적 비율 ÷ 그 뒤 스핀오프의 남는 비율 곱 (모듈 docstring '스핀오프').
     분할 이력을 모르면 지난날은 CloseOnError 503 (모듈 docstring)."""
     from backend.services import splits
     if day >= today or not splits.eligible(sym):
@@ -268,8 +274,8 @@ def _split_ratio(sym: str, day: date, today: date, who: str) -> tuple[float, str
     if not info.checked(sym):
         raise CloseOnError(503, f"{who} 분할 이력을 지금 확인하지 못해 {_md(day, today)} 종가를 "
                                 f"그날 가격으로 바꾸지 못했습니다 — 단가를 직접 입력해 주세요")
-    evs = info.events_of(sym)
-    return info.ratio_after(sym, day.isoformat()), (evs[-1][0] if evs else "")
+    d = day.isoformat()
+    return info.ratio_after(sym, d) / info.spin_factor_after(sym, d), info.last_event_date(sym)
 
 
 def close_on(sym: str, day: date, *, label: str = "", now: Optional[datetime] = None) -> dict:

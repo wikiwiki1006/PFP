@@ -254,6 +254,21 @@ export function afterHoursLabel(session: string | null | undefined): { text: str
   }
 }
 
+/** 보유 행 평단 옆 '스핀오프 반영' 표시 (2026-12-04, 서버 `services/splits` docstring '스핀오프').
+ *  스핀오프 전에 산 보유는 스핀오프일에 원가가 남는 비율 f 만큼 줄었다(원가 배분) — 평단이 매수 단가보다
+ *  낮게 보이는 이유를 말한다. 신설 회사 주식은 장부에 넣지 않는다. 서버가 `spinoffs` 를 줄 때만. */
+export function spinoffLabel(h: {
+  spinoffs?: { date: string; factor: number }[] | null
+}): { text: string; title: string } | null {
+  const evs = (h.spinoffs ?? []).filter(e => e && e.date && Number.isFinite(e.factor) && e.factor > 0 && e.factor < 1)
+  if (evs.length === 0) return null
+  const parts = evs.map(e => `${e.date} 원가의 ${(e.factor * 100).toFixed(1)}% 유지`)
+  return {
+    text: '스핀오프 반영',
+    title: `스핀오프 반영 — ${parts.join(' · ')}. 나머지는 신설 회사로 넘어간 가치라 손실이 아니며, 신설 회사 주식은 장부에 넣지 않습니다`,
+  }
+}
+
 /** 보유 행 일변동 칸의 '배당락' 표시 (운영자 결정 2026-11-30). 서버가 그 행의 `as_of` 세션이
  *  배당락일이라고 **측정했을 때만**(`ex_dividend === true`) — 모름(null)·아님(false)은 없다.
  *  행의 등락은 수정 종가(배당 포함 총수익)라 그날은 종목 상세의 체결가 등락과 배당만큼 다르다.

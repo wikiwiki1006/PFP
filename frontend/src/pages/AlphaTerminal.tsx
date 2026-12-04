@@ -83,7 +83,7 @@ import { cancelOutcome, cancelErrorOutcome } from '@/lib/jobCancel'
 import {
   tradeTypeLabel, tradeTypeColor, adjustSummary, fmtQty,
   moneyMarketOf, hasMarketPrice, shownPnlPct, shownChgPct, sortHoldings,
-  deletePreviewMessage, historyNoteText, afterHoursLabel, exDividendLabel,
+  deletePreviewMessage, historyNoteText, afterHoursLabel, exDividendLabel, spinoffLabel,
   HOLDING_SORT_CHOICES, sortChoiceValue, sortFromChoice,
   type HoldingSortKey, type SortDir,
 } from '@/lib/portfolioView'
@@ -1942,6 +1942,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                   const pnlShown = shownPnlPct(h)
                   const chgShown = shownChgPct(h)
                   const exDiv = chgShown != null ? exDividendLabel(h) : null
+                  const spin = spinoffLabel(h)
                   const label = holdingLabel(h)
                   const valueShown = priced || h.price_source === 'cost' ? formatPrice(h.market_value, mk) : NA
                   return (
@@ -1954,6 +1955,9 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                           disabled={!onTickerClick}
                           className="flex-1 min-w-0 min-h-10 text-left">
                           <span className="block text-[15px] font-bold leading-snug text-[#e2e8f0] break-keep [overflow-wrap:anywhere]">{label}</span>
+                          {spin && (
+                            <span title={spin.title} className="badge badge-info mt-0.5 px-1 text-[12px]">{spin.text}</span>
+                          )}
                           <span className="block text-[12px] text-[#94a3b8]"
                             title={h.price_source === 'cost' ? '원가 기준 평가액 (시세 없음)' : undefined}>
                             평가액 <span className="font-mono text-[#cbd5e1]">{valueShown}</span>
@@ -2055,6 +2059,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                   const chgShown = shownChgPct(h)
                   // 배당락일 표시 — 일변동은 수정 종가(배당 포함)라 종목 상세의 체결가 등락과 다를 수 있다.
                   const exDiv = chgShown != null ? exDividendLabel(h) : null
+                  const spin = spinoffLabel(h)
                   return (
                   <React.Fragment key={h.ticker}>
                   <tr aria-busy={deletingTicker === h.ticker || undefined}
@@ -2073,7 +2078,12 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                             </span>
                           </span>
                         </td>
-                        <td className="py-2 px-2.5 font-mono text-[12px] text-[#cbd5e1]">{formatPrice(h.avg_cost, mk)}</td>
+                        <td className="py-2 px-2.5 font-mono text-[12px] text-[#cbd5e1] whitespace-nowrap">
+                          {formatPrice(h.avg_cost, mk)}
+                          {spin && (
+                            <span title={spin.title} className="badge badge-info ml-1.5 px-1 py-px font-sans text-[9px]">{spin.text}</span>
+                          )}
+                        </td>
                         <td className="py-2 px-2.5 font-mono text-[12px] text-[#cbd5e1]">{fmtQty(h.qty)}</td>
                         <td className="py-2 px-2.5 font-mono text-[12px] text-[#cbd5e1] whitespace-nowrap">
                           {priced ? formatPrice(h.current_price, mk) : NA}

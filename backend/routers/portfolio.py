@@ -2086,6 +2086,8 @@ def get_equity_curve(_auth: dict = Depends(current_user), market: str = Depends(
                 '시간외 가격' 으로 표시한다 (O-3, `last_point_session`).
       · price_basis · adjusted_tickers  평가 가격의 단위 (`_ledger_frame`) — 'traded' 면 전부 체결가.
       · split_unavailable  분할 이력을 몰라 환산 없이 계산한 종목 (`services/splits`)
+      · spinoffs  `[{ticker, date, factor}]` 원가 배분한 스핀오프 (있을 때만 — `holdings_returns` docstring
+                '스핀오프'). 스핀오프일 전 점은 실제 체결가로 평가했고 그날 원가가 × factor 로 줄었다.
     trades 의 qty·price·amount 는 사용자가 넣은 그대로(그날 단위)이고, 분할 전 거래는 지금 단위로
     환산해 계산한다 — `split_ratio`·`qty_adjusted`·`price_adjusted` (`holdings_returns._marker`).
     기준 지수 비교선은 없다 — 비교는 `/period-returns`.
@@ -2113,10 +2115,13 @@ def get_equity_curve(_auth: dict = Depends(current_user), market: str = Depends(
     held = holdings_returns.curve_tickers(book)
     points = holdings_returns.curve_points(book, holdings=True)
     session = _curve_session(points[-1]["date"], holdings, extended, market) if points else None
-    return {"points": points, "trades": holdings_returns.trade_markers(book, names),
-            "holding_tickers": [{"ticker": t, "name": names.get(t, t)} for t in held],
-            "is_empty": False, "as_of": book.as_of, "session": session, **basis,
-            "split_unavailable": list(sb.split_unavailable)}
+    out = {"points": points, "trades": holdings_returns.trade_markers(book, names),
+           "holding_tickers": [{"ticker": t, "name": names.get(t, t)} for t in held],
+           "is_empty": False, "as_of": book.as_of, "session": session, **basis,
+           "split_unavailable": list(sb.split_unavailable)}
+    if book.spinoffs:
+        out["spinoffs"] = [{**s, "name": names.get(s["ticker"], s["ticker"])} for s in book.spinoffs]
+    return out
 
 
 def _curve_session(last_date: str, held, extended: "dict | None", market: str, now=None) -> str:
@@ -2189,7 +2194,8 @@ def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: st
 
     def _load_log():
         return _log
-    holdings = _splits.view(holdings, market, load_trade_log=_load_log).holdings
+    _sv = _splits.view(holdings, market, load_trade_log=_load_log)
+    holdings = _sv.holdings
     tickers = list(holdings)
     # fill=False: 실제 관측치만 담은 희소 프레임.
     # ffill 된 프레임을 쓰면 유령 행이 '마지막 종가'로 잡혀 변동률이 0%가 된다.
@@ -2237,6 +2243,12 @@ def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: st
         # 실시간가가 시간외 체결일 때만 (`live_prices._is_extended_trade`). 장 마감 뒤의
         # 실시간가는 대개 그날 정규장 종가다.
         r["extended_hours"] = bool(r.get("is_live")) and t in ext_hours
+    # 스핀오프 원가 배분을 받은 보유 — 화면의 '스핀오프 반영' 표시 (`services/splits` docstring '스핀오프').
+    # 없는 행에는 키를 넣지 않는다.
+    _spin = _sv.spinoffs_applied()
+    for r in rows:
+        if _spin.get(r.get("ticker")):
+            r["spinoffs"] = _spin[r["ticker"]]
     _attach_ex_dividend(rows)
     return rows
 

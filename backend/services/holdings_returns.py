@@ -37,6 +37,19 @@ P 는 전부 **체결가 단위**다 — 배당을 반영하지 않고 분할만
 $830.41' 은 100주 @ $83.041 로 재생된다 (원가는 그대로). 표식의 `qty`·`price` 는 입력 그대로 싣고 환산값은
 `qty_adjusted`·`price_adjusted` 로 따로 싣는다. 환산이 빠지면 평가액이 1/10, 곡선이 매수일에 −90% 가 된다.
 
+## 스핀오프 — 원가 배분 (운영자 결정 2026-12-04, `services/splits` docstring '스핀오프')
+
+가격 출처는 스핀오프일 전의 가격을 남는 비율 f 로 조정해 둔다 (GE 2024-04-01 실제 $175.36 → $139.86).
+재생 일정의 SPINOFF 사건(종목, 날짜, f)마다 `build_book` 은
+  · 그 종목 열의 **스핀오프일 전 행을 ÷ f** 해 실제 체결가로 되돌린다 — 그날 전 거래(실제 체결가)와 같은
+    단위다. 곡선의 과거 평가액·매도 실현 손익이 실제 달러다.
+  · 그날 원가 합계 × f (수량 그대로) — 평가액이 넘어간 가치만큼 줄어든 날 원가도 같이 줄어 평가손익률에
+    가짜 점프가 없다.
+  · 그날 r_t: 넘어간 가치 (1 − f)·q·P_{D−1} 은 흐름(매도)이 아니라 자본 반환이다 — 분모에서 빼고 분자에
+    더한다. 그 종목 몫은 q·(P_D − f·P_{D−1}) ÷ q·f·P_{D−1} = 출처의 조정 가격 수익률이다 (1DAY·차트와 같은 값).
+    같은 행에 붙은 그 전 날짜의 매수(주말·휴장일에 적은 거래)도 같은 비율로 옮기고, 매도는 체결가 × f 기준으로 잰다.
+r_t 가 출처 조정 가격과 같아서 기간 막대·종목 몫·기여·베타·변동성은 스핀오프가 없는 종목과 같은 방식으로 이어진다.
+
 ## r_t 의 정의 (그날 매수·매도로 생긴 점프를 빼고 가격 움직임만)
 
 세션 D 에 대해, P_{D−1}·P_D 를 전 세션·그 세션 종가(장중이면 실시간가)라 하면
@@ -156,6 +169,7 @@ class Book:
     ticker_flows: list = field(default_factory=list)          # [{종목: (분자, 분모)}] 그날 r_t 의 종목 몫
     active: list = field(default_factory=list)                # [{종목}] 그날 r_t 에 참여 (전 세션 보유 · 당일 체결 매수)
     flow_den: list = field(default_factory=list)              # 그날 r_t 의 분모 (포트폴리오 전체)
+    spinoffs: list = field(default_factory=list)              # [{ticker, date, factor}] 원가 배분한 스핀오프
 
     @property
     def as_of(self) -> "str | None":
@@ -294,6 +308,17 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
     n = len(frame)
     px = _price_matrix(frame, tickers) if n else np.zeros((0, len(tickers)))
     col = {t: j for j, t in enumerate(tickers)}
+    spins = [r for r in sched if r["type"] == "SPINOFF"]
+    book.spinoffs = [{"ticker": r["ticker"], "date": r["date"], "factor": round(_spin_factor(r), 6)}
+                     for r in spins]
+    if n and spins:
+        # 스핀오프일 전 행을 실제 체결가로 (모듈 docstring '스핀오프')
+        px = np.array(px, dtype=float, copy=True)
+        for r in spins:
+            f = _spin_factor(r)
+            if f < 1.0:
+                before = np.asarray(frame.index < pd.Timestamp(r["date"]))
+                px[before, col[r["ticker"]]] /= f
 
     # 사건 → 세션 위치. 첫 행보다 이른 것은 -1 (이미 있던 보유), 마지막 행보다 늦은 것은 n (다음 세션).
     if n:
@@ -378,6 +403,23 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
             pos.cost += p
             if pos.qty <= _DUST:
                 pos.qty, pos.cost = 0.0, 0.0
+        elif typ == "SPINOFF":
+            f = _spin_factor(r)
+            if flows is not None and f < 1.0:
+                # 넘어간 가치는 자본 반환 — 그날 이 종목의 분모(전 세션 보유분 · 그 전 날짜의 매수)에서
+                # (1 − f) 몫을 빼 분자로 옮긴다. 결과 = 출처 조정 가격 수익률 (모듈 docstring '스핀오프').
+                cur = tf.get(t) if tf is not None else None
+                if cur is not None and cur[1] > 0:
+                    moved = (1.0 - f) * cur[1]
+                    cur[0] += moved
+                    cur[1] -= moved
+                    flows[0] += moved
+                    flows[1] -= moved
+                if sales is not None and t in sales and p_now is not None:
+                    # 그 전 날짜의 매도(같은 행) — 체결가 × f 와 그날 종가의 차이로
+                    sl = sales[t]
+                    sl[1] -= (1.0 - f) * (sl[1] + sl[0] * p_now)
+            pos.cost *= f
 
     def _value(i: int) -> tuple[float, float, float, float, bool, list]:
         """(평가액, 원가, 시세 있는 평가액, 시세 있는 원가, 보유 있음, 종목별) — 행 i 가격으로.
@@ -465,6 +507,15 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
 
     book.trades = markers
     return book
+
+
+def _spin_factor(r: dict) -> float:
+    """SPINOFF 사건의 남는 비율 f (0 < f ≤ 1). 읽을 수 없으면 1 — 원가를 바꾸지 않는다."""
+    try:
+        f = float(r.get("factor"))
+    except (TypeError, ValueError):
+        return 1.0
+    return f if math.isfinite(f) and 0.0 < f <= 1.0 else 1.0
 
 
 def _marker(r: dict, point: "int | None", side: str, q: float, price, realized, realized_pct,
