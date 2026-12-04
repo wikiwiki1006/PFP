@@ -32,6 +32,7 @@
 [data-theme="light"] .bg-\[\#3b82f6\] { background-color: #2563eb !important; }
 [data-theme="light"] .bg-\[\#94a3b8\] { background-color: #4b5563 !important; }
 [data-theme="light"] .bg-\[\#ef4444\] { background-color: #dc2626 !important; }
+[data-theme="light"] .bg-\[\#ef4444\]\/10 { background-color: rgb(220 38 38 / 10%) !important; }
 [data-theme="light"] .bg-\[\#f1f5f9\] { background-color: #0f172a !important; }
 [data-theme="light"] .border-\[\#0f172a\] { border-color: #eef2f8 !important; }
 [data-theme="light"] .border-\[\#10b981\] { border-color: #059669 !important; }
@@ -41,6 +42,7 @@
 [data-theme="light"] .border-\[\#2d3f56\] { border-color: #c9d2e0 !important; }
 [data-theme="light"] .border-\[\#334155\] { border-color: #c2ccdb !important; }
 [data-theme="light"] .border-\[\#ef4444\] { border-color: #dc2626 !important; }
+[data-theme="light"] .border-\[\#ef4444\]\/40 { border-color: rgb(220 38 38 / 40%) !important; }
 [data-theme="light"] .border-\[\#f1f5f9\] { border-color: #0f172a !important; }
 [data-theme="light"] .border-\[\#f59e0b\] { border-color: #c2740a !important; }
 [data-theme="light"] .decoration-\[\#4a5568\] { text-decoration-color: #6b7684 !important; }
@@ -73,7 +75,9 @@
 [data-theme="light"] .text-\[\#fbbf24\] { color: #b45309 !important; }
 [data-theme="light"] .focus-within\:border-\[\#10b981\]:focus-within { border-color: #059669 !important; }
 [data-theme="light"] .focus\:border-\[\#10b981\]:focus { border-color: #059669 !important; }
+[data-theme="light"] .focus\:border-\[\#ef4444\]:focus { border-color: #dc2626 !important; }
 [data-theme="light"] .focus\:ring-\[\#10b981\]\/40:focus { --tw-ring-color: rgb(5 150 105 / 40%) !important; }
+[data-theme="light"] .focus\:ring-\[\#ef4444\]\/40:focus { --tw-ring-color: rgb(220 38 38 / 40%) !important; }
 [data-theme="light"] .group:hover .group-hover\:text-\[\#e2e8f0\] { color: #111827 !important; }
 [data-theme="light"] .group:hover .group-hover\:text-\[\#f1f5f9\] { color: #0f172a !important; }
 [data-theme="light"] .hover\:bg-\[\#0a1020\]:hover { background-color: #eef2f8 !important; }

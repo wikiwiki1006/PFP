@@ -16,13 +16,16 @@ Firebase ID 토큰 검증 + 사용자 식별.
   · exp  — 만료된 토큰 거부
   · aud/iss — 우리 프로젝트가 발급한 토큰인지
   · revoked — 로그아웃·비밀번호 변경 시 무효화된 토큰 거부
+             (같은 토큰은 최대 60초 직전 확인을 믿는다 — verify_id_token 위 주석)
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
 import os
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -127,13 +130,142 @@ def _init_firebase_locked() -> bool:
 _CLOCK_SKEW_SECONDS = 30
 
 
+# ── 폐기(revocation) 확인 캐시 ───────────────────────────────────────────────────
+# check_revoked=True 는 요청마다 Firebase 에 get_user 를 한 번 보낸다 (운영 실측 ~0.25초,
+# 로그인한 사용자의 **모든** 요청). 운영자 결정 2026-12-04: 폐기 확인 성공을 토큰별로
+# 최대 60초 기억한다. **대가: 다른 곳에서 로그아웃·비밀번호 변경·계정 비활성화로 폐기된
+# 토큰이 이 인스턴스에서 최대 60초 더 통과할 수 있다.** (Cloud Run 인스턴스마다 따로 기억한다 —
+# 우리 서버의 탈퇴 처리는 처리한 인스턴스에서만 즉시 지운다. 다른 인스턴스도 최대 60초이며,
+# 그 창은 is_registered 의 60초 가입 캐시가 이미 갖고 있던 것과 같은 길이다.)
+#
+# 지키는 것
+#   · 서명·exp·aud/iss 검증은 **매 요청** 로컬로 한다(check_revoked=False — 공개키는 SDK 가 캐시).
+#     건너뛰는 것은 폐기 확인 왕복뿐이라 만료는 캐시와 무관하게 정확하다.
+#   · 키는 토큰의 SHA-256. 원문 토큰은 키로도 값으로도 두지 않고, 로그에 남기지 않는다.
+#   · 성공만 기억한다. 폐기·만료·위조·네트워크 실패는 기억하지 않는다 — 다음 요청이 다시 묻는다.
+#   · 항목 수명 = min(60초, exp − 지금). 크기 상한(LRU). 스레드 안전(인증 의존성은 스레드풀, §2.8).
+#   · 캐시 쪽에서 무엇이든 실패하면 예전 전체 경로(check_revoked=True)로 간다 — 실패 시 닫는다(§2.3).
+#   · 우리 서버가 세션을 끝내는 일(탈퇴·인증 계정 정리)은 forget_verified_tokens(uid) 로 즉시 지운다.
+_REVOCATION_CACHE_TTL_SECONDS = 60.0
+_REVOCATION_CACHE_MAX = 4096
+# 토큰 해시 → (유효 기한 epoch 초, uid). 삽입·조회 순서로 LRU.
+_revocation_ok: "OrderedDict[str, tuple[float, str]]" = OrderedDict()
+_revocation_lock = threading.Lock()
+# uid → (지운 세대 번호, 지운 시각 monotonic). 지우기 **전에** 시작한 폐기 확인이 지운 **뒤에**
+# 끝나 결과를 다시 넣는 경합을 막는다. 시각이 아니라 세대 번호로 가른다 — Windows 의
+# monotonic 은 15ms 단위라 같은 틱 안의 '전/후' 를 못 가른다(실측: 동시 시험에서 저장이 대부분 버려졌다).
+_revocation_generation = 0
+_revocation_evicted_at: dict[str, tuple[int, float]] = {}
+_EVICTION_MEMORY_SECONDS = 600.0
+
+
+def _token_key(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _revocation_cached(key: str) -> Optional[str]:
+    """기억해 둔 폐기 확인이 아직 유효하면 그 uid, 아니면 None."""
+    now = time.time()
+    with _revocation_lock:
+        hit = _revocation_ok.get(key)
+        if hit is None:
+            return None
+        valid_until, uid = hit
+        if now >= valid_until:
+            del _revocation_ok[key]
+            return None
+        _revocation_ok.move_to_end(key)
+        return uid
+
+
+def _revocation_epoch() -> int:
+    """폐기 확인을 시작할 때의 세대 번호 — _remember_revocation_ok 의 started 로 넘긴다."""
+    with _revocation_lock:
+        return _revocation_generation
+
+
+def _remember_revocation_ok(key: str, uid: str, exp, started: int) -> None:
+    """폐기 확인 성공을 기억한다. exp 를 모르거나 이미 지났으면 기억하지 않는다."""
+    if not uid or not isinstance(exp, (int, float)):
+        return
+    now = time.time()
+    valid_until = min(now + _REVOCATION_CACHE_TTL_SECONDS, float(exp))
+    if valid_until <= now:
+        return
+    with _revocation_lock:
+        evicted = _revocation_evicted_at.get(uid)
+        if evicted is not None and evicted[0] > started:
+            return                       # 확인하는 사이에 이 uid 의 세션이 끝났다
+        _revocation_ok[key] = (valid_until, uid)
+        _revocation_ok.move_to_end(key)
+        while len(_revocation_ok) > _REVOCATION_CACHE_MAX:
+            _revocation_ok.popitem(last=False)
+
+
+def forget_verified_tokens(uid: str) -> None:
+    """이 uid 의 폐기 확인 기억을 지운다 — 다음 요청은 Firebase 에 다시 묻는다.
+
+    탈퇴·인증 계정 정리처럼 **우리 서버가** 세션을 끝낼 때 부른다. 이 프로세스의 캐시만
+    지운다(다른 인스턴스는 최대 60초 — 모듈 주석 참고).
+    """
+    global _revocation_generation
+    now = time.monotonic()
+    with _revocation_lock:
+        for k in [k for k, (_, u) in _revocation_ok.items() if u == uid]:
+            del _revocation_ok[k]
+        _revocation_generation += 1
+        _revocation_evicted_at[uid] = (_revocation_generation, now)
+        for u in [u for u, (_, t) in _revocation_evicted_at.items()
+                  if now - t > _EVICTION_MEMORY_SECONDS]:
+            del _revocation_evicted_at[u]
+
+
 def verify_id_token(token: str) -> dict:
-    """ID 토큰 검증 후 클레임 반환. 실패 시 예외."""
+    """ID 토큰 검증 후 클레임 반환. 실패 시 예외.
+
+    서명·만료·발급처는 매번 검증한다. 폐기 여부(로그아웃·비밀번호 변경·비활성화)는
+    같은 토큰에 대해 최대 60초 동안 직전 확인을 믿는다 — 위 '폐기 확인 캐시' 주석.
+    """
     from firebase_admin import auth as fb_auth
-    # check_revoked=True: 로그아웃·비밀번호 변경 후 남은 토큰을 막는다.
-    return fb_auth.verify_id_token(
+
+    key: Optional[str] = None
+    try:
+        key = _token_key(token)
+        cached_uid = _revocation_cached(key)
+    except Exception as e:
+        logger.warning(f"폐기 확인 캐시 조회 실패 — 전체 확인으로 간다: {type(e).__name__}: {e}")
+        key, cached_uid = None, None
+
+    if cached_uid is not None:
+        try:
+            claims = fb_auth.verify_id_token(
+                token, check_revoked=False, clock_skew_seconds=_CLOCK_SKEW_SECONDS,
+            )
+        except Exception:
+            # 만료·위조 등 — 기억을 지우고 그대로 올린다 (실패는 기억하지 않는다).
+            with _revocation_lock:
+                _revocation_ok.pop(key, None)
+            raise
+        if (claims.get("uid") or claims.get("user_id")) == cached_uid:
+            return claims
+        # 해시가 같은데 uid 가 다르다 — 있을 수 없는 일. 믿지 않고 전체 확인으로 간다.
+        logger.error("폐기 확인 캐시 uid 불일치 — 항목을 버리고 전체 확인으로 간다")
+        with _revocation_lock:
+            _revocation_ok.pop(key, None)
+
+    started = _revocation_epoch()
+    # check_revoked=True: 로그아웃·비밀번호 변경 후 남은 토큰을 막는다 (Firebase 왕복).
+    claims = fb_auth.verify_id_token(
         token, check_revoked=True, clock_skew_seconds=_CLOCK_SKEW_SECONDS,
     )
+    if key is not None:
+        try:
+            _remember_revocation_ok(key, claims.get("uid") or claims.get("user_id"),
+                                    claims.get("exp"), started)
+        except Exception as e:
+            # 기억 못 해도 이번 요청은 전체 확인을 통과했다 — 다음 요청이 다시 물을 뿐이다.
+            logger.warning(f"폐기 확인 캐시 저장 실패: {type(e).__name__}: {e}")
+    return claims
 
 
 def _bearer(authorization: Optional[str]) -> Optional[str]:
@@ -157,8 +289,12 @@ _grace_logged: dict[str, float] = {}
 
 
 def forget_registration(uid: str) -> None:
-    """가입 캐시에서 제거 (탈퇴 처리 후 호출)."""
+    """가입 캐시에서 제거 (탈퇴·계정 정리 후 호출).
+
+    부르는 곳은 전부 '이 uid 의 계정이 사라졌다' 는 자리라, 폐기 확인 캐시도 같이 지운다.
+    """
     _registered.pop(uid, None)
+    forget_verified_tokens(uid)
 
 
 def is_registered(uid: str) -> bool:
@@ -213,7 +349,7 @@ def verified_user(
     """토큰만 검증한다 — **가입 여부는 보지 않는다**.
 
     **이 함수는 반드시 동기(def)여야 한다.**
-    verify_id_token 은 check_revoked=True 라 Firebase 에 네트워크 요청을 보낸다.
+    verify_id_token 은 폐기 확인 캐시가 비었으면 Firebase 에 네트워크 요청을 보낸다.
     async def 안에서 블로킹 호출을 하면 이벤트 루프가 그동안 멈추고, 같은
     인스턴스의 다른 사용자 요청까지 전부 대기한다. 실제로 그래서 동시 100명일 때
     처리량이 인스턴스당 2 req/s 로 주저앉았다. 동기로 두면 FastAPI 가
