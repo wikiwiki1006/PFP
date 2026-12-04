@@ -9,8 +9,9 @@ import test, { describe } from 'node:test'
 
 import {
   NEWS_KINDS, defaultNewsKind, isNewsKind, filterStockNews, validTickerFilter,
-  stockEmptyMessage, stockFailNote, macroFailNote, newsTimeLabel, splitDemoNews,
+  stockEmptyMessage, stockFailNote, macroFailNote, newsTimeLabel, splitDemoNews, newsRowKey,
 } from '../../src/lib/newsFeed.ts'
+import { resolveExtensionlessTs } from '../lib/resolveTs.mjs'
 
 const item = (ticker, tickers, headline, datetime = 1) => ({ ticker, tickers, headline, url: `https://x/${headline}`, source: '', datetime })
 
@@ -100,5 +101,27 @@ describe('비로그인 예시', () => {
     assert.deepEqual(stocks.items.map(i => i.headline), ['n1', 'n2'])
     assert.deepEqual(stocks.tickers, [{ ticker: 'NVDA', status: 'ok', count: 2 }])
     assert.deepEqual(stocks.items[0].tickers, ['NVDA'])
+  })
+})
+
+describe('뉴스 줄 key (점검 2026-12-04 — 비로그인 예시에서 React 같은 key 경고)', () => {
+  test('예시 뉴스(주소가 전부 #)도 두 갈래 모두 key 가 겹치지 않는다', async () => {
+    resolveExtensionlessTs()
+    const { DEMO_NEWS } = await import('../../src/lib/demoData.ts')
+    const { macro, stocks } = splitDemoNews(DEMO_NEWS)
+    for (const list of [macro.items, stocks.items]) {
+      const keys = list.map((n, i) => newsRowKey(n, i))
+      assert.equal(new Set(keys).size, keys.length, keys.join(' | '))
+    }
+    // 예전 key(url || headline)는 겹쳤다 — 이 검사가 실제로 그 경우를 덮는지
+    const old = stocks.items.map(n => n.url || n.headline)
+    assert.ok(new Set(old).size < old.length)
+  })
+  test('같은 기사가 두 번 실려도 다르다 · 실제 주소는 key 에 남는다', () => {
+    const a = { url: 'https://n/1', headline: 'h' }
+    assert.notEqual(newsRowKey(a, 0), newsRowKey(a, 1))
+    assert.match(newsRowKey(a, 0), /https:\/\/n\/1/)
+    assert.equal(newsRowKey({ url: '#', headline: '제목' }, 2), '2:제목')
+    assert.equal(newsRowKey({ url: null, headline: null }, 3), '3:')
   })
 })

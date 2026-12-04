@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useRef, useEffect, useCallback, useLayoutEffect } from 'react'
-import { useQuery, useMutation, useQueryClient, type UseQueryOptions } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient, useIsMutating, type UseQueryOptions } from '@tanstack/react-query'
 import { PieChart, Pie, Cell, Sector } from 'recharts'
 import ReactMarkdown from 'react-markdown'
 import {
@@ -47,6 +47,7 @@ import { formatPrice, formatIndex, formatCompact,
          MARKETS, marketSymbol, type Market } from '@/lib/market'
 import { macroRows, macroMissingNote, macroSourceLabel, macroMatchesMarket } from '@/lib/macroRows'
 import { formatEventDate } from '@/lib/eventDate'
+import { pctTone, signedPct } from '@/lib/pct'
 import { briefToRestore, createLoadGuard } from '@/lib/briefRestore'
 import { BRIEF_MD_COMPONENTS, briefUrlTransform } from '@/lib/briefLinks'
 import { collectLinkRects, pdfLinkBoxes, snapLinkRectsToInk, PDF_LINK_COLOR } from '@/lib/pdfLinks'
@@ -56,7 +57,7 @@ import TickerLabel from '@/components/TickerLabel'
 import HoldingReturnChart from '@/components/portfolio/HoldingReturnChart'
 import PeriodReturnsChart from '@/components/portfolio/PeriodReturnsChart'
 import {
-  CURVE_RANGES, PERIOD_INTERVALS, sliceByRange, lastValuePoint, hasCurveValue, type CurveRange,
+  CURVE_RANGES, PERIOD_INTERVALS, sliceByRange, curveHead, hasCurveValue, type CurveRange,
   TRADE_DAY_COLOR, TRADE_DAY_LEGEND,
 } from '@/lib/portfolioCharts'
 import { useTheme } from '@/lib/ThemeContext'
@@ -107,11 +108,8 @@ const NA = '—'
 const isNA = (v: number | null | undefined): boolean => v == null || isNaN(v as number)
 
 const fn = (v: number | null | undefined, d = 2) => isNA(v) ? NA : (v as number).toFixed(d)
-const fp = (v: number | null | undefined, d = 2, sign = true) => {
-  if (isNA(v)) return NA
-  const n = v as number
-  return sign ? `${n >= 0 ? '+' : ''}${n.toFixed(d)}%` : `${n.toFixed(d)}%`
-}
+// 반올림해 0 이면 부호 없는 '0.00%' — '-0.00%'·'+0.00%' 를 내지 않는다 (lib/pct, 점검 2026-12-04).
+const fp = (v: number | null | undefined, d = 2, sign = true) => signedPct(v, d, { sign })
 
 /** 실적/배당 탭의 배당수익률 칸. 배당을 안 주는 것이 확인된 종목은 '배당 없음',
  *  모르면 '—'. 둘 다 0.00% 로 적지 않는다 (운영 실측 2026-12-02: 대한전선 0.00%). */
@@ -196,9 +194,13 @@ function usePortfolioQuery<T>(
 // 거래 유형 이름·색은 lib/portfolioView.ts (tradeTypeLabel · tradeTypeColor) — 정정(ADJUST)이
 // 생기면서 규칙이 늘어 node 로 재는 자리로 옮겼다.
 
-// 상승 녹색 / 하락 빨강 / 정확히 0 또는 없음 → 회색 (0%를 녹색으로 칠하지 않는다)
-const chgColor = (v: number | null | undefined) =>
-  isNA(v) || v === 0 ? '#64748b' : (v as number) > 0 ? '#10b981' : '#ef4444'
+// 상승 녹색 / 하락 빨강 / 0 또는 없음 → 회색 (0%를 녹색으로 칠하지 않는다).
+// '0' 은 **보이는 자릿수로 반올림한 값**이다 (기본 소수 2자리 — fp 와 같다). −0.001 이 '0.00%' 로 보이는데
+// 빨강이면 글자와 색이 어긋난다 (lib/pct).
+const chgColor = (v: number | null | undefined, digits = 2) => {
+  const t = pctTone(v, digits)
+  return t === 'up' ? '#10b981' : t === 'down' ? '#ef4444' : '#64748b'
+}
 
 
 const SECTORS = [
@@ -311,7 +313,7 @@ function Marquee({ snapshot, exclude = [] }: { snapshot: any; exclude?: string[]
         <span key={ticker + suffix} className="inline-flex items-center gap-1 mr-6 font-mono text-[14px]">
           <span className="font-bold text-[#e2e8f0]">{label}</span>
           <span className="text-[#cbd5e1]">{fmtPrice(price, fmt)}</span>
-          <span style={{ color: col }}>{p == null ? '—' : `${p >= 0 ? '+' : ''}${p.toFixed(2)}%`}</span>
+          <span style={{ color: col }}>{signedPct(p, 2)}</span>
         </span>
       )
     })
@@ -359,7 +361,7 @@ function IndexBar({ snapshot }: { snapshot: any }) {
         <span className="text-[13px] text-[#e2e8f0] tabular-nums whitespace-nowrap">
           {price ? formatIndex(price) : '—'}
           <span className="ml-1.5 text-[12px]" style={{ color: col }}>
-            {p == null ? '—' : `${p >= 0 ? '+' : ''}${p.toFixed(2)}%`}
+            {signedPct(p, 2)}
           </span>
         </span>
       </div>
@@ -599,6 +601,38 @@ const CURVE_HELP =
 const PERIOD_HELP =
   '기간별로 내 보유 종목의 수익률을 같은 기간 벤치마크 지수와 나란히 비교해요.'
 const NO_TRADES: EquityCurveTrade[] = []
+
+// ── 거래 쓰기 뒤 '갱신 중' (점검 2026-12-04) ─────────────────────────────────
+// 보유 패널의 쓰기 mutation(거래 기록·매도·수정·삭제·기록에서 지우기)은 모두 이 키를 단다. onSuccess 가
+// 다시 받기를 기다리므로(HoldingsPanel `_invalidateAll`), 이 키의 mutation 이 도는 동안 = 서버 쓰기 +
+// 새 값 도착 전. 그동안 영향받는 카드(지표 · 수익률 그래프 · 보유 · 섹터)에 작게 '갱신 중' 을 띄운다.
+// 옛 값을 지우거나 미리 고친 값을 그리지 않는다 — 진짜 값이 오면 바뀐다.
+const PORTFOLIO_WRITE_KEY = ['portfolio-write']
+/** 다시 받기를 기다리는 상한 — 서버가 멈춰도 단추·표지가 영영 '처리 중' 에 갇히지 않게. */
+const REFRESH_WAIT_MAX_MS = 15_000
+
+function WriteRefreshing({ className }: { className?: string }) {
+  const n = useIsMutating({ mutationKey: PORTFOLIO_WRITE_KEY })
+  if (!n) return null
+  return (
+    <span data-testid="write-refreshing" role="status" aria-live="polite"
+      className={cn('inline-flex flex-nowrap items-center gap-1 whitespace-nowrap text-[11px] text-[#94a3b8]', className)}>
+      <Loader2 className="h-3 w-3 animate-spin" aria-hidden />갱신 중
+    </span>
+  )
+}
+
+/** 휴대폰 입력 화면의 서버 거절 사유 — 기록·저장 단추 바로 위. role=alert 로 읽기 도구에도 알린다. */
+function SheetError({ text, testId }: { text: string; testId?: string }) {
+  if (!text) return null
+  return (
+    <div role="alert" data-testid={testId}
+      // 격자 — mobile.css 가 휴대폰의 flex 줄을 모두 wrap 으로 바꿔 ✕ 가 문장 위 줄로 떨어졌다.
+      className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-1.5 rounded-md border border-[#ef4444]/40 bg-[#ef4444]/10 px-3 py-2 text-[13px] leading-snug text-[#ef4444] break-keep [overflow-wrap:anywhere]">
+      <X className="mt-0.5 h-4 w-4" aria-hidden /><span>{text}</span>
+    </div>
+  )
+}
 const CHIP_GROUP = 'flex flex-nowrap w-full md:w-auto gap-0.5 bg-[#070d18] border border-[#1e2d40] rounded p-0.5'
 const chipCls = (on: boolean) => cn(
   'flex-1 md:flex-none min-h-10 md:min-h-0 whitespace-nowrap text-[11px] px-2.5 py-1 rounded font-bold transition-colors duration-100',
@@ -637,7 +671,9 @@ function PortfolioCharts({ curveQ, metrics }: {
     return sliceByRange(withSession, range, today)
   }, [curve, range, today])
   const trades = curve?.trades ?? NO_TRADES
-  const lastPt = lastValuePoint(points)
+  // 머리의 '기준일 · 값' 은 보이는 구간의 마지막 점 그대로 — 전량 매도 뒤 며칠 전 값으로 거슬러
+  // 올라가지 않는다 (lib/portfolioCharts.curveHead).
+  const head = curveHead(points)
   const lastAfterHours = afterHoursLabel(points[points.length - 1]?.session)
   // 곡선이 첫 거래보다 늦게 시작하면(보관 범위 · 그 앞 일봉 없음) 그 사실을 적는다 (O-1).
   const historyNote = historyNoteText(metrics)
@@ -687,6 +723,7 @@ function PortfolioCharts({ curveQ, metrics }: {
             title={tab === 'curve' ? '종목 수익률' : '기간별 수익'} testId="info-chart">
             {tab === 'curve' ? CURVE_HELP : PERIOD_HELP}
           </InfoTip>
+          <WriteRefreshing className="ml-1" />
         </div>
         {tab === 'curve' ? (
           <div className={CHIP_GROUP} role="group" aria-label="기간">
@@ -726,11 +763,15 @@ function PortfolioCharts({ curveQ, metrics }: {
             <>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mb-2 md:px-3">
                 <span className="inline-flex flex-nowrap items-center gap-2 whitespace-nowrap">
-                  <span className="text-[12px] text-[#94a3b8]">{lastPt ? `${lastPt.date.slice(5).replace('-', '/')} 기준` : '보유 종목 수익률'}</span>
-                  <span data-testid="curve-last-pct" className="text-sm font-mono font-bold tabular-nums"
-                    style={{ color: chgColor(lastPt?.return_pct) }}>
-                    {fp(lastPt?.return_pct, 2)}
-                  </span>
+                  <span className="text-[12px] text-[#94a3b8]">{head ? `${head.date.slice(5).replace('-', '/')} 기준` : '보유 종목 수익률'}</span>
+                  {head?.noHoldings ? (
+                    <span data-testid="curve-last-pct" data-state="no-holdings" className="text-[12px] text-[#94a3b8]">보유 종목 없음</span>
+                  ) : (
+                    <span data-testid="curve-last-pct" className="text-sm font-mono font-bold tabular-nums"
+                      style={{ color: chgColor(head?.pct) }}>
+                      {fp(head?.pct, 2)}
+                    </span>
+                  )}
                   {lastAfterHours && (
                     <span data-testid="equity-after-hours" title={lastAfterHours.title} className="badge badge-warn text-[10px]">
                       {lastAfterHours.text}
@@ -1066,25 +1107,36 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
   const [editTradeId,   setEditTradeId]   = useState<number | null>(null)
   const [editTradeVals, setEditTradeVals] = useState({ date: '', q: 0, price: 0, memo: '' })
 
-  const _invalidateAll = () => {
-    qc.invalidateQueries({ queryKey: ['holdings-detail'] })
-    qc.invalidateQueries({ queryKey: ['holdings-raw'] })
-    qc.invalidateQueries({ queryKey: ['trades'] })
-    qc.invalidateQueries({ queryKey: ['sector-weights'] })
-    qc.invalidateQueries({ queryKey: ['equity-curve'] })
-    qc.invalidateQueries({ queryKey: ['period-returns'] })
-    qc.invalidateQueries({ queryKey: ['portfolio-metrics'] })
+  /** 거래로 바뀌는 조회를 전부 무효화하고, **다시 받은 값이 도착할 때까지** 기다리는 약속을 준다.
+   *  쓰기 mutation 의 onSuccess 가 이 약속을 돌려주면 react-query 는 그동안 mutation 을 pending 으로 둔다 —
+   *  버튼의 '처리 중…' 과 카드의 '갱신 중' 이 옛 값이 바뀔 때까지 남는다 (점검 2026-12-04: 지우기·수정 뒤
+   *  2~3초 옛 값이 아무 표시 없이 남아 다시 누르게 됐다). 다시 받기가 실패해도 쓰기는 이미 성공했으므로
+   *  약속은 거절하지 않는다(실패는 각 카드의 조회 오류가 말한다). 서버가 멈춰도 화면이 영영 '갱신 중' 에
+   *  갇히지 않게 상한을 둔다. */
+  const _invalidateAll = (): Promise<void> => {
+    const keys = ['holdings-detail', 'holdings-raw', 'trades', 'sector-weights',
+                  'equity-curve', 'period-returns', 'portfolio-metrics']
+    const all = Promise.all(keys.map(k => qc.invalidateQueries({ queryKey: [k] })))
+      .then(() => undefined, e => { console.warn('[portfolio] 거래 뒤 다시 받기 실패', e) })
+    return Promise.race([all, new Promise<void>(r => setTimeout(r, REFRESH_WAIT_MAX_MS))])
   }
 
   const deleteMut = useMutation({
+    mutationKey: PORTFOLIO_WRITE_KEY,
     mutationFn: (ticker: string) => deleteHolding(ticker),
-    onSuccess: _invalidateAll,
+    onSuccess: () => _invalidateAll(),
     onError: (e: any) => setAlertMsg(`기록에서 지우지 못했습니다: ${errorText(e)}`),
   })
+  // 서버가 거절한 거래(보유보다 많이 팔기 등)의 사유. 종목 칸 오류(tickerError)와 따로 둔다 — 휴대폰 입력
+  // 화면은 종목 단계가 접혀 있어 그 자리에 쓰면 보이지 않았다 (점검 2026-12-04, 400 인데 화면은 조용했다).
+  // 기록 단추 바로 위에 보인다. 입력이 바뀌면 지운다 (아래 effect).
+  const [tradeError, setTradeError] = useState('')
   const tradeMut = useMutation({
+    mutationKey: PORTFOLIO_WRITE_KEY,
     mutationFn: (f: typeof form) => postTrade({ ticker: f.ticker, type: f.type as any, q: f.q, price: f.price, date: f.date }),
-    onSuccess: (_data, vars) => {
-      _invalidateAll()
+    onSuccess: async (_data, vars) => {
+      // 새 값이 도착한 뒤에 입력을 닫는다 — 닫힌 뒤 옛 보유가 1~2초 남아 있지 않게.
+      await _invalidateAll()
       setForm(f => ({ ...f, ticker: '', q: 0, price: 0, date: marketToday(tradeMarket) }))
       setTickerText('')
       setSuggestions([]); setShowSug(false)   // 다음 입력에 옛 후보가 다시 펴지지 않게
@@ -1102,8 +1154,9 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
       }
     },
     // 현금이 없으므로 '현금 부족' 은 없다 — 서버가 막는 것은 입력 오류(보유보다 많이 팔기 등)뿐이다.
-    onError: (e: any) => setTickerError(`거래 실패: ${errorText(e)}`),
+    onError: (e: any) => setTradeError(`거래 실패: ${errorText(e)}`),
   })
+  useEffect(() => { setTradeError('') }, [form.ticker, form.type, form.q, form.price, form.date, showTradeModal])
   /** 단계 입력을 처음 상태로 — 취소·기록 완료 뒤 다시 열면 종목 단계부터. */
   const clearTradeForm = () => {
     setForm(f => ({ ...f, ticker: '', q: 0, price: 0, date: marketToday(tradeMarket) }))
@@ -1115,11 +1168,18 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
   }
   const openTrade = () => { clearTradeForm(); setTradeStepMoved(true); setShowTradeModal(true) }
   const closeTrade = () => { setShowTradeModal(false); clearTradeForm() }
+  // 보유 행 매도·거래 수정의 서버 거절 사유 — 휴대폰은 입력 화면(MobileSheet) 안, 저장 단추 위에 쓴다.
+  // 확인 창(alertMsg)은 같은 z 의 입력 화면 **뒤에** 그려져 휴대폰에서 보이지 않았다 (점검 2026-12-04).
+  // 데스크탑(인라인 입력)은 예전처럼 확인 창.
+  const [sellError, setSellError] = useState('')
+  const [editError, setEditError] = useState('')
   const sellMut = useMutation({
+    mutationKey: PORTFOLIO_WRITE_KEY,
     mutationFn: ({ ticker, q, price, date }: any) => postTrade({ ticker, type: 'SELL', q, price, date }),
-    onSuccess: () => { setSellTicker(null); _invalidateAll() },
-    onError: (e: any) => setAlertMsg(errorText(e)),
+    onSuccess: async () => { await _invalidateAll(); setSellTicker(null) },
+    onError: (e: any) => { if (isMobile) setSellError(`매도 실패: ${errorText(e)}`); else setAlertMsg(errorText(e)) },
   })
+  useEffect(() => { setSellError('') }, [sellTicker, sellVals])
   // 보유 행 '매도' — 매도가는 직접 친다(자동 입력 없음). 그날 종가는 기록 전 가격 확인에만 쓴다.
   const sellClose = useCloseRef(sellTicker ?? '', sellVals.date, todayStr)
   /** 보유 행 매도 기록 — 데스크탑 인라인과 휴대폰 화면이 같이 쓴다. 종가와 10% 이상 다르면 먼저 묻는다. */
@@ -1137,19 +1197,32 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
     })
   }
   const updateTradeMut = useMutation({
+    mutationKey: PORTFOLIO_WRITE_KEY,
     mutationFn: ({ id, ticker, type, vals }: any) => updateTrade(id, {
       date: vals.date, ticker, type, q: vals.q, price: vals.price, memo: vals.memo,
     }),
-    // 거래 수정 → holdings도 재계산됨 (백엔드 _recalculate_holding_from_trades)
-    onSuccess: () => { setEditTradeId(null); _invalidateAll() },
-    onError: (e: any) => setAlertMsg(`거래 수정 실패: ${errorText(e)}`),
+    // 거래 수정 → holdings도 재계산됨 (백엔드 _recalculate_holding_from_trades).
+    // 고친 값이 내역에 도착한 뒤 편집을 닫는다 — 닫힌 행에 옛 값이 잠깐 보이지 않게.
+    onSuccess: async () => { await _invalidateAll(); setEditTradeId(null) },
+    onError: (e: any) => {
+      const msg = `거래 수정 실패: ${errorText(e)}`
+      if (isMobile) setEditError(msg); else setAlertMsg(msg)
+    },
   })
+  useEffect(() => { setEditError('') }, [editTradeId, editTradeVals])
   const deleteTradeMut = useMutation({
+    mutationKey: PORTFOLIO_WRITE_KEY,
     mutationFn: (id: number) => deleteTrade(id),
-    // 거래 삭제 → holdings도 재계산됨 (백엔드 _recalculate_holding_from_trades)
-    onSuccess: _invalidateAll,
+    // 거래 삭제 → holdings도 재계산됨 (백엔드 _recalculate_holding_from_trades).
+    // 다시 받은 내역이 올 때까지 그 행은 '지우는 중' (아래 표·카드).
+    onSuccess: () => _invalidateAll(),
     onError: (e: any) => setAlertMsg(`거래 삭제 실패: ${errorText(e)}`),
   })
+  // 지금 쓰는 중인 거래가 있는가 — 쓰기·다시 받기가 끝날 때까지 다른 ✎·🗑·매도를 막는다 (두 번 누르기 방지).
+  const writing = tradeMut.isPending || sellMut.isPending || updateTradeMut.isPending
+    || deleteTradeMut.isPending || deleteMut.isPending
+  const deletingTradeId = deleteTradeMut.isPending ? deleteTradeMut.variables : null
+  const deletingTicker = deleteMut.isPending ? deleteMut.variables : null
   // SELL 인라인 폼 열기 — 현재 보유수량은 채우지만, 매도가는 사용자가 직접 입력한다.
   // 현재가는 참고용으로만 별도 표시한다(오늘 시세를 그대로 매도가로 등록해버리는
   // 걸 막기 위해 — 실제 체결가는 오늘 시세와 다를 수 있다).
@@ -1620,11 +1693,14 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
     return mobile ? (
       <>
         <SheetField label="수량">{qtyInput}</SheetField>
-        <button type="button"
+        <SheetError text={tradeError} testId="trade-error-mobile" />
+        <button type="button" data-testid="trade-submit-mobile"
           onMouseDown={e => e.preventDefault()}
           onClick={submitTrade}
           disabled={!canSubmitTrade}
+          aria-busy={tradeMut.isPending || undefined}
           className="btn-primary h-11 w-full text-[15px]">
+          {tradeMut.isPending && <Loader2 className="h-4 w-4 animate-spin" aria-hidden />}
           {tradeSubmitLabel}
         </button>
       </>
@@ -1638,7 +1714,9 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           onMouseDown={e => e.preventDefault()}
           onClick={submitTrade}
           disabled={!canSubmitTrade}
+          aria-busy={tradeMut.isPending || undefined}
           className="btn-primary whitespace-nowrap px-3 py-1.5 text-sm">
+          {tradeMut.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}
           {tradeSubmitLabel}
         </button>
       </span>
@@ -1663,6 +1741,8 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
       {visibleSteps(tradeSteps).map(({ step, mode }) => mode === 'summary'
         ? tradeSummary(step, false)
         : <div key={step} data-testid={`step-field-${step}`} className="space-y-3">{renderStepField(step, true)}</div>)}
+      {/* 거절 사유는 보통 수량 단계의 기록 단추 위에 있다. 다른 단계를 다시 열었으면 맨 아래에 남긴다. */}
+      {tradeActive !== 'qty' && <SheetError text={tradeError} testId="trade-error-mobile" />}
     </>
   )
 
@@ -1670,9 +1750,10 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
   // 마지막 단계의 기록 단추가 혼자 다음 줄로 떨어졌다.
   const renderTradeFields = (inMobilePopup = false, trailing?: React.ReactNode) => inMobilePopup ? renderMobileTradeFields() : (
     <>
-      {tickerError && (
-        <div className="text-[11px] text-[#ef4444] flex items-center gap-1">
-          <X className="w-3 h-3" />{tickerError}
+      {(tradeError || tickerError) && (
+        <div role={tradeError ? 'alert' : undefined} data-testid={tradeError ? 'trade-error' : undefined}
+          className="text-[11px] text-[#ef4444] flex items-center gap-1">
+          <X className="w-3 h-3" />{tradeError || tickerError}
         </div>
       )}
       <div className="flex items-center gap-1.5 flex-wrap" data-testid="trade-steps">
@@ -1711,6 +1792,8 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
             view === 'history' && 'tab-on')}>
           <History className="w-3 h-3 flex-shrink-0" />거래 내역
         </button>
+        {/* 거래를 쓰고 새 값을 받는 동안 — 옛 표가 바뀔 때까지 (WriteRefreshing) */}
+        <WriteRefreshing className="flex-shrink-0 px-2" />
 
         {/* 이미 등록된 상태에서만 노출 — 비어 있으면 가운데 큰 버튼으로 유도한다 */}
         {/* 숨김은 감싼 div 에 건다 — mobile.css 의 '아이콘 버튼' 규칙(display:inline-flex)이
@@ -1749,17 +1832,6 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
         confirmText={confirmDlg?.confirmText ?? '삭제'}
         onConfirm={() => { confirmDlg?.onOk(); setConfirmDlg(null) }}
         onCancel={() => setConfirmDlg(null)}
-      />
-
-      <ConfirmDialog
-        open={!!alertMsg}
-        alert
-        tone="danger"
-        title="확인해 주세요"
-        message={alertMsg}
-        confirmText="확인"
-        onConfirm={() => setAlertMsg('')}
-        onCancel={() => setAlertMsg('')}
       />
 
       {wizard && (
@@ -1872,7 +1944,8 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                   const label = holdingLabel(h)
                   const valueShown = priced || h.price_source === 'cost' ? formatPrice(h.market_value, mk) : NA
                   return (
-                    <li key={h.ticker} data-testid="holding-card" className="px-3 py-2.5">
+                    <li key={h.ticker} data-testid="holding-card" aria-busy={deletingTicker === h.ticker || undefined}
+                      className={cn('px-3 py-2.5 transition-opacity', deletingTicker === h.ticker && 'opacity-50')}>
                       {/* 1줄: 이름(누르면 종목 상세) · 평가액 | 매도 · 기록에서 지우기 */}
                       <div className="flex flex-nowrap items-start gap-2">
                         <button type="button"
@@ -1887,14 +1960,15 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                         </button>
                         <button type="button"
                           onClick={() => { void openSell(h) }}
+                          disabled={writing}
                           className="btn-secondary h-10 flex-shrink-0 px-3.5 text-[13px] font-bold">
                           매도
                         </button>
-                        <button type="button" title="기록에서 지우기" aria-label={`${label} 기록에서 지우기`}
-                          disabled={deletePreviewing === h.ticker}
+                        <button type="button" title={deletingTicker === h.ticker ? '지우는 중…' : '기록에서 지우기'} aria-label={`${label} 기록에서 지우기`}
+                          disabled={deletePreviewing === h.ticker || writing}
                           onClick={() => { void askDelete(h) }}
                           className="btn-danger h-10 w-10 flex-shrink-0 [align-items:center]">
-                          <Trash2 className="w-4 h-4" />
+                          {deletingTicker === h.ticker ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
                         </button>
                       </div>
                       {/* 2·3줄: 3열 격자 — 라벨 위 값 아래 */}
@@ -1982,7 +2056,8 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                   const exDiv = chgShown != null ? exDividendLabel(h) : null
                   return (
                   <React.Fragment key={h.ticker}>
-                  <tr className="border-b border-[#0f172a] hover:bg-[#0a1525] group transition-colors">
+                  <tr aria-busy={deletingTicker === h.ticker || undefined}
+                    className={cn('border-b border-[#0f172a] hover:bg-[#0a1525] group transition-colors', deletingTicker === h.ticker && 'opacity-50')}>
                       <>
                         <td className="py-2 px-2.5">
                           {/* 한국 종목은 코드(034020.KS)만으로 회사를 알 수 없다 —
@@ -2049,20 +2124,21 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                         {/* 매도 · 기록에서 지우기 — 데스크탑은 hover 시에만, 모바일은 hover 가 없어
                             항상 보인다. 한 칸에 둔다 — 평가액 열이 생기면서 두 칸이면 '매/도' 로 꺾이고
                             휴지통이 패널 밖으로 밀렸다 (1440px 실측). */}
-                        <td className="py-2 px-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
+                        <td className={cn('py-2 px-1 transition-opacity', deletingTicker === h.ticker ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100')}>
                           <div className="flex items-center gap-1.5 whitespace-nowrap">
                             {/* onClick — 예전 onPointerDown 은 터치에서 연 시트를 같은 손가락의 합성
                                 click 이 곧바로 닫았고, 표를 밀려고 댄 손가락도 시트를 열었다 (T-01·T-06). */}
                             <button type="button"
                               onClick={() => { void openSell(h) }}
+                              disabled={writing}
                               className="btn-secondary px-1.5 py-0.5 text-[10px] font-bold whitespace-nowrap">
                               매도
                             </button>
-                            <button type="button" title="기록에서 지우기" aria-label="기록에서 지우기"
-                              disabled={deletePreviewing === h.ticker}
+                            <button type="button" title={deletingTicker === h.ticker ? '지우는 중…' : '기록에서 지우기'} aria-label="기록에서 지우기"
+                              disabled={deletePreviewing === h.ticker || writing}
                               onClick={() => { void askDelete(h) }}
                               className="text-[#94a3b8] hover:text-[#ef4444] transition-colors disabled:opacity-40">
-                              <Trash2 className="w-3.5 h-3.5" />
+                              {deletingTicker === h.ticker ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
                             </button>
                           </div>
                         </td>
@@ -2192,13 +2268,16 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
               className={cn(SHEET_INPUT, 'font-mono [color-scheme:dark]')} />
           </SheetField>
           {sellClose.failed && <CloseNote failed note={CLOSE_REF_FAIL_NOTE} className="-mt-1" />}
+          <SheetError text={sellError} testId="sell-error-mobile" />
           <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2 pt-1">
             <button type="button" onClick={() => setSellTicker(null)}
               className="btn-secondary h-11 text-[14px]">취소</button>
             <button type="button" data-testid="sell-submit-mobile"
               onClick={() => submitSell()}
               disabled={sellMut.isPending || sellClose.loading || !(sellVals.q > 0) || !(sellVals.price > 0)}
+              aria-busy={sellMut.isPending || undefined}
               className="btn-primary h-11 text-[14px]">
+              {sellMut.isPending && <Loader2 className="h-4 w-4 animate-spin" aria-hidden />}
               {sellMut.isPending ? '처리 중…' : sellClose.loading ? '종가 확인 중…' : '매도 기록'}
             </button>
           </div>
@@ -2220,7 +2299,8 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
             {trades.map((t: any) => {
               const tmk = moneyMarketOf(t.ticker, tradeMarket)
               return (
-                <li key={t.id} data-testid="trade-card" className="flex flex-nowrap items-start gap-2 px-3 py-2.5">
+                <li key={t.id} data-testid="trade-card" aria-busy={deletingTradeId === t.id || undefined}
+                  className={cn('flex flex-nowrap items-start gap-2 px-3 py-2.5 transition-opacity', deletingTradeId === t.id && 'opacity-50')}>
                   <div className="flex-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                       <span className="font-mono text-[12px] text-[#94a3b8] whitespace-nowrap">{t.date}</span>
@@ -2248,13 +2328,16 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                     {/* 정정 거래는 고치지 않는다 — 표의 같은 자리 주석. */}
                     {t.type !== 'ADJUST' && (
                       <button type="button" title="거래 수정" aria-label="거래 수정" onClick={() => startTradeEdit(t)}
+                        disabled={writing}
                         className="btn-secondary h-10 w-10 [align-items:center]">
                         <Edit3 className="w-4 h-4" />
                       </button>
                     )}
-                    <button type="button" title="거래 삭제" aria-label="거래 삭제" onClick={() => askTradeDelete(t)}
-                      className="flex h-10 w-10 [align-items:center] justify-center rounded-lg border border-[#1e2d40] text-[#94a3b8] hover:text-[#ef4444]">
-                      <Trash2 className="w-4 h-4" />
+                    <button type="button" title={deletingTradeId === t.id ? '지우는 중…' : '거래 삭제'} aria-label="거래 삭제"
+                      onClick={() => askTradeDelete(t)}
+                      disabled={writing}
+                      className="flex h-10 w-10 [align-items:center] justify-center rounded-lg border border-[#1e2d40] text-[#94a3b8] hover:text-[#ef4444] disabled:opacity-40">
+                      {deletingTradeId === t.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
                     </button>
                   </div>
                 </li>
@@ -2294,13 +2377,16 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                 <p className="text-[12px] leading-relaxed text-[#64748b] break-keep">
                   저장하면 보유 수량·평단이 거래 내역 전체로 다시 계산됩니다.
                 </p>
+                <SheetError text={editError} testId="trade-edit-error-mobile" />
                 <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2 pt-1">
                   <button type="button" onClick={() => setEditTradeId(null)}
                     className="btn-secondary h-11 text-[14px]">취소</button>
                   <button type="button" data-testid="trade-edit-save-mobile"
                     onClick={() => saveTradeEdit(t)}
                     disabled={updateTradeMut.isPending || editClose.loading}
+                    aria-busy={updateTradeMut.isPending || undefined}
                     className="btn-primary h-11 text-[14px]">
+                    {updateTradeMut.isPending && <Loader2 className="h-4 w-4 animate-spin" aria-hidden />}
                     {updateTradeMut.isPending ? '저장 중…' : editClose.loading ? '종가 확인 중…' : '저장'}
                   </button>
                 </div>
@@ -2318,7 +2404,8 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
             </thead>
             <tbody>
               {trades.map((t: any) => (
-                <tr key={t.id} className="border-b border-[#0f172a] hover:bg-[#0a1525] group transition-colors">
+                <tr key={t.id} aria-busy={deletingTradeId === t.id || undefined}
+                  className={cn('border-b border-[#0f172a] hover:bg-[#0a1525] group transition-colors', deletingTradeId === t.id && 'opacity-50')}>
                   {editTradeId === t.id ? (
                     <>
                       <td className="py-1.5 px-2">
@@ -2358,14 +2445,16 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                             onMouseDown={e => e.preventDefault()}
                             onClick={() => saveTradeEdit(t)}
                             disabled={updateTradeMut.isPending || editClose.loading}
-                            title={editClose.loading ? '그날 종가 확인 중…' : '저장'} aria-label="저장"
+                            title={updateTradeMut.isPending ? '저장 중…' : editClose.loading ? '그날 종가 확인 중…' : '저장'} aria-label="저장"
+                            aria-busy={updateTradeMut.isPending || undefined}
                             className="text-[#10b981] hover:text-[#34d399] disabled:opacity-40">
-                            {editClose.loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                            {editClose.loading || updateTradeMut.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
                           </button>
                           <button
                             onMouseDown={e => e.preventDefault()}
                             onClick={() => setEditTradeId(null)}
-                            className="text-[#ef4444] hover:text-[#f87171]">
+                            disabled={updateTradeMut.isPending}
+                            className="text-[#ef4444] hover:text-[#f87171] disabled:opacity-40">
                             <X className="w-3.5 h-3.5" />
                           </button>
                         </div>
@@ -2395,19 +2484,22 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
                         </>
                       )}
                       <td className="py-2 px-2 text-[11px] text-[#94a3b8] max-w-[80px] truncate" title={t.memo || undefined}>{t.memo || ''}</td>
-                      <td className="py-2 px-2 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
+                      <td className={cn('py-2 px-2 transition-opacity', deletingTradeId === t.id ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100')}>
                         <div className="flex gap-1">
                           {/* 정정 거래는 고치지 않는다 — 변화량(±)을 직접 고치면 무엇이 바뀌는지
                               읽기 어렵다. 지우고 원래 거래를 ✎ 로 고친다 (보유 표에는 ✎ 가 없다). */}
                           {t.type !== 'ADJUST' && (
-                            <button title="거래 수정" onClick={() => {
+                            <button title="거래 수정" disabled={writing} onClick={() => {
                               setEditTradeId(t.id)
                               setEditTradeVals({ date: t.date, q: t.q, price: t.price || 0, memo: t.memo || '' })
-                            }} className="text-[#94a3b8] hover:text-[#10b981]"><Edit3 className="w-3 h-3" /></button>
+                            }} className="text-[#94a3b8] hover:text-[#10b981] disabled:opacity-40"><Edit3 className="w-3 h-3" /></button>
                           )}
-                          <button title="거래 삭제"
+                          <button title={deletingTradeId === t.id ? '지우는 중…' : '거래 삭제'} aria-label="거래 삭제"
+                            disabled={writing}
                             onClick={() => askTradeDelete(t)}
-                            className="text-[#94a3b8] hover:text-[#ef4444]"><Trash2 className="w-3 h-3" /></button>
+                            className="text-[#94a3b8] hover:text-[#ef4444] disabled:opacity-40">
+                            {deletingTradeId === t.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
+                          </button>
                         </div>
                       </td>
                     </>
@@ -2431,6 +2523,19 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
           </button>
         </div>
       )}
+
+      {/* 알림(서버 거절 등)도 휴대폰 입력 화면(MobileSheet, 같은 z) **뒤에** 그린다 — 앞에 그리면 열린 입력 화면에
+          가려 휴대폰에서 아무것도 안 보였다 (점검 2026-12-04). */}
+      <ConfirmDialog
+        open={!!alertMsg}
+        alert
+        tone="danger"
+        title="확인해 주세요"
+        message={alertMsg}
+        confirmText="확인"
+        onConfirm={() => setAlertMsg('')}
+        onCancel={() => setAlertMsg('')}
+      />
 
       {/* 기록 전 가격 확인 — 휴대폰 입력 화면(MobileSheet, 같은 z) 위에 떠야 해서 그것들 **뒤에** 그린다.
           Esc·바깥 누름도 '가격 고치기' 와 같다 (기록하지 않는다). */}
@@ -2519,8 +2624,9 @@ function SectorsPanel({
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      <div className="text-[11px] text-[#10b981] font-bold tracking-normal md:tracking-[3px] uppercase px-3 py-2.5 border-b border-[#1e2d40] flex-shrink-0 bg-[#070d18]">
-        섹터 비중
+      <div className="flex flex-nowrap items-center justify-between gap-2 px-3 py-2.5 border-b border-[#1e2d40] flex-shrink-0 bg-[#070d18]">
+        <span className="text-[11px] text-[#10b981] font-bold tracking-normal md:tracking-[3px] uppercase">섹터 비중</span>
+        <WriteRefreshing />
       </div>
       {/* 휴대폰: 도넛 위 · 범례 아래 2열. 나란히 두면 210px 도넛이 반쪽 칸(180px)을 넘어 잘렸고
           범례의 비율이 오른쪽 끝에서 잘렸다 (모바일 감사 T-02 관찰). */}
@@ -2683,9 +2789,9 @@ function SectorPerfPanel({ sectorTableQ }: { sectorTableQ: any }) {
         ) : (
           <div className="flex flex-col gap-2 md:gap-0 md:h-full md:justify-around">
             {sorted.map(s => {
-              const known = s.val != null
-              const pos = (s.val ?? 0) >= 0
-              const barW = known ? (Math.abs(s.val as number) / maxAbs) * 100 : 0
+              // 글자·색은 **보이는 값**(소수 1자리)으로 — −0.03 이 '-0.0%' 빨강으로 보였다 (lib/pct).
+              const tone = pctTone(s.val, 1)
+              const barW = s.val != null ? (Math.abs(s.val) / maxAbs) * 100 : 0
               return (
                 <div key={s.etf} className="flex flex-nowrap items-center gap-2">
                   {/* 휴대폰은 이름 칸을 넓히고 자르지 않는다 ('커뮤니케…' 였다, T-12). */}
@@ -2698,16 +2804,16 @@ function SectorPerfPanel({ sectorTableQ }: { sectorTableQ: any }) {
                       className="h-full rounded-sm transition-all duration-300"
                       style={{
                         width: `${barW}%`,
-                        backgroundColor: pos ? '#10b981' : '#ef4444',
+                        backgroundColor: tone === 'up' ? '#10b981' : tone === 'down' ? '#ef4444' : '#64748b',
                         opacity: 0.9,
                       }}
                     />
                   </div>
                   <span className={cn(
                     'text-[10px] font-mono font-bold w-[56px] md:w-[50px] text-right flex-shrink-0 tabular-nums whitespace-nowrap',
-                    !known ? 'text-[#64748b]' : pos ? 'text-[#10b981]' : 'text-[#ef4444]'
+                    tone === 'up' ? 'text-[#10b981]' : tone === 'down' ? 'text-[#ef4444]' : 'text-[#64748b]'
                   )}>
-                    {known ? `${pos ? '+' : ''}${(s.val as number).toFixed(1)}%` : '—'}
+                    {signedPct(s.val, 1)}
                   </span>
                   {/* ETF 이름은 데스크탑만 — 휴대폰 34px 칸에서는 'KOD…' 로만 보여 정보가 없었다 (T-12). */}
                   <span className="hidden md:inline text-[9px] text-[#1e3a5f] w-[34px] flex-shrink-0 truncate" title={s.etf}>{sectorEtfLabel(s.etf)}</span>
@@ -3547,6 +3653,8 @@ export default function AlphaTerminal() {
             </div>
             </LockedPreview>
           )}
+          {/* 거래를 쓰고 새 값을 받는 동안 (WriteRefreshing). 휴대폰은 보유·그래프 머리의 표지로 충분하다. */}
+          <WriteRefreshing className="hidden md:inline-flex self-center flex-shrink-0 px-3" />
         </div>
         {/* 시계는 휴대폰처럼 뺀다 — 가로 휴대폰에서 지표 줄 폭을 먹어 '1MONTH' 값이 잘렸다. */}
         {!shortWide && <Clock />}
@@ -3583,12 +3691,9 @@ export default function AlphaTerminal() {
       </div>
 
       {/* ── Main layout ── */}
-      {/* relative: 로그인 안내를 이 영역 한가운데에 띄우기 위한 기준점 */}
       {/* 모바일에서는 좌우로 나눌 폭이 없다. 세로로 쌓고 바깥(main)에서 스크롤한다 —
           좁은 화면에서 스크롤 영역을 안쪽에 또 만들면 어디를 밀어야 할지 헷갈린다. */}
       <div className={cn('relative flex flex-col', !shortWide && 'md:flex-row md:flex-1 md:min-h-0')}>
-        {/* 데스크탑: 잠긴 영역 한가운데에 띄운다 (display:contents — 위치 기준은 이 영역 그대로). */}
-        {!shortWide && <div className="hidden md:contents"><AuthOverlay /></div>}
         {/* 휴대폰: 잠긴 영역이 2,700~3,400px 라 한가운데에 띄우면 카드가 세 화면쯤 아래에 있었고,
             첫 화면들에는 흐린 예시만 보였다 (모바일 검증 2026-11-30). 본문 흐름 맨 앞(order 0 —
             나머지 구역은 m-order-1 부터)에 둔다. 카드는 AuthOverlay 그대로 — 이 상자를 채워 가운데에 놓인다.
@@ -3602,15 +3707,26 @@ export default function AlphaTerminal() {
         {/* ═══ LEFT PANEL ═══ */}
         <div className={cn('mobile-flatten border-b border-[#1e2d40] flex-1 min-w-0', !shortWide && 'md:overflow-y-auto md:border-b-0 md:border-r')}>
 
+          {/* 잠긴 개인 구역(그래프 · 보유 · 섹터) — 데스크탑은 세 구역을 한 격자 칸에 쌓고 그 위에 로그인 안내를
+              겹친다. 안내는 이 구역 안에서만 스크롤을 따라다닌다 (AuthOverlay sticky). 예전에는 본문 영역 가운데에
+              고정돼 스크롤한 뒤 공개 패널 '시장지표' 의 셋째 카드(미국 CPI · 한국 국고채)를 덮었다 (점검 2026-12-04).
+              휴대폰·가로 휴대폰은 mobile-flatten(display:contents)이라 세 구역이 예전처럼 바깥 흐름의 항목이고
+              (m-order-*), 안내 카드는 본문 맨 앞(mobile-auth-card)에 있다. */}
+          <div className={cn('mobile-flatten', !shortWide && 'md:grid md:grid-cols-[minmax(0,1fr)] md:grid-rows-[auto_auto_auto]')}>
+          {!shortWide && (
+            <div className="hidden md:block md:col-start-1 md:row-start-1 md:row-end-4 z-20 pointer-events-none">
+              <AuthOverlay sticky />
+            </div>
+          )}
           {/* A: Equity Curve — 개인 자산 추이 (모바일 1번째) */}
-          <div data-tour="equity" data-reveal className="m-order-1">
+          <div data-tour="equity" data-reveal className={cn('m-order-1', !shortWide && 'md:col-start-1 md:row-start-1')}>
           <LockedPreview silent>
             <PortfolioCharts curveQ={curveQ} metrics={metricsQ.data} />
           </LockedPreview>
           </div>
 
           {/* B: Holdings (모바일 2번째) */}
-          <div data-tour="holdings" data-reveal className={cn('m-order-2 border-b border-[#1e2d40]', !shortWide && 'md:h-[460px]')}>
+          <div data-tour="holdings" data-reveal className={cn('m-order-2 border-b border-[#1e2d40]', !shortWide && 'md:h-[460px] md:col-start-1 md:row-start-2')}>
             <LockedPreview silent>
               <HoldingsPanel holdQ={holdQ} rawHoldings={rawHoldQ.data || {}}
                              rawLoading={rawHoldQ.isLoading} rawFetching={rawHoldQ.isFetching}
@@ -3621,7 +3737,7 @@ export default function AlphaTerminal() {
 
           {/* B2: 섹터 비중 + 섹터 변동율 (모바일 4·5번째) */}
           {/* 가로 휴대폰은 두 칸을 위아래로 — 반씩(약 390px) 나누면 보유 비중 범례의 섹터 이름이 한 글자만 남았다. */}
-          <div className={cn('m-order-4 border-b border-[#1e2d40] flex flex-col', !shortWide && 'md:flex-row md:h-[300px]')}>
+          <div className={cn('m-order-4 border-b border-[#1e2d40] flex flex-col', !shortWide && 'md:flex-row md:h-[300px] md:col-start-1 md:row-start-3')}>
             {/* 휴대폰은 높이를 내용에 맡긴다 — 도넛 위·범례 아래로 쌓으면서 고정 260px 로는 범례가 잘린다. */}
             <div data-reveal className={cn('border-b border-[#1e2d40] w-full', !shortWide && 'md:border-b-0 md:border-r md:w-1/2 md:h-auto')}>
               <LockedPreview silent>
@@ -3637,6 +3753,7 @@ export default function AlphaTerminal() {
                 <SectorPerfPanel sectorTableQ={sectorTableQ} />
               </LockedPreview>
             </div>
+          </div>
           </div>
 
           {/* C: 실적/배당·시장지표 (모바일 6번째) */}
@@ -3810,7 +3927,7 @@ export default function AlphaTerminal() {
             <div className="relative flex-1 min-h-0 overflow-hidden">
             {/* 휴대폰 비로그인 — 패널이 화면 전체를 덮으므로 본문의 로그인 안내 카드가 그 뒤에 가려진다. 세 탭이
                 흐린 예시만 보이고 무엇을 하면 되는지 말이 없었다 (운영 감사 2026-12-04). 패널 안에도 같은 카드를
-                띄운다. 데스크탑은 위 AuthOverlay 하나가 이 패널까지 덮는다. */}
+                띄운다. 데스크탑은 왼쪽 잠긴 구역의 안내(AuthOverlay sticky) 하나로 둔다 — 화면당 한 번. */}
             <div className={cn('contents', !shortWide && 'md:hidden')}><AuthOverlay /></div>
             {rightTab === 0 && (
               <LockedPreview silent>

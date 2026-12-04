@@ -15,24 +15,27 @@
  */
 import { formatCompact, formatMoney, formatPrice, type Market } from './market'
 import { fmtQty, moneyMarketOf } from './portfolioView'
+import { pctTone, signedPct } from './pct'
 import type {
   EquityCurve, EquityCurvePoint, EquityCurveTrade, PeriodInterval, PeriodReturns, PeriodTicker,
 } from '../types'
 
 // ── 공통: 부호 · 퍼센트 ──────────────────────────────────────────────────────
 
-/** 값의 방향 — 색을 고르는 근거. 'na' 는 모름(null·NaN)이고 'flat' 은 정확히 0 이다. */
+/** 값의 방향 — 색을 고르는 근거. 'na' 는 모름(null·NaN)이고 'flat' 은 정확히 0 이다.
+ *  `digits` 를 주면 그 자릿수로 **반올림해 보이는 값**으로 판정한다 — 퍼센트 글자(pctText)와 같이 쓰는
+ *  색은 `toneOf(v, 2)` 로, '0.00%' 가 빨강·초록으로 칠해지지 않게 (lib/pct). */
 export type Tone = 'up' | 'down' | 'flat' | 'na'
 
-export function toneOf(v: number | null | undefined): Tone {
+export function toneOf(v: number | null | undefined, digits?: number): Tone {
   if (v == null || !Number.isFinite(v)) return 'na'
+  if (digits != null) return pctTone(v, digits)
   return v > 0 ? 'up' : v < 0 ? 'down' : 'flat'
 }
 
-/** '+1.23%' · '-0.50%' · '0.00%' · '—'. */
+/** '+1.23%' · '-0.50%' · '0.00%' · '—'. 반올림해 0 이면 부호 없는 '0.00%' (lib/pct — '-0.00%' 를 내지 않는다). */
 export function pctText(v: number | null | undefined, digits = 2): string {
-  if (v == null || !Number.isFinite(v)) return '—'
-  return `${v > 0 ? '+' : ''}${v.toFixed(digits)}%`
+  return signedPct(v, digits)
 }
 
 /** 부호를 통화기호 **앞**에 둔 금액 (`+$160.00` · `-₩3,000`). 0 은 부호 없이. */
@@ -99,13 +102,42 @@ export function sliceByRange<T extends { date: string }>(points: readonly T[], r
 export const hasCurveValue = (points: readonly EquityCurvePoint[]): boolean =>
   points.some(p => p.return_pct != null && Number.isFinite(p.return_pct))
 
-/** 보이는 구간의 마지막 값이 있는 점 (헤더에 쓴다). 없으면 null. */
-export function lastValuePoint(points: readonly EquityCurvePoint[]): EquityCurvePoint | null {
-  for (let i = points.length - 1; i >= 0; i--) {
-    const v = points[i].return_pct
-    if (v != null && Number.isFinite(v)) return points[i]
-  }
-  return null
+/** 곡선 머리의 '기준일 · 값' — 보이는 구간의 **마지막 점** 그대로 (점검 2026-12-04).
+ *
+ * 예전(`lastValuePoint`)에는 값이 있는 마지막 점으로 거슬러 올라가, 전량 매도 뒤에도 머리가 며칠 전
+ * '11/28 기준 +3.20%' 를 지금 값처럼 보였다. 이제 마지막 점의 값이 없으면 머리도 값이 없다:
+ *   · 보유 0 (평가액·원가 0 · 종목 줄 없음) → `noHoldings` — 화면은 '보유 종목 없음'
+ *   · 보유는 있는데 계산 불가(시세 없음 등) → `pct: null` — 화면은 '—'
+ * 0 으로 채우지 않는다 (§2.3). 점이 하나도 없으면 null. */
+export type CurveHead = { date: string; pct: number | null; noHoldings: boolean }
+
+export function curveHead(points: readonly EquityCurvePoint[]): CurveHead | null {
+  const p = points[points.length - 1]
+  if (!p) return null
+  const v = p.return_pct
+  if (v != null && Number.isFinite(v)) return { date: p.date, pct: v, noHoldings: false }
+  return { date: p.date, pct: null, noHoldings: pointHasNoHoldings(p) }
+}
+
+/** 그날 보유가 0 인가 — 서버는 보유 0 인 날 평가액·원가를 0, 종목 줄을 빈 배열로 싣는다
+ *  (holdings_returns.curve_points). 시세만 없는 날은 원가로 평가해 평가액이 0 이 아니다. */
+export function pointHasNoHoldings(p: Pick<EquityCurvePoint, 'market_value' | 'cost_basis' | 'holdings'>): boolean {
+  if (Array.isArray(p.holdings)) return p.holdings.length === 0
+  return p.market_value === 0 && p.cost_basis === 0
+}
+
+/** 툴팁 자리 — 커서 오른쪽 아래에 두고, 넘치면 왼쪽 · 위로. **그림 영역**(가로축 날짜 글자와 오른쪽 값 축을
+ *  뺀 칸) 안에 가둔다 (점검 2026-12-04: 차트 전체 높이로 가둬 아래 날짜 글자를 덮었다).
+ *  툴팁이 그림 영역보다 크면 위·왼쪽에 붙인다. */
+export function placeTooltip(
+  x: number, y: number, tw: number, th: number, plotW: number, plotH: number, gap = 14,
+): { left: number; top: number } {
+  let left = x + gap, top = y + gap
+  if (left + tw > plotW) left = x - tw - gap
+  if (left < 0) left = 0
+  if (top + th > plotH) top = plotH - th
+  if (top < 0) top = 0
+  return { left, top }
 }
 
 // ── 종목 수익률: 거래한 날 ───────────────────────────────────────────────────
@@ -264,7 +296,7 @@ export function curvePointSummary(p: EquityCurvePoint, market: Market): {
   return {
     date: p.date,
     pct: pctText(p.return_pct),
-    tone: toneOf(p.return_pct),
+    tone: toneOf(p.return_pct, 2),
     value: money(p.market_value),
     cost: money(p.cost_basis),
     held,
@@ -327,7 +359,7 @@ export function pointHoldingLines(
       ticker: r.meta.ticker,
       name: holdingName(r.meta.ticker, r.meta.name, market, nameOf),
       pct: pctText(r.pct),
-      tone: toneOf(r.pct),
+      tone: toneOf(r.pct, 2),
       value: opts.compactMoney ? formatCompact(r.mv, mk) : formatMoney(r.mv, mk),
       weight: r.mv != null && total > 0 ? `${(r.mv / total * 100).toFixed(1)}%` : '—',
       atCost: r.pct == null,
@@ -434,10 +466,10 @@ export function periodTooltipLines(
   benchmarks: readonly { symbol: string; label: string }[],
 ): { key: 'mine' | 'b0' | 'b1'; name: string; text: string; tone: Tone }[] {
   const out: { key: 'mine' | 'b0' | 'b1'; name: string; text: string; tone: Tone }[] = [
-    { key: 'mine', name: '내 보유 종목', text: pctText(row.mine), tone: toneOf(row.mine) },
+    { key: 'mine', name: '내 보유 종목', text: pctText(row.mine), tone: toneOf(row.mine, 2) },
   ]
-  if (benchmarks[0]) out.push({ key: 'b0', name: benchmarks[0].label, text: pctText(row.b0), tone: toneOf(row.b0) })
-  if (benchmarks[1]) out.push({ key: 'b1', name: benchmarks[1].label, text: pctText(row.b1), tone: toneOf(row.b1) })
+  if (benchmarks[0]) out.push({ key: 'b0', name: benchmarks[0].label, text: pctText(row.b0), tone: toneOf(row.b0, 2) })
+  if (benchmarks[1]) out.push({ key: 'b1', name: benchmarks[1].label, text: pctText(row.b1), tone: toneOf(row.b1, 2) })
   return out
 }
 
@@ -469,7 +501,7 @@ export function periodTickerLines(
       ticker: t.ticker,
       name: holdingName(t.ticker, t.name, market, nameOf),
       text: pctText(pct),
-      tone: toneOf(pct),
+      tone: toneOf(pct, 2),
       contrib: c == null ? null : `${c > 0 ? '+' : ''}${c.toFixed(2)}%p`,
       partial: !!t.partial_hold,
     }

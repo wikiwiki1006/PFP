@@ -154,3 +154,11 @@ export function splitDemoNews(
     stocks: { market: '', per_ticker: 8, window_days: 7, items: stockItems, tickers, failed: [], omitted: [] },
   }
 }
+
+/** 뉴스 목록 한 줄의 React key — 목록 안에서 늘 다르다 (점검 2026-12-04).
+ *  예전 `url || headline` 은 비로그인 예시(주소가 전부 '#')에서 같은 key 경고를 냈고, 실제 응답도 같은
+ *  기사가 두 번 실리면 겹칠 수 있다. 순번을 붙인다 — 목록은 응답 그대로 그리고 줄 안에 상태가 없다. */
+export function newsRowKey(n: { url?: string | null; headline?: string | null }, i: number): string {
+  const url = (n.url ?? '').trim()
+  return `${i}:${url && url !== '#' ? url : (n.headline ?? '')}`
+}
