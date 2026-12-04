@@ -358,4 +358,8 @@ Promise.all([
   (document as any).fonts?.ready ?? Promise.resolve(),
   ...Array.from(document.images).filter((i) => !i.complete).map((i) => new Promise<void>((r) => { i.onload = i.onerror = () => r() })),
 ]).then(() => ScrollTrigger.refresh())
+// 배경(밤의 지구·흐릿한 캔들) — 첫 그림이 끝난 뒤 따로 받아 그린다 (LCP 에 끼지 않게)
+const startFx = () => { import('./backdrop').then((m) => m.startBackdrop()).catch((e) => console.warn('배경 효과를 건너뜀', e)) }
+const idle = (cb: () => void) => ('requestIdleCallback' in window ? (window as any).requestIdleCallback(cb, { timeout: 1500 }) : setTimeout(cb, 300))
+if (document.readyState === 'complete') idle(startFx); else window.addEventListener('load', () => idle(startFx), { once: true })
 if (location.hostname === 'localhost' || location.hostname === '127.0.0.1') (window as any).__st = ScrollTrigger   // 로컬 점검용

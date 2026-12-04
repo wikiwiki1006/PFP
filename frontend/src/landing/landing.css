@@ -294,7 +294,8 @@ ul, ol { padding: 0; list-style: none; }
 .m-motion .panel .shot { display: none; }
 .m-motion .methods { overflow-x: clip; }        /* 옆에서 밀려 들어오는 행이 화면 폭을 넓히지 않게 */
 .m-motion .scene__device {
-  display: flex; order: 1; position: sticky; top: var(--stage-top); z-index: 2;
+  display: flex; order: 1; align-self: stretch;   /* 화면 폭 전체 — 좁으면 배경 위에 흰 상자가 떠 보인다 */
+  position: sticky; top: var(--stage-top); z-index: 2;
   height: var(--stage-h); margin: 28px calc(-1 * var(--gutter)) 0; padding: 0 var(--gutter);
   background: var(--bg); perspective: 1200px; overflow-x: clip;
 }
@@ -342,3 +343,20 @@ ul, ol { padding: 0; list-style: none; }
 .m-motion .why__card h3 { padding-top: 48px; }
 .m-motion .why__bar { display: block; margin: 26px var(--gutter) 0; height: 2px; background: rgba(255, 255, 255, .14); }
 .m-motion .why__bar span { display: block; height: 100%; background: var(--accent); transform-origin: 0 50%; transform: scaleX(0); }
+
+/* ── 배경: 밤의 지구 수평선 · 흐릿한 캔들 (backdrop.ts) ─────────────────
+ * 흰 장면용 캔버스는 화면에 고정되어 맨 뒤(z-index -1)에 깔린다. 스크립트가 첫 장을 그린 뒤 html.has-bgfx 를
+ * 붙이면 흰 장면의 바탕이 투명해져 비쳐 보인다 — 그 전(또는 스크립트 실패)에는 원래의 흰 바탕 그대로다.
+ * 검은 장면은 바탕을 그대로 두고, 장면 안의 캔버스가 바탕 위·글 아래에 붙어(sticky) 따라온다. */
+.bgfx { position: fixed; left: 0; top: 0; z-index: -1; display: block; width: 100%; height: 100vh; pointer-events: none; opacity: 0; transition: opacity 1.6s ease; }
+.bgfx.is-on { opacity: 1; }
+.brief, .why { position: relative; isolation: isolate; }
+.bgfx-host { position: absolute; inset: 0; z-index: -1; overflow: clip; pointer-events: none; opacity: 0; transition: opacity 1.6s ease; }
+.bgfx-host.is-on { opacity: 1; }
+.bgfx-host canvas { position: sticky; top: 0; display: block; width: 100%; height: 100vh; }
+.has-bgfx .scene { background: transparent; }
+/* 휴대폰: 위에 붙는 기기 자리의 흰 바탕 — 위 가장자리를 흐려 배경과 이어지게 */
+.has-bgfx.m-motion .scene__device::before {
+  content: ''; position: absolute; left: 0; right: 0; bottom: 100%; height: 28px; pointer-events: none;
+  background: linear-gradient(rgba(255, 255, 255, 0), var(--bg));
+}
