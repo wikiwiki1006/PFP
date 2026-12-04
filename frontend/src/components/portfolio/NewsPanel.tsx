@@ -70,6 +70,9 @@ export default function NewsPanel({ holdTickers, holdingsLoading, names }: Props
   const label = (t: string) => displayTicker(t, names)
   const now = Math.floor(Date.now() / 1000)
   const q = kind === 'macro' ? macroQ : stocksQ
+  // 실패는 쿼리마다 이름으로 읽는다 — '없음' 과 '못 받음' 을 가르는 판정기(test_empty_is_not_failed)가 컴포넌트 안의
+  // `macroQ.isError`·`stocksQ.isError` 를 찾는다. 별칭 q 만 읽으면 가드가 있어도 없는 것으로 본다.
+  const failed = kind === 'macro' ? macroQ.isError : stocksQ.isError
   const loading = checking || q.isLoading || (q.isFetching && !q.data)
 
   const pick = (k: NewsKind) => { setChosen(k); storeKind(k) }
@@ -121,7 +124,7 @@ export default function NewsPanel({ holdTickers, holdingsLoading, names }: Props
           <Empty text="보유 종목이 없어요" sub="종목을 추가하면 종목별 뉴스를 모아 보여 줘요." />
         ) : loading || (kind === 'stocks' && holdingsLoading) ? (
           <Skeleton />
-        ) : q.isError ? (
+        ) : failed ? (
           <div className="p-6 text-center">
             <p className="text-sm text-[#ef4444]">뉴스를 불러오지 못했어요</p>
             <p className="mt-1 text-[12px] text-[#94a3b8] break-keep">{errorText(q.error)}</p>

@@ -385,6 +385,10 @@ def test_api_responses_are_gzipped_and_still_no_store():
     @main.app.get(route)
     def _probe(small: int = 0):
         return {"x": "가"} if small else {"x": "가" * 4000}
+    # frontend/dist 가 있으면 main 이 SPA 전체 받기 라우트를 단다 — 나중에 더한 시험 라우트가 그 뒤에 서서 404 가 된다.
+    # 시험 라우트를 맨 앞으로 옮긴다 (빌드 산출물 유무와 무관하게).
+    _r = main.app.router.routes.pop()
+    main.app.router.routes.insert(0, _r)
     try:
         c = TestClient(main.app)
         r = c.get(route, headers={"Accept-Encoding": "gzip"})
