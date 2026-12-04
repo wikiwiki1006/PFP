@@ -68,6 +68,16 @@ def _close_df(tickers, period="5d", ttl=60, include_market=True, fill=True):
     return pd.DataFrame(columns, index=_IDX)
 
 
+def _ledger_close_df(tickers, period="2y", ttl=3600, include_market=False, fill=True):
+    """포트폴리오 경로의 프레임 — 요청한 열(보유 + 기준·비교 지수 + 미국 ^VIX)을 같은 값으로."""
+    full = _close_df([t for t in tickers if not t.startswith("^")], include_market=True)
+    n = len(_IDX)
+    for t in tickers:
+        if t not in full.columns:
+            full[t] = [1000.0 + 2 * i for i in range(n)]
+    return full[list(tickers)]
+
+
 class _World:
     def __init__(self, monkeypatch):
         self.prompts: list[str] = []
@@ -103,7 +113,18 @@ class _World:
 
         monkeypatch.setattr(macro, "_load_holdings", load_holdings)
         monkeypatch.setattr(macro, "_load_trade_log", lambda uid, market="US": [])
-        monkeypatch.setattr(macro, "get_close_df", _close_df)
+        # 지표는 포트폴리오 화면과 같은 경로다 (`routers/portfolio.portfolio_metrics`, 2026-12-04) —
+        # 그 경로의 바깥(원장·가격 프레임·실시간가)을 같은 가짜로 바꾼다. 계산은 진짜다.
+        from backend.routers import portfolio as prt
+
+        def get_ledger(uid, market="US"):
+            return ({t: dict(h) for t, h in _HOLDINGS[market].items() if t != "CASH"}, [])
+        monkeypatch.setattr(prt, "get_ledger", get_ledger)
+        monkeypatch.setattr(prt, "get_close_df", _ledger_close_df)
+        monkeypatch.setattr(prt, "unadjusted_closes", lambda tickers: {})
+        monkeypatch.setattr(prt, "_inject_live", lambda df, market=None, extended_out=None: df)
+        monkeypatch.setattr(prt, "_get_live_prices", lambda tickers: {})
+        monkeypatch.setattr(prt, "_ensure_prev_close", lambda df, tickers: df)
         monkeypatch.setattr(macro, "get_sector_changes",
                             lambda market: {etf: 1.2 for _, etf in market_data.sector_etfs_for(market)})
         monkeypatch.setattr(market_data, "volatility_index", volatility_index)

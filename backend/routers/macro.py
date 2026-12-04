@@ -33,8 +33,7 @@ from backend.services.ai_analysis import (
 )
 from backend.services.job_store import JobCancelled, JobStore
 from backend.db.reports_repo import save_report, list_reports, get_report_content
-from backend.services.market_data import get_close_df, get_sector_changes
-from backend.services.portfolio_calculator import calculate_metrics
+from backend.services.market_data import get_sector_changes
 
 logger = logging.getLogger(__name__)
 
@@ -345,6 +344,22 @@ def _feedback_session_key(market: str) -> str:
     return f"{market}_session_{d.isoformat()}"
 
 
+def _screen_metrics(uid: str, market: str) -> dict:
+    """포트폴리오 화면 상단 지표 (`/api/portfolio/metrics` 와 같은 함수·같은 장부 캐시).
+
+    가격 데이터가 없어 화면도 400 인 경우에는 빈 지표로 계속한다 — 섹터 비중만으로도 피드백은
+    만들 수 있고, 지표 줄은 '산출 불가' 로 나간다 (`_analyst_feedback_prompt` 가 None 을 그렇게 쓴다).
+    그 사실은 로그로 남긴다 (§2.3).
+    """
+    from backend.routers.portfolio import portfolio_metrics
+    try:
+        return portfolio_metrics(uid, market)
+    except HTTPException as e:
+        logger.warning("AI 피드백: 포트폴리오 지표를 못 구했다 (%s, %s) — 지표 없이 만든다",
+                       market, e.detail)
+        return {}
+
+
 @router.post("/analyst-feedback/auto")
 def analyst_feedback_auto(
     live: LiveMetrics = LiveMetrics(),
@@ -387,22 +402,16 @@ def analyst_feedback_auto(
     if cached:
         return {**cached, **notice, "from_cache": True}
     trade_log = _load_trade_log(uid, market=market)
-    # 분할 전 거래는 지금 단위로 — 보유(평가액·섹터 비중)와 원장(수익률) 둘 다 (`splits.view`).
+    # 분할 전 거래는 지금 단위로 — 보유(섹터 비중) (`splits.view`).
     from backend.services import splits as _splits
     _sv = _splits.view(holdings, market, trade_log=trade_log)
     holdings, trade_log = _sv.holdings, _sv.trades
 
-    close_df = get_close_df(tickers, period="5d", ttl=60)
-
-    # raw_df(fill=False): 일변동률을 '마지막 두 실제 관측치'로 계산하도록 전달.
-    # 넘기지 않으면 에쿼티 커브 위치 차분으로 폴백해 유령 행에서 0%가 나온다.
-    raw_df = (
-        get_close_df(tickers, period="1mo", ttl=1800, include_market=False, fill=False)
-        if tickers else None
-    )
-    # trade_log 를 그대로 넘긴다 (None 과 [] 의 의미가 다르다 — portfolio.py 참고).
-    metrics = calculate_metrics(holdings, close_df, raw_df=raw_df,
-                                market=market, trade_log=trade_log)
+    # 지표는 **포트폴리오 화면과 같은 경로**로 잰다 (`routers/portfolio.portfolio_metrics` — 체결가
+    # 장부 · 기간 벤치마크 · 실시간가 · 사용자별 장부 캐시). 예전에는 여기서 5일치 수정 종가 프레임으로
+    # `calculate_metrics` 를 따로 불러, 1W·1M·베타·변동성·알파가 대개 None 이고 화면과 다른 숫자가
+    # 프롬프트에 실렸다 (§2.9 — 가격 단위는 체결가).
+    metrics = _screen_metrics(uid, market)
 
     # 포트폴리오 보유 종목 섹터 비중 계산.
     # 섹터 이름은 **한국어로** 모은다 — 영문 GICS 이름("Technology", "Communication
@@ -455,8 +464,8 @@ def analyst_feedback_auto(
         #       (값이 None 이어도) dict.get 은 기본값을 쓰지 않고 None 을 준다.
         # 바로 아래 portfolio_beta 가 이미 같은 이유로 None 을 넘긴다.
         vix=live.vix if live.vix is not None else metrics.get("vix"),
-        # metrics 의 베타는 5일치 프레임에서 나와 신뢰할 수 없다(관측치 부족).
-        # 클라이언트가 보낸 값이 없으면 None 을 넘겨 '산출 불가'로 처리한다.
+        # 화면이 보낸 값(= 화면의 /metrics)이 먼저, 없으면 같은 경로로 잰 서버 값
+        # (`_screen_metrics`). 그것도 None 이면 '산출 불가' 로 나간다.
         portfolio_beta=(live.portfolio_beta if live.portfolio_beta is not None
                         else metrics.get("portfolio_beta")),
         # 기본값 0.0 을 두지 않는다. vix 때와 같은 형태다 — 0% 는 '보합'이라는

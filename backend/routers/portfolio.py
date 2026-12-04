@@ -613,19 +613,17 @@ def _ticker_label(ticker: str) -> str:
     **캐시만 본다** (프로세스 메모리 → DB `common_cache`). 이 문장은 쓰기 락·트랜잭션
     안에서 만들어지고, 사전이 비었을 때 `name_map()` 이 하는 네이버 조회(2초)를 락 안에서
     하면 같은 사용자의 다른 쓰기가 그만큼 묶인다 (§2.2 — 느린 네트워크는 락 밖). 이름을
-    못 찾으면 코드 그대로 둔다 — 문장이 틀리는 것이 아니라 덜 친절할 뿐이다."""
+    못 찾으면 코드 그대로 둔다 — 문장이 틀리는 것이 아니라 덜 친절할 뿐이다.
+
+    사전은 `korea_universe.cached_name` — 시총 상위 사전 · 상장 전체 · ETF 를 다 본다. 예전에는 시총
+    상위 사전(7일 TTL, 수집기가 갱신)만 봐서, 그 키가 만료된 동안 상장목록이 캐시에 있어도 코드가
+    나갔다 (QA 2026-12-04: "2026-12-03 시점 005930.KS 보유 수량(20주)보다…")."""
     from backend.services.markets import market_of_ticker
     t = str(ticker or "").upper()
     if not t or market_of_ticker(t) != "KR":
         return t
-    try:
-        from backend.services import korea_universe as _ku
-        names = _ku._common(_ku._NAME_KEY) or _ku._stale(_ku._NAME_KEY) or {}
-        name = str(names.get(t) or "").strip()
-    except Exception:
-        logger.warning("종목명 사전 조회 실패 (%s) — 문장에 종목 코드를 쓴다", t, exc_info=True)
-        name = ""
-    return name or t
+    from backend.services.korea_universe import cached_name
+    return cached_name(t) or t
 
 
 def _violation_message(v, market: str) -> str:
@@ -1556,7 +1554,7 @@ def ticker_exists(ticker: str = "", market: str = Depends(market_param),
     from backend.services.market_data import _cache_get, _cache_put
     fail_key = f"ticker_exists_fail::{sym}"
     unavailable = HTTPException(status_code=503,
-                                detail=f"{sym} 종목을 지금 확인하지 못했습니다 — 잠시 뒤 다시 시도해 주세요")
+                                detail=f"{_ticker_label(sym)} 종목을 지금 확인하지 못했습니다 — 잠시 뒤 다시 시도해 주세요")
     if _cache_get(fail_key, _EXISTS_FAIL_TTL) is not None:
         raise unavailable
     exists = _cached(f"ticker_exists::{sym}", 3600,
@@ -2008,7 +2006,15 @@ def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(marke
     키 목록과 정의는 `portfolio_calculator.calculate_metrics`. 여기서 `price_basis`·`adjusted_tickers`
     (1W·1M·베타·변동성의 가격 단위, `_ledger_frame`)를 덧붙인다.
     """
-    uid = _auth["uid"]
+    return portfolio_metrics(_auth["uid"], market)
+
+
+def portfolio_metrics(uid: str, market: str) -> dict:
+    """`/metrics` 의 본문 — 화면 상단 지표와 **같은 값**이 필요한 다른 경로(AI 피드백 프롬프트,
+    `routers/macro.analyst_feedback_auto`)도 이것을 부른다. 장부는 `_shared_book` 으로 나눠 쓴다.
+
+    가격 데이터가 없으면 HTTPException(400) — 호출자가 그 뜻을 정한다.
+    """
     # 분할 전 거래는 지금 단위로 (운영자 결정 2026-12-04, `splits.view`) — 보유·원장 둘 다.
     # 장부는 /equity-curve · /period-returns 와 나눠 쓴다 (`_shared_book`).
     sb = _shared_book(uid, market, *get_ledger(uid, market=market))
