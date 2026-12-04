@@ -587,42 +587,55 @@ def technical_chart_detail(
     ma60  = price.rolling(60).mean()
     ma120 = price.rolling(120).mean()
 
+    # 행마다 `.iloc`·`.loc` 로 꺼내면 3년치(약 750행 × 열 13개)에 0.2초가 들었다 (2026-12-04 실측 —
+    # 기술 차트 요청의 계산 시간 대부분). 열을 한 번에 파이썬 float 목록으로 꺼낸 뒤 같은 규칙을 적용한다 —
+    # 값·반올림·None 판정은 그대로다 (float(np.float64) 는 같은 값이고, `v != v` 는 pd.isna 와 같은 NaN 판정).
+    n = len(price)
+    dates = [d.strftime("%Y-%m-%d") for d in price.index]
+
+    def _vals(s: pd.Series) -> list:
+        return s.to_numpy(dtype=float).tolist()
+
+    p_vals = _vals(price)
+    u_vals, l_vals, r_vals = _vals(upper), _vals(lower), _vals(resistance)
+
     # 키포인트: 밴드 이탈 전환 순간 + 저항선 돌파 순간
     points: list[dict] = []
     prev_state = None
-    for i, date in enumerate(price.index):
-        p = float(price.iloc[i])
-        u, l = upper.iloc[i], lower.iloc[i]
-        if pd.isna(u) or pd.isna(l):
+    for i in range(n):
+        p = p_vals[i]
+        u, l = u_vals[i], l_vals[i]
+        if u != u or l != l:
             continue
         state = "above" if p > u else "below" if p < l else "inside"
         if prev_state is not None and state != prev_state:
             if state == "above":
-                points.append({"date": date.strftime("%Y-%m-%d"), "price": round(p, 2), "type": "BAND_BREAK_UP"})
+                points.append({"date": dates[i], "price": round(p, 2), "type": "BAND_BREAK_UP"})
             elif state == "below":
-                points.append({"date": date.strftime("%Y-%m-%d"), "price": round(p, 2), "type": "BAND_BREAK_DOWN"})
-        r = resistance.iloc[i]
-        if not pd.isna(r) and p > r and i > 0 and float(price.iloc[i - 1]) <= r:
-            points.append({"date": date.strftime("%Y-%m-%d"), "price": round(p, 2), "type": "RESISTANCE_BREAK"})
+                points.append({"date": dates[i], "price": round(p, 2), "type": "BAND_BREAK_DOWN"})
+        r = r_vals[i]
+        if r == r and p > r and i > 0 and p_vals[i - 1] <= r:
+            points.append({"date": dates[i], "price": round(p, 2), "type": "RESISTANCE_BREAK"})
         prev_state = state
 
-    def _r(v) -> "float | None":
-        return round(float(v), 2) if not pd.isna(v) else None
+    def _rcol(s: pd.Series, nd: int = 2) -> list:
+        return [None if v != v else round(v, nd) for v in _vals(s)]
 
-    def _ohlc(date, col: str) -> "float | None":
+    # 캔들 값 — 그 날짜의 행 값 (없는 날·NaN 은 None — 예전 `ohlc_df.loc[date, col]` 의 KeyError·isna 판정과 같다).
+    def _ohlc_col(col: str) -> list:
         if ohlc_df is None:
-            return None
-        try:
-            v = ohlc_df.loc[date, col]
-            return round(float(v), 2) if not pd.isna(v) else None
-        except (KeyError, TypeError):
-            return None
+            return [None] * n
+        return _rcol(ohlc_df[col].reindex(price.index))
+
+    o_col, h_col, lo_col = _ohlc_col("Open"), _ohlc_col("High"), _ohlc_col("Low")
+    mid_c, up_c, low_c, z_c = _rcol(mid), _rcol(upper), _rcol(lower), _rcol(zscore, 3)
+    ma5_c, ma30_c, ma60_c, ma120_c = _rcol(ma5), _rcol(ma30), _rcol(ma60), _rcol(ma120)
+    res_c = _rcol(resistance)
 
     series = []
-    for i, date in enumerate(price.index):
-        close = round(float(price.iloc[i]), 2)
+    for i in range(n):
         series.append({
-            "date":       date.strftime("%Y-%m-%d"),
+            "date":       dates[i],
             # OHLC 가 없으면 **없다고 내보낸다.** 예전에는 `or close` 로 종가를
             # 채워서, 시가·고가·저가를 모르는 날이 **도지 캔들**(범위 0)로
             # 그려졌다 — "그날 하루 종일 한 가격이었다" 는 관측처럼 보인다.
@@ -637,19 +650,19 @@ def technical_chart_detail(
             # 가 그 정직함을 무력화하고 있었다.
             #
             # `or` 가 아니라 None 검사를 쓴다 — `0.0` 도 falsy 라 같이 삼켜진다.
-            "open":       _ohlc(date, "Open"),
-            "high":       _ohlc(date, "High"),
-            "low":        _ohlc(date, "Low"),
-            "price":      close,
-            "mid":        _r(mid.iloc[i]),
-            "upper":      _r(upper.iloc[i]),
-            "lower":      _r(lower.iloc[i]),
-            "zscore":     round(float(zscore.iloc[i]), 3) if not pd.isna(zscore.iloc[i]) else None,
-            "ma5":        _r(ma5.iloc[i]),
-            "ma30":       _r(ma30.iloc[i]),
-            "ma60":       _r(ma60.iloc[i]),
-            "ma120":      _r(ma120.iloc[i]),
-            "resistance": _r(resistance.iloc[i]),
+            "open":       o_col[i],
+            "high":       h_col[i],
+            "low":        lo_col[i],
+            "price":      round(p_vals[i], 2),
+            "mid":        mid_c[i],
+            "upper":      up_c[i],
+            "lower":      low_c[i],
+            "zscore":     z_c[i],
+            "ma5":        ma5_c[i],
+            "ma30":       ma30_c[i],
+            "ma60":       ma60_c[i],
+            "ma120":      ma120_c[i],
+            "resistance": res_c[i],
         })
 
     current_z = mr["current_z"]
@@ -881,15 +894,20 @@ def pairs_auto_detail(
 
         # 롤링 평균이 아직 다 차지 않은 워밍업 구간(첫 window-1일)은 NaN —
         # 그 구간은 표시하지 않는다 (그래프에 무의미한 값이나 null 을 보내지 않는다).
-        valid_dates = spread_pct.dropna().index
+        valid = spread_pct.notna().to_numpy()
+        valid_dates = spread_pct.index[valid]
+
+        # 날짜마다 `.loc` 로 꺼내지 않고 열을 한 번에 꺼낸다 — 같은 값이다 (pa·pb·spread_pct 는 같은
+        # 날짜 인덱스 `pair_common`). 페어 5개 × 약 500일의 `.loc` 가 이 함수 계산 시간의 대부분이었다
+        # (2026-12-04 실측).
+        a_vals = pa.to_numpy(dtype=float)[valid].tolist()           # 실제 주가
+        b_vals = pb.to_numpy(dtype=float)[valid].tolist()           # 실제 주가
+        s_vals = spread_pct.to_numpy(dtype=float)[valid].tolist()   # 가격비의 60일 롤링평균 대비 괴리율(%)
 
         pair_chart: list[dict] = []
         pair_breaches: list[dict] = []
         prev_outside = False
-        for date in valid_dates:
-            a_v = float(pa.loc[date])          # 실제 주가
-            b_v = float(pb.loc[date])          # 실제 주가
-            s_v = float(spread_pct.loc[date])  # 가격비의 60일 롤링평균 대비 괴리율(%)
+        for date, a_v, b_v, s_v in zip(valid_dates, a_vals, b_vals, s_vals):
             d_str = date.strftime("%Y-%m-%d")
             pair_chart.append({"date": d_str, "a": round(a_v, 2), "b": round(b_v, 2), "spread": round(s_v, 2)})
             curr_outside = abs(s_v) > threshold_pct
