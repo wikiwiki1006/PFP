@@ -28,7 +28,8 @@ export const EDGE = 12
 export const GAP = 12
 
 export type TourPlacement =
-  | { mode: 'sheet'; highlight: boolean }
+  /** edge: 'top' 이면 시트를 화면 위쪽(상단 바 아래)에 띄운다 — 없으면 아래쪽. */
+  | { mode: 'sheet'; highlight: boolean; edge?: 'top' }
   | { mode: 'center'; highlight: false }
   | {
       mode: 'anchored'
@@ -51,14 +52,25 @@ export function isOnScreen(box: TourRect, vp: TourViewport): boolean {
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(v, Math.max(lo, hi)))
 
+/**
+ * `pinned` — 대상이 화면에 고정된 요소(position: fixed)다. 휴대폰 포트폴리오 오른쪽 가장자리의 '브리핑·뉴스'
+ * 탭(BriefEdgeTab)처럼 스크롤로 위로 올릴 수 없으므로, 화면 아래쪽 절반에 있으면 하단 시트가 그것을 덮는다.
+ * 그때는 시트를 위쪽에 띄운다.
+ */
 export function placeTourCard(
   box: TourRect | null,
   vp: TourViewport,
   card: { w: number; h: number },
+  opts: { pinned?: boolean } = {},
 ): TourPlacement {
   const onScreen = box != null && isOnScreen(box, vp)
 
-  if (vp.w < SHEET_MAX_W) return { mode: 'sheet', highlight: onScreen }
+  if (vp.w < SHEET_MAX_W) {
+    if (opts.pinned && onScreen && box!.top + box!.height / 2 > vp.h / 2) {
+      return { mode: 'sheet', highlight: true, edge: 'top' }
+    }
+    return { mode: 'sheet', highlight: onScreen }
+  }
   if (!box || !onScreen) return { mode: 'center', highlight: false }
 
   const bottom = box.top + box.height
@@ -113,8 +125,11 @@ export const SHEET_TARGET_MAX_TOP = 0.45
  * · 휴대폰: 윗변이 화면 위로 나갔거나, 화면 높이의 SHEET_TARGET_MAX_TOP 보다 아래면 true —
  *   하단 시트가 아래쪽을 덮는다.
  * · 넓은 화면: 세로로 화면에 전혀 안 걸쳐 있으면 true.
+ * · 화면에 고정된 대상(pinned)은 언제나 false.
  */
-export function tourNeedsScroll(box: TourRect, vp: TourViewport): boolean {
+export function tourNeedsScroll(box: TourRect, vp: TourViewport, pinned = false): boolean {
+  // 화면에 고정된 대상은 스크롤로 옮겨지지 않는다 — 시트 쪽이 비켜선다 (placeTourCard 의 pinned).
+  if (pinned) return false
   if (box.width <= 0 || box.height <= 0) return false
   if (box.left >= vp.w || box.left + box.width <= 0) return false
   if (vp.w < SHEET_MAX_W) return box.top < -1 || box.top > vp.h * SHEET_TARGET_MAX_TOP
@@ -126,8 +141,8 @@ export function tourNeedsScroll(box: TourRect, vp: TourViewport): boolean {
  *
  * 같은 기능이 휴대폰과 데스크탑에서 다른 요소로 그려지는 경우가 있다. 전날 브리핑은
  * 데스크탑에서는 늘 보이는 오른쪽 패널(data-tour="brief")이지만, 휴대폰에서는 그 패널이
- * 화면 밖(오른쪽)으로 옮겨 둔 서랍이고 실제로 보이는 것은 본문 안의 카드 줄이다. 그 줄에
- * data-tour="brief-mobile" 을 달면 휴대폰은 그쪽을 가리킨다. 데스크탑에서 '-mobile'
+ * 화면 밖(오른쪽)으로 옮겨 둔 서랍이고 실제로 보이는 것은 오른쪽 가장자리의 '브리핑·뉴스' 탭이다
+ * (BriefEdgeTab — 화면에 고정, 아래 pinned). 그 탭에 data-tour="brief-mobile" 을 달면 휴대폰은 그쪽을 가리킨다. 데스크탑에서 '-mobile'
  * 요소는 md:hidden 이라 크기가 0 이고, 아래 pickTourTarget 이 건너뛴다.
  */
 export function tourAnchorCandidates(anchor: string): string[] {

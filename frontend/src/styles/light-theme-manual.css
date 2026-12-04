@@ -177,6 +177,14 @@
   background-color: #059669; color: #ffffff; border-color: #059669;
 }
 [data-theme="light"] .btn-primary:hover:not(:disabled) { background-color: #047857; }
+/* 휴대폰 포트폴리오 오른쪽 가장자리 '브리핑·뉴스' 탭 — btn-primary 와 같은 값. 그림자는 흰 바탕에 맞게 옅게. */
+[data-theme="light"] .brief-edge-tab {
+  background-color: #059669; color: #ffffff; border-color: #047857;
+  box-shadow: -2px 2px 8px rgba(15, 23, 42, 0.22);
+}
+[data-theme="light"] .brief-edge-tab:active,
+[data-theme="light"] .brief-edge-tab.brief-edge-tab--drag { background-color: #047857; }
+[data-theme="light"] .brief-edge-tab:focus-visible { outline-color: #111827; }
 [data-theme="light"] .btn-secondary {
   background-color: #ffffff; color: #111827; border-color: #c2ccdb;
 }
