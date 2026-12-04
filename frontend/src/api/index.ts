@@ -4,7 +4,7 @@ import { getMarket } from '@/lib/market'
 import type {
   PortfolioMetrics, EquityCurve, PeriodReturns, PeriodInterval, HoldingsMap, HoldingDetail, HoldingDeletePreview,
   SectorWeights, Trade, TradeForm, MarketSnapshot, SectorData,
-  MacroData, NewsItem, EarningsEvent,
+  MacroData, EarningsEvent,
   MarketRegime,
   MacroModes, MacroAnalysisResult, AnalystFeedback,
   ReportFile, Industry,
@@ -12,6 +12,7 @@ import type {
   TickerDetail, AIOptimizationResult,
 } from '@/types'
 import type { CloseOnAnswer } from '@/lib/tradeEntry'
+import type { MacroNewsResponse, StockNewsResponse } from '@/lib/newsFeed'
 
 // 개발(로컬+LAN): VITE_API_URL 미설정 → undefined → axios 상대경로 → Vite proxy가 /api/* 를 localhost:8000 으로 중계
 // 배포(단일서버): VITE_API_URL 미설정 → FastAPI 가 /api/* 직접 처리, 정적파일도 FastAPI 서빙
@@ -167,8 +168,14 @@ export const getMarketSectors = async (): Promise<SectorData[]> =>
 export const getMacroData = async (): Promise<MacroData> =>
   (await api.get('/api/market/macro')).data
 
-export const getMarketNews = async (tickers: string[]): Promise<NewsItem[]> =>
-  (await api.get('/api/market/news', { params: { tickers: tickers.join(',') } })).data
+// 뉴스 탭 두 갈래 (services/news_feed.py, 모양은 lib/newsFeed.ts). 예전 섞인 목록(/api/market/news)은
+// 화면에서 더 부르지 않는다 — 서버는 배포 직후 옛 화면을 위해 남겨 둔다.
+export const getMacroNews = async (): Promise<MacroNewsResponse> =>
+  (await api.get('/api/market/news/macro')).data
+
+// 종목은 서버가 토큰의 보유에서 읽는다 (§2.2) — 티커를 보내지 않는다.
+export const getStockNews = async (per = 8): Promise<StockNewsResponse> =>
+  (await api.get('/api/market/news/stocks', { params: { per } })).data
 
 export const getEarnings = async (tickers: string[]): Promise<EarningsEvent[]> =>
   (await api.get('/api/market/earnings', { params: { tickers: tickers.join(',') } })).data

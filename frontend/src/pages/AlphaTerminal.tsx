@@ -9,7 +9,7 @@ import {
 } from 'lucide-react'
 import {
   getPortfolioMetrics, getEquityCurve, getPeriodReturns, getHoldingsDetail, getSectorWeights,
-  getMarketSnapshot, getMarketNews, getMacroData, getEarnings,
+  getMarketSnapshot, getMacroData, getEarnings,
   getAnalystFeedback, getMarketSectors,
   postTrade, deleteHolding, getHoldings, getHoldingDeletePreview,
   startDailyBrief, getReportJob, cancelReportJob, getDailyBriefHistory, getDailyBriefFile,
@@ -40,7 +40,7 @@ import { useShortWideTouch } from '@/components/timing/compactLayout'
 // 한국 미리보기에 그대로 나갔다 (곡선도 총자산이 달러 규모였다).
 import {
   demoMetrics, demoHoldingsDetail, demoHoldingsRaw, demoSectorWeights,
-  demoEquityCurve, demoPeriodReturns, demoAnalystFeedback, demoNews, demoEarnings,
+  demoEquityCurve, demoPeriodReturns, demoAnalystFeedback, demoEarnings,
 } from '@/lib/demoData'
 import { formatPrice, formatIndex, formatCompact,
          MARKETS, marketSymbol, type Market } from '@/lib/market'
@@ -76,7 +76,7 @@ import {
   priceLookupOutcome,
 } from '@/lib/portfolioInput'
 import { historyRowTitle, reportStamp, reportStampRaw, pdfFileName, localDateStamp } from '@/lib/reportHistory'
-import { isMacroNews, newsTagLabel } from '@/lib/newsLabel'
+import NewsPanel from '@/components/portfolio/NewsPanel'
 import { cancelOutcome, cancelErrorOutcome } from '@/lib/jobCancel'
 import {
   tradeTypeLabel, tradeTypeColor, adjustSummary, fmtQty,
@@ -916,7 +916,7 @@ function HoldingsPanel({ holdQ, rawHoldings, rawLoading = false, rawFetching = f
     setWizard(null)
     // 보유·거래·지표·그래프가 전부 바뀌므로 관련 캐시를 통째로 무효화한다.
     for (const k of ['holdings-detail', 'holdings-raw', 'trades', 'portfolio-metrics',
-                     'equity-curve', 'period-returns', 'sector-weights', 'earnings', 'market-news']) {
+                     'equity-curve', 'period-returns', 'sector-weights', 'earnings', 'news-stocks']) {
       qc.invalidateQueries({ queryKey: [k] })
     }
   }
@@ -3405,13 +3405,7 @@ export default function AlphaTerminal() {
     { staleTime: 300_000, enabled: rightTab === 1 && !!holdTickers },
   )
 
-  // 뉴스: News 탭 활성 시에만 요청
-  const newsQ = usePortfolioQuery(
-    ['market-news', holdTickers],
-    () => getMarketNews(holdTickers.split(',').filter(Boolean)),
-    demoNews(),
-    { enabled: !!holdTickers && rightTab === 2, staleTime: 300_000 },
-  )
+  // 뉴스: 탭 안의 NewsPanel 이 갈래(시장·매크로 / 종목)별로, 그 탭이 열렸을 때만 요청한다
   // 실적/배당: Earnings 탭 활성 시에만 요청 (병렬화했지만 여전히 yfinance N개 호출)
   const earningsQ = usePortfolioQuery(
     ['earnings', holdTickers],
@@ -3899,29 +3893,11 @@ export default function AlphaTerminal() {
               </LockedPreview>
             )}
 
-            {/* 뉴스 — 보유 종목 뉴스 목록. 2026-10 에 TradingView Top Stories 위젯으로
-                바꿨다가 되돌렸다(사용자 요청 — 영어 기사뿐이고 한국 종목 기사가 거의 없었다). */}
-            {rightTab === 2 && !holdTickers && <EmptyHoldings label="보유 종목 없음" />}
-            {rightTab === 2 && !!holdTickers && (
+            {/* 뉴스 — [시장·매크로 | 종목] 두 갈래 (components/portfolio/NewsPanel, 운영자 요청 2026-12-04).
+                2026-10 에 TradingView Top Stories 위젯으로 바꿨다가 되돌렸다(영어 기사뿐이고 한국 종목 기사가 거의 없었다). */}
+            {rightTab === 2 && (
               <LockedPreview silent>
-              <div className="h-full overflow-y-auto divide-y divide-[#0f172a]">
-                {(newsQ.data || []).map((n, i) => (
-                  <a key={i} href={n.url} target="_blank" rel="noreferrer"
-                    className="block p-3.5 hover:bg-[#0a1525] transition-colors">
-                    <div className="flex items-center gap-2 mb-2">
-                      {/* 뉴스 표지: 시장 전반은 보라 글자, 종목은 파랑 글자 (예전 색 — 바탕칠 없이) */}
-                      <span className={cn('badge text-[10px]', isMacroNews(n.ticker) ? 'badge-accent' : 'badge-info')}>
-                        {/* 시장 전반 기사: 한국 화면은 '시장상황', 미국은 'MACRO' (lib/newsLabel.ts) */}
-                        {newsTagLabel(n.ticker, market, t => displayTicker(t, names))}
-                      </span>
-                      <span className="text-[11px] text-[#94a3b8]">
-                        {new Date(n.datetime * 1000).toLocaleDateString('ko-KR', { month: 'numeric', day: 'numeric' })}
-                      </span>
-                    </div>
-                    <p className="text-sm text-[#cbd5e1] leading-relaxed line-clamp-2">{n.headline}</p>
-                  </a>
-                ))}
-              </div>
+                <NewsPanel holdTickers={holdTickers} holdingsLoading={rawHoldQ.isLoading} names={names} />
               </LockedPreview>
             )}
           </div>
