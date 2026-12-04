@@ -2,17 +2,12 @@
  * 소개 페이지 배경 — 장면마다 그 내용에 맞는 사진이 옅게 깔리고, 스크롤로 장면이 바뀌면 사진도 바뀐다
  * (운영자 요청 2026-12-04: "스크롤에 따라 그 정보와 관련된 배경으로").
  *
+ *  검은 장면에만 깐다 — 흰 장면(포트폴리오·시나리오·신호·최적화·리포트·마무리)은 배경 없이 흰 바탕
+ *  (운영자 결정 2026-12-04: "흰색 배경에는 배경 없애").
+ *
  *  장면              사진
- *  포트폴리오(첫 화면)  밤의 지구 — 궤도에서 본 도시 불빛 (NASA)
  *  전날 브리핑        새벽의 도시 스카이라인 (장 열리기 전)
- *  시장 시나리오       궤도에서 본 지구와 구름 (NASA) — 세계 거시 흐름
- *  트레이딩 신호       캔들·이동평균선 화면 클로즈업 (좌우 반전 — 오르는 쪽)
- *  포트폴리오 최적화    점과 선의 네트워크 — 배분·연결의 추상
- *  종목·산업 리포트    흩어진 경제 신문·차트 지면 (서류)
- *  다른 점           밤의 지구와 대기 테두리
- *  마무리            첫 화면 사진을 다시
- *  흰 장면은 옅게 씻긴 색, 검은 장면(브리핑·다른 점)은 어둡고 차분하게 깐다 (landing.css 의 .bgx--light/--dark).
- *  지구 장면(포트폴리오·다른 점)에는 흐릿한 캔들 띠가 옆으로 흐른다 — 첫 시안의 "지구 + 차트".
+ *  다른 점           밤의 지구와 대기 테두리 + 흐릿한 캔들 띠
  *
  * 사진 출처·라이선스는 assets/CREDITS.md. 1920w(데스크톱)·960w 세로 자르기(휴대폰) WebP 를 Vite 로 들여와
  * 해시 이름(/assets, 1년 캐시)으로 나간다.
@@ -26,18 +21,8 @@
  * 움직임 줄이기면 겹침 전환·확대·흐름이 없다 (landing.css).
  * 진하기·속도 손잡이는 landing.css 의 :root --bgx-* 변수와 아래 CANDLE 에 있다.
  */
-import portfolioW from './assets/portfolio-1920.webp'
-import portfolioN from './assets/portfolio-960.webp'
 import briefW from './assets/brief-1920.webp'
 import briefN from './assets/brief-960.webp'
-import scenarioW from './assets/scenario-1920.webp'
-import scenarioN from './assets/scenario-960.webp'
-import signalsW from './assets/signals-1920.webp'
-import signalsN from './assets/signals-960.webp'
-import optimizerW from './assets/optimizer-1920.webp'
-import optimizerN from './assets/optimizer-960.webp'
-import reportW from './assets/report-1920.webp'
-import reportN from './assets/report-960.webp'
 import whyW from './assets/why-1920.webp'
 import whyN from './assets/why-960.webp'
 
@@ -45,14 +30,8 @@ type Tone = 'light' | 'dark'
 interface Motif { sel: string; key: string; tone: Tone; wide: string; narrow: string; candles?: boolean }
 
 const MOTIFS: Motif[] = [
-  { sel: '#portfolio', key: 'portfolio', tone: 'light', wide: portfolioW, narrow: portfolioN, candles: true },
   { sel: '#brief', key: 'brief', tone: 'dark', wide: briefW, narrow: briefN },
-  { sel: '#scenario', key: 'scenario', tone: 'light', wide: scenarioW, narrow: scenarioN },
-  { sel: '#signals', key: 'signals', tone: 'light', wide: signalsW, narrow: signalsN },
-  { sel: '#optimizer', key: 'optimizer', tone: 'light', wide: optimizerW, narrow: optimizerN },
-  { sel: '#report', key: 'report', tone: 'light', wide: reportW, narrow: reportN },
   { sel: '#why', key: 'why', tone: 'dark', wide: whyW, narrow: whyN, candles: true },
-  { sel: '.closing', key: 'closing', tone: 'light', wide: portfolioW, narrow: portfolioN },
 ]
 
 /** 캔들 띠 — 진하기(톤별)와 흐르는 속도(px/초) */
@@ -156,15 +135,6 @@ export function startBackdrop() {
     stage.appendChild(veil)
     host.appendChild(stage)
     sec.prepend(host)
-    // 휴대폰 움직임 배치에서는 글이 화면 폭 전체라 글 뒤에 사진을 깔면 대비가 떨어진다 — 대신 위에 붙는
-    // 기기 자리(흰 바탕)에 같은 사진을 깐다 (데스크톱의 "기기 쪽에만 사진" 과 같은 뜻). CSS 가 .m-motion 에서만 보인다.
-    const dev = sec.querySelector<HTMLElement>('.scene__device')
-    if (dev && m.tone === 'light') {
-      const panel = document.createElement('div')
-      panel.className = 'bgx-dev'
-      panel.setAttribute('aria-hidden', 'true')
-      dev.prepend(panel)
-    }
     hosts.push({ sec, m, armed: false, candles })
   }
   if (!hosts.length) return
