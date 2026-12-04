@@ -82,12 +82,43 @@ describe('종목 수익률 — 기간 칩', () => {
     assert.deepEqual(all, pts)
     assert.notEqual(all, pts)
   })
-  test('마지막 값은 값이 있는 마지막 점 — 끝이 null(보유 0)이면 그 앞', () => {
-    const pts = [{ date: 'a', return_pct: 3 }, { date: 'b', return_pct: null }]
-    assert.equal(C.lastValuePoint(pts).date, 'a')
-    assert.equal(C.lastValuePoint([{ date: 'x', return_pct: null }]), null)
+  // 점검 2026-12-04: 예전(lastValuePoint)에는 끝이 null(전량 매도)이면 그 앞 점으로 거슬러 올라가, 머리가
+  // 며칠 전 '+3.00%' 를 지금 값처럼 보였다. 이제 머리는 마지막 점 그대로 — 값이 없으면 값이 없다.
+  test('머리는 마지막 점 — 전량 매도 뒤(보유 0)는 옛 값이 아니라 보유 없음', () => {
+    const sold = [
+      { date: '2026-11-27', return_pct: 3, market_value: 1030, cost_basis: 1000, holdings: [[0, 1030, 1000, 3]] },
+      { date: '2026-11-28', return_pct: null, market_value: 0, cost_basis: 0, holdings: [] },
+    ]
+    assert.deepEqual(C.curveHead(sold), { date: '2026-11-28', pct: null, noHoldings: true })
+    // holdings 가 없는 옛 응답 모양 — 금액 0 으로 판정
+    assert.deepEqual(C.curveHead([{ date: 'b', return_pct: null, market_value: 0, cost_basis: 0 }]),
+      { date: 'b', pct: null, noHoldings: true })
+  })
+  test('머리 — 보유는 있는데 계산 불가(시세 없음)면 — (0 으로 채우지 않는다)', () => {
+    const unpriced = [{ date: 'a', return_pct: 2 },
+      { date: 'b', return_pct: null, market_value: 500, cost_basis: 500, holdings: [[0, 500, 500, null]] }]
+    assert.deepEqual(C.curveHead(unpriced), { date: 'b', pct: null, noHoldings: false })
+  })
+  test('머리 — 값이 있으면 그 값, 점이 없으면 null', () => {
+    assert.deepEqual(C.curveHead([{ date: 'a', return_pct: null, market_value: 0, cost_basis: 0 }, { date: 'b', return_pct: 1.5 }]),
+      { date: 'b', pct: 1.5, noHoldings: false })
+    assert.equal(C.curveHead([]), null)
     assert.equal(C.hasCurveValue([{ date: 'x', return_pct: null }]), false)
-    assert.equal(C.hasCurveValue(pts), true)
+    assert.equal(C.hasCurveValue([{ date: 'a', return_pct: 3 }, { date: 'b', return_pct: null }]), true)
+  })
+  test('툴팁 자리 — 그림 영역(가로축 글자 위) 안에만', () => {
+    // 그림 영역 500×260 (차트 300 − 가로축 40). 아래쪽에서 올리면 가로축 위에 붙는다.
+    assert.deepEqual(C.placeTooltip(100, 250, 200, 120, 500, 260), { left: 114, top: 140 })
+    // 오른쪽이 모자라면 커서 왼쪽으로
+    assert.deepEqual(C.placeTooltip(450, 20, 200, 100, 500, 260), { left: 236, top: 34 })
+    // 툴팁이 그림 영역보다 크면 위 · 왼쪽 끝
+    assert.deepEqual(C.placeTooltip(100, 100, 200, 300, 500, 260), { left: 114, top: 0 })
+    assert.deepEqual(C.placeTooltip(5, 5, 600, 50, 500, 260), { left: 0, top: 19 })
+    for (const [x, y] of [[0, 0], [250, 259], [499, 130], [10, 200]]) {
+      const r = C.placeTooltip(x, y, 220, 150, 500, 260)
+      assert.ok(r.top >= 0 && r.top + 150 <= 260, `y=${y} top=${r.top}`)
+      assert.ok(r.left >= 0 && r.left + 220 <= 500, `x=${x} left=${r.left}`)
+    }
   })
 })
 

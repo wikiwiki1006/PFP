@@ -21,7 +21,7 @@ import { errorText } from '@/components/serverError'
 import { getMacroNews, getStockNews } from '@/api'
 import {
   NEWS_KINDS, NEWS_KIND_STORAGE_KEY, defaultNewsKind, isNewsKind, filterStockNews, validTickerFilter,
-  stockEmptyMessage, stockFailNote, macroFailNote, newsTimeLabel, splitDemoNews,
+  stockEmptyMessage, stockFailNote, macroFailNote, newsTimeLabel, splitDemoNews, newsRowKey,
   type NewsKind,
 } from '@/lib/newsFeed'
 
@@ -135,8 +135,8 @@ export default function NewsPanel({ holdTickers, holdingsLoading, names }: Props
             {(macroQ.data?.items ?? []).length === 0
               ? <Empty text="최근 시장 뉴스가 없어요" />
               : <ul className="divide-y divide-[#0f172a]">
-                  {macroQ.data!.items.map(n => (
-                    <NewsRow key={n.url || n.headline} url={n.url} headline={n.headline}
+                  {macroQ.data!.items.map((n, i) => (
+                    <NewsRow key={newsRowKey(n, i)} url={n.url} headline={n.headline}
                       source={n.source} time={newsTimeLabel(n.datetime, now)}
                       tags={n.topic ? [{ text: n.topic, accent: true }] : []} />
                   ))}
@@ -149,8 +149,8 @@ export default function NewsPanel({ holdTickers, holdingsLoading, names }: Props
             {stockItems.length === 0
               ? <Empty text={sel ? stockEmptyMessage(selTicker) : '보유 종목의 최근 뉴스가 없어요.'} />
               : <ul className="divide-y divide-[#0f172a]">
-                  {stockItems.map(n => (
-                    <NewsRow key={n.url || n.headline} url={n.url} headline={n.headline}
+                  {stockItems.map((n, i) => (
+                    <NewsRow key={newsRowKey(n, i)} url={n.url} headline={n.headline}
                       source={n.source} time={newsTimeLabel(n.datetime, now)}
                       // 한 종목만 볼 때는 그 종목 표지가 군더더기다 — 함께 걸린 다른 종목만 적는다.
                       tags={(n.tickers?.length ? n.tickers : [n.ticker])

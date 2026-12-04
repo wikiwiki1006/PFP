@@ -35,6 +35,7 @@ import { panicRows, PANIC_SCALE_NOTE, ohlcAdjustedBadge, s52wLabels, varWarning,
          detailTypeScale, mobileChartHeight } from '@/lib/tickerDetailLabels'
 import LightweightDailyChart, { type DailyChartPalette } from './LightweightDailyChart'
 import { detailLag, headerStaleness, lagText } from './timing/asOf'
+import { signedPct } from '@/lib/pct'
 
 // ── 색상 팔레트 ──────────────────────────────────────────────────────────────
 /**
@@ -162,8 +163,9 @@ function priceFor(ticker: string, v: number | null | undefined): string {
   return formatUnitPrice(v, priceUnitOf(ticker))
 }
 
+// 반올림해 0 이면 부호 없는 '0.00%' (lib/pct — '-0.00%' 를 내지 않는다).
 const fp = (v: number | null | undefined, d = 2) =>
-  v == null ? 'N/A' : `${v >= 0 ? '+' : ''}${v.toFixed(d)}%`
+  v == null ? 'N/A' : signedPct(v, d)
 const fn = (v: number | null | undefined, d = 2) =>
   v == null ? 'N/A' : v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d })
 // 거래량이 없는 계열(국채 금리 등)은 서버가 null 을 준다 — 0 으로 그리지 않는다.

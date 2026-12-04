@@ -36,7 +36,7 @@ import ChartDetailPanel from './ChartDetailPanel'
 import { afterHoursLabel } from '@/lib/portfolioView'
 import {
   tradesByDate, tradeDayKind, nearestTradeDay, tradeLines, curvePointSummary, toneColor, pctText,
-  TRADE_DAY_COLOR, snapTolerance, firstDayTickLabel, pointHoldingLines, TIP_HOLDINGS_LIMIT,
+  TRADE_DAY_COLOR, snapTolerance, firstDayTickLabel, pointHoldingLines, TIP_HOLDINGS_LIMIT, placeTooltip,
 } from '@/lib/portfolioCharts'
 import type { EquityCurve, EquityCurvePoint, EquityCurveTrade } from '@/types'
 
@@ -253,25 +253,30 @@ export default function HoldingReturnChart({
       horzOn = on
       chart.applyOptions({ crosshair: { horzLine: { visible: on, labelVisible: on } } })
     }
+    /** 그림 영역 — 가로축(날짜 글자)과 오른쪽 값 축을 뺀 칸. 툴팁은 이 안에만 둔다 (점검 2026-12-04:
+     *  차트 전체 높이로 가둬 아래 날짜 글자를 덮었다). 축 크기는 글자에 따라 바뀌어 그때그때 잰다. */
+    const plotSize = () => {
+      const axisH = chart.timeScale().height()
+      const axisW = chart.priceScale('right').width()
+      return { w: Math.max(0, host.clientWidth - axisW), h: Math.max(0, host.clientHeight - axisH) }
+    }
     const place = (el: HTMLDivElement, x: number, y: number) => {
-      const W = host.clientWidth, H = host.clientHeight
-      const tw = el.offsetWidth, th = el.offsetHeight
-      let left = x + 14, top = y + 14
-      if (left + tw > W) left = Math.max(0, x - tw - 14)
-      if (top + th > H) top = Math.max(0, H - th)
+      const plot = plotSize()
+      const { left, top } = placeTooltip(x, y, el.offsetWidth, el.offsetHeight, plot.w, plot.h)
       el.style.left = `${left}px`; el.style.top = `${top}px`
     }
     const show = (day: string | null, x: number, y: number) => {
       const el = tipRef.current
       if (!el || !day) { hide(); return }
-      // 보유 종목 줄은 툴팁이 차트 높이를 넘지 않을 만큼만 — 거래가 겹친 날 아래 표를 덮지 않게.
+      // 보유 종목 줄은 툴팁이 그림 영역 높이를 넘지 않을 만큼만 — 거래가 겹친 날 아래 표를 덮지 않게.
       // 최소 2줄은 남기고 나머지는 '외 k종목'. (휴대폰은 툴팁 대신 아래 칸 — 전부 보인다.)
       let limit: number = TIP_HOLDINGS_LIMIT.desktop
       let html = render(day, limit)
       if (!html) { hide(); return }
       el.innerHTML = html
       el.style.display = 'block'
-      while (limit > 2 && el.offsetHeight > host.clientHeight - 8) {
+      const plotH = plotSize().h
+      while (limit > 2 && el.offsetHeight > plotH - 8) {
         limit -= 1
         el.innerHTML = html = render(day, limit) ?? html
       }

@@ -164,8 +164,13 @@ export function useLoginPrompt() {
  * 감싼 영역 전체를 덮되 카드 바깥은 클릭이 통과하므로(pointer-events-none),
  * 같은 영역에 있는 공개 패널은 그대로 쓸 수 있다.
  * 화면당 한 번만 배치한다 — 잠긴 패널마다 배지를 띄우면 화면이 시끄럽다.
+ *
+ * `sticky` — 카드를 감싼 상자(잠긴 구역) 안에서만 스크롤을 따라다니게 한다: 스크롤 칸의 가운데에 붙어
+ * 있다가, 잠긴 구역의 끝이 올라오면 그 끝과 함께 밀려 올라간다. 부모는 이 상자가 잠긴 구역 전체를
+ * 덮도록 놓는다 (AlphaTerminal 왼쪽 패널 — 점검 2026-12-04: 화면 가운데 고정 카드가 스크롤한 뒤 공개
+ * 패널인 '시장지표' 카드를 덮었다).
  */
-export function AuthOverlay() {
+export function AuthOverlay({ sticky = false }: { sticky?: boolean } = {}) {
   const { isAuthed, loading, openAuth } = useAuth()
 
   // 안내 카드는 비로그인일 때만 보여주지만, **모달은 항상 같은 자리에 렌더한다.**
@@ -180,7 +185,11 @@ export function AuthOverlay() {
   return (
     <>
       {!hideCard && (
-        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
+        <div data-testid="auth-overlay" className={sticky
+          ? 'pointer-events-none h-full w-full'
+          : 'pointer-events-none absolute inset-0 z-20 flex items-center justify-center'}>
+          {/* sticky: top 의 % 는 스크롤 칸 높이 기준 — 카드(약 110px)의 가운데가 칸의 가운데에 온다. */}
+          <div className={sticky ? 'sticky top-[calc(50%-56px)] flex justify-center' : 'contents'}>
           <div className="pointer-events-auto flex flex-col items-center gap-3 rounded-lg border border-[#1e2d40] bg-[#060b14]/95 px-7 py-5 shadow-2xl backdrop-blur-sm">
             <div className="flex items-center gap-2">
               <Lock size={15} className="text-[#10b981]" />
@@ -200,6 +209,7 @@ export function AuthOverlay() {
                 <UserPlus size={13} /> 회원가입
               </button>
             </div>
+          </div>
           </div>
         </div>
       )}

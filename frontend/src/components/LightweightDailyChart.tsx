@@ -25,6 +25,7 @@ import {
 } from 'lightweight-charts'
 import type { OHLCVPoint } from '@/types'
 import { MA_PERIODS, type ChartOverlays } from '@/lib/chartProvider'
+import { signedPct } from '@/lib/pct'
 import {
   formatAxisTicks, formatUnitPrice, positiveBottomMargin, seriesExtent, type PriceUnit,
 } from '@/lib/priceAxis'
@@ -222,7 +223,7 @@ export default function LightweightDailyChart({ ohlcv, unit, palette: P, overlay
       const head =
         `<span style="color:${P.muted}">${r.date}</span>` +
         (r.date === liveDate ? ` <span style="color:${P.ma20}">장중</span>` : '')
-      const change = chg == null ? '' : ` <span style="color:${c}">(${chg > 0 ? '+' : ''}${chg.toFixed(2)}%)</span>`
+      const change = chg == null ? '' : ` <span style="color:${c}">(${signedPct(chg, 2)})</span>`
       const badge = badgeText ? ` <span title="${esc(badgeTitle)}" style="margin-left:6px;padding:0 4px;border:1px solid ${P.border};border-radius:3px;color:${P.muted};font-size:${strip ? 11 : 10}px;pointer-events:auto;cursor:help">${esc(badgeText)}</span>` : ''
       // 띠 모드는 마지막 봉에만 붙이던 '받지 못함' 문장을 늘 보여 준다 — 손가락으로 차트를
       // 훑을 때마다 문장이 나타났다 사라지면 띠 높이가 바뀌어 차트가 위아래로 흔들린다.

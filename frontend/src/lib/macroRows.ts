@@ -15,6 +15,7 @@
  * React·경로 별칭을 import 하지 않는다 — node 가 그대로 읽는다 (e2e/unit/macroRows).
  */
 import { formatPrice, type Market } from './market'
+import { signedPct } from './pct'
 import type { MacroData } from '../types'
 
 export interface MacroRow {
@@ -40,7 +41,7 @@ const num = (v: unknown): number | null =>
 
 const pct = (v: number | null, d = 2) => (v == null ? NA : `${v.toFixed(d)}%`)
 /** 스프레드(%p) — 부호를 붙인다 (역전이 음수라 부호가 정보다). */
-const pp = (v: number | null, d = 2) => (v == null ? NA : `${v >= 0 ? '+' : ''}${v.toFixed(d)}%p`)
+const pp = (v: number | null, d = 2) => (v == null ? NA : signedPct(v, d, { suffix: '%p' }))
 const bps = (v: number | null) => (v == null ? NA : `${v.toFixed(0)} bps`)
 const spreadColor = (v: number | null) => (v == null ? MUTED : v < 0 ? RED : GREEN)
 

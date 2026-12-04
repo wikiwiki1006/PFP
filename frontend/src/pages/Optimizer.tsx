@@ -29,6 +29,7 @@ import { useIsMobile } from '@/lib/useIsMobile'
 import { OPTIMIZER_GLOSSARY as GLOSSARY } from '@/lib/optimizerGlossary'
 import { orderedWeights, sameWeightPeers } from '@/lib/optimizerWeights'
 import CountUp from '@/components/motion/CountUp'
+import { pctTone, signedPct } from '@/lib/pct'
 
 // 서버 응답의 사전분포(ISSUES Q-24)·사후수익 출처. 공용 타입(types/index.ts)에는 아직
 // 없어 이 화면에서만 넓힌다. 이 필드 전에 세션에 저장된 결과에는 없을 수 있다.
@@ -861,8 +862,8 @@ function CorrelationHeatmap({ corr }: { corr: AIOptimizationResult['correlation'
 function RetCell({ v }: { v: number | null | undefined }) {
   if (v == null) return <span className="text-[#374151]">—</span>
   return (
-    <span className={cn('font-mono', v >= 0 ? 'text-[#10b981]' : 'text-[#ef4444]')}>
-      {v >= 0 ? '+' : ''}{v.toFixed(1)}%
+    <span className={cn('font-mono', { up: 'text-[#10b981]', down: 'text-[#ef4444]', flat: 'text-[#94a3b8]', na: 'text-[#94a3b8]' }[pctTone(v, 1)])}>
+      {signedPct(v, 1)}
     </span>
   )
 }
@@ -950,7 +951,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                 </span>)}
                 {kv('AI 예상수익', <span className={cn('font-mono font-semibold',
                   isFallback ? 'text-[#64748b]' : colorForValue(view?.expected_return))}>
-                  {view ? `${view.expected_return >= 0 ? '+' : ''}${(view.expected_return * 100).toFixed(1)}%` : '—'}
+                  {view ? signedPct(view.expected_return * 100, 1) : '—'}
                   {view && isFallback && (
                     <span className="badge badge-muted ml-1.5 text-[10px] font-sans">
                       과거 수익률
@@ -967,11 +968,11 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                 ) : <span className="text-[#64748b]">—</span>, aiTitle)}
                 {kv('균형수익률', <span className="font-mono text-[#94a3b8]">
                   {typeof prior === 'number' && Number.isFinite(prior)
-                    ? `${prior >= 0 ? '+' : ''}${(prior * 100).toFixed(1)}%` : '—'}
+                    ? signedPct(prior * 100, 1) : '—'}
                 </span>, PRIOR_TITLE)}
                 {kv('BL 사후수익', <span className={cn('font-mono font-semibold',
                   post == null ? 'text-[#64748b]' : post >= 0 ? 'text-[#10b981]' : 'text-[#ef4444]')}>
-                  {post != null ? `${post >= 0 ? '+' : ''}${(post * 100).toFixed(1)}%` : '—'}
+                  {post != null ? signedPct(post * 100, 1) : '—'}
                 </span>)}
               </dl>
               {/* 표에서는 마우스를 올려야 보이는 설명(title) — 손가락에는 hover 가 없어 글로 적는다. */}
@@ -1041,7 +1042,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                   <td className={cn('py-2 px-3 font-mono font-semibold',
                     isFallback ? 'text-[#64748b]' : colorForValue(view?.expected_return))}
                     title={aiTitle}>
-                    {view ? `${view.expected_return >= 0 ? '+' : ''}${(view.expected_return * 100).toFixed(1)}%` : '—'}
+                    {view ? signedPct(view.expected_return * 100, 1) : '—'}
                     {view && isFallback && (
                       <span className="badge badge-muted ml-1.5 text-[10px] font-sans">
                         과거 수익률
@@ -1061,12 +1062,12 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                   <td className="py-2 px-3 font-mono text-[#94a3b8]"
                     title={PRIOR_TITLE}>
                     {typeof prior === 'number' && Number.isFinite(prior)
-                      ? `${prior >= 0 ? '+' : ''}${(prior * 100).toFixed(1)}%` : '—'}
+                      ? signedPct(prior * 100, 1) : '—'}
                   </td>
                   {/* 위와 같다 — null 은 회색, 양수 초록, 음수 빨강 (보라 강조는 2026-12 디자인 정리로 뺐다). */}
                   <td className={cn('py-2 px-3 font-mono',
                     post == null ? 'text-[#64748b]' : post >= 0 ? 'text-[#10b981]' : 'text-[#ef4444]')}>
-                    {post != null ? `${post >= 0 ? '+' : ''}${(post * 100).toFixed(1)}%` : '—'}
+                    {post != null ? signedPct(post * 100, 1) : '—'}
                   </td>
                 </tr>,
               ]
