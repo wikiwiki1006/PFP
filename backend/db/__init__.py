@@ -11,6 +11,8 @@ import logging
 import os
 import re
 import threading
+import time as _time
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -562,6 +564,49 @@ def _idle_count(pool) -> int:
         return 0
 
 
+# 방금 쓰고 돌려받은 커넥션은 ping 을 건너뛴다 (2026-12-04).
+#
+# ping(`SELECT 1`)은 트랜잭션 안에서 나간다 — get_conn() 한 번이 BEGIN → SELECT 1 → 본 문장 → COMMIT,
+# 왕복 넷이었다(로컬→Neon 왕복 약 70ms, 운영 Cloud Run→Neon 약 5ms). 몇 초 전에 문장을 끝까지 치르고
+# 정상 반납된 커넥션은 살아 있다고 보고 셋으로 줄인다. ping 이 지키려던 것은 '오래 쉬는 동안 pooler·
+# 네트워크가 끊은 유휴 커넥션' 이다 (위 '죽은 유휴 커넥션' · TCP keepalive 30초) — 그건 이 창보다
+# 훨씬 오래 쉰 커넥션에서 생기고, 그런 커넥션은 지금처럼 ping 을 거친다.
+#   · 표시는 get_conn 이 **정상 반납**할 때만 단다 (커밋 성공). 예외로 끝난 커넥션·user_write_lock
+#     이 직접 돌려준 커넥션은 표시가 없어 다음 꺼내기에서 ping 한다.
+#   · 표시는 한 번 쓰면 지운다 — 꺼낸 뒤에는 다시 반납될 때까지 없다.
+#   · 약한 참조로 든다 — 닫혀 사라진 커넥션의 표시가 같은 주소의 새 객체에 붙지 않게.
+# 그 몇 초 안에 커넥션이 끊긴 드문 경우에는 그 요청의 첫 문장이 연결 오류로 실패한다 (ping 을 거쳤다면
+# 새 커넥션으로 바꿔 줬다). 끄려면 `DB_PING_SKIP_SEC=0`.
+def _ping_skip_sec() -> float:
+    try:
+        return max(0.0, float(os.getenv("DB_PING_SKIP_SEC", "5")))
+    except ValueError:
+        return 5.0
+
+
+_returned_ok: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_returned_lock = threading.Lock()
+
+
+def _mark_returned_ok(conn) -> None:
+    try:
+        with _returned_lock:
+            _returned_ok[conn] = _time.monotonic()
+    except TypeError:
+        pass      # 약한 참조를 못 다는 객체(테스트 대역 등) — 표시 없이 다음에 ping 한다
+
+
+def _recently_returned(conn) -> bool:
+    """방금 정상 반납된 커넥션인가. 표시는 읽으면서 지운다."""
+    try:
+        with _returned_lock:
+            at = _returned_ok.pop(conn, None)
+    except TypeError:
+        return False
+    window = _ping_skip_sec()
+    return at is not None and window > 0 and _time.monotonic() - at < window
+
+
 def checkout(pool):
     """풀에서 **살아 있는** 커넥션 하나 (트랜잭션 모드, ping 통과). get_conn 과 user_write_lock 이 같이 쓴다.
 
@@ -604,6 +649,8 @@ def checkout(pool):
             # 트랜잭션 스코프 락(pg_advisory_xact_lock)도 문장 하나 만에 풀린다.
             if conn.autocommit:
                 conn.autocommit = False
+            if from_idle and _recently_returned(conn):
+                break         # 몇 초 전에 정상 반납된 커넥션 — ping 생략 (위 `_ping_skip_sec`)
             # 간단한 ping으로 연결 유효성 검증
             with conn.cursor() as _cur:
                 _cur.execute("SELECT 1")
@@ -668,14 +715,22 @@ def get_conn():
     if pool is None:
         raise DBUnavailable("데이터베이스에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.")
     conn = checkout(pool)
+    ok = False
     try:
         yield conn
         conn.commit()
+        ok = True
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception as e:
+            # 끊긴 커넥션의 rollback 은 또 실패한다 — 원래 예외를 덮지 않는다.
+            logger.warning(f"롤백 실패 (커넥션이 끊긴 듯): {e}")
         raise
     finally:
         if conn is not None:
+            if ok and not conn.closed:
+                _mark_returned_ok(conn)
             try:
                 pool.putconn(conn)
             except Exception as e:

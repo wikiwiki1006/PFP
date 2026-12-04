@@ -213,7 +213,12 @@ SHARED_PREFIXES = ["ticker_recent_bars", "ticker_long_hist", "ticker_raw_year", 
                    # market_data.unadjusted_closes (보유 종목 장부의 체결가 종가 — 티커·확정 세션마다 한 행)
                    "raw_close",
                    # services/splits (분할 이력 — 티커마다 한 행, 출처가 막힐 때 쓸 예비 사본 한 행)
-                   "splits", "splits_last"]
+                   "splits", "splits_last",
+                   # services/ex_dividend (보유 행 '배당락' 표시 — 티커마다 한 행). 빠져 있어 만료 행이
+                   # 그대로 남았다 (개발 DB 2026-12-04: 43행 중 15행이 만료 24시간 넘음)
+                   "ex_div",
+                   # routers/auth._firebase_signin_config (켜진 로그인 수단 — 한 행)
+                   "auth_providers"]
 # 이 모듈을 거치지 않는 종목·조합별 캐시 — 키 수가 종목 수만큼 늘고, 한 번 보고 다시 안 보는 종목의
 # 행은 만료된 채 남는다 (개발 DB 실측 2026-11-27: 두 달 전 만료된 pairs_precomputed 47행, ohlc_df 99행,
 # sector_info 62행). 넣는 조건: **그 키의 모든 읽기가 만료를 지킨다** — market_cache.get_common /
@@ -503,7 +508,7 @@ def _get_or_fetch(key, fetch, *, ttl, neg_ttl, mem_ttl, ttl_of, encode, decode, 
             return None if hit is _NEG else hit
 
         from backend.db import ambient_connection
-        from backend.db.market_cache import release_lease, try_lease
+        from backend.db.market_cache import try_lease
         batch_owned = False
         if _batch is not None and key in _batch.leases and _batch.leases[key] is not False:
             leased = _batch.leases[key]              # 묶음이 이미 잡았다(True) · 표식 없이 받으라 했다(None)
@@ -526,15 +531,23 @@ def _get_or_fetch(key, fetch, *, ttl, neg_ttl, mem_ttl, ttl_of, encode, decode, 
                 return val
         own = bool(leased) and not batch_owned
         if own:
+            # 값 쓰기 + 표식 해제를 한 트랜잭션으로 (2026-12-04) — 키 하나짜리 묶음의 쓰기 경로
+            # (`_Batch.finish` → `save_and_release`)를 그대로 쓴다. 예전에는 쓰기·해제가 따로 나가
+            # 캐시 없음 경로가 DB 왕복 넷(읽기·표식·쓰기·해제)이었다 — 이제 셋. 기다리는 쪽이
+            # '표식은 풀렸는데 값은 아직' 인 순간을 보지 않는 것도 묶음과 같다. 쓰기가 실패하면
+            # 표식은 따로 푼다 (save_and_release). 실패 표식(::neg)도 같은 문장에 실린다.
+            single = _Batch()
+            single.token = token
+            single.leases = {key: True}
             _hold([key], token, lease_seconds)
-        try:
-            return _fetch_and_store(key, fetch, ttl=ttl, neg_ttl=neg_ttl, mem_ttl=mem_ttl,
-                                    ttl_of=ttl_of, encode=encode, label=label,
-                                    _batch=_batch if batch_owned else None)
-        finally:
-            if own:
-                _unhold([key], token)
-                release_lease(key, token)
+            try:
+                return _fetch_and_store(key, fetch, ttl=ttl, neg_ttl=neg_ttl, mem_ttl=mem_ttl,
+                                        ttl_of=ttl_of, encode=encode, label=label, _batch=single)
+            finally:
+                single.finish(key)           # 쓰기 + 해제 (+ _unhold)
+        return _fetch_and_store(key, fetch, ttl=ttl, neg_ttl=neg_ttl, mem_ttl=mem_ttl,
+                                ttl_of=ttl_of, encode=encode, label=label,
+                                _batch=_batch if batch_owned else None)
     finally:
         lk.release()
 

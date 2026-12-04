@@ -30,14 +30,15 @@ const ALLOW_ALL: Features = {
 }
 
 export function useFeatures(): Features {
-  const { isAuthed } = useAuth()
+  const { isAuthed, prefetch } = useAuth()
   const q = useQuery({
     queryKey: ['features'],
     queryFn: async (): Promise<Features> => (await api.get('/api/features')).data,
-    enabled: isAuthed,
+    // 가입 확인과 함께 미리 받는다 (AuthContext `prefetch`) — 값은 로그인이 확인된 뒤에만 쓴다.
+    enabled: isAuthed || prefetch,
     // 관리자가 스위치를 내리면 오래 지나지 않아 화면에도 반영돼야 한다.
     staleTime: 30_000,
     retry: false,
   })
-  return q.data ?? ALLOW_ALL
+  return (isAuthed ? q.data : undefined) ?? ALLOW_ALL
 }

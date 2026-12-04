@@ -51,7 +51,16 @@ _FUND_KEY  = "kr_fund_tickers"      # 네이버가 ETF·ETN 으로 분류한 티
 # 빈 값·None 은 기억하지 않는다 — 수집기가 "비었으니 다시 만든다" 를 판단하는 값이다.
 
 _MEM_TTL = 600
+# 빈 값은 값으로 기억하지 않지만, 네트워크를 타지 않는 조회(`_fund_lookup` — is_fund)는 **다시 묻는
+# 간격**을 둔다 (2026-12-04). 이름 사전이 비어 있으면(개발 DB 처럼 수집기가 꺼진 곳, 운영의 첫 수집 전)
+# is_fund 가 불릴 때마다 DB 를 한 번씩 왕복했다. 비었다는 판단은 그대로(None) 돌려주고, 이 프로세스가 같은
+# 키를 다시 DB 에 묻는 것만 이 시간 뒤로 미룬다. 값을 쓰면 `_remember` 가 바로 지운다 (같은 프로세스).
+# 읽기 실패도 여기서는 '없음' 과 같은 None 이라 같이 미뤄진다 — 공용 캐시의 실패 기억(neg_ttl)과 같은 짧은 창.
+# 빈 것을 보고 원천(네이버·KIND)을 부르는 경로(`get_listed_all` · `_top_names`)는 이 간격을 쓰지 않는다 —
+# 다른 인스턴스가 방금 채운 값을 놓치고 원천을 또 부르지 않게.
+_EMPTY_RETRY_SEC = 60
 _mem: "dict[str, tuple[float, object, object]]" = {}
+_empty_seen: "dict[str, tuple[float, object, object]]" = {}
 _mem_lock = threading.Lock()
 
 
@@ -79,6 +88,23 @@ def _common(key: str, remember_empty: bool = False):
     return val
 
 
+def _common_or_recent_empty(key: str):
+    """`_common` 과 같되, 방금(`_EMPTY_RETRY_SEC` 안에) 비어 있던 키는 DB 에 다시 묻지 않고 None."""
+    fn, src = _common, _source()
+    now = time.monotonic()
+    with _mem_lock:
+        e = _empty_seen.get(key)
+        if e is not None and e[1] is fn and e[2] is src and now - e[0] < _EMPTY_RETRY_SEC:
+            return None
+    val = fn(key)
+    with _mem_lock:
+        if val:
+            _empty_seen.pop(key, None)
+        else:
+            _empty_seen[key] = (now, fn, src)
+    return val
+
+
 def _stale(key: str, max_age: float = 3600.0):
     """만료된 메모리 값이라도 (같은 출처, `max_age` 초 이내면). DB·원천이 안 될 때만 쓴다.
 
@@ -96,11 +122,13 @@ def _remember(key: str, val) -> None:
     if val:
         with _mem_lock:
             _mem[key] = (time.monotonic(), val, _source())
+            _empty_seen.pop(key, None)
 
 
 def clear_memory_cache() -> None:
     with _mem_lock:
         _mem.clear()
+        _empty_seen.clear()
 
 
 # ── ETF·ETN·리츠·펀드 가리기 (ISSUES Q-13) ─────────────────────────────────────
@@ -146,7 +174,7 @@ def _fund_lookup():
     structural = set(_structural_funds)
     structural.update(_common(_FUND_KEY, remember_empty=True) or [])
     structural.update(r["ticker"] for r in etf_listing(fetch=False) if r.get("ticker"))
-    names = dict(_common(_NAME_KEY) or {})
+    names = dict(_common_or_recent_empty(_NAME_KEY) or {})
     return structural, names
 
 
@@ -967,7 +995,10 @@ def _top_names(listing_known: bool) -> "dict[str, str]":
     global _top_names_retry_after
     from backend.db.market_cache import save_common
 
-    cached = _common(_NAME_KEY) or _stale(_NAME_KEY)    # 메모리(10분) → DB (Q-14: 첫 로드 10초)
+    # 메모리(10분) → DB (Q-14: 첫 로드 10초). 목록이 이미 있으면 비었어도 원천을 부르지 않으므로
+    # 빈 결과를 다시 묻는 간격을 둔다 (`_EMPTY_RETRY_SEC`) — 없으면 원천 판단 전에 DB 를 새로 읽는다.
+    cached = ((_common_or_recent_empty(_NAME_KEY) if listing_known else _common(_NAME_KEY))
+              or _stale(_NAME_KEY))
     if cached:
         return cached
     # 상장목록·ETF 로 이미 이름이 있으면 시총 페이지를 기다리지 않는다 — 수집기가 채운다.

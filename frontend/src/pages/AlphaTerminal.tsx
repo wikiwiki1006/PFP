@@ -2739,7 +2739,7 @@ const BRIEF_TIMEOUT_MS = 600_000
 
 // ── Daily Brief (right panel) ─────────────────────────────────────────────────
 function DailyBriefPanel() {
-  const { isAuthed } = useAuth()
+  const { isAuthed, prefetch } = useAuth()
   // PDF 제목·파일 이름에 시장을 넣는다 — 미·한 브리핑이 같은 이름으로 내려왔다 (ISSUES Q-26).
   const market = useMarket()
   const [file, setFile]         = useState<string | null>(() => marketSession.get(SK_FILE))
@@ -2776,13 +2776,15 @@ function DailyBriefPanel() {
   const [emptyNote,   setEmptyNote]   = useState<{ market: string; text: string } | null>(null)
   const shownEmptyNote = emptyNote && emptyNote.market === market ? emptyNote.text : null
 
-  // 과거 브리프는 개인 이력이다. 로그인 전에는 조회하지 않고 목록도 비운다.
+  // 과거 브리프는 개인 이력이다. 로그인 전에는 목록을 비운다 — 가입 확인과 함께 미리 받되
+  // (AuthContext `prefetch`) 값은 로그인이 확인된 뒤에만 쓴다 (`histData`).
   const histQ   = useQuery({
     queryKey: ['daily-brief-history', market],
     queryFn:  getDailyBriefHistory,
     staleTime: 60_000,
-    enabled:  isAuthed,
+    enabled:  isAuthed || prefetch,
   })
+  const histData = isAuthed ? histQ.data : undefined
   // 예시 리포트는 만들지 않는다 — 로그인 전에는 생성 결과가 없다.
   const shownContent = isAuthed ? content : null
   // 지난 브리핑 불러오기 (자동 복원·기록에서 고르기). 결과는 **가장 나중에 시작한 것만** 쓴다
@@ -2950,12 +2952,12 @@ function DailyBriefPanel() {
       busy: generating || !!jobId || wasPending || genMut.isPending || loadingFile,
       hasNotice: !!failNote || !!shownEmptyNote,
       attempted: restoreTried.current,
-      history: histQ.data,
+      history: histData,
     })
     if (!name) return
     restoreTried.current = true
     loadBriefFile(name, { userPicked: false })
-  }, [isAuthed, content, generating, jobId, wasPending, failNote, shownEmptyNote, histQ.data]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isAuthed, content, generating, jobId, wasPending, failNote, shownEmptyNote, histData]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const downloadPDF = async () => {
     if (!content) return
@@ -3165,7 +3167,7 @@ function DailyBriefPanel() {
 
       {showHist && (
         <div className="flex-shrink-0 max-h-40 overflow-y-auto border-b border-[#1e2d40] bg-[#060b14]">
-          {(histQ.data || []).map(f => (
+          {(histData || []).map(f => (
             <button key={f.name}
               onClick={() => {
                 setFailNote(null)
