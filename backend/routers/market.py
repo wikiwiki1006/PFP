@@ -157,7 +157,9 @@ def portfolio_news(
 # ── 뉴스 탭 두 갈래 (운영자 요청 2026-12-04) — services/news_feed ────────────────
 # 위의 /news(섞인 목록)는 배포 직후 옛 화면이 부를 수 있어 남겨 둔다.
 
-_NEWS_FAILED = "뉴스를 지금 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요."
+# 화면은 제목('뉴스를 불러오지 못했어요') 아래에 이 문장을 붙인다 — 제목을 되풀이하지 않는다.
+_NEWS_FAILED = "뉴스 출처에 지금 닿지 않아요. 잠시 뒤 다시 시도해 주세요."
+_NEWS_HOLDINGS_FAILED = "보유 종목을 지금 읽지 못했어요. 잠시 뒤 다시 시도해 주세요."
 
 
 @router.get("/news/macro")
@@ -176,23 +178,41 @@ def market_news(market: str = Depends(market_param)):
     return out
 
 
+def _held_tickers_for_news(uid: str, market: str) -> list[str]:
+    """이 사용자·시장의 보유 종목 — 매입 원가가 큰 순 (종목 상한을 넘으면 작은 보유부터 빠진다).
+
+    보유는 **토큰의 uid 로만** 읽는다 (§2.2) — 화면이 보낸 티커 목록을 믿으면 아무 종목이나 30개씩
+    외부 뉴스 호출을 펼칠 수 있다. 원가가 같으면 티커 순 (응답 순서가 요청마다 흔들리지 않게)."""
+    from backend.db.portfolio_repo import get_holdings
+    held = get_holdings(uid, market=market)
+
+    def cost(v: dict) -> float:
+        try:
+            return float(v.get("q") or 0) * float(v.get("avg") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    return [t for t, _ in sorted(held.items(), key=lambda kv: (-cost(kv[1]), kv[0]))]
+
+
 @router.get("/news/stocks")
 def stock_news(
-    tickers: str = Query(default="", description="콤마 구분 티커 (보유 종목). 예: NVDA,AAPL"),
     per: int = Query(default=8, ge=1, le=10, description="종목당 최대 건수"),
     market: str = Depends(market_param),
-    _user: dict = Depends(current_user),
+    user: dict = Depends(current_user),
 ):
-    """종목별 기사. 종목마다 공용 캐시(사용자 무관) — 사용자는 조합만 다르다.
+    """보유 종목별 기사. 종목마다 공용 캐시(사용자 무관) — 사용자는 조합만 다르다.
 
-    로그인 필수: 티커 목록만큼 외부 호출이 펼쳐지는 경로라 비로그인에게 열지 않는다
-    (비로그인 화면은 예시 데이터를 그린다). 티커는 공개 시세 식별자일 뿐 사용자 식별자가 아니다.
-    종목이 **전부** 실패하면 503, 일부만이면 200 + `failed` · 종목별 `status`.
+    로그인 필수이고 종목은 **서버가 토큰의 uid 로 읽은 보유**다 (§2.2 — 쿼리로 티커를 받지 않는다).
+    보유가 없으면 200 + 빈 목록. 종목이 **전부** 실패하면 503, 일부만이면 200 + `failed` · 종목별 `status`.
     """
     from fastapi import HTTPException
+    from backend.routers._errors import hidden_http_error
     from backend.services.news_feed import get_stock_news
-    ticker_list = [t for t in tickers.split(",") if t.strip()]
-    out = get_stock_news(ticker_list, market=market, per_ticker=per)
+    try:
+        tickers = _held_tickers_for_news(user["uid"], market)
+    except Exception as e:
+        raise hidden_http_error(logger, "뉴스용 보유 종목 조회", e, status_code=503, message=_NEWS_HOLDINGS_FAILED)
+    out = get_stock_news(tickers, market=market, per_ticker=per)
     if out["tickers"] and len(out["failed"]) == len(out["tickers"]):
         raise HTTPException(status_code=503, detail=_NEWS_FAILED)
     return out

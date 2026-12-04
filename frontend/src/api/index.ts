@@ -173,8 +173,9 @@ export const getMacroData = async (): Promise<MacroData> =>
 export const getMacroNews = async (): Promise<MacroNewsResponse> =>
   (await api.get('/api/market/news/macro')).data
 
-export const getStockNews = async (tickers: string[], per = 8): Promise<StockNewsResponse> =>
-  (await api.get('/api/market/news/stocks', { params: { tickers: tickers.join(','), per } })).data
+// 종목은 서버가 토큰의 보유에서 읽는다 (§2.2) — 티커를 보내지 않는다.
+export const getStockNews = async (per = 8): Promise<StockNewsResponse> =>
+  (await api.get('/api/market/news/stocks', { params: { per } })).data
 
 export const getEarnings = async (tickers: string[]): Promise<EarningsEvent[]> =>
   (await api.get('/api/market/earnings', { params: { tickers: tickers.join(',') } })).data

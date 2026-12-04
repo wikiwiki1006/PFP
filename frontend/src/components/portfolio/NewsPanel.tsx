@@ -62,8 +62,9 @@ export default function NewsPanel({ holdTickers, holdingsLoading, names }: Props
 
   const macroQ = useDemoQuery(['news-macro'], getMacroNews, demo.macro,
     { enabled: kind === 'macro', staleTime: 300_000 })
+  // 서버가 보유를 직접 읽는다. 키의 holdTickers 는 보유가 바뀌면 다시 받으라는 표시일 뿐이다.
   const stocksQ = useDemoQuery(['news-stocks', holdTickers, PER_TICKER],
-    () => getStockNews(holdTickers.split(',').filter(Boolean), PER_TICKER), demo.stocks,
+    () => getStockNews(PER_TICKER), demo.stocks,
     { enabled: kind === 'stocks' && hasHoldings, staleTime: 300_000 })
 
   const label = (t: string) => displayTicker(t, names)

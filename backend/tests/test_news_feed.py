@@ -100,7 +100,9 @@ def test_us_macro_uses_fmp_general_once_and_never_naver(monkeypatch, keys):
         return [{"title": "Fed holds rates", "url": "https://r/1", "publisher": "Reuters",
                  "publishedDate": "2026-12-01 09:00:00"},
                 {"title": "", "url": "https://r/2", "publishedDate": "2026-12-01 09:00:00"},    # 제목 없음
-                {"title": "No time", "url": "https://r/3", "publishedDate": None}]            # 시각 없음
+                {"title": "No time", "url": "https://r/3", "publishedDate": None},            # 시각 없음
+                {"title": "Foo Inc. (FOO) Q4 2026 Earnings Call Transcript", "url": "https://r/4",
+                 "publishedDate": "2026-12-01 09:00:00"}]                                     # 회사 녹취록 — 시장 기사 아님
     monkeypatch.setattr(fmp, "general_news", fake_general)
     out = nf.get_market_news("US", now=1_796_200_000)
     assert len(calls) == 1
@@ -194,6 +196,18 @@ def test_kr_stock_falls_back_to_yahoo_when_naver_is_down(monkeypatch, keys):
     assert out["tickers"][0]["status"] == "ok"
 
 
+def test_kr_stock_naver_down_and_yahoo_empty_is_failed_not_empty(monkeypatch, keys):
+    """네이버가 닫히고 야후도 비면 '기사 없음' 이 아니라 실패 (§2.3) — 이름을 몰라 야후로 간 종목은 'empty'."""
+    monkeypatch.setattr(nn, "search_news", mock.Mock(side_effect=nn.NaverNewsUnavailable("429")))
+    monkeypatch.setattr("backend.services.korea_universe.name_map", lambda: {"005930.KS": "삼성전자"})
+    monkeypatch.setattr("backend.services.korea_universe.lookup", lambda t: None)
+    monkeypatch.setattr("backend.services.daily_report._fetch_yf_news", lambda t, max_items=5: [])
+    out = nf.get_stock_news(["005930.KS", "999999.KS"], market="KR", now=NOW)
+    st = {t["ticker"]: t["status"] for t in out["tickers"]}
+    assert st == {"005930.KS": "failed", "999999.KS": "empty"}
+    assert out["failed"] == ["005930.KS"]
+
+
 def test_ticker_cap_reports_omitted(monkeypatch, keys):
     monkeypatch.setattr(nf, "_fetch_stock", lambda t, n, since: [])
     many = [f"T{i}" for i in range(nf.STOCK_MAX_TICKERS + 3)]
@@ -246,36 +260,62 @@ def test_route_macro_all_failed_is_503_partial_is_200(monkeypatch):
     monkeypatch.setattr(nf, "get_market_news", lambda market: {
         "market": market, "items": [], "failed_sources": ["a", "b"], "sources": 2})
     r = c.get("/api/market/news/macro?market=KR")
-    assert r.status_code == 503 and "불러오지 못했어요" in r.json()["detail"]
+    assert r.status_code == 503 and "다시 시도해" in r.json()["detail"]
     monkeypatch.setattr(nf, "get_market_news", lambda market: {
         "market": market, "items": [], "failed_sources": ["a"], "sources": 2})
     r = c.get("/api/market/news/macro?market=KR")
     assert r.status_code == 200 and r.json()["failed_sources"] == ["a"]
 
 
-def test_route_stocks_needs_login_and_passes_market(monkeypatch):
-    got = {}
+def test_route_stocks_reads_holdings_by_token_uid_not_query(monkeypatch):
+    """종목은 토큰 uid 의 보유에서 (§2.2) — 쿼리의 티커는 받지 않는다. 원가 큰 순."""
+    got, asked = {}, []
+
+    def fake_holdings(uid, market="US"):
+        asked.append((uid, market))
+        return {"MSFT": {"q": 1, "avg": 100.0}, "AAPL": {"q": 10, "avg": 200.0}, "NVDA": {"q": 1, "avg": 100.0}}
+    monkeypatch.setattr("backend.db.portfolio_repo.get_holdings", fake_holdings)
 
     def fake(tickers, market="US", per_ticker=8):
         got.update(tickers=tickers, market=market, per=per_ticker)
-        return {"market": market, "items": [], "tickers": [{"ticker": "AAPL", "status": "empty", "count": 0}],
+        return {"market": market, "items": [], "tickers": [{"ticker": t, "status": "empty", "count": 0} for t in tickers],
                 "failed": [], "omitted": [], "per_ticker": per_ticker, "window_days": 7}
     monkeypatch.setattr(nf, "get_stock_news", fake)
     anon, _ = _client(user=False)
-    assert anon.get("/api/market/news/stocks?tickers=AAPL").status_code in (401, 403)
+    assert anon.get("/api/market/news/stocks").status_code in (401, 403)
     c, _ = _client()
-    r = c.get("/api/market/news/stocks?tickers=AAPL,MSFT&per=5&market=KR")
+    r = c.get("/api/market/news/stocks?tickers=TSLA,GME&per=5&market=KR")
     assert r.status_code == 200
-    assert got == {"tickers": ["AAPL", "MSFT"], "market": "KR", "per": 5}
-    assert c.get("/api/market/news/stocks?tickers=AAPL&per=11").status_code == 422    # 종목당 상한
+    assert asked == [("u1", "KR")]
+    assert got == {"tickers": ["AAPL", "MSFT", "NVDA"], "market": "KR", "per": 5}   # 쿼리 티커 무시 · 원가 순
+    assert c.get("/api/market/news/stocks?per=11").status_code == 422    # 종목당 상한
+
+
+def test_route_stocks_no_holdings_is_200_empty(monkeypatch):
+    monkeypatch.setattr("backend.db.portfolio_repo.get_holdings", lambda uid, market="US": {})
+    monkeypatch.setattr(nf, "_fetch_stock", mock.Mock(side_effect=AssertionError("보유 없는데 출처 호출")))
+    c, _ = _client()
+    r = c.get("/api/market/news/stocks")
+    assert r.status_code == 200
+    assert r.json()["items"] == [] and r.json()["tickers"] == []
+
+
+def test_route_stocks_holdings_db_failure_is_503_without_internal_text(monkeypatch):
+    monkeypatch.setattr("backend.db.portfolio_repo.get_holdings",
+                        mock.Mock(side_effect=RuntimeError("DB 미연결 — secret-host:5432")))
+    c, _ = _client()
+    r = c.get("/api/market/news/stocks")
+    assert r.status_code == 503
+    assert "secret-host" not in r.text
 
 
 def test_route_stocks_all_failed_is_503(monkeypatch):
     c, _ = _client()
+    monkeypatch.setattr("backend.db.portfolio_repo.get_holdings", lambda uid, market="US": {"AAPL": {"q": 1, "avg": 1}})
     monkeypatch.setattr(nf, "get_stock_news", lambda tickers, market="US", per_ticker=8: {
         "market": market, "items": [], "tickers": [{"ticker": "AAPL", "status": "failed", "count": 0}],
         "failed": ["AAPL"], "omitted": [], "per_ticker": 8, "window_days": 7})
-    assert c.get("/api/market/news/stocks?tickers=AAPL").status_code == 503
+    assert c.get("/api/market/news/stocks").status_code == 503
 
 
 def test_kr_stock_pages_further_only_when_first_page_is_short(monkeypatch, keys):

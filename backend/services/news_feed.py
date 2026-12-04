@@ -16,10 +16,12 @@ services/news_feed.py
 ## 종목 (`get_stock_news`)
   · 미국(FMP 경로): FMP 종목 뉴스 — 종목으로 태깅돼 와서 다른 회사 기사가 섞이지 않는다.
   · 한국: 네이버 뉴스 검색을 **한국어 종목명**으로 (코드로 찾으면 숫자가 든 아무 기사나 나온다).
-    네이버를 못 쓰거나 이름을 모르면 야후 검색(`daily_report._fetch_yf_news` 의 거름 그대로).
+    이름을 모르면 야후 검색(`daily_report._fetch_yf_news` 의 거름 그대로). 네이버가 닫혔으면 야후로
+    내려가되, 야후도 비면 그 종목은 **실패**다 (야후 한국 검색은 평소에도 거의 비어 있다).
   · 그 밖(FMP 키 없음·해외 접미사): 야후 검색.
   · 종목당 최대 `STOCK_PER_TICKER_MAX` 건, 최근 `STOCK_WINDOW_DAYS` 일. 한 요청에 종목
     `STOCK_MAX_TICKERS` 개까지 — 넘는 종목은 `omitted` 로 알린다.
+  · 종목 목록은 라우터가 **토큰 uid 의 보유**에서 읽어 넘긴다 (routers/market.py, §2.2).
 
 ## 캐시 · 호출 수
 자리(시장 기사 출처 하나 · 종목 하나) 단위의 **공용 캐시**(`shared_cache.get_or_fetch_many`)다.
@@ -62,6 +64,10 @@ _WORKERS_US = 6
 _NAVER_MORE_PAGES = 3
 
 MACRO_TAG = "MACRO"             # 시장 기사의 분류 키 (프론트 lib/newsLabel.ts 와 같다)
+
+# FMP 일반 뉴스에 섞여 오는 개별 회사 실적 발표 녹취록 — 시장 기사가 아니다 (2026-12-04 실측
+# 'The Cooper Companies, Inc. (COO) Q4 2026 Earnings Call Transcript').
+_NOT_MACRO_TITLE = re.compile(r"\bcall\s+transcript\b", re.I)
 
 # 미국: FMP 키가 있으면 일반 뉴스 한 번. 없으면 야후 검색어 셋.
 _FMP_GENERAL = "fmp_general"
@@ -217,6 +223,8 @@ def _fetch_macro_source(market: str, source: str, n: int) -> Optional[list[dict]
             return None
         out = []
         for r in rows:
+            if _NOT_MACRO_TITLE.search(str(r.get("title") or "")):
+                continue
             it = _item(r.get("title"), r.get("url"), r.get("publisher") or r.get("site"),
                        _fmp_ts(r.get("publishedDate")), ticker=MACRO_TAG, topic=None)
             if it:
@@ -240,10 +248,18 @@ def _fetch_stock(ticker: str, n: int, since: int) -> Optional[list[dict]]:
     """종목 하나의 기사 (최신순, n건 이하, since 이후). 실패는 None."""
     t = ticker.upper()
     if _is_kr(t):
-        got = _naver_stock(t, n, since)
+        from backend.services import naver_news
+        try:
+            got = _naver_stock(t, n, since)
+        except naver_news.NaverNewsUnavailable:
+            # 네이버가 닫혔으면 야후로. 야후도 비었으면 '기사 없음' 이 아니라 실패다 — 야후 한국 검색은
+            # 평소에도 거의 비어 있고 실패를 빈 목록으로 주므로(_yahoo_stock), 빈 목록을 믿으면 네이버
+            # 장애가 전 종목 '뉴스 없음' 으로 보인다 (§2.3).
+            fb = _yahoo_stock(t, n, since)
+            return fb or None
         if got is not None:
             return got
-        return _yahoo_stock(t, n, since)
+        return _yahoo_stock(t, n, since)        # 이름을 모른다 — 야후 검색 (빈 목록은 '기사 없음')
     from backend.services.price_source import route
     r = route(t)
     if r[0] == "fmp":
@@ -252,7 +268,8 @@ def _fetch_stock(ticker: str, n: int, since: int) -> Optional[list[dict]]:
 
 
 def _naver_stock(ticker: str, n: int, since: int) -> Optional[list[dict]]:
-    """한국 종목 — 네이버를 한국어 이름으로. None 이면 야후로 내려가라는 뜻."""
+    """한국 종목 — 네이버를 한국어 이름으로. None 은 이름을 몰라 네이버로 찾을 수 없다는 뜻,
+    네이버 첫 쪽이 실패하면 `NaverNewsUnavailable` 을 그대로 올린다 (호출자가 야후로 내려간다)."""
     from backend.services import naver_news
     try:
         from backend.services.korea_universe import news_query_name
@@ -270,12 +287,9 @@ def _naver_stock(ticker: str, n: int, since: int) -> Optional[list[dict]]:
                 out.append(it)
         return dedupe(out)
 
-    try:
-        # 최신순 100건에서 **제목에** 이름이 든 기사만 (본문에 지나가듯 나온 기사가 대부분이다).
-        # 검색어·건수가 예전 탭(market_data._naver_news_items)과 같아 네이버 15분 캐시를 공유한다.
-        out = pick(naver_news.search_news(name, display=100, market="KR", must_contain=name))
-    except naver_news.NaverNewsUnavailable:
-        return None
+    # 최신순 100건에서 **제목에** 이름이 든 기사만 (본문에 지나가듯 나온 기사가 대부분이다).
+    # 검색어·건수가 예전 탭(market_data._naver_news_items)과 같아 네이버 15분 캐시를 공유한다.
+    out = pick(naver_news.search_news(name, display=100, market="KR", must_contain=name))
     if len(out) < n:
         # 첫 쪽(최신 100건)이 몇 시간 치뿐인 종목이 있다 — 에코프로비엠은 100건이 18시간 치였고 제목 일치가
         # 0건이라 '뉴스 없음' 으로 보였다(2026-12-04 실측, 대부분 '에코프로' 기사). 모자랄 때만 창 시작까지
