@@ -194,6 +194,9 @@ def api(monkeypatch):
              "raw": dict(_RAW), "frame": _ADJ_FRAME}
     monkeypatch.setattr(prt, "get_holdings", lambda uid, market="US": dict(state["holdings"]))
     monkeypatch.setattr(prt, "get_trade_log", lambda uid, market="US": list(state["log"]))
+    # 분석 엔드포인트는 보유·거래 기록을 한 커넥션으로 읽는다 (`get_ledger`, 2026-12-04)
+    monkeypatch.setattr(prt, "get_ledger",
+                        lambda uid, market="US": (prt.get_holdings(uid, market), prt.get_trade_log(uid, market)))
     monkeypatch.setattr(prt, "get_close_df", lambda tickers, **kw: state["frame"].copy())
 
     def raw_closes(tickers):

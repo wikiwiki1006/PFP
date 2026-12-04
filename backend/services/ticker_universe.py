@@ -211,3 +211,26 @@ def lookup(ticker: str) -> Optional[dict]:
     except Exception as e:
         logger.warning(f"ticker_universe 조회 실패 ({sym}): {e}")
         return None
+
+
+def lookup_many(tickers: Iterable[str]) -> dict[str, dict]:
+    """`lookup` 을 여러 종목에 한 번에 — {대문자 티커: 행}. 목록에 없는 종목은 키가 없다.
+
+    이름 표시(`markets.name_map_for`)가 종목마다 `lookup` 을 불러 종목 수만큼 DB 왕복을 했다
+    (보유 7종목 곡선 한 번에 왕복 14번). 실패 규칙은 `lookup` 과 같다 — 경고를 남기고 빈 결과
+    (호출자는 티커를 그대로 보여 준다)."""
+    from backend.db import get_conn, is_available
+    syms = sorted({(t or "").upper().strip() for t in (tickers or [])} - {""})
+    if not syms or not is_available():
+        return {}
+    try:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT ticker, name, is_etf FROM ticker_universe "
+                "WHERE ticker = ANY(%s) AND active = TRUE", (syms,),
+            )
+            rows = cur.fetchall()
+        return {r[0]: {"ticker": r[0], "name": r[1] or "", "is_etf": bool(r[2])} for r in rows}
+    except Exception as e:
+        logger.warning(f"ticker_universe 일괄 조회 실패 ({len(syms)}개): {e}")
+        return {}

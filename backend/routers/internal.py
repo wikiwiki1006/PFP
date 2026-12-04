@@ -65,6 +65,11 @@ def _verify_scheduler(authorization: Optional[str]) -> None:
         raise HTTPException(status_code=404, detail="찾을 수 없습니다.")
 
 
+# 수집 요청에서 장부 미리 받기가 끝나야 하는 시각(요청 시작부터 초). 한 묶음이 예산을 넘겨도 출처 호출
+# 두 번 길이라, 한국 잡의 attempt-deadline(180초) 안에 응답한다.
+_COLLECT_PREWARM_UNTIL = 120.0
+
+
 @router.post("/collect-prices")
 def collect_prices(
     max_tickers: int = Query(default=120, ge=1, le=500),
@@ -85,9 +90,11 @@ def collect_prices(
     """
     _verify_scheduler(authorization)
 
+    import time as _time
     from backend.db.scheduler import _update_daily_prices
     from backend.services.markets import normalize
 
+    t0 = _time.monotonic()
     mkt = normalize(market)
     try:
         result = _update_daily_prices(max_tickers=max_tickers, market=mkt)
@@ -105,7 +112,20 @@ def collect_prices(
         purge_orphan_user_rows()
     except Exception as e:
         logger.warning(f"고아 users 행 정리 실패 (다음 주기에 다시): {e}")
-    return {**result, "market": mkt}
+
+    # 보유 종목 장부의 체결가 종가·분할 이력을 미리 받는다 — 장이 확정된 뒤 첫 사용자가 출처 호출을
+    # 기다리지 않게 (services/ledger_prewarm, 2026-12-04). 공용 시세 데이터만 채운다(종목 기호 키).
+    # 수집 결과와 무관하므로 실패해도 응답 코드를 바꾸지 않는다 (함수가 로그를 남긴다).
+    # 시간: 요청 시작부터 `_COLLECT_PREWARM_UNTIL` 초까지만 — 한국 수집 잡의 스케줄러 attempt-deadline 이
+    # 180초다 (2026-12-04 `gcloud scheduler jobs list`; 미국은 540초). 지난 7일 수집 자체는 최대 58초였다.
+    prewarm = None
+    try:
+        from backend.services.ledger_prewarm import BUDGET_SECONDS, prewarm as _ledger_prewarm
+        left = _COLLECT_PREWARM_UNTIL - (_time.monotonic() - t0)
+        prewarm = _ledger_prewarm(mkt, budget_seconds=max(0.0, min(BUDGET_SECONDS, left)))
+    except Exception as e:
+        logger.warning(f"[{mkt}] 장부 미리 받기 실패 (다음 주기에 다시): {e}")
+    return {**result, "market": mkt, "ledger_prewarm": prewarm}
 
 
 # 한 호출의 전체 시간 한도. Cloud Run 요청 한도(600초)와 스케줄러 attempt-deadline 보다 짧게.

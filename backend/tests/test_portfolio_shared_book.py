@@ -1,0 +1,401 @@
+"""
+포트폴리오 첫 화면 성능 (2026-12-04) — 값은 그대로, 같은 일을 한 번만.
+
+  · 장부 공유 (`routers/portfolio._shared_book`) — /metrics·/equity-curve·/period-returns 가 같은 원장이면
+    프레임·장부를 한 번만 만든다. 키 = (사용자, 시장, 원장 내용, 분). 원장이 바뀌면(다른 인스턴스의 쓰기도)
+    새로 만들고, 사용자·시장이 다르면 섞이지 않는다 (§2.1·§2.2). 동시에 물어도 한 번만 만든다.
+    원장 쓰기(`_ledger_write`)는 그 사용자의 장부를 비운다.
+  · 장부 프레임과 분할 이력을 나란히 — 환산 전 원장으로 만든 프레임이 환산 뒤 원장의 프레임과 같아야 한다.
+  · 이름 일괄 조회 (`markets.name_map_for`) — 미국 종목 이름을 한 문장으로. 규칙은 `display_name` 과 같다.
+  · 수집기의 장부 미리 받기 (`services/ledger_prewarm`) — 종목 수·시간 한도, 실패는 경고만.
+  · 응답 압축 (main.py GZipMiddleware) — /api/** 의 no-store 는 그대로.
+
+DB·네트워크 없이 잰다.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from datetime import date
+from unittest import mock
+
+import pandas as pd
+import pytest
+
+from backend.services import portfolio_calculator as pc
+
+_DAYS = ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05"]
+_FRAME = pd.DataFrame({"AAPL": [100.0, 110.0, 105.0, 120.0],
+                       "^GSPC": [1000.0, 1010.0, 1000.0, 1020.0],
+                       "^IXIC": [500.0, 505.0, 500.0, 510.0]},
+                      index=pd.DatetimeIndex(_DAYS))
+
+
+def _t(i, d, ticker, typ, q, price):
+    return {"id": i, "date": d, "ticker": ticker, "type": typ, "q": q, "price": price,
+            "memo": None, "origin": "user"}
+
+
+@pytest.fixture
+def api(monkeypatch):
+    """라우터를 실물로 — 저장소·가격 프레임·실시간·이름만 바꾸고, 프레임을 몇 번 만드는지 센다."""
+    from backend.routers import portfolio as prt
+    from backend.services import market_data
+
+    monkeypatch.setattr(pc, "_trim_to_session", lambda df, market="US": df)
+    state = {"ledger": {("u1", "US"): ({"AAPL": {"q": 10, "avg": 100.0, "sector": "Tech"}},
+                                       [_t(1, "2026-11-02", "AAPL", "ADD", 10, 100.0)])},
+             "frames": 0, "ledger_reads": 0}
+
+    def get_ledger(uid, market="US"):
+        state["ledger_reads"] += 1
+        h, log = state["ledger"].get((uid, market), ({}, []))
+        return {k: dict(v) for k, v in h.items()}, [dict(r) for r in log]
+
+    def get_close_df(tickers, **kw):
+        if kw.get("fill", True):      # 장부 프레임만 센다 (/metrics 의 1DAY 희소 프레임은 fill=False)
+            state["frames"] += 1
+        return _FRAME.copy()
+
+    monkeypatch.setattr(prt, "get_ledger", get_ledger)
+    monkeypatch.setattr(prt, "get_close_df", get_close_df)
+    monkeypatch.setattr(prt, "unadjusted_closes",
+                        lambda tickers: {t: _FRAME[t].copy() for t in tickers if t in _FRAME.columns})
+    monkeypatch.setattr(prt, "_inject_live", lambda df, market=None, extended_out=None: df)
+    monkeypatch.setattr(prt, "_get_live_prices", lambda tickers: {})
+    monkeypatch.setattr(prt, "_ensure_prev_close", lambda df, tickers: df)
+    monkeypatch.setattr(prt, "_market_today", lambda market: date(2026, 11, 5))
+    monkeypatch.setattr("backend.services.markets.name_map_for",
+                        lambda tickers, market=None: {t: f"{t} Inc." for t in tickers})
+    monkeypatch.setattr(market_data, "volatility_index", lambda market: {"value": None})
+    return prt, state
+
+
+def _three(prt, uid="u1", market="US"):
+    auth = {"uid": uid}
+    return (prt.get_metrics(auth, market), prt.get_equity_curve(auth, market),
+            prt.get_period_returns("1m", auth, market))
+
+
+def test_three_endpoints_share_one_frame_and_book(api):
+    prt, state = api
+    m, curve, per = _three(prt)
+    # 프레임은 한 번 (예전: 엔드포인트마다 한 번 = 3번). 원장은 엔드포인트마다 읽는다 — 그게 키다.
+    assert state["frames"] == 1
+    assert state["ledger_reads"] == 3
+    assert curve["points"][-1]["return_pct"] == pytest.approx(20.0)
+    assert m["total_return_pct"] is not None and per["periods"]
+
+
+def test_shared_values_equal_a_fresh_build(api):
+    """캐시에서 나온 응답 = 캐시 없이 새로 만든 응답 (같은 입력이면 같은 값)."""
+    prt, state = api
+    first = _three(prt)
+    prt._book_clear()
+    again = _three(prt)
+    assert first == again
+    assert state["frames"] == 2
+
+
+def test_a_ledger_change_rebuilds_even_without_forget(api):
+    """다른 인스턴스가 거래를 고쳐도(이 프로세스의 `_book_forget` 없이) 원장 내용이 키라 새 장부다."""
+    prt, state = api
+    before = prt.get_equity_curve({"uid": "u1"}, "US")
+    h, log = state["ledger"][("u1", "US")]
+    state["ledger"][("u1", "US")] = (h, log + [_t(2, "2026-11-04", "AAPL", "SOLD", 5, 105.0)])
+    after = prt.get_equity_curve({"uid": "u1"}, "US")
+    assert state["frames"] == 2
+    assert len(after["trades"]) == len(before["trades"]) + 1
+
+
+def test_users_and_markets_do_not_share(api):
+    prt, state = api
+    state["ledger"][("u2", "US")] = state["ledger"][("u1", "US")]      # 같은 원장 내용, 다른 사용자
+    prt.get_equity_curve({"uid": "u1"}, "US")
+    prt.get_equity_curve({"uid": "u2"}, "US")
+    assert state["frames"] == 2
+    out = prt.get_equity_curve({"uid": "u1"}, "KR")                    # 한국 원장은 비었다
+    assert out["is_empty"] is True
+    assert {k[:2] for k in prt._book_cache} == {("u1", "US"), ("u2", "US"), ("u1", "KR")}
+
+
+def test_ledger_write_forgets_that_users_book(api):
+    prt, state = api
+    state["ledger"][("u2", "US")] = state["ledger"][("u1", "US")]
+    prt.get_equity_curve({"uid": "u1"}, "US")
+    prt.get_equity_curve({"uid": "u2"}, "US")
+    prt._book_forget("u1", "US")
+    assert {k[:2] for k in prt._book_cache} == {("u2", "US")}
+
+
+def test_ledger_write_path_calls_forget():
+    """`_ledger_write` 가 끝에서 그 사용자·시장의 장부를 비운다 (소스 계약)."""
+    import inspect
+    from backend.routers import portfolio as prt
+    src = inspect.getsource(prt._ledger_write)
+    assert "_book_forget(uid, market)" in src
+
+
+def test_the_minute_is_part_of_the_key(api, monkeypatch):
+    """분이 바뀌면 새 장부 — 실시간가 캐시(60초)보다 오래 묵지 않는다."""
+    prt, state = api
+    clock = {"t": 1_800_000_000.0}            # 분의 시작 (60 으로 나누어떨어진다)
+    monkeypatch.setattr(time, "time", lambda: clock["t"])
+    prt.get_equity_curve({"uid": "u1"}, "US")
+    clock["t"] += 30                           # 같은 분
+    prt.get_equity_curve({"uid": "u1"}, "US")
+    assert state["frames"] == 1
+    clock["t"] += 60                           # 다음 분
+    prt.get_equity_curve({"uid": "u1"}, "US")
+    assert state["frames"] == 2
+    assert all(k[3] == int(clock["t"] // 60) for k in prt._book_cache)   # 지난 분의 장부는 버렸다
+
+
+def test_concurrent_requests_build_once(api, monkeypatch):
+    prt, state = api
+    gate = threading.Event()
+    real = prt._ledger_frame
+
+    def slow_frame(*a, **k):
+        gate.wait(2)
+        return real(*a, **k)
+    monkeypatch.setattr(prt, "_ledger_frame", slow_frame)
+    out, errs = [], []
+
+    def call(fn):
+        try:
+            out.append(fn())
+        except Exception as e:      # pragma: no cover — 실패면 아래 assert 가 보여 준다
+            errs.append(e)
+    ts = [threading.Thread(target=call, args=(f,)) for f in (
+        lambda: prt.get_metrics({"uid": "u1"}, "US"),
+        lambda: prt.get_equity_curve({"uid": "u1"}, "US"),
+        lambda: prt.get_period_returns("1w", {"uid": "u1"}, "US"))]
+    for t in ts:
+        t.start()
+    time.sleep(0.2)
+    gate.set()
+    for t in ts:
+        t.join(5)
+    assert not errs and len(out) == 3
+    assert state["frames"] == 1
+
+
+def test_frame_from_unadjusted_ledger_equals_adjusted(api, monkeypatch):
+    """장부 프레임을 분할 환산과 나란히 만들 수 있는 근거 — 환산 전 원장으로 만든 프레임(열·기간)이
+    환산 뒤 원장으로 만든 것과 같다. 분할(4:1) 전 매수와 그 뒤 일부 매도, 바로잡힐 보유 캐시."""
+    prt, state = api
+    from backend.services import splits
+    monkeypatch.setattr(splits, "histories",
+                        lambda tickers: {str(t).upper(): ([{"date": "2026-11-03", "ratio": 4.0}]
+                                                          if str(t).upper() == "AAPL" else [], splits.STATUS_OK)
+                                         for t in tickers})
+    hold = {"AAPL": {"q": 10, "avg": 100.0, "sector": "Tech"}}          # 분할 전 단위로 남은 캐시
+    log = [_t(1, "2026-11-02", "AAPL", "ADD", 10, 400.0), _t(2, "2026-11-04", "AAPL", "SOLD", 8, 105.0)]
+    sv = splits.view(hold, "US", trade_log=log)
+    seen = []
+    monkeypatch.setattr(prt, "get_close_df", lambda tickers, **kw: seen.append((tuple(tickers), kw)) or _FRAME.copy())
+    raw_frame = prt._ledger_frame(hold, log, "US")
+    adj_frame = prt._ledger_frame(sv.holdings, sv.trades, "US")
+    assert seen[0] == seen[1]
+    pd.testing.assert_frame_equal(raw_frame, adj_frame)
+
+
+def test_frame_is_rebuilt_when_the_split_view_changes_frame_inputs(api, monkeypatch):
+    """근거가 깨지는 원장(환산 뒤 보유 종목 집합이 달라짐)이면 환산 뒤 원장으로 프레임을 다시 만든다 —
+    값은 예전 순서(환산 → 프레임)와 같아야 한다."""
+    prt, state = api
+    from backend.services import splits
+    real_view = splits.view
+
+    def view(holdings, market, **kw):
+        sv = real_view(holdings, market, **kw)
+        return splits.LedgerView(holdings={**sv.holdings, "MSFT": {"q": 1, "avg": 50.0, "sector": "Tech"}},
+                                 trades=sv.trades, info=sv.info)
+    monkeypatch.setattr(prt._splits, "view", view)
+    asked = []
+    monkeypatch.setattr(prt, "get_close_df", lambda tickers, **kw: asked.append(tuple(tickers)) or _FRAME.copy())
+    prt.get_equity_curve({"uid": "u1"}, "US")
+    assert len(asked) == 2
+    assert "MSFT" not in asked[0] and "MSFT" in asked[1]
+
+
+def test_frame_failure_is_not_cached(api, monkeypatch):
+    prt, state = api
+    monkeypatch.setattr(prt, "get_close_df", mock.Mock(side_effect=RuntimeError("db down")))
+    with pytest.raises(RuntimeError):
+        prt.get_equity_curve({"uid": "u1"}, "US")
+    assert not prt._book_cache
+
+
+def test_raw_close_warm_failure_only_warns(api, monkeypatch, caplog):
+    """체결가 종가 미리 받기가 예외여도 장부는 만들어지고 경고가 남는다 (프레임이 다시 받는다)."""
+    prt, state = api
+    calls = {"n": 0}
+
+    def flaky(tickers):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("source down")
+        return {t: _FRAME[t].copy() for t in tickers if t in _FRAME.columns}
+    monkeypatch.setattr(prt, "unadjusted_closes", flaky)
+    with caplog.at_level(logging.WARNING, logger="backend.routers.portfolio"):
+        curve = prt.get_equity_curve({"uid": "u1"}, "US")
+    assert curve["points"]
+    assert calls["n"] == 2
+
+
+# ── 이름 일괄 조회 ──────────────────────────────────────────────────────────────
+
+class _Cur:
+    def __init__(self, rows):
+        self.rows, self.sql = rows, []
+
+    def execute(self, sql, params=None):
+        self.sql.append((sql, params))
+
+    def fetchall(self):
+        return self.rows
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class _Conn:
+    def __init__(self, cur):
+        self.cur = cur
+
+    def cursor(self):
+        return self.cur
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_us_names_come_from_one_query(monkeypatch):
+    from backend import db
+    from backend.services import markets
+    cur = _Cur([("AAPL", "Apple Inc.", False), ("SPY", "  ", True)])
+    monkeypatch.setattr(db, "is_available", lambda: True)
+    monkeypatch.setattr(db, "get_conn", lambda: _Conn(cur))
+    out = markets.name_map_for(["AAPL", "SPY", "ZZZZ"], "US")
+    assert out == {"AAPL": "Apple Inc.", "SPY": "SPY", "ZZZZ": "ZZZZ"}     # 빈 이름·없는 종목은 티커
+    assert len(cur.sql) == 1 and sorted(cur.sql[0][1][0]) == ["AAPL", "SPY", "ZZZZ"]
+
+
+def test_us_names_match_display_name(monkeypatch):
+    """일괄 조회 = 종목마다 `display_name(t, "US")` (예전 규칙)."""
+    from backend import db
+    from backend.services import markets
+    rows = {"AAPL": ("AAPL", " Apple Inc. ", False), "BRK.B": ("BRK.B", "Berkshire", False)}
+
+    class _Lookup(_Cur):
+        def execute(self, sql, params=None):
+            super().execute(sql, params)
+            keys = params[0] if isinstance(params[0], list) else [params[0]]
+            self.rows = [rows[k] for k in keys if k in rows]
+
+        def fetchone(self):
+            return self.rows[0] if self.rows else None
+    cur = _Lookup([])
+    monkeypatch.setattr(db, "is_available", lambda: True)
+    monkeypatch.setattr(db, "get_conn", lambda: _Conn(cur))
+    tickers = ["AAPL", "brk.b", "NONE"]
+    assert markets.name_map_for(tickers, "US") == {t: markets.display_name(t, "US") for t in tickers}
+
+
+def test_us_name_lookup_failure_shows_tickers(monkeypatch, caplog):
+    from backend import db
+    from backend.services import markets
+
+    def boom():
+        raise RuntimeError("db down")
+    monkeypatch.setattr(db, "is_available", lambda: True)
+    monkeypatch.setattr(db, "get_conn", boom)
+    with caplog.at_level(logging.WARNING):
+        assert markets.name_map_for(["AAPL"], "US") == {"AAPL": "AAPL"}
+    assert any("일괄 조회 실패" in r.getMessage() for r in caplog.records)
+
+
+# ── 수집기의 장부 미리 받기 ──────────────────────────────────────────────────────
+
+@pytest.fixture
+def prewarm_env(monkeypatch):
+    from backend.db import portfolio_repo
+    from backend.services import ledger_prewarm, market_data, splits
+    seen = {"splits": [], "raw": []}
+    monkeypatch.setattr(portfolio_repo, "ledger_tickers",
+                        lambda market, limit=500: ["AAPL", "MSFT", "^GSPC", "NVDA"][:limit])
+    monkeypatch.setattr(splits, "histories", lambda ts: seen["splits"].append(list(ts)) or {})
+    monkeypatch.setattr(market_data, "unadjusted_closes", lambda ts: seen["raw"].append(list(ts)) or {})
+    return ledger_prewarm, seen
+
+
+def test_prewarm_fills_both_caches_for_eligible_tickers(prewarm_env):
+    lp, seen = prewarm_env
+    out = lp.prewarm("US")
+    assert out["tickers"] == 3 and out["warmed"] == 3 and out["remaining"] == 0     # 지수는 빼고
+    assert sum(seen["splits"], []) == ["AAPL", "MSFT", "NVDA"]
+    assert sum(seen["raw"], []) == ["AAPL", "MSFT", "NVDA"]
+
+
+def test_prewarm_respects_ticker_cap_and_budget(prewarm_env, monkeypatch, caplog):
+    lp, seen = prewarm_env
+    assert lp.prewarm("US", max_tickers=2)["tickers"] == 2
+    monkeypatch.setattr(lp, "CHUNK", 1)
+    with caplog.at_level(logging.WARNING):
+        out = lp.prewarm("US", budget_seconds=0)
+    assert out["warmed"] == 0 and out["remaining"] == 3
+    assert any("다음 주기" in r.getMessage() for r in caplog.records)
+
+
+def test_prewarm_failures_only_warn(prewarm_env, monkeypatch, caplog):
+    lp, seen = prewarm_env
+    from backend.db import portfolio_repo
+    from backend.services import market_data
+    monkeypatch.setattr(market_data, "unadjusted_closes", mock.Mock(side_effect=RuntimeError("down")))
+    with caplog.at_level(logging.WARNING):
+        out = lp.prewarm("US")
+    assert out["failed_steps"] == 1 and out["warmed"] == 3
+    monkeypatch.setattr(portfolio_repo, "ledger_tickers", mock.Mock(side_effect=RuntimeError("db")))
+    assert lp.prewarm("US")["error"] is True
+
+
+def test_collector_calls_prewarm():
+    from pathlib import Path
+    src = (Path(__file__).resolve().parents[1] / "routers/internal.py").read_text(encoding="utf-8")
+    body = src.split("def collect_prices", 1)[1].split("\ndef ", 1)[0]
+    assert "_ledger_prewarm(mkt, budget_seconds=" in body       # 요청 전체 한도에서 남은 시간만
+
+
+# ── 응답 압축 ──────────────────────────────────────────────────────────────────
+
+def test_api_responses_are_gzipped_and_still_no_store():
+    from fastapi.testclient import TestClient
+    from backend import main
+    route = "/api/__perf_gzip_probe"
+
+    @main.app.get(route)
+    def _probe(small: int = 0):
+        return {"x": "가"} if small else {"x": "가" * 4000}
+    try:
+        c = TestClient(main.app)
+        r = c.get(route, headers={"Accept-Encoding": "gzip"})
+        assert r.status_code == 200
+        assert r.headers.get("content-encoding") == "gzip"
+        assert r.headers.get("cache-control") == "no-store, max-age=0"
+        assert r.json()["x"] == "가" * 4000
+        r2 = c.get(route, headers={"Accept-Encoding": "identity"})
+        assert r2.headers.get("content-encoding") is None
+        r3 = c.get(route, params={"small": 1}, headers={"Accept-Encoding": "gzip"})   # 1KB 미만은 그대로
+        assert r3.headers.get("content-encoding") is None
+        assert r3.headers.get("cache-control") == "no-store, max-age=0"
+    finally:
+        main.app.router.routes[:] = [r for r in main.app.router.routes if getattr(r, "path", "") != route]

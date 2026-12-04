@@ -47,6 +47,9 @@ def empty_account(monkeypatch):
     """보유도 거래도 없는 사용자. 저장소만 비우고 라우터는 실물이 돈다."""
     monkeypatch.setattr(prt, "get_holdings", lambda uid, market="US": {})
     monkeypatch.setattr(prt, "get_trade_log", lambda uid, market="US": [])
+    # 분석 엔드포인트는 보유·거래 기록을 한 커넥션으로 읽는다 (`get_ledger`, 2026-12-04)
+    monkeypatch.setattr(prt, "get_ledger",
+                        lambda uid, market="US": (prt.get_holdings(uid, market), prt.get_trade_log(uid, market)))
     # 빈 계정도 calculate_metrics 를 거치고, 한국 계산기는 변동성 지수(VKOSPI)를
     # market_data.volatility_index 로 따로 읽는다 (ba60ceb) — 네트워크에 닿는다.
     # 그 함수가 못 읽었을 때 돌려주는 모양(value None)을 대신 준다.

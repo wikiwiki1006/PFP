@@ -105,13 +105,16 @@ def get_holdings(user_id: "str | None" = None, market: str = "US") -> dict:
 
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT ticker, qty, avg_cost, sector "
-                f"FROM holdings WHERE user_id=%s AND market=%s AND {_NOT_CASH}",
-                (user_id, market),
-            )
-            rows = cur.fetchall()
-    return {r[0]: {"q": _num_out(r[1]), "avg": _num_out(r[2]), "sector": r[3]} for r in rows}
+            return _read_holdings(cur, user_id, market)
+
+
+def _read_holdings(cur, user_id: str, market: str) -> dict:
+    cur.execute(
+        "SELECT ticker, qty, avg_cost, sector "
+        f"FROM holdings WHERE user_id=%s AND market=%s AND {_NOT_CASH}",
+        (user_id, market),
+    )
+    return {r[0]: {"q": _num_out(r[1]), "avg": _num_out(r[2]), "sector": r[3]} for r in cur.fetchall()}
 
 
 def save_holding(
@@ -364,13 +367,49 @@ def get_trade_log(user_id: "str | None" = None, market: str = "US") -> list[dict
 
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                f"""SELECT id, trade_date, ticker, trade_type, qty, price, memo, origin
-                   FROM trade_log WHERE user_id=%s AND market=%s AND {_NOT_CASH}
-                   ORDER BY trade_date ASC, id ASC""",
-                (user_id, market),
-            )
-            rows = cur.fetchall()
+            return _read_trade_log(cur, user_id, market)
+
+
+def get_ledger(user_id: "str | None" = None, market: str = "US") -> "tuple[dict, list[dict]]":
+    """(`get_holdings`, `get_trade_log`) 를 **커넥션 하나**로 — 분석 엔드포인트(/metrics·/equity-curve·
+    /period-returns·/holdings-detail)가 둘 다 읽는다. 따로 읽으면 왕복(질의+커밋)이 두 벌이다.
+    값과 실패 규칙은 두 함수와 같다 (DB 를 못 읽으면 예외)."""
+    user_id = require_uid(user_id)
+    if not is_available():
+        raise RuntimeError("DB 미연결 — 보유 종목·거래 이력을 읽을 수 없다")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            return _read_holdings(cur, user_id, market), _read_trade_log(cur, user_id, market)
+
+
+def ledger_tickers(market: str, limit: int = 500) -> "list[str]":
+    """그 시장에서 **누군가의 원장에 나온 종목** — 지금 보유가 먼저, 그다음 거래 기록에만 있는 종목
+    (매도 완료). 사용자 구분 없이 종목 기호만 모은다 (수집기의 보유 종목 목록 `_held_tickers` 와 같은
+    성격). 체결가 종가·분할 이력 미리 받기(`services/ledger_prewarm`)가 쓴다. 실패는 예외."""
+    if not is_available():
+        raise RuntimeError("DB 미연결 — 원장 종목을 읽을 수 없다")
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""SELECT t, MIN(rank) FROM (
+                    SELECT upper(btrim(ticker)) AS t, 0 AS rank FROM holdings
+                     WHERE market=%s AND {_NOT_CASH} AND qty > 0
+                    UNION ALL
+                    SELECT upper(btrim(ticker)) AS t, 1 AS rank FROM trade_log
+                     WHERE market=%s AND {_NOT_CASH}
+                ) u WHERE t <> '' GROUP BY t ORDER BY MIN(rank), t LIMIT %s""",
+            (market, market, int(limit)),
+        )
+        return [r[0] for r in cur.fetchall()]
+
+
+def _read_trade_log(cur, user_id: str, market: str) -> list[dict]:
+    cur.execute(
+        f"""SELECT id, trade_date, ticker, trade_type, qty, price, memo, origin
+           FROM trade_log WHERE user_id=%s AND market=%s AND {_NOT_CASH}
+           ORDER BY trade_date ASC, id ASC""",
+        (user_id, market),
+    )
+    rows = cur.fetchall()
     return [
         {
             "id":     r[0],
