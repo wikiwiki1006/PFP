@@ -40,7 +40,8 @@ class MarketSpec:
     # 화면·리포트에 쓰는 자연어 (LLM 프롬프트에도 들어간다)
     lang_note: str = ""
     # 그 시장의 **내재 변동성 지수**. AI 입력과 화면의 시장 변동성 표시에
-    # 쓴다. source 는 조회 경로("yahoo" | "investing"), symbol 은 그 경로의 식별자.
+    # 쓴다. source 는 조회 경로("yahoo" | "cnbc" | "investing_page"), symbol 은 그
+    # 경로의 식별자. fallbacks 는 앞 출처가 값을 못 줄 때 차례로 묻는 (source, symbol) 들.
     volatility_index: dict = field(default_factory=dict)
     # 포트폴리오 '기간별 수익' 막대 옆에 놓는 비교 지수 (운영자 결정 2026-12-03). `indices` 의
     # 키여야 한다 — 라벨은 거기서 읽는다 (`period_benchmarks_for`).
@@ -130,13 +131,19 @@ KR = MarketSpec(
     suffixes=(".KS", ".KQ"),
     lang_note="한국 증시(KOSPI·KOSDAQ), 통화 KRW",
     # 코스피200 변동성지수(VKOSPI). **야후에 없다** — ^VKOSPI · VKOSPI.KS ·
-    # ^KSVKOSPI 전부 0행, 네이버 모바일 API 는 "Not Found - VKOSPI". 그래서
+    # ^KSVKOSPI 전부 0행. 네이버 모바일 API 는 예전엔 "Not Found - VKOSPI",
+    # 2026-12 현재는 `StockConflict` 를 준다 — 어느 쪽이든 값이 없다. 그래서
     # 한동안 한국 화면에도 미국 VIX 를 썼는데, 2026-09-17 실측으로 둘이 크게
     # 갈렸다: VIX 15.66 / VKOSPI 43.02, 코스피 실현변동성(연율) 20일 31.9% ·
     # 60일 70.9%. 미국 VIX 는 한국 포트폴리오의 위험을 3분의 1로 보여 줬다.
-    # 인베스팅 instrument 956761 ("KOSPI Volatility") 의 일별 JSON 을 쓴다.
-    # 구글 클라우드 asia-southeast1 에서도 열리는 것을 확인했다(HTTP 200).
-    volatility_index={"label": "VKOSPI", "source": "investing", "symbol": "956761"},
+    #
+    # 출처 (운영자 결정 2026-12-04): **CNBC 시세 JSON 이 먼저, 인베스팅 과거 데이터
+    # 페이지(HTML 의 __NEXT_DATA__)가 예비.** 그전에 쓰던 인베스팅 API
+    # (api.investing.com/api/financialdata/historical/956761)는 Cloudflare 확인
+    # 화면 뒤로 들어가 한국 IP 에서도 403 이다. 장중 1분봉 출처는 두지 않는다.
+    # 2026-12-04 종가 48.71 / 전일 47.03 으로 두 출처가 같았다.
+    volatility_index={"label": "VKOSPI", "source": "cnbc", "symbol": ".KSVKOSPI",
+                      "fallbacks": (("investing_page", "kospi-volatility"),)},
     period_benchmarks=("^KS11", "^KQ11"),
 )
 

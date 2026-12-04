@@ -800,6 +800,10 @@ def call_claude(prompt: str, model: str, max_tokens: int, perplexity_ctx: str = 
     if stop_reason == "max_tokens" and text.strip():
         # 끊긴 문장을 잇는 데 원본 프롬프트 전체를 되보낼 이유가 없다.
         # 예전 방식은 출력 80~200 토큰을 얻으려고 입력 3~4천 토큰을 썼다.
+        # 끊긴 자리의 반쪽 단어는 떼고 그 앞에서부터 잇는다 — 그대로 이으면 "$87.29/b" 뒤에
+        # "아) 상승" 이 붙어 "$87.29/b아)" 가 나갔다 (운영 한국 AI PICK, 2026-12-04).
+        from backend.services.report_writer import cut_partial_word, splice_tail
+        base = cut_partial_word(text)
         try:
             tail, _ = _stream(
                 model=model,
@@ -810,16 +814,17 @@ def call_claude(prompt: str, model: str, max_tokens: int, perplexity_ctx: str = 
                         "by a token limit. Write ONLY the few words or one sentence needed to "
                         "finish that last incomplete sentence naturally, in Korean. "
                         "Do not repeat the text, do not add new sections or headings.\n\n"
-                        f"---\n{text[-600:]}"
+                        f"---\n{base.rstrip()[-600:]}"
                     )},
                 ],
             )
-            if tail.strip():
-                text += tail
+            text = splice_tail(text, base, tail)
         except JobCancelled:
             raise
         except Exception:
-            pass  # 복구 실패 시 원본 텍스트 반환
+            # 복구 실패 시 원본(문장 중간에서 끊긴) 텍스트를 돌려준다 — 왜 끊겼는지는 남긴다(§2.3).
+            logger.warning("분석 꼬리 이어붙이기 실패 (model=%s) — 끊긴 문장으로 남는다",
+                           model, exc_info=True)
 
     return text
 

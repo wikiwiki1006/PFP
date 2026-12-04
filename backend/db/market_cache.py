@@ -75,6 +75,91 @@ def _repair_yf_cache_dir(cache_dir: str) -> None:
         logger.warning(f"yfinance 캐시 손상 감지 → 재생성: {path}")
 
 
+class _SafeYfCache:
+    """yfinance 의 sqlite 캐시(tz·cookie·isin) 하나를 감싸 **동시 사용에서 예외가 새지 않게** 한다.
+
+    yfinance 1.4.1 의 캐시는 peewee SqliteDatabase(WAL, 스레드마다 연결, busy 대기 5초)다.
+    여러 스레드(poll_quotes 의 풀 · FMP 풀 · 요청 스레드)가 같이 쓰면, 쓰기 잠금을 쥔 스레드가
+    5초 넘게 멈출 때(Cloud Run 의 CPU 스로틀링) 나머지는 `OperationalError: database is locked`
+    를 받는다. yfinance 는 그 예외를 잡지 않아 **시세 조회 자체가 실패**했다 (운영 2026-12 로그
+    `poll_quotes 시세 실패 1/3종목 (예: CL=F: OperationalError: database is locked)` 이틀에 두 번).
+    쿠키 캐시는 '지우고 넣기' 가 트랜잭션 밖이라 두 스레드가 겹치면 `IntegrityError` 도 난다
+    (스트레스 재현: 16스레드×20회 → 21건).
+
+    여기서 하는 일 (캐시는 속도를 위한 것이라, 캐시가 안 되면 출처에 다시 물으면 된다):
+      - 이 프로세스 안의 접근을 잠금 하나로 줄 세운다 → 스레드끼리 sqlite 잠금을 다투지 않는다.
+        잠금은 `_LOCK_WAIT` 초까지만 기다리고, 못 얻으면 캐시 없이 간다(lookup=없음, store=건너뜀).
+      - sqlite 예외는 로그를 남기고 같은 식으로 흡수한다 (§2.3 — 조용히 삼키지 않는다).
+      - tz·isin 은 값이 바뀌지 않는 문자열이라 메모리에도 둔다 → 데운 뒤에는 sqlite 를 안 탄다.
+        쿠키는 조회 시각 기준 'age' 를 돌려주므로 메모리에 두지 않는다.
+    """
+    _LOCK_WAIT = 2.0
+
+    def __init__(self, inner, name: str, memo: bool):
+        self._inner = inner
+        self._name = name
+        self._memo: dict | None = {} if memo else None
+        self._lock = threading.Lock()
+
+    def _call(self, op: str, *args):
+        if not self._lock.acquire(timeout=self._LOCK_WAIT):
+            logger.warning("yfinance %s 캐시 잠금 %.0f초 대기 초과 — 캐시 없이 진행 (%s %s)",
+                           self._name, self._LOCK_WAIT, op, args[:1])
+            return None
+        try:
+            return getattr(self._inner, op)(*args)
+        except Exception as e:   # peewee OperationalError('database is locked') · IntegrityError …
+            logger.warning("yfinance %s 캐시 %s 실패 — 캐시 없이 진행: %s: %s",
+                           self._name, op, type(e).__name__, e)
+            return None
+        finally:
+            self._lock.release()
+
+    def lookup(self, key):
+        if self._memo is not None and key in self._memo:
+            return self._memo[key]
+        value = self._call("lookup", key)
+        if self._memo is not None and value is not None:
+            self._memo[key] = value
+        return value
+
+    def store(self, key, value):
+        if self._memo is not None:
+            if value is None:
+                self._memo.pop(key, None)
+            else:
+                self._memo[key] = value
+        self._call("store", key, value)
+
+    def __getattr__(self, item):          # dummy · tz_db 같은 나머지 속성은 원본 것
+        return getattr(self._inner, item)
+
+
+def _install_safe_yf_caches() -> bool:
+    """yfinance 캐시 관리자 셋에 `_SafeYfCache` 를 끼운다. 끼웠으면 True.
+
+    yfinance 내부 이름(`cache._TzCacheManager._tz_cache` 등)에 기대므로, 버전이 바뀌어
+    이름이 없으면 끼우지 않고 경고를 남긴다 — 그때는 위 결함이 돌아온다.
+    """
+    from yfinance import cache as _c
+    slots = (("_TzCacheManager", "_tz_cache", "_TzCache", "tz", True),
+             ("_CookieCacheManager", "_Cookie_cache", "_CookieCache", "cookie", False),
+             ("_ISINCacheManager", "_isin_cache", "_ISINCache", "isin", True))
+    for mgr_name, attr, cls_name, label, memo in slots:
+        mgr, cls = getattr(_c, mgr_name, None), getattr(_c, cls_name, None)
+        if mgr is None or cls is None or not hasattr(mgr, attr):
+            logger.warning("yfinance 캐시 구조가 예상과 다르다 (%s.%s 없음) — 동시 사용 보호를 "
+                           "끼우지 못했다. 'database is locked' 가 시세 실패로 다시 나올 수 있다",
+                           mgr_name, attr)
+            return False
+        current = getattr(mgr, attr)
+        if isinstance(current, _SafeYfCache):
+            continue
+        with _c._cache_init_lock:
+            setattr(mgr, attr, _SafeYfCache(current if current is not None else cls(), label, memo))
+    return True
+
+
 # 타임존 캐시를 쓰기 가능한 곳으로 고정한다. 지정하지 않으면 홈 디렉터리에
 # 만들려 하는데, 컨테이너에서는 그게 실패하거나 인스턴스마다 달라진다.
 _TZ_CACHE_DIR = os.getenv("YF_TZ_CACHE_DIR", "/tmp/py-yfinance")
@@ -83,8 +168,14 @@ try:
     os.makedirs(_TZ_CACHE_DIR, exist_ok=True)
     _repair_yf_cache_dir(_TZ_CACHE_DIR)
     _yf_mod.set_tz_cache_location(_TZ_CACHE_DIR)
-except Exception:  # 캐시를 못 쓰면 매번 조회할 뿐 동작에는 지장이 없다
-    pass
+except Exception:
+    # 캐시를 못 쓰면 yfinance 가 매번 출처에 물을 뿐 동작에는 지장이 없다 — 그래도 남긴다(§2.3).
+    logger.warning("yfinance 캐시 위치 설정 실패 (%s) — 기본 위치/캐시 없이 진행",
+                   _TZ_CACHE_DIR, exc_info=True)
+try:
+    _install_safe_yf_caches()
+except Exception:
+    logger.warning("yfinance 캐시 동시 사용 보호 설치 실패", exc_info=True)
 
 
 def _yf_download_batched(
