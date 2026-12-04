@@ -49,6 +49,13 @@ interface AuthState {
    * 으로 보인다. 그래서 서버가 프로필을 내준 경우에만 true 로 둔다.
    */
   isAuthed: boolean
+  /**
+   * 개인 조회를 **미리 시작해도 되는가** — 가입 확인(/api/auth/me)이 끝나기 전, 이 브라우저에서
+   * 직전에 쓰던 같은 계정의 세션이 복원된 동안만 true. 받은 값은 `isAuthed` 가 된 뒤에만 화면에 쓴다
+   * (useDemoQuery). 예전에는 개인 조회가 전부 가입 확인을 기다려 첫 화면 요청이 두 단으로 갈렸다
+   * (로컬 실측 auth/me 0.6초 · 운영 p50 0.3초 뒤에야 보유·지표 조회 시작, 2026-12-04).
+   */
+  prefetch: boolean
   /** 인증은 됐지만 가입하지 않은 상태 — 소셜 가입 진행 중이거나 미가입 로그인 시도. */
   unregistered: boolean
   /**
@@ -98,6 +105,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // 확인 못 함이 이어지는 동안 재시도 타이머를 다시 거는 데 쓴다 (값이 바뀌어야 effect 가 돈다).
   const [retryTick, setRetryTick] = useState(0)
   const [authModal, setAuthModal] = useState<'login' | 'signup' | null>(null)
+  const [prefetch, setPrefetch] = useState(false)
   const qc = useQueryClient()
   // AuthProvider 는 TourProvider 안쪽이다 (App.tsx) — 계정이 바뀌면 투어를 버린다.
   const { abandon: abandonTour, resume: resumeTour } = useTour()
@@ -176,9 +184,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // 가입 여부를 확인할 때까지 loading 을 유지한다. 여기서 loading 을
         // 먼저 내리면 '세션은 있는데 미가입' 상태가 화면에 잠깐 드러난다.
         setLoading(true)
+        // 직전에 쓰던 같은 계정의 세션이 복원됐으면 개인 조회를 확인과 **같이** 시작한다 (`prefetch`).
+        // 요청은 토큰을 실으므로 서버가 계정을 다시 확인한다 — 미가입·확인 불가면 서버가 거절하고, 그
+        // 실패는 아래에서 지운다. 저장된 시장이 없으면 하지 않는다 — 확인 응답이 시장을 바꿀 수 있다.
+        const early = prevUid === u.uid && hasStoredMarket()
+        if (early) setPrefetch(true)
         // 소셜 가입 도중이면 아직 users 행이 없어 403 이 난다. 그때는 프로필
         // 없이 두고, 가입이 끝난 뒤 refreshProfile() 이 다시 채운다.
-        await syncProfile()
+        const res = await syncProfile()
+        if (early) {
+          setPrefetch(false)
+          // 확인이 안 됐으면 미리 받다 실패한 조회를 처음 상태로 — 나중에 로그인이 되면 예전처럼
+          // 그때 새로 받는다 (실패 화면이 잠깐 비치지 않게). 꺼진 조회는 다시 부르지 않는다.
+          if (res !== 'ok') void qc.resetQueries({ predicate: q => q.state.status === 'error' })
+        }
       } else {
         setProfile(null)
         setCheck(null)
@@ -201,12 +220,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     user, profile, loading,
     // 서버가 프로필을 내준 경우에만 로그인으로 본다 (가입 확인 완료).
     isAuthed: !!user && !!profile,
+    prefetch: prefetch && !!user,
     unregistered: check === 'unregistered',
     serverUnreachable: check === 'unreachable',
     logout,
     refreshProfile: syncProfile,
     openAuth,
-  }), [user, profile, loading, check, logout, syncProfile, openAuth])
+  }), [user, profile, loading, prefetch, check, logout, syncProfile, openAuth])
 
   return (
     <Ctx.Provider value={value}>

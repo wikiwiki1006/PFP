@@ -249,13 +249,26 @@ def poll_quotes(tickers: list[str], batch_size: int = 200, interval: str = "1m",
     for t in dict.fromkeys(tickers):
         k = route(t)[0]
         (f if k == "fmp" else tr if k == "treasury" else y).append(t)
-    out: dict[str, dict] = {}
+    # 출처가 다른 묶음은 서로 기다릴 이유가 없다 — 함께 돌린다 (2026-12-04). 상단 지수(FMP 6 ·
+    # yfinance 3)는 예전에 FMP 를 다 받은 뒤에야 야후를 불렀다. 결과는 같은 순서로 합친다.
+    # 이 경로는 DB 를 쓰지 않는다 (요청 트랜잭션이 스레드 로컬이라 다른 스레드는 합류하지 않는다).
+    jobs = []
     if f:
-        out.update(_poll_fmp(f))
+        jobs.append(lambda: _poll_fmp(f))
     if tr:
-        out.update(_poll_treasury(tr))
+        jobs.append(lambda: _poll_treasury(tr))
     if y:
-        out.update(_poll_yf(y, batch_size=batch_size, interval=interval))
+        jobs.append(lambda: _poll_yf(y, batch_size=batch_size, interval=interval))
+    if len(jobs) <= 1:
+        parts = [j() for j in jobs]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=len(jobs) - 1, thread_name_prefix="poll-quotes") as ex:
+            futs = [ex.submit(j) for j in jobs[1:]]
+            parts = [jobs[0]()] + [x.result() for x in futs]
+    out: dict[str, dict] = {}
+    for p in parts:
+        out.update(p)
     return out
 
 
@@ -292,37 +305,92 @@ def _quote_from_fmp(q: dict, equity: bool) -> Optional[dict]:
     }
 
 
+# FMP quote 를 동시에 부르는 일꾼 (2026-12-04). 종목당 1회라 예전에는 상단 지수 6개가 6번
+# 왕복을 **차례로** 기다렸다 (로컬 실측 0.38초 × 6 = 2.3초 — 운영 /api/market/snapshot p50 0.94초,
+# p90 3.0초의 대부분). 호출 수·순서 규칙은 그대로다 — 속도는 여전히 `fmp._limiter`(초당 5·
+# 분당 200)가 정하고, 여기서는 그 안에서 기다림만 겹친다. 일꾼은 프로세스에 하나로 둔다:
+# `fmp._session` 이 스레드마다 연결을 들고 있어서, 호출마다 새 스레드를 만들면 매번 TLS 연결을
+# 새로 맺는다. 이 일꾼에서는 fmp.quote 만 돈다 (안에서 다시 이 일꾼을 기다리지 않는다 — 교착 없음).
+_fmp_pool = None
+_fmp_pool_lock = threading.Lock()
+
+
+def _fmp_executor():
+    global _fmp_pool
+    with _fmp_pool_lock:
+        if _fmp_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            from backend.services import fmp
+            _fmp_pool = ThreadPoolExecutor(max_workers=max(1, int(fmp._PER_SECOND)),
+                                           thread_name_prefix="fmp-quote")
+        return _fmp_pool
+
+
 def _poll_fmp(tickers: list[str]) -> dict:
     """FMP quote 를 종목마다 부른다. 실패는 로그를 남기고 그 종목만 건너뛴다.
 
     인증 실패·429 소진은 남은 종목도 똑같이 실패하므로 거기서 멈춘다 (분당 한도를
     더 깎지 않고, 429 백오프를 종목 수만큼 기다리지 않는다). 플랜 밖(402)·없는
     심볼은 그 종목만 빠진다.
+
+    첫 종목은 혼자 묻고, 통과하면 나머지를 함께 묻는다 (`_fmp_executor`). 키가 틀렸으면
+    첫 질문에서 멈춘다 — 예전처럼 한 번만 묻는다. 도중에 429 가 소진되면 아직 시작하지 않은
+    종목은 묻지 않는다 (이미 나간 것은 끝까지 받는다).
     """
     from backend.services import fmp
     from backend.services.price_source import route
+    targets = []
+    for t in tickers:
+        r = route(t)
+        if r[0] == "fmp":
+            targets.append((t, r))
+    stop = threading.Event()
+
+    def ask(r):
+        if stop.is_set():
+            return "skip", None
+        try:
+            return "ok", fmp.quote(r[1])
+        except (fmp.FMPAuthError, fmp.FMPRateLimited) as e:
+            stop.set()
+            return "stop", e
+        except fmp.FMPError as e:
+            return "err", e
+
+    got: list[tuple] = []
+    if targets:
+        got.append(ask(targets[0][1]))
+        rest = targets[1:]
+        if rest and not stop.is_set():
+            pool = _fmp_executor()
+            futs = [pool.submit(ask, r) for _, r in rest]
+            got.extend(f.result() for f in futs)
+        got.extend(("skip", None) for _ in range(len(targets) - len(got)))
+
     out: dict[str, dict] = {}
     failed: dict[str, str] = {}
-    for i, t in enumerate(tickers):
-        r = route(t)
-        if r[0] != "fmp":
+    stopped: "Exception | None" = None
+    halted = 0
+    for (t, r), (kind, val) in zip(targets, got):
+        if kind in ("stop", "skip"):
+            halted += 1
+            if kind == "stop" and stopped is None:
+                stopped = val
             continue
-        try:
-            raw = fmp.quote(r[1])
-        except (fmp.FMPAuthError, fmp.FMPRateLimited) as e:
-            for x in tickers[i:]:
-                failed[x] = type(e).__name__
-            logger.warning("FMP 시세 중단 (%s) — 남은 %d종목은 이번에 못 받는다: %s",
-                           type(e).__name__, len(tickers) - i, str(e)[:160])
-            break
-        except fmp.FMPError as e:
-            failed[t] = str(e)[:160]
+        if kind == "err":
+            failed[t] = str(val)[:160]
             continue
-        q = _quote_from_fmp(raw, equity=bool(r[2])) if raw else None
+        q = _quote_from_fmp(val, equity=bool(r[2])) if val else None
         if q is None:
             failed[t] = "응답에 쓸 가격이 없다"
             continue
         out[t] = q
+    if stopped is not None:
+        for (t, _), (kind, _v) in zip(targets, got):
+            if kind in ("stop", "skip"):
+                failed[t] = type(stopped).__name__
+        logger.warning("FMP 시세 중단 (%s) — 남은 %d종목은 이번에 못 받는다: %s",
+                       type(stopped).__name__, halted, str(stopped)[:160])
     if failed:
         logger.warning("FMP 시세 실패 %d/%d종목 (예: %s)", len(failed), len(tickers),
                        "; ".join(f"{k}: {v}" for k, v in list(failed.items())[:3]))
@@ -1057,11 +1125,19 @@ def last_stored_dates(tickers: list[str]) -> "dict | None":
         return {}
     if not is_available():
         return None
+    # 종목마다 키 (ticker, price_date) 의 맨 끝 한 칸만 읽는다 (Index Only Scan). 예전의
+    # `MAX(price_date) … GROUP BY ticker` 는 종목의 5년치 행을 전부 읽었다 — 개발 DB 실측
+    # 8종목 7.0ms → 0.15ms, 120종목 66ms → 1.2ms, 결과 같음 (2026-12-04). 보유 평가·시세 백필이
+    # 요청마다 부르는 질의다. 행이 없는 종목은 예전처럼 결과에 없다.
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                """SELECT ticker, MAX(price_date) FROM market_prices
-                   WHERE ticker = ANY(%s) GROUP BY ticker""",
+                """SELECT t.ticker, m.price_date
+                   FROM (SELECT DISTINCT unnest(%s::text[]) AS ticker) t
+                   CROSS JOIN LATERAL (
+                       SELECT p.price_date FROM market_prices p
+                       WHERE p.ticker = t.ticker
+                       ORDER BY p.price_date DESC LIMIT 1) m""",
                 (list(tickers),),
             )
             return {r[0]: r[1] for r in cur.fetchall()}

@@ -675,22 +675,21 @@ def _issue_custom_token(uid: str, email: Optional[str], name: Optional[str],
             "uid": uid, "provider": provider}
 
 
-_PROVIDER_CACHE: dict = {"at": 0.0, "value": None}
 _PROVIDER_TTL = 300      # 초
+# 한 번이라도 조회가 실패한 결과(일부만 받음)는 짧게만 둔다 — 5분 동안 잘못된 버튼 상태가 남지 않게.
+_PROVIDER_PARTIAL_TTL = 60
+_PROVIDER_NEG_TTL = 60
+# 공용 캐시 키 (사용자·시장과 무관한 프로젝트 설정 — §2.1 시장 구분이 없는 값이다).
+_PROVIDER_KEY = "auth_providers:v1:global"
 
 
-def _firebase_signin_config() -> dict:
-    """Firebase 에 실제로 켜져 있는 로그인 수단을 조회한다.
+def _fetch_signin_config() -> "dict | None":
+    """Identity Toolkit 에서 켜진 로그인 수단을 읽는다. {"value": 결과, "ok": 다 받았나}.
 
-    하드코딩하면 콘솔에서 껐다 켰을 때 프론트 버튼과 어긋난다. Admin 자격증명으로
-    Identity Toolkit 설정을 읽어 실제 상태를 쓰되, 매 요청 조회는 낭비이므로
-    5분 캐시한다. 조회에 실패하면 빈 dict 를 돌려 호출부가 기본값을 쓰게 한다.
-    """
-    now = time.time()
-    if _PROVIDER_CACHE["value"] is not None and now - _PROVIDER_CACHE["at"] < _PROVIDER_TTL:
-        return _PROVIDER_CACHE["value"]
-
+    결과(`value`)는 예전과 같다 — 받은 칸만 채우고, 못 받은 칸은 호출부가 기본값을 쓴다.
+    아무것도 못 받았으면 None(실패 — 공용 캐시가 값으로 저장하지 않는다)."""
     result: dict = {}
+    ok = False
     try:
         if init_firebase():
             import google.auth.transport.requests as greq
@@ -700,17 +699,19 @@ def _firebase_signin_config() -> dict:
             creds.refresh(greq.Request())
             project = os.getenv("FIREBASE_PROJECT_ID", "personalfinancialplatform")
             headers = {"Authorization": f"Bearer {creds.token}"}
-            cfg = requests.get(
+            r1 = requests.get(
                 f"https://identitytoolkit.googleapis.com/v2/projects/{project}/config",
                 headers=headers, timeout=8,
-            ).json()
+            )
+            cfg = r1.json()
             result["password"] = bool((cfg.get("signIn") or {}).get("email", {}).get("enabled"))
 
-            idps = requests.get(
+            r2 = requests.get(
                 f"https://identitytoolkit.googleapis.com/v2/projects/{project}"
                 "/defaultSupportedIdpConfigs",
                 headers=headers, timeout=8,
-            ).json()
+            )
+            idps = r2.json()
             enabled = {
                 c.get("name", "").rsplit("/", 1)[-1]
                 for c in (idps.get("defaultSupportedIdpConfigs") or [])
@@ -718,11 +719,35 @@ def _firebase_signin_config() -> dict:
             }
             result["google"] = "google.com" in enabled
             result["apple"] = "apple.com" in enabled
+            ok = r1.status_code == 200 and r2.status_code == 200
+            if not ok:
+                logger.warning("로그인 수단 조회 응답이 정상이 아니다 (config %s · idp %s) — 짧게만 기억한다",
+                               r1.status_code, r2.status_code)
     except Exception as e:
         logger.debug(f"로그인 수단 조회 실패 — 기본값 사용: {e}")
+    if not result:
+        return None
+    return {"value": result, "ok": ok}
 
-    _PROVIDER_CACHE.update(at=now, value=result)
-    return result
+
+def _firebase_signin_config() -> dict:
+    """Firebase 에 실제로 켜져 있는 로그인 수단을 조회한다.
+
+    하드코딩하면 콘솔에서 껐다 켰을 때 프론트 버튼과 어긋난다. Admin 자격증명으로
+    Identity Toolkit 설정을 읽어 실제 상태를 쓰되, 매 요청 조회는 낭비이므로
+    5분 캐시한다. 조회에 실패하면 빈 dict 를 돌려 호출부가 기본값을 쓰게 한다.
+
+    캐시는 공용 캐시(services/shared_cache — 메모리 → DB → 출처)다 (2026-12-04). 예전에는
+    프로세스마다 5분에 한 번 자격증명 갱신 + Identity Toolkit 2회를 불렀다 — 운영 p90 0.7초,
+    로컬 첫 호출 약 12초. 새 인스턴스도 이제 DB 의 값을 읽는다. 실패는 값으로 남기지 않는다
+    (예전에는 실패한 빈 결과를 5분 동안 그대로 썼다).
+    """
+    from backend.services import shared_cache
+    got = shared_cache.get_or_fetch(
+        _PROVIDER_KEY, _fetch_signin_config, ttl=_PROVIDER_TTL, neg_ttl=_PROVIDER_NEG_TTL,
+        ttl_of=lambda v: _PROVIDER_TTL if (v or {}).get("ok") else _PROVIDER_PARTIAL_TTL,
+        label="로그인 수단")
+    return dict((got or {}).get("value") or {})
 
 
 @router.get("/providers")

@@ -261,8 +261,7 @@ CREATE TABLE IF NOT EXISTS market_prices (
     updated_at  TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY (ticker, price_date)
 );
-CREATE INDEX IF NOT EXISTS idx_market_prices_ticker
-    ON market_prices(ticker, price_date DESC);
+-- (ticker, price_date DESC) 보조 인덱스는 기본키와 같은 열이라 지웠다 — `drop_redundant_indexes`.
 -- 일별 거래량. 트레이딩 신호 1차 필터(당일 거래량 vs 20일 평균)에 쓴다.
 -- 종가와 같은 (ticker, price_date) 행에 붙이며, 없으면 NULL — 기존 종가 소비자는 영향 없다.
 ALTER TABLE market_prices ADD COLUMN IF NOT EXISTS volume DOUBLE PRECISION;
@@ -511,6 +510,38 @@ def purge_cash_records(cur) -> dict[str, int]:
 KAKAO_UID_PREFIX = "kakao:"
 
 
+# ── 중복 인덱스 정리 (2026-12-04) ──────────────────────────────────────────────
+#
+# market_prices 의 `idx_market_prices_ticker (ticker, price_date DESC)` 는 기본키
+# `(ticker, price_date)` 와 같은 열이다. B-tree 는 거꾸로도 읽으므로 DESC 가 따로 필요 없다.
+# 개발 브랜치 실측(121만 행): 두 인덱스가 각 65MB(표 본체 95MB) — 일봉을 쓸 때마다 둘 다 고치고
+# shared_buffers(233MB)를 나눠 먹는다. 한 트랜잭션 안에서 지워 보고(되돌림) 주요 질의 8개의 계획을
+# 비교했다: 전부 같은 모양(Bitmap Index Scan → 기본키)·같은 시간대(1y 8종목 1.62→1.52ms, 마지막 날짜
+# 120종목 63.8→63.6ms, 5y 8종목 6.92→7.06ms). 마지막 날짜 질의(LATERAL … ORDER BY price_date DESC
+# LIMIT 1)도 기본키를 거꾸로 읽는 Index Only Scan 이다.
+#
+# `_DDL` 과 따로 둔다 — conftest 가 `_DDL` 을 여러 창이 쓰는 개발 브랜치에 적용한다. DROP INDEX 는
+# 표에 배타 잠금을 잡으므로, 오래 걸리는 질의가 있으면 기다리지 않고(lock_timeout) 다음 기동에 다시
+# 한다 — 그동안 읽기가 줄을 서지 않게. 이미 없으면 아무것도 잠그지 않는다 (멱등).
+_REDUNDANT_INDEXES = ("idx_market_prices_ticker",)
+_DROP_INDEX_LOCK_TIMEOUT = "2s"
+
+
+def drop_redundant_indexes() -> list[str]:
+    """중복 인덱스를 지운다. 지운 이름 목록 (이미 없으면 빈 목록). 실패는 예외 — 호출자가 로그로 남긴다."""
+    dropped: list[str] = []
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            for name in _REDUNDANT_INDEXES:
+                cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"public.{name}",))
+                if not cur.fetchone()[0]:
+                    continue
+                cur.execute(f"SET LOCAL lock_timeout = '{_DROP_INDEX_LOCK_TIMEOUT}'")
+                cur.execute(f"DROP INDEX IF EXISTS public.{name}")
+                dropped.append(name)
+    return dropped
+
+
 def purge_kakao_accounts() -> dict[str, int]:
     """카카오 가입 계정의 개인 데이터를 지운다. 지운 수를 돌려준다 — 실패는 `failed` 로 센다(예외 아님).
 
@@ -569,6 +600,13 @@ def init_schema() -> bool:
     except Exception as e:
         logger.error(f"스키마 초기화 오류: {e}")
         return False
+    # 중복 인덱스 정리도 스키마 적용 여부와 무관하다 — 잠금을 못 잡으면 다음 기동에 다시 한다.
+    try:
+        dropped = drop_redundant_indexes()
+        if dropped:
+            logger.warning("중복 인덱스를 지웠다: %s", ", ".join(dropped))
+    except Exception as e:
+        logger.warning(f"중복 인덱스 정리 실패 — 다음 기동에 다시 시도한다: {e}")
     # 카카오 계정 정리는 스키마 적용 여부와 무관하다 — 실패해도 반환값을 바꾸지 않고 다음 기동에 다시 돈다.
     try:
         kakao = purge_kakao_accounts()
