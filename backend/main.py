@@ -193,7 +193,6 @@ async def _no_cache_api(request, call_next):
     return response
 
 
-
 # ── 라우터 등록 ────────────────────────────────────────────────────────────────
 app.include_router(internal.router)
 app.include_router(admin.router)

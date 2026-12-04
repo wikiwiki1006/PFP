@@ -202,6 +202,25 @@ def test_frame_from_unadjusted_ledger_equals_adjusted(api, monkeypatch):
     pd.testing.assert_frame_equal(raw_frame, adj_frame)
 
 
+def test_frame_is_rebuilt_when_the_split_view_changes_frame_inputs(api, monkeypatch):
+    """근거가 깨지는 원장(환산 뒤 보유 종목 집합이 달라짐)이면 환산 뒤 원장으로 프레임을 다시 만든다 —
+    값은 예전 순서(환산 → 프레임)와 같아야 한다."""
+    prt, state = api
+    from backend.services import splits
+    real_view = splits.view
+
+    def view(holdings, market, **kw):
+        sv = real_view(holdings, market, **kw)
+        return splits.LedgerView(holdings={**sv.holdings, "MSFT": {"q": 1, "avg": 50.0, "sector": "Tech"}},
+                                 trades=sv.trades, info=sv.info)
+    monkeypatch.setattr(prt._splits, "view", view)
+    asked = []
+    monkeypatch.setattr(prt, "get_close_df", lambda tickers, **kw: asked.append(tuple(tickers)) or _FRAME.copy())
+    prt.get_equity_curve({"uid": "u1"}, "US")
+    assert len(asked) == 2
+    assert "MSFT" not in asked[0] and "MSFT" in asked[1]
+
+
 def test_frame_failure_is_not_cached(api, monkeypatch):
     prt, state = api
     monkeypatch.setattr(prt, "get_close_df", mock.Mock(side_effect=RuntimeError("db down")))
@@ -353,7 +372,7 @@ def test_collector_calls_prewarm():
     from pathlib import Path
     src = (Path(__file__).resolve().parents[1] / "routers/internal.py").read_text(encoding="utf-8")
     body = src.split("def collect_prices", 1)[1].split("\ndef ", 1)[0]
-    assert "_ledger_prewarm(mkt)" in body
+    assert "_ledger_prewarm(mkt, budget_seconds=" in body       # 요청 전체 한도에서 남은 시간만
 
 
 # ── 응답 압축 ──────────────────────────────────────────────────────────────────

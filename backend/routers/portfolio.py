@@ -1932,12 +1932,22 @@ def _shared_book(uid: str, market: str, holdings: dict, trade_log: list) -> _Sha
             return hit
         sb = _build_shared_book(holdings, trade_log, market)
         with _book_guard:
-            for k in [k for k in _book_cache if k[3] != key[3]]:
-                _book_cache.pop(k, None)              # 지난 분의 장부
+            # 지난 분의 장부만 버린다 — 만드는 사이 분이 바뀌었으면 다른 요청이 이미 넣은 다음 분의
+            # 장부(더 새것)를 지우지 않는다.
+            for k in [k for k in _book_cache if k[3] < key[3]]:
+                _book_cache.pop(k, None)
             if len(_book_cache) >= _BOOK_MAX_ENTRIES:
                 _book_cache.clear()
             _book_cache[key] = sb
         return sb
+
+
+def _frame_inputs(holdings, trade_log, market: str) -> tuple:
+    """`_ledger_frame` 이 원장에서 읽는 것 전부 — 열(`_close_frame_tickers`), 기간, 체결가 후보 종목."""
+    traded = _traded_tickers(trade_log)
+    return (tuple(_close_frame_tickers(holdings, traded, market)),
+            _period_covering_first_trade(trade_log),
+            tuple(sorted(set(holdings or {}) | set(traded))))
 
 
 def _build_shared_book(holdings: dict, trade_log: list, market: str) -> _SharedBook:
@@ -1977,6 +1987,12 @@ def _build_shared_book(holdings: dict, trade_log: list, market: str) -> _SharedB
         sv = f_split.result()
     finally:
         pool.shutdown(wait=False)
+    if _frame_inputs(holdings, trade_log, market) != _frame_inputs(sv.holdings, sv.trades, market):
+        # 위 근거가 깨지는 원장(보유 캐시 키와 거래 종목이 어긋난 옛 계정 등)은 환산 뒤 원장으로 다시
+        # 만든다 — 값은 언제나 예전(환산 → 프레임) 순서와 같아야 한다. 출처는 공용 캐시라 두 번째는 싸다.
+        logger.info("장부 프레임: 분할 환산 뒤 종목·기간이 달라 다시 만든다")
+        extended, basis = {}, {}
+        close_df = _ledger_frame(sv.holdings, sv.trades, market, extended_out=extended, basis_out=basis)
     book = _book(close_df, sv.trades, market) if not close_df.empty else None
     return _SharedBook(holdings=sv.holdings, trades=sv.trades, split_unavailable=sv.unavailable,
                        close_df=close_df, book=book, basis=basis, extended=extended)

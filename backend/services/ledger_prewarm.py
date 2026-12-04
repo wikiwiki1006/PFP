@@ -27,8 +27,10 @@ import time
 logger = logging.getLogger(__name__)
 
 MAX_TICKERS = 300          # 한 시장·한 주기에 미리 받을 종목 수 상한
-BUDGET_SECONDS = 60.0      # 한 주기의 시간 예산 — 수집 요청(Cloud Run 600초) 안에서 일봉 수집 뒤에 돈다
-CHUNK = 16                 # 한 번에 공용 캐시를 묻는 종목 수 (출처 호출은 공용 캐시가 8폭으로 나눈다)
+BUDGET_SECONDS = 60.0      # 한 주기의 시간 예산 상한 — 수집 요청 안에서 일봉 수집 뒤에 돈다. 실제 예산은 호출자가
+                           # 요청 전체 한도에서 남은 시간으로 줄여 넘긴다 (`routers/internal.collect_prices`)
+CHUNK = 8                  # 한 번에 공용 캐시를 묻는 종목 수 — 공용 캐시의 출처 호출 폭(8)과 같게: 한 묶음이 한 물결이라
+                           # 예산을 넘기는 양이 출처 호출 한 번 길이를 넘지 않는다
 
 
 def prewarm(market: str, *, max_tickers: int = MAX_TICKERS, budget_seconds: float = BUDGET_SECONDS) -> dict:
