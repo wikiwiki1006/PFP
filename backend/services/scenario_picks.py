@@ -268,12 +268,14 @@ def get_report(market: str, idx: int, mode: str, *, sid: Optional[str] = None,
     with _cache_lock:
         hit = _report_cache.get(key)
     if hit is None:
-        present = _present([key])
-        if present is None:
-            raise RuntimeError("DB 를 읽지 못했다")
-        if key not in present:
-            raise PickNotFound("not_ready")
+        # 본문부터 읽는다 — 화면은 준비 상태가 ready 인 리포트만 열므로 대개 여기서 끝난다 (DB 한 번).
+        # 예전에는 있는지(_present) 먼저 묻고 본문을 다시 읽어 늘 두 번이었다. `_load` 는 '없음' 과
+        # 'DB 를 못 읽음' 을 둘 다 None 으로 주므로, 못 받았을 때만 _present 로 둘을 가른다 (§2.3).
         hit = _load(key)
+        if hit is None:
+            if _present([key]) is None:
+                raise RuntimeError("DB 를 읽지 못했다")
+            raise PickNotFound("not_ready")
         if not isinstance(hit, dict) or not isinstance(hit.get("result"), dict):
             # 방금 만료됐거나 모양이 다르다 — 없는 것으로 (값을 지어내지 않는다).
             raise PickNotFound("not_ready")
