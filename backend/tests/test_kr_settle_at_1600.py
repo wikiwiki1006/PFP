@@ -238,6 +238,10 @@ def _detail_env(monkeypatch, now):
             return daily.copy()
 
     monkeypatch.setattr(tr.yf, "Ticker", lambda sym: _T())
+    # 공용 캐시(DB common_cache)를 건너뛴다 — 공유 개발 DB 에 다른 창이 남긴 `ticker_recent_bars` 행을 읽으면
+    # 이 시험의 가짜 야후 일봉 대신 그 행이 나와 결과가 환경에 따라 갈렸다 (2026-12-04, optticker 보고).
+    from backend.services import shared_cache as _sc
+    monkeypatch.setattr(_sc, "get_or_fetch", lambda key, fetch, **kw: fetch())
     return tr
 
 
