@@ -948,6 +948,40 @@ def _code_index(rows: "list[dict]") -> "dict[str, dict]":
     return idx
 
 
+def cached_name(ticker: str) -> str:
+    """한국 종목명 — **받아 둔 캐시만** 본다 (메모리 → DB `common_cache`, 네트워크 없음). 모르면 ''.
+
+    `name_map` 과 같은 겹을 같은 순서(위가 이긴다)로 본다: 시총 상위 이름(`_NAME_KEY`) → 상장
+    전체(`_ALL_KEY`) → ETF·ETN(`etf_listing(fetch=False)`). 사용자 문장(원장 검증 400 등)이 쓰기 락
+    안에서 부른다 — 원천 조회(네이버 2초)를 락 안에서 하지 않게 캐시만 본다 (§2.2).
+
+    예전 호출자(`routers/portfolio._ticker_label`)는 시총 상위 사전만 봤다. 그 사전은 수집기의
+    유니버스 재생성이 7일 TTL 로 다시 쓰는 값이라, 수집이 멈춘 동안(로컬·개발 DB — 실측 2026-12-04
+    키 없음) 상장목록(2,772종)이 캐시에 있어도 "2026-12-03 시점 005930.KS 보유 수량(20주)보다…",
+    "이 거래를 지우면 035720.KS 매도 1건의…" 로 코드가 나갔다.
+    """
+    t = str(ticker or "").upper().strip()
+    if not t:
+        return ""
+    try:
+        names = _common(_NAME_KEY) or _stale(_NAME_KEY) or {}
+        name = str(names.get(t) or "").strip()
+        if name:
+            return name
+        code = t.split(".")[0]
+        listed = _common(_ALL_KEY) or _stale(_ALL_KEY) or []
+        # 6자리 코드는 코스피·코스닥을 통틀어 하나다 — 접미사(.KS/.KQ)가 어긋나도 같은 회사다.
+        row = _code_index(listed).get(code) if listed else None
+        name = str((row or {}).get("name") or "").strip()
+        if name:
+            return name
+        row = _etf_code_index(etf_listing(fetch=False)).get(code)
+        return str((row or {}).get("name") or "").strip()
+    except Exception:
+        logger.warning("한국 종목명 캐시 조회 실패 (%s) — 문장에 종목 코드를 쓴다", t, exc_info=True)
+    return ""
+
+
 # 이름 사전이 비었을 때 시총 페이지를 다시 부르지 않는 시간 (실패가 요청마다 네이버를 두드리지 않게).
 _TOP_NAMES_RETRY_SEC = 30 * 60
 _top_names_retry_after = 0.0

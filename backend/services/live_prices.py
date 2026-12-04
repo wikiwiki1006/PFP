@@ -8,6 +8,8 @@ routers/portfolio.py 에 섞여 있던 시세 수집 헬퍼를 분리했다.
 
 가격 프레임에 들어가는 값은 둘이다.
   · 실시간가 — 가격이 움직일 수 있는 종목(`price_can_move`)의 **자기 세션 오늘** 칸.
+    단 장전에 받은 직전 종가(오늘 체결이 아님)는 실시간가가 아니다 (`_is_pre_open_carry`) —
+    오늘 칸은 정규장이 열리거나 실제 시간외 체결이 있을 때 생긴다.
   · 확정 종가 — 장이 닫혔는데 DB(market_prices)에 아직 그 세션 행이 없는 종목의
     **그 세션 날짜** 칸 (`_get_settled_closes`). 수집기가 그 날 종가를 넣기 전까지
     보유·1DAY 가 전 세션에 머물고, 같은 화면의 상단 띠·현재가만 새 종가였다.
@@ -53,6 +55,22 @@ def _is_extended_trade(q: dict) -> bool:
     시간외 체결이다 (운영자 결정 O-3 — 2026-11 검토: 시계로만 붙여 확정 종가에 '시간외' 가 떴다).
     """
     return str(q.get("source") or "") == "ws" and q.get("session") in ("pre", "post")
+
+
+def _is_pre_open_carry(q: dict) -> bool:
+    """이 시세가 **오늘 정규장이 열리기 전**에 받은, 오늘 체결이 아닌 값인가 (장전 이월가).
+
+    장전(미국 04:00–09:30 ET · 한국 08:30–09:00 KST)에도 `price_can_move` 는 참이라 시세를
+    받는다. 그런데 두 폴링 경로는 정규장 값만 준다 (`_is_extended_trade` docstring) — 장전에 받은
+    값은 **직전 세션 종가 그대로**다. 그걸 오늘(ET·KST) 칸에 넣으면 오늘 세션이 생긴 것처럼
+    보이고 1DAY·일변동률이 '오늘 +0.00%' 가 된다. 직전 세션의 실제 등락(테스트 계정 12/03
+    −1.38%)이 사라지고, 같은 화면의 곡선은 '12/03 기준' 이었다 (운영 2026-12-04 미국 장전).
+
+    판정은 시계가 아니라 **그 값이 받힌 세션**(`session` — 스냅샷 기록 시각의 `market_session`)과
+    출처로 한다 (O-3 와 같은 원칙). 장전이라도 스트림의 시간외 체결(`_is_extended_trade`)은 오늘의
+    실제 거래라 그대로 쓴다. 세션을 모르는 값(옛 스냅샷)은 예전처럼 쓴다.
+    """
+    return q.get("session") == "pre" and not _is_extended_trade(q)
 
 
 def _live_extended(tickers) -> set[str]:
@@ -106,6 +124,7 @@ def _get_live_prices(tickers: list[str]) -> dict[str, float]:
             _live_px["prices"] = {}
             _live_px["retry_at"] = {}
             _live_px["ext"] = {}
+            _live_px["carry"] = {}
         cached: dict[str, tuple[float, float]] = _live_px["prices"]
         retry_at: dict[str, float] = _live_px.setdefault("retry_at", {})
         # 신선도는 **이 시각(now)에 한 번만** 판정한다. 여기서 신선한 값은 돌려줄 값으로
@@ -151,6 +170,7 @@ def _get_live_prices(tickers: list[str]) -> dict[str, float]:
                     got[t] = px
                     _live_px["retry_at"].pop(t, None)
                     _live_px.setdefault("ext", {})[t] = _is_extended_trade(q)
+                    _live_px.setdefault("carry", {})[t] = _is_pre_open_carry(q)
                 until = got_at + _LIVE_RETRY_FAIL
                 for t in dead:
                     _live_px["retry_at"][t] = until
@@ -162,7 +182,12 @@ def _get_live_prices(tickers: list[str]) -> dict[str, float]:
 
     # 다시 거르지 않는다 — 시작 시각에 신선했던 값 + 이번에 받은 값. 못 받은 종목(만료·
     # 대기·실패)만 빠지고, 그 사실은 위 경고가 남긴다.
-    return {t: got[t] if t in got else fresh[t] for t in tickers if t in got or t in fresh}
+    # 장전 이월가(`_is_pre_open_carry`)는 실시간가가 아니다 — 받은 값이지만 오늘 체결이 아니므로
+    # 내보내지 않는다. 그러면 호출자는 마지막 확정 세션(종가·등락·날짜)으로 그린다. 받기 실패가
+    # 아니라 대기·경고를 걸지 않는다 (캐시에는 남겨 60초 안에 다시 묻지 않는다).
+    carry = _live_px.get("carry") or {}
+    return {t: got[t] if t in got else fresh[t] for t in tickers
+            if (t in got or t in fresh) and not carry.get(t)}
 
 
 # ── 확정 종가 (장 마감 뒤 · DB 반영 전) ─────────────────────────────────────────
