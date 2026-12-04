@@ -186,7 +186,8 @@ DB 를 채우는 쪽은 `services/price_source.refresh_prices` 다 (수집기·`
 | 미국 시세·재무 | **FMP** stable API (Starter: 분당 300, 미국만) | `services/fmp.py` 가 속도 조절(초당 5·분당 200/프로세스)·429 재시도·402(플랜 밖)는 재시도 안 함. 티커별 출처는 `price_source.route()` 한 곳 — Starter 실측 매핑(^TNX 류는 treasury-rates, CL=F·NG=F·DXY 는 yfinance). 키는 Secret `FMP_API_KEY`, 없으면 전부 yfinance (pytest 는 conftest 가 키를 지운다). FMP ratios 는 분수 — 경계에서 Yahoo 단위로 바꾼다 |
 | 한국 시세·재무 | yfinance | IP 단위 레이트리밋 — 창 여럿이 같이 두드리면 전부 막힌다 |
 | 미국 매크로 | FRED (키 불필요) | |
-| 한국 매크로 | 한국은행 ECOS | `KOREA_BANK_API_KEY` |
+| 한국 매크로 | 한국은행 ECOS | `KOREA_BANK_API_KEY`. 실업률도 ECOS(901Y027 계절조정, 2026-12-04 — FRED 는 두 달 늦어 대체로만) |
+| 한국 변동성지수 VKOSPI | CNBC quote `.KSVKOSPI` → 인베스팅 historical-data 페이지 | 야후·네이버에 없다. 인베스팅 API 는 Cloudflare 챌린지로 막혔다(2026-12-04). 둘 다 비공식 경로 |
 | 한국 종목 목록·시총·종목명 | 네이버 금융 시가총액 | 시총 내림차순이라 7요청 2초. 상장 전체 목록도 KIND 가 막히면(해외 IP 403) 네이버 전 페이지로 받는다 (`korea_universe.fetch_listed_from_naver`, 30일) |
 | 한국 섹터 | 네이버 업종 (`m.stock.naver.com/api/stocks/industry`) | 업종 79개를 GICS 섹터로 접는다 (`sector_lookup`). 업종 안 목록이 **등락률 순**이고 정렬 인자를 무시해 장중엔 쪽을 넘기는 사이 순위가 바뀐다 — `totalCount` 에 닿을 때까지 다시 훑는다. 수집기 경로만 출처를 부른다 |
 | 미국 상장 목록 | NASDAQ Trader SymDir | |

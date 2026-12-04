@@ -198,6 +198,7 @@ function usePortfolioQuery<T>(
 // '0' 은 **보이는 자릿수로 반올림한 값**이다 (기본 소수 2자리 — fp 와 같다). −0.001 이 '0.00%' 로 보이는데
 // 빨강이면 글자와 색이 어긋난다 (lib/pct).
 const chgColor = (v: number | null | undefined, digits = 2) => {
+  if (isNA(v)) return '#64748b'                 // 모름 — 값으로 만들지 않는다 (§2.3)
   const t = pctTone(v, digits)
   return t === 'up' ? '#10b981' : t === 'down' ? '#ef4444' : '#64748b'
 }
