@@ -1643,7 +1643,13 @@ def run_ai_optimization(
     tickers = list(dict.fromkeys(t.strip().upper() for t in tickers if t and t.strip()))
 
     # 무위험이자율 — 두 시장 모두 국채 3년 (요청 값은 화면이 보내는 고정 4% 다).
-    risk_free_rate, risk_free_info = _risk_free_for(market, risk_free_rate)
+    # 최적화(⑤)에서야 쓰므로 **뒤 단계와 겹쳐** 받는다. 예전에는 맨 앞에서 기다려, 차가운
+    # 인스턴스에서는 금리 조회(공용 캐시 DB, 없으면 FMP·FRED / ECOS)가 통째로 AI 뷰 조회·가격 수집
+    # 앞에 붙었다 (로컬 실측 미국 첫 호출 3.3초, 캐시 DB 적중 0.3초). 값은 같다 — 같은 함수이고,
+    # 그 안에서 실패는 대체값 + `source` 로 끝나 예외가 올라오지 않는다.
+    _rf_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="opt-rf")
+    f_risk_free = _rf_pool.submit(_risk_free_for, market, risk_free_rate)
+    _rf_pool.shutdown(wait=False)       # 이 한 건만 돌고 끝난다 — 결과는 ⑤ 앞에서 받는다
 
     # ① 투자기간 기반 데이터 기간 자동 선택 (user 입력 period 무시)
     auto_period = _select_data_period(holding_period_years)
@@ -1788,6 +1794,7 @@ def run_ai_optimization(
                        len(fallback), len(valid), fallback)
 
     # ⑤ 최적화
+    risk_free_rate, risk_free_info = f_risk_free.result()
     _notify(3, "Black-Litterman + 효율적 프론티어 계산 중...")
     opt = _run_pypfopt(
         prices, ai_views, target_return, risk_free_rate, weight_bounds,
