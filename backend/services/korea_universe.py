@@ -795,6 +795,44 @@ def news_query_name(ticker: str) -> str:
     return _NEWS_QUERY_NAME.get(name, name)
 
 
+# 검색 정렬용 시총 순위 — 스캔 유니버스가 비었을 때만 쓰는 예비 (`search_rank`).
+_CAP_RANK_KEY = "kr_cap_rank:v1"
+_CAP_RANK_TTL = 86400
+_CAP_RANK_PARTIAL_TTL = 1800
+_CAP_RANK_NEG_TTL = 1800
+
+
+def _fetch_cap_rank() -> "list[str] | None":
+    """네이버 시총 순위(KOSPI 상위 → KOSDAQ 상위, 보통주). 한 행도 없으면 None — 실패로 기억된다."""
+    universe, _names = fetch_top_by_marketcap()
+    return list(universe) or None
+
+
+def search_rank() -> "dict[str, int]":
+    """티커 → 시총 순위 (작을수록 크다). 검색 결과의 같은 묶음 안 정렬에 쓴다.
+
+    스캔 유니버스(수집기가 네이버 시총순으로 7일마다 채운다)가 있으면 그것. **비어 있으면** — 수집기를
+    끈 로컬·개발 DB, 운영의 유니버스 캐시가 비었거나 만료된 사이 — 같은 네이버 시총 순위를 공용 캐시로
+    한 번 받아 쓴다 (`kr_cap_rank:v1`, 하루). 예전에는 빈 유니버스면 순위가 통째로 없어 이름 길이 →
+    코드 순이 됐다: '삼성' 이 삼성화재·삼성제약·삼성전자 순이라 Enter 가 삼성화재를 골랐고, 'SK'
+    상위 5개에 SK하이닉스가 없었다 (점검 2026-12-04).
+
+    예비 순위도 못 받으면 {} — 그때만 이름 길이 순으로 떨어지고, 실패는 shared_cache 가 로그로 남긴다
+    (30분 동안 다시 묻지 않는다 — 검색은 타자마다 오므로 실패가 네이버를 두드리지 않게).
+    """
+    universe = get_scan_universe()
+    if not universe:
+        from backend.services import shared_cache as sc
+        want = KOSPI_TOP + KOSDAQ_TOP
+        got = sc.get_or_fetch(
+            _CAP_RANK_KEY, _fetch_cap_rank, ttl=_CAP_RANK_TTL, neg_ttl=_CAP_RANK_NEG_TTL,
+            # 한쪽 보드만 받았으면(페이지 실패) 짧게 — 다음에 다시 채운다.
+            ttl_of=lambda v: _CAP_RANK_TTL if len(v or []) >= want * 0.8 else _CAP_RANK_PARTIAL_TTL,
+            label="한국 시총 순위 (검색 정렬 예비)")
+        universe = [t for t in (got or []) if isinstance(t, str)]
+    return {t: i for i, t in enumerate(universe)}
+
+
 def search_listed(query: str, limit: int = 5, include_index: bool = False) -> list[dict]:
     """한국 상장 종목 검색. 종목명과 종목코드 둘 다로 찾는다.
 
@@ -872,7 +910,7 @@ def search_listed(query: str, limit: int = 5, include_index: bool = False) -> li
     # 종목코드 순으로 밀린다) — 사용자가 찾던 것은 거의 항상 큰 쪽이다.
     # 유니버스 밖에서는 상장법인이 ETF·ETN 보다 앞이고, ETF·ETN 끼리는 순자산이 큰 것부터다
     # ('KODEX' → KODEX 200 이 첫 줄).
-    ranks = {t: i for i, t in enumerate(get_scan_universe())}
+    ranks = search_rank()
     big = len(ranks) + 1
     for group in (exact, starts, contains):
         group.sort(key=lambda r: (ranks.get(r["ticker"], big), r["ticker"] in etf_rank,

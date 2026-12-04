@@ -161,9 +161,10 @@ describe('실적·배당 날짜는 연도까지, 시장 표기로', () => {
   test('한국 화면 — YYYY.MM.DD (영어 월·연도 없음이 틀렸던 자리)', () => {
     assert.equal(formatEventDate('2027-01-27', 'Jan 27', 'KR'), '2027.01.27')
   })
-  test('미국 화면 — 연도 포함, 시간대에 흔들리지 않는다', () => {
-    assert.equal(formatEventDate('2027-01-27', 'Jan 27', 'US'), 'Jan 27, 2027')
-    assert.equal(formatEventDate('2026-11-01', null, 'US'), 'Nov 1, 2026')
+  // 2026-12-04: 미국 표도 사이트 날짜 표기 — 'Feb 4, 2027' 영어 월이 한국 표('2027.01.28')와 달랐다.
+  test('미국 화면 — 한국과 같은 YYYY.MM.DD, 시간대에 흔들리지 않는다', () => {
+    assert.equal(formatEventDate('2027-01-27', 'Jan 27', 'US'), '2027.01.27')
+    assert.equal(formatEventDate('2026-11-01', null, 'US'), '2026.11.01')
   })
   test('ISO 가 없는 옛 응답 — 모름 표식은 —, 나머지는 그대로', () => {
     assert.equal(formatEventDate(undefined, 'N/A', 'KR'), '—')

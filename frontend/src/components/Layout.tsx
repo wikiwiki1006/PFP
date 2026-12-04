@@ -8,6 +8,8 @@ import MarketSwitch from './MarketSwitch'
 // 화면에는 28~36px 로 그린다 — 원본(1337×1176, 546KB)은 앱 첫 방문 전송량의 절반 가까이를 먹었다.
 // 136×120 webp(약 4KB)면 3배 화면에서도 충분하다. 원본은 src/assets/image_logo.png 에 남겨 둔다.
 import logo from '@/assets/logo-mark.webp'
+// 다크 모드용 — 같은 그림의 몸통만 밝게(#cbd5e1). 남색 도토리가 다크 바탕에 묻혔다 (점검 2026-12-04).
+import logoDark from '@/assets/logo-mark-dark.webp'
 import { useAuth } from '@/lib/AuthContext'
 import RouteErrorBoundary from './RouteErrorBoundary'
 import { Suspense, useEffect, useLayoutEffect, useRef } from 'react'
@@ -30,6 +32,16 @@ const navItems = [
   { to: '/timing',      icon: Zap,        label: '트레이딩 신호',     short: '신호' },
   { to: '/lens',        icon: BookOpen,   label: 'AI 리서치',        short: '리서치' },
 ]
+
+/** 로고 그림 — 테마마다 한 장만 보인다 (index.css `.logo-mark-light/-dark`, 테마는 <html data-theme>). */
+function LogoMark({ size, className }: { size: number; className: string }) {
+  return (
+    <>
+      <img src={logo} alt="ZOOPZOOP" width={size} height={size} className={cn('logo-mark-light', className)} />
+      <img src={logoDark} alt="ZOOPZOOP" width={size} height={size} className={cn('logo-mark-dark', className)} />
+    </>
+  )
+}
 
 export default function Layout() {
   const { user, serverUnreachable } = useAuth()
@@ -55,7 +67,7 @@ export default function Layout() {
               동작해서 사용자가 먼저 눌러 본다. */}
           <Link to="/terminal" aria-label="포트폴리오로 이동"
                 className="flex items-center gap-2 min-w-0 rounded transition-opacity hover:opacity-80">
-            <img src={logo} alt="ZOOPZOOP" width={36} height={36} className="w-9 h-9 object-contain flex-shrink-0" />
+            <LogoMark size={36} className="w-9 h-9 object-contain flex-shrink-0" />
             <div className="hidden lg:block min-w-0">
               <div className="text-xs font-bold text-[#e2e8f0] tracking-widest">ZOOPZOOP</div>
               <div className="text-[9px] font-bold text-[#10b981] tracking-widest -mt-0.5">투자의 기회를 줍다</div>
@@ -123,7 +135,7 @@ export default function Layout() {
           <div className="justify-self-center md:hidden max-[339px]:hidden">
             <Link to="/terminal" aria-label="ZOOPZOOP 포트폴리오로 이동"
                   className="flex h-[40px] w-[40px] items-center justify-center rounded-lg active:opacity-70">
-              <img src={logo} alt="ZOOPZOOP" width={28} height={28} className="h-[28px] w-[28px] flex-shrink-0 object-contain" />
+              <LogoMark size={28} className="h-[28px] w-[28px] flex-shrink-0 object-contain" />
             </Link>
           </div>
 

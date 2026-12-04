@@ -206,6 +206,8 @@ SHARED_PREFIXES = ["ticker_recent_bars", "ticker_long_hist", "ticker_raw_year", 
                    "close_refresh_empty", "lease",
                    # market_data.refresh_stale_volume (티커·세션마다 한 행) · korea_universe.etf_listing
                    "volume_refresh", "kr_etf_listing",
+                   # korea_universe.search_rank (스캔 유니버스가 비었을 때 검색 정렬용 시총 순위 — 한 행)
+                   "kr_cap_rank",
                    # services/portfolio_optimizer._us_treasury_3y (최적화 무위험이자율)
                    "us_treasury",
                    # services/close_on (거래 입력의 그날 종가 — 티커·날짜마다 한 행)

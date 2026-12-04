@@ -47,6 +47,8 @@ interface Props<T extends Suggestion> {
   onPick: (item: T) => void
   minWidth?: number
   palette?: SuggestionPalette
+  /** 항목이 없을 때 목록 자리에 보일 안내 (조회 검색이 아무것도 못 찾음). 없으면 빈 목록은 안 그린다. */
+  emptyText?: string | null
 }
 
 export const SUGGESTION_Z = 10050
@@ -79,33 +81,46 @@ export function SuggestionRow({ item, market, palette }: {
   market: string
   palette?: SuggestionPalette
 }) {
-  if (market === 'KR') {
+  // 다른 시장의 종목(조회 검색 — lib/suggestions mergeCrossMarket)은 **그 종목의 시장** 모양으로
+  // 그리고 끝에 시장 표시를 단다: 미국 화면의 삼성전자는 '삼성전자 · 한국'.
+  const rowMarket = item.market ?? market
+  const badge = item.market && item.market !== market ? (
+    palette
+      ? <span style={{ marginLeft: 'auto', flexShrink: 0, fontSize: 10, color: palette.muted, border: `1px solid ${palette.border}`, borderRadius: 4, padding: '0 4px' }}>{MARKET_BADGE[item.market]}</span>
+      : <span className="ml-auto flex-shrink-0 rounded border border-[#1e2d40] px-1 text-[10px] text-[#94a3b8]">{MARKET_BADGE[item.market]}</span>
+  ) : null
+  if (rowMarket === 'KR') {
     const label = item.name?.trim() || item.ticker
     return palette
-      ? <span style={{ color: palette.text, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
-      : <span className="font-bold text-[13px] truncate">{label}</span>
+      ? <><span style={{ color: palette.text, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>{badge}</>
+      : <><span className="font-bold text-[13px] truncate">{label}</span>{badge}</>
   }
   return palette ? (
     <>
       <span style={{ color: palette.text, fontFamily: 'monospace', fontWeight: 700, flexShrink: 0 }}>{item.ticker}</span>
       <span style={{ color: palette.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.name}</span>
+      {badge}
     </>
   ) : (
     <>
       <span className="font-mono font-bold text-[13px] flex-shrink-0">{item.ticker}</span>
       <span className="text-[11px] text-[#94a3b8] truncate">{item.name}</span>
+      {badge}
     </>
   )
 }
 
+const MARKET_BADGE: Record<'US' | 'KR', string> = { US: '미국', KR: '한국' }
+
 export default function SuggestionList<T extends Suggestion>({
-  anchorRef, open, items, highlighted, onPick, minWidth = 220, palette,
+  anchorRef, open, items, highlighted, onPick, minWidth = 220, palette, emptyText,
 }: Props<T>) {
   const market = useMarket()
   const [place, setPlace] = useState<SugPlacement | null>(null)
   const [hover, setHover] = useState(-1)
   const listRef = useRef<HTMLDivElement>(null)
-  const visible = open && items.length > 0
+  const notice = items.length === 0 && emptyText ? emptyText : null
+  const visible = open && (items.length > 0 || !!notice)
 
   // 이번에 열린 뒤 입력칸을 위로 올려 봤는가 — 한 번만 올린다(계속 올리면 화면이 튄다).
   const scrolledRef = useRef(false)
@@ -237,6 +252,14 @@ export default function SuggestionList<T extends Suggestion>({
       style={style}
       className={palette ? undefined : 'bg-[#0b1220] border border-[#1e2d40] rounded shadow-xl'}
     >
+      {notice && (
+        // 고를 것이 없는 안내 줄 — option 이 아니다(키보드·클릭 대상 아님). 화면 낭독기는 status 로 읽는다.
+        <div role="status"
+             className={palette ? undefined : 'px-3 py-2.5 text-[12px] leading-snug text-[#94a3b8]'}
+             style={palette ? { padding: '8px 12px', fontSize: 12, lineHeight: 1.4, color: palette.muted } : undefined}>
+          {notice}
+        </div>
+      )}
       {items.map((s, idx) => {
         const active = idx === highlighted
         return (
