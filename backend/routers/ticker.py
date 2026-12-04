@@ -5,10 +5,12 @@ routers/ticker.py
 """
 from __future__ import annotations
 
+import contextvars
 import logging
 import math
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 import pandas as pd
@@ -24,6 +26,45 @@ from backend.services.markets import market_param
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/ticker", tags=["ticker"])
+
+# ── 동시 조회 ─────────────────────────────────────────────────────────────────
+#
+# 종목 상세 하나에 서로 기다릴 필요가 없는 조회가 여럿이다 — 차트 일봉을 받은 뒤의 재무·
+# 장기 종가·미조정 1년치, 사용자 보유 맥락. 각각 공용 캐시(DB 왕복 여럿)나 출처를 거쳐
+# 1~2초씩 걸리는데 예전에는 한 줄로 차례차례 불러 처음 여는 종목이 7~9초였다 (2026-12-04 실측).
+# 같은 호출을 같은 수만큼 하되 동시에 보낸다 — 출처별 속도 조절(fmp 리미터·yfinance 세마포어)은
+# 호출 안쪽에 그대로 있다.
+#
+# 규칙: 이 풀의 작업은 **이 풀의 다른 작업을 기다리지 않는다.** 기다리는 쪽은 언제나 요청
+# 스레드다 — 풀이 꽉 찬 채로 서로 기다려 멈추는 일이 없게.
+_DETAIL_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="ticker-detail")
+# `_DETAIL_POOL` 작업 안에서 한 번 더 나눠 보내는 조회용 (한국 재무의 네이버 밸류에이션). 이 풀의
+# 작업은 아무것도 기다리지 않는다 — 그래서 `_DETAIL_POOL` 작업이 이것을 기다려도 서로 막히지 않는다.
+_LEAF_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ticker-detail-leaf")
+
+
+def _submit(fn: Callable, *args, **kwargs) -> Future:
+    """`fn(*args, **kwargs)` 를 상세 조회 풀에 올린다 (호출한 쪽의 contextvars 를 그대로 넘긴다)."""
+    ctx = contextvars.copy_context()
+    return _DETAIL_POOL.submit(ctx.run, fn, *args, **kwargs)
+
+
+def _submit_leaf(fn: Callable, *args) -> Future:
+    ctx = contextvars.copy_context()
+    return _LEAF_POOL.submit(ctx.run, fn, *args)
+
+
+def _drain(*futures: "Future | None") -> None:
+    """띄운 조회가 끝날 때까지 기다린다 — 요청이 (일찍 돌아가는 경로에서도) 일을 남기고 떠나지 않게.
+
+    값과 예외는 여기서 읽지 않는다. 쓰는 쪽은 `.result()` 로 이미 읽었고(예외는 거기서 올라갔다),
+    쓰지 않고 돌아가는 경로(404·실패 응답)에서는 그 결과가 응답에 들어가지 않는다 — 각 조회 함수가
+    자기 실패를 로그로 남긴다.
+    """
+    pending = [f for f in futures if f is not None]
+    if pending:
+        wait(pending)
+
 
 # ── 헬퍼 ─────────────────────────────────────────────────────────────────────
 
@@ -244,11 +285,40 @@ def _avg_volume(hist: pd.DataFrame) -> Optional[int]:
 # ── 엔드포인트 ────────────────────────────────────────────────────────────────
 
 
-def _build_optimizer_block(sym: str, uid: "str | None", closes=None, market: str = "US") -> dict:
+def _opt_ctx_key(sym: str, uid: str, market: str) -> str:
+    # 키에 시장을 넣는다 (§2.1) — 아래 _build_optimizer_block 주석.
+    return f"opt_ctx_{sym}_{uid}_{market}"
+
+
+def _optimizer_holdings(uid: str, market: str) -> dict:
+    """포트폴리오 맥락에 쓸 보유 (지금 단위). 예외는 그대로 올린다 — 호출자가 '계산 실패' 로 적는다."""
+    from backend.db.portfolio_repo import get_holdings, get_trade_log
+    from backend.services import splits as _splits
+    # 마지막 쓰기 뒤에 분할이 났으면 holdings 캐시가 예전 단위다 — 비중이 틀린다 (`splits.view`).
+    return _splits.view(get_holdings(uid, market=market), market,
+                        load_trade_log=lambda: get_trade_log(uid, market=market)).holdings
+
+
+def _start_optimizer_holdings(sym: str, uid: "str | None", market: str) -> "Future | None":
+    """보유 조회를 미리 띄운다 (DB 만 — 출처 호출 없음). 맥락을 계산하지 않을 경로면 None.
+
+    비로그인 · 300초 안에 계산해 둔 맥락이 있으면 띄우지 않는다 (`_build_optimizer_block` 과 같은 판정).
+    """
+    if not uid:
+        return None
+    from backend.services.market_data import _cache_get as _cg
+    if _cg(_opt_ctx_key(sym, uid, market), 300) is not None:
+        return None
+    return _submit(_optimizer_holdings, uid, market)
+
+
+def _build_optimizer_block(sym: str, uid: "str | None", closes=None, market: str = "US",
+                           holdings: "Future | None" = None) -> dict:
     """포트폴리오 맥락 — 사용자 보유 종목에 의존하므로 공용 캐시에 넣지 않는다.
 
     네트워크 호출은 get_close_df(대부분 캐시 적중) 뿐이라 매 요청 계산해도 가볍다.
     closes=None 이면(공용 본문이 캐시 적중한 경로) 가격 캐시에서 종가를 얻는다.
+    holdings = 미리 띄운 보유 조회(`_start_optimizer_holdings`). 없으면 여기서 읽는다.
     """
     # note_level 은 화면이 note 의 색을 고르는 근거다 — "info" 는 안내(비로그인·
     # 보유 없음), "error" 는 실패. 문구에 '실패' 가 들었는지로 가르면 문구를
@@ -279,19 +349,15 @@ def _build_optimizer_block(sym: str, uid: "str | None", closes=None, market: str
     # MarketSwitch 의 전체 새로고침으로도 안 막힌다. 서버 메모리 캐시라
     # 브라우저를 새로 고쳐도 남는다.
     from backend.services.market_data import _cache_get as _cg, _cache_put as _cp
-    _ok = f"opt_ctx_{sym}_{uid}_{market}"
+    _ok = _opt_ctx_key(sym, uid, market)
     _hit = _cg(_ok, 300)
     if _hit is not None:
         return _hit
 
     try:
         from backend.services.quant_metrics import compute_optimizer_context
-        from backend.db.portfolio_repo import get_holdings, get_trade_log
         from backend.services.market_data import get_close_df
-        from backend.services import splits as _splits
-        # 마지막 쓰기 뒤에 분할이 났으면 holdings 캐시가 예전 단위다 — 비중이 틀린다 (`splits.view`).
-        holdings = _splits.view(get_holdings(uid, market=market), market,
-                                load_trade_log=lambda: get_trade_log(uid, market=market)).holdings
+        holdings = holdings.result() if holdings is not None else _optimizer_holdings(uid, market)
         stock = [t for t in holdings if t != "CASH"]
         if not stock:
             optimizer["note"] = "보유 종목이 없어 포트폴리오 맥락을 계산할 수 없습니다"
@@ -669,7 +735,13 @@ def _covers_year(rows: list) -> bool:
     return pd.Timestamp(rows[0]["date"]) <= last - pd.DateOffset(years=1) + pd.Timedelta(days=_EDGE_SLACK_DAYS)
 
 
-def _traded_bars(sym: str, rows: list, ohlc_adjusted: bool, *, need_year: bool = True) -> "list[dict] | None":
+def _needs_year_bars(rows: list, ohlc_adjusted: bool, *, need_year: bool = True) -> bool:
+    """`_traded_bars(rows, …)` 가 미조정 1년치(`_raw_year_bars`)를 받는가 — 미리 띄울지 정할 때 쓴다."""
+    return bool(rows) and not (not ohlc_adjusted and (not need_year or _covers_year(rows)))
+
+
+def _traded_bars(sym: str, rows: list, ohlc_adjusted: bool, *, need_year: bool = True,
+                 year_bars: "Callable[[], pd.DataFrame | None] | None" = None) -> "list[dict] | None":
     """체결가 봉 [{date, high, low, close}] (오름차순, 마지막은 rows 의 마지막 봉). 못 구하면 None.
 
     rows = 응답의 ohlcv (캔들). 캔들이 체결가(`ohlc_adjusted` False)이고 1년을 덮으면 rows 그대로.
@@ -683,12 +755,13 @@ def _traded_bars(sym: str, rows: list, ohlc_adjusted: bool, *, need_year: bool =
     need_year=False 면(52주 고저를 다시 재지 않는다 — 하루 등락만) 체결가 캔들은 받지 않고 그대로다.
 
     두 출처의 분할 반영이 어긋나면(`_split_mismatch`) 잇지 않는다 — 받지 못한 것과 같게 다룬다.
+    year_bars = 미리 띄운 `_raw_year_bars(sym)` 의 결과를 주는 함수 (없으면 여기서 부른다).
     """
     if not rows:
         return None
-    if not ohlc_adjusted and (not need_year or _covers_year(rows)):
+    if not _needs_year_bars(rows, ohlc_adjusted, need_year=need_year):
         return rows
-    frame = _raw_year_bars(sym)
+    frame = year_bars() if year_bars is not None else _raw_year_bars(sym)
     if frame is None or frame.empty:
         return None if ohlc_adjusted else rows
     if _split_mismatch(frame, rows, ohlc_adjusted):
@@ -1105,6 +1178,22 @@ def _overlay_recent_bars(body: dict, sym: str) -> dict:
       price_as_of  → 헤더 현재가·등락률이 며칠 종가인가 (뒤처졌어도 공식 종가를 알면 그날)
     """
     rows = list(body.get("ohlcv") or [])
+    adjusted = bool(body.get("ohlc_adjusted"))
+    # 장기 종가와 미조정 1년치는 최근 봉과 무관하게 정해진다 — 최근 봉을 받는 동안 같이 받는다
+    # (`_DETAIL_POOL`). 1년치는 아래 `_traded_bars` 가 받을 경우만: 수정주가 캔들이거나 본문이 1년을
+    # 못 덮을 때. 최근 봉을 못 받아 일찍 돌아가면 두 값은 공용 캐시에만 남는다.
+    f_long = _submit(_long_closes, sym) if rows else None
+    f_year = (_submit(_raw_year_bars, sym)
+              if rows and (adjusted or not _covers_year(rows)) else None)
+    try:
+        return _overlay_apply(body, sym, rows, adjusted, f_long, f_year)
+    finally:
+        _drain(f_long, f_year)
+
+
+def _overlay_apply(body: dict, sym: str, rows: list, adjusted: bool,
+                   f_long: "Future | None", f_year: "Future | None") -> dict:
+    """`_overlay_recent_bars` 의 본체 — 미리 띄운 장기 종가(f_long)·미조정 1년치(f_year)를 쓴다."""
     recent = _recent_bars(sym)
     last = rows[-1]["date"] if rows else None
     if recent is None or not rows:
@@ -1148,10 +1237,11 @@ def _overlay_recent_bars(body: dict, sym: str) -> dict:
     current = float(closes.iloc[-1])                  # 현재가는 체결가
 
     body_last = rows[-1]["date"]
-    long = _long_closes(sym)
+    long = f_long.result()
     # 체결가 봉 — 하루 등락·52주 고저 (위 '체결가 기준' 절). 52주 고저는 성과표와 함께만 다시
     # 잰다 (장기 종가가 없으면 아래에서 표를 그대로 둔다) — 그때는 1년치를 받지 않는다.
-    traded = _traded_bars(sym, merged, bool(body.get("ohlc_adjusted")), need_year=long is not None)
+    traded = _traded_bars(sym, merged, adjusted, need_year=long is not None,
+                          year_bars=f_year.result if f_year is not None else None)
     if long is not None:
         perf = _with_traded_s52w({**(body.get("performance") or {}), **_performance(adj, long)}, traded, sym)
         perf_as_of = merged[-1]["date"]
@@ -1582,13 +1672,19 @@ def _fundamentals(sym: str) -> "tuple[dict, bool]":
     fsym = _fmp_equity_symbol(sym)
     if fsym is not None:
         return _fmp_fundamentals(sym, fsym)
-    from backend.services.kr_valuation import apply_kr_valuation, is_kr
+    from backend.services.kr_valuation import apply_kr_valuation, fetch_naver_valuation, is_kr
+    # 한국 종목은 아래 apply_kr_valuation 이 네이버 밸류에이션을 받는다. 야후 info 와 서로 무관해 같이
+    # 받아 둔다 — 결과(실패 포함)는 fetch_naver_valuation 이 메모리에 두므로 아래 호출은 그것을 읽는다.
+    # 이 함수는 `_DETAIL_POOL` 안에서도 돈다 — 기다리는 상대는 그 풀이 아니라 `_LEAF_POOL` 이다.
+    nav_f = _submit_leaf(fetch_naver_valuation, sym) if is_kr(sym) else None
     try:
         info, ok = _yf_info(sym), True
     except Exception as e:
         logger.warning("펀더멘털(info) 조회 실패 (%s) — 섹터·시총·P/E·배당이 N/A 로 나간다: %s",
                        sym, e, exc_info=True)
         info, ok = {}, False
+    finally:
+        _drain(nav_f)
     if not is_kr(sym):
         return info, ok
     # 한국 종목: 야후는 trailingPE 를 주지 않고 forwardPE·pegRatio 는 엉터리다 —
@@ -1596,6 +1692,32 @@ def _fundamentals(sym: str) -> "tuple[dict, bool]":
     # 실패해 대체 값(시총 ÷ TTM 순이익)으로 나간 본문은 DB 캐시(24h)에 넣지 않는다.
     info = apply_kr_valuation(sym, info)
     return info, ok and info.get("valuationSource") == "naver"
+
+
+def _optimizer_for(sym: str, uid: "str | None", closes, market: str,
+                   holdings: "Future | None" = None) -> dict:
+    # 미리 띄운 보유 조회가 있을 때만 넘긴다 (테스트가 바꿔 끼우는 함수의 모양을 그대로 둔다).
+    if holdings is not None:
+        return _build_optimizer_block(sym, uid, closes, market, holdings=holdings)
+    return _build_optimizer_block(sym, uid, closes, market)
+
+
+def _overlay_with_optimizer(body: dict, sym: str, uid: "str | None", market: str,
+                            holdings: "Future | None" = None) -> dict:
+    """캐시된 본문에 최근 봉을 덧씌우고 사용자별 포트폴리오 맥락을 붙인다.
+
+    둘은 서로의 결과를 쓰지 않는다 — 로그인 사용자면 맥락을 풀에서 같이 계산한다. 이미 띄운
+    보유 조회(`holdings`)가 있으면 풀 작업이 그것을 기다리지 않게(`_DETAIL_POOL` 규칙) 요청
+    스레드에서 덧씌우기 뒤에 계산한다.
+    """
+    f_opt = _submit(_build_optimizer_block, sym, uid, None, market) if uid and holdings is None else None
+    try:
+        out = _overlay_recent_bars(body, sym)
+        opt = f_opt.result() if f_opt is not None else _optimizer_for(sym, uid, None, market, holdings)
+    finally:
+        _drain(f_opt)
+    out["quant"] = {**out.get("quant", {}), "optimizer": opt}
+    return out
 
 
 # 공용 본문의 모양 버전. 본문은 ticker_analytics(DB)에 24시간 남는다 — 모양이 바뀌면
@@ -1619,13 +1741,27 @@ def get_ticker_detail(
     일봉(FMP 또는 yfinance) + 펀더멘털을 매 요청마다 받으면 1초 가까이 걸린다.
     같은 종목·기간 요청은 대부분 반복 조회(모달 재오픈·탭 전환)이므로
     결과 전체를 메모리 캐시에 올린다. 장중에는 짧게, 장외에는 길게 유지한다.
+
+    서로 무관한 조회는 동시에 보낸다 (`_DETAIL_POOL`). 띄운 조회는 응답 전에 전부 끝난다 —
+    404·503 처럼 일찍 돌아가는 경로에서도 (`_drain`).
     """
-    sym = ticker.upper()
-
-    from backend.services.market_data import _cache_get, _cache_put
-
     # 비로그인도 차트·지표는 볼 수 있다. optimizer 만 로그인 시 계산된다.
     uid = _auth["uid"] if _auth else None
+    started: list[Future] = []
+    try:
+        return _ticker_detail(ticker.upper(), period, uid, market, started)
+    finally:
+        _drain(*started)
+
+
+def _ticker_detail(sym: str, period: str, uid: "str | None", market: str, started: list) -> dict:
+    """`get_ticker_detail` 의 본체. 풀에 띄운 조회는 `started` 에 넣는다 (호출자가 끝을 기다린다)."""
+    from backend.services.market_data import _cache_get, _cache_put
+
+    def submit(fn, *a):
+        f = _submit(fn, *a)
+        started.append(f)
+        return f
 
     # ── 캐시 2단 구조 ────────────────────────────────────────────────────
     # 공용 본문(차트·지표·퀀트·패닉·VaR)은 일봉 기반이라 하루 1회만 계산하면 된다.
@@ -1651,16 +1787,18 @@ def get_ticker_detail(
         _cache_put(mem_key, shared)
 
     if shared is not None:
-        out = _overlay_recent_bars(shared, sym)
-        out["quant"] = {**out.get("quant", {}),
-                        "optimizer": _build_optimizer_block(sym, uid, None, market)}
-        return out
+        return _overlay_with_optimizer(shared, sym, uid, market)
 
     # 방금 '데이터 없음' 을 받은 티커는 공급원을 다시 부르지 않는다 (D-3 — 상장 목록에
     # 있는 종목은 기억하지 않는다: market_data.remember_missing_ticker).
     from backend.services.market_data import is_known_missing, remember_missing_ticker
     if is_known_missing(sym):
         raise HTTPException(status_code=404, detail=f"{sym} 데이터 없음")
+
+    # 보유 조회(DB 만)는 차트 일봉을 받는 동안 같이 한다 (`_DETAIL_POOL`).
+    holdings_f = _start_optimizer_holdings(sym, uid, market)
+    if holdings_f is not None:
+        started.append(holdings_f)
 
     try:
         # 확정 뒤 재계산이면 공용 일봉 사본(확정 전에 받았을 수 있다)을 건너뛴다 (`_until_settle`)
@@ -1672,10 +1810,7 @@ def get_ticker_detail(
             # 덧씌우기도 실패하면 bars_refresh 가 뒤처짐(ok=false)을 말한다.
             logger.warning("종목 상세 본문 재계산 실패 (%s, %s) — 확정 전(%s)에 만든 본문을 덧씌워 낸다: %s",
                            sym, period, stale_body.get("provisional_day"), e)
-            out = _overlay_recent_bars(stale_body, sym)
-            out["quant"] = {**out.get("quant", {}),
-                            "optimizer": _build_optimizer_block(sym, uid, None, market)}
-            return out
+            return _overlay_with_optimizer(stale_body, sym, uid, market, holdings=holdings_f)
         # 종목 상세 모달이 detail 을 그대로 보여 준다. 라이브러리 예외 문구(접속
         # 주소·HTTP 오류 원문)는 로그로만 남긴다.
         raise hidden_http_error(logger, f"종목 상세 시세 조회 ({sym}, {period})", e, status_code=503,
@@ -1688,6 +1823,11 @@ def get_ticker_detail(
     if hist.empty or len(hist) < 5:
         remember_missing_ticker(sym)
         raise HTTPException(status_code=404, detail=f"{sym} 데이터 없음")
+
+    # 종목이 있다는 것을 안 뒤에 띄운다 — 없는 티커에 재무·장기 종가를 묻지 않게(예전과 같은 호출 수).
+    # 재무와 장기 종가는 차트 일봉과 무관하다. 미조정 1년치는 아래에서 캔들을 본 뒤 정한다.
+    fund_f = submit(_fundamentals, sym)
+    long_f = submit(_long_closes, sym)
 
     # ── 종가 Series ──────────────────────────────────────────────────────────
     # closes = 배당 반영 수정 종가 → 수익률·변동성·VaR·RSI·퀀트·국면·성과.
@@ -1740,7 +1880,13 @@ def get_ticker_detail(
     # 등락률은 바로 앞 **세션** 대비 (`_day_change`) — 바로 앞 행이 아니다. 그 세션이 빠진
     # 이력이면(야후 구멍) 두 세션 변동이 하루 등락으로 나갔다 (2026-11-25 검토 correctness:1).
     # 값은 체결 종가다 — 수정 종가는 배당락일에 배당만큼 더 오른 것으로 나간다 (`_day_change`).
-    traded = _traded_bars(sym, ohlcv, bool(ohlc_adjusted))
+    year_f = (submit(_raw_year_bars, sym)
+              if _needs_year_bars(ohlcv, bool(ohlc_adjusted)) else None)
+    # 사용자별 포트폴리오 맥락 — 위 조회들이 도는 동안 요청 스레드에서 계산한다 (캐시에는 넣지 않고
+    # 응답에만 덧붙인다, 아래). 공용 본문과 서로의 값을 쓰지 않는다.
+    optimizer = _optimizer_for(sym, uid, closes, market, holdings_f)
+    traded = _traded_bars(sym, ohlcv, bool(ohlc_adjusted),
+                          year_bars=year_f.result if year_f is not None else None)
     day_change = _day_change(
         sym, _traded_tail(traded, [(dt.strftime("%Y-%m-%d"), float(v)) for dt, v in closes.iloc[-2:].items()]),
         raw_last=float(c_close.iloc[-1]) if len(c_close) else None)
@@ -1751,7 +1897,7 @@ def get_ticker_detail(
     # 예전에는 `except: pass` 라 "데이터 없음" 과 "조회 실패" 가 구별되지 않았고
     # (ISSUES C), 그 빈 본문이 ticker_analytics 에 24시간 박혔다. 실패한 본문은
     # DB 캐시에 넣지 않는다 (아래 `info_ok`) — 메모리 캐시(15분)만 타고 곧 다시 받는다.
-    info, info_ok = _fundamentals(sym)
+    info, info_ok = fund_f.result()
 
     def _fmt_cap(v) -> str:
         """시가총액. 통화는 **응답에서** 읽는다 (§1.4).
@@ -1781,7 +1927,7 @@ def get_ticker_detail(
         return _fmt_amount(v, currency)
 
     # ── 수익률 — 차트 기간과 따로 장기 종가로 (_performance 주석) ─────────────
-    performance = _with_traded_s52w(_performance(closes, _long_closes(sym)), traded, sym)
+    performance = _with_traded_s52w(_performance(closes, long_f.result()), traded, sym)
 
     # ── 리스크 지표 · VaR — 덧씌우기와 같은 함수 (_risk_stats) ─────────────────
     stats = _risk_stats(closes, hist)
@@ -1855,9 +2001,12 @@ def get_ticker_detail(
     }
 
     # 공용 본문을 메모리 + DB 양쪽에 저장 (다음 호출자는 즉시 사용)
+    # DB 저장은 아래 덧씌우기·기준일 판정과 같이 한다 (result 는 이 뒤로 고치지 않는다 — 덧씌우기·
+    # _with_freshness 는 새 dict 를 만든다). 응답 전에 끝나기를 기다린다.
     _cache_put(mem_key, result)
+    save_f = None
     if info_ok:
-        ta_repo.save(sym, period, result)
+        save_f = submit(ta_repo.save, sym, period, result)
     else:
         logger.warning("펀더멘털이 빠진 본문이라 DB 캐시(24h)에 넣지 않는다 (%s, %s)", sym, period)
 
@@ -1876,6 +2025,7 @@ def get_ticker_detail(
             "ok": True, "last_date": last_date,
             "live": _bar_is_provisional(sym, last_date),
             "stats_as_of": last_date, "quant_as_of": last_date, "perf_as_of": last_date})
-    out["quant"] = {**out.get("quant", {}),
-                    "optimizer": _build_optimizer_block(sym, uid, closes, market)}
+    if save_f is not None:
+        save_f.result()
+    out["quant"] = {**out.get("quant", {}), "optimizer": optimizer}
     return out
