@@ -115,6 +115,18 @@
     @apply font-bold;
     background-color: #10b981; color: #03130c; border-color: #10b981;
   }
+  /* 휴대폰 포트폴리오 — 오른쪽 가장자리 '브리핑·뉴스' 탭 (components/portfolio/BriefEdgeTab.tsx).
+     주요 동작이라 btn-primary 와 같은 에메랄드 단색 + 짙은 굵은 글씨(라이트는 light-theme-manual.css).
+     글씨 크기는 여기서 정한다 — text-[11px] 같은 클래스는 휴대폰에서 13px·줄높이 1.5 로 커져 세로 글자가 길어진다. */
+  .brief-edge-tab {
+    background-color: #10b981; color: #03130c; border-color: #059669;
+    font-size: 12px; line-height: 1;
+    box-shadow: -2px 2px 10px rgba(0, 0, 0, 0.45);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .brief-edge-tab:active, .brief-edge-tab.brief-edge-tab--drag { background-color: #34d399; }
+  .brief-edge-tab.brief-edge-tab--drag { box-shadow: -4px 4px 16px rgba(0, 0, 0, 0.55); cursor: grabbing; }
+  .brief-edge-tab:focus-visible { outline: 2px solid #e2e8f0; outline-offset: 2px; }
   /* 탭: 밑줄형. 선택되면 tab-on. */
   .tab {
     @apply whitespace-nowrap border-b-2 font-semibold transition-colors;

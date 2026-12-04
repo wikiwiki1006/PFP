@@ -52,6 +52,8 @@ export default function TourOverlay() {
   const { active, current, step, total, next, prev, skip } = useTour()
   const market = useMarket()
   const [box, setBox] = useState<TourRect | null>(null)
+  // 대상이 화면에 고정된 요소인가 (휴대폰 '브리핑·뉴스' 가장자리 탭) — 스크롤하지 않고 시트가 비켜선다.
+  const [pinned, setPinned] = useState(false)
   const [vp, setVp] = useState(() => ({ w: window.innerWidth, h: window.innerHeight }))
   const [cardH, setCardH] = useState(CARD_H_GUESS)
   const cardRef = useRef<HTMLDivElement>(null)
@@ -66,8 +68,8 @@ export default function TourOverlay() {
   // (tourNeedsScroll). 움직이는 중(부드러운 스크롤·레이아웃 변화)에는 건드리지 않아 스크롤과
   // 싸우지 않고, 옮겨도 그 자리에서 더 움직이지 않으면(페이지 끝 등) 같은 자리로는 다시 옮기지 않는다.
   useLayoutEffect(() => {
-    if (!active || !current) { setBox(null); return }
-    if (!current.anchor) { setBox(null); return }
+    if (!active || !current) { setBox(null); setPinned(false); return }
+    if (!current.anchor) { setBox(null); setPinned(false); return }
     const anchor = current.anchor
 
     let timer = 0
@@ -77,7 +79,9 @@ export default function TourOverlay() {
     let fixes = 0
     const started = Date.now()
 
+    const isPinned = (el: HTMLElement) => getComputedStyle(el).position === 'fixed'
     const scrollTo = (el: HTMLElement, behavior: ScrollBehavior) => {
+      if (isPinned(el)) return
       el.scrollIntoView({ block: tourScrollBlock(window.innerWidth), behavior })
     }
 
@@ -87,6 +91,8 @@ export default function TourOverlay() {
       const r = el.getBoundingClientRect()
       if (r.width === 0 && r.height === 0) { last = null; setBox(null); return }
       const rect = { top: r.top, left: r.left, width: r.width, height: r.height }
+      const pin = isPinned(el)
+      setPinned(pin)
       // 같은 자리면 다시 그리지 않는다 — 처음 6초는 120ms 마다 잰다.
       setBox(prev => (prev && prev.top === rect.top && prev.left === rect.left
         && prev.width === rect.width && prev.height === rect.height) ? prev : rect)
@@ -97,8 +103,8 @@ export default function TourOverlay() {
       last = rect
       const vpNow = { w: window.innerWidth, h: window.innerHeight }
       // 좋은 자리에 한 번 들어오면 '같은 자리로는 다시 안 옮김' 기억을 지운다 — 나중에 또 밀려나면 또 옮긴다.
-      if (!tourNeedsScroll(rect, vpNow)) lastFixTop = null
-      if (now - stableSince >= STILL_MS && fixes < 20 && tourNeedsScroll(rect, vpNow)
+      if (!tourNeedsScroll(rect, vpNow, pin)) lastFixTop = null
+      if (now - stableSince >= STILL_MS && fixes < 20 && tourNeedsScroll(rect, vpNow, pin)
           && (lastFixTop == null || Math.abs(lastFixTop - rect.top) >= 1)) {
         fixes += 1
         lastFixTop = rect.top
@@ -153,7 +159,7 @@ export default function TourOverlay() {
 
   const sheet = vp.w < SHEET_MAX_W
   const cardW = sheet ? vp.w - EDGE * 2 : Math.min(vp.w - EDGE * 2, CARD_W)
-  const place = placeTourCard(box, vp, { w: cardW, h: cardH })
+  const place = placeTourCard(box, vp, { w: cardW, h: cardH }, { pinned })
 
   // 말풍선 위치 — 휴대폰은 하단 시트(하단 탭 바 위), 넓은 화면은 대상 옆.
   // 어느 쪽이든 버튼이 화면 밖으로 나가지 않는다 (tourPlacement.ts).
@@ -161,13 +167,17 @@ export default function TourOverlay() {
   let arrow: 'up' | 'down' | null = null
   let arrowX = 0
   if (place.mode === 'sheet') {
-    cardStyle = {
-      left: EDGE, right: EDGE,
-      // 하단 탭 바(52px) + 홈 인디케이터 위에 띄운다.
-      bottom: 'calc(env(safe-area-inset-bottom, 0px) + 64px)',
-      maxHeight: 'calc(100dvh - 140px)',
-      overflowY: 'auto',
-    }
+    cardStyle = place.edge === 'top'
+      // 화면 아래쪽에 고정된 대상(가장자리 탭)을 덮지 않게 위쪽 — 상단 바(48px) 아래에 띄운다.
+      ? { left: EDGE, right: EDGE, top: 'calc(env(safe-area-inset-top, 0px) + 60px)',
+          maxHeight: 'calc(100dvh - 140px)', overflowY: 'auto' }
+      : {
+          left: EDGE, right: EDGE,
+          // 하단 탭 바(52px) + 홈 인디케이터 위에 띄운다.
+          bottom: 'calc(env(safe-area-inset-bottom, 0px) + 64px)',
+          maxHeight: 'calc(100dvh - 140px)',
+          overflowY: 'auto',
+        }
   } else if (place.mode === 'anchored') {
     cardStyle = { top: place.top, left: place.left, width: cardW }
     arrow = place.arrow
@@ -182,12 +192,14 @@ export default function TourOverlay() {
   const isLast = step === total - 1
 
   return createPortal(
-    <div className="fixed inset-0 z-[200]" role="dialog" aria-modal="true" aria-label="기능 안내">
+    <div data-tour-overlay className="fixed inset-0 z-[200]" role="dialog" aria-modal="true" aria-label="기능 안내">
       {/* 배경 막 — 클릭해도 넘어가지 않게 한다. 실수로 눌러 안내가 사라지면
           어디까지 봤는지 알 수 없다. 넘기려면 버튼을 쓰게 한다. */}
       <div className="absolute inset-0 bg-black/55" />
 
-      {/* 가리키는 대상 테두리 — 화면 밖(가로로 옮겨 둔 서랍 등)에 있으면 그리지 않는다 */}
+      {/* 가리키는 대상 테두리 — 화면 밖(가로로 옮겨 둔 서랍 등)에 있으면 그리지 않는다.
+          data-tour-overlay: 휴대폰 '브리핑·뉴스' 가장자리 탭은 덮는 창이 열리면 숨는데, 이 막만은 세지 않는다 —
+          투어가 그 탭을 가리킨다 (BriefEdgeTab). */}
       {box && place.highlight && (
         <div
           className="absolute rounded-lg ring-2 ring-[#10b981] pointer-events-none transition-all duration-200"

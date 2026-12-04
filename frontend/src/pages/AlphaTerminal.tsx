@@ -5,7 +5,7 @@ import ReactMarkdown from 'react-markdown'
 import {
   MessageSquare, RefreshCw,
   Plus, Trash2, Edit3, Check, X, Play, FileText, ChevronRight, ChevronLeft, ChevronDown,
-  Download, History, Search, Briefcase, Newspaper, Loader2,
+  Download, History, Search, Briefcase, Loader2,
 } from 'lucide-react'
 import {
   getPortfolioMetrics, getEquityCurve, getPeriodReturns, getHoldingsDetail, getSectorWeights,
@@ -24,6 +24,7 @@ import { motionEnabled, whenVisible } from '@/lib/revealObserver'
 import { FinancialTips } from '@/components/FinancialTips'
 import LockedPreview, { AuthOverlay } from '@/components/auth/LockedPreview'
 import SetupWizard from '@/components/portfolio/SetupWizard'
+import BriefEdgeTab from '@/components/portfolio/BriefEdgeTab'
 import { dailyChangeHeader, movingNow } from '@/components/portfolio/dailyChangeHeader'
 import { useTour } from '@/lib/TourContext'
 import ConfirmDialog from '@/components/auth/ConfirmDialog'
@@ -3303,10 +3304,7 @@ export default function AlphaTerminal() {
     return !likelySignedIn(stores)
   })
   const reserveMobileAuthCard = showMobileAuthCard || (authLoading && guessAnon)
-  // 휴대폰에서 패널을 여는 자리는 본문 흐름 안의 카드다 (아래 m-order-3). 예전에는 화면 오른쪽
-  // 가장자리에 붙은 '브리핑' 세로 탭(fixed · 드래그로 위치 이동)이었는데, 스크롤 어디서나 그 아래의
-  // 검색 버튼·휴지통·기록 수정 ✓/✕·도넛 비율을 덮고 그 탭을 가로챘다 (모바일 감사 T-02).
-  const openRightPanel = (tab: number) => { setRightTab(tab); setRightPanelOpen(true) }
+  // 휴대폰에서 패널을 여는 자리는 오른쪽 가장자리의 탭이다 (BriefEdgeTab — 아래 RIGHT PANEL 앞).
   // 가로로 눕힌 휴대폰(폭 768 이상·키 500 이하·터치 — 아이폰 13 844×390)은 `md:` 가 켜져 데스크탑의
   // 높이 고정 배치가 됐다. 차트·보유 표가 높이 134px 짜리 안쪽 스크롤 칸에 갇혀 첫 화면에 안 보였고
   // 지표 줄은 '1MON…' 에서 잘렸다 (모바일 최종 점검). 이 화면에서는 휴대폰 흐름 배치(페이지 전체 스크롤,
@@ -3760,26 +3758,13 @@ export default function AlphaTerminal() {
           className="hidden md:block w-1.5 flex-shrink-0 cursor-col-resize hover:bg-[#2d3f56] active:bg-[#3d5270] transition-colors"
         />}
 
-        {/* 휴대폰 전용 — 브리핑·AI 피드백·뉴스로 들어가는 카드. 본문 흐름 안(보유 종목 다음, m-order-3)에
-            두어 아무것도 덮지 않는다 (예전 가장자리 세로 탭은 T-02). 누르면 그 탭으로 패널이 열린다.
-            데스크탑에서는 패널이 항상 인라인으로 보이므로 없다. */}
-        {/* data-tour="brief-mobile": 휴대폰 투어의 '전날 브리핑' 단계가 가리킬 자리. data-tour="brief" 는
-            화면 밖(translate-x-full)에 있는 패널이라 휴대폰에서는 아무것도 안 가리켰다. */}
-        <div data-tour="brief-mobile" data-reveal className={cn('m-order-3 border-b border-[#1e2d40] bg-[#060b14] px-3 py-3', !shortWide && 'md:hidden')}>
-          <div className="mb-2 text-[13px] font-bold text-[#10b981] break-keep">전날 브리핑 · AI 피드백 · 뉴스</div>
-          <div className="grid grid-cols-[repeat(3,minmax(0,1fr))] gap-2">
-            {RIGHT_TABS.map((t, i) => {
-              const Icon = i === 0 ? FileText : i === 1 ? MessageSquare : Newspaper
-              return (
-                <button key={t} type="button" onClick={() => openRightPanel(i)}
-                  className="btn-secondary min-h-[52px] flex-col [align-items:center] gap-1 bg-[#0b1220] px-1 py-2 text-[13px] font-bold whitespace-nowrap">
-                  <Icon className="w-4 h-4" />
-                  {t}
-                </button>
-              )
-            })}
-          </div>
-        </div>
+        {/* 휴대폰 전용 — 브리핑·AI 피드백·뉴스로 들어가는 자리는 오른쪽 가장자리에 붙은 탭이다(BriefEdgeTab,
+            document.body 로 포털). 예전에는 본문 흐름 안(보유 종목 다음)의 카드였는데 스크롤해야 보여 눈에 띄지
+            않았다 (운영자 요청 2026-12-04). 더 예전의 가장자리 탭이 아래 버튼을 덮던 일(T-02)은 좁은 폭·끌어서
+            옮기기·자리 기억으로 막는다 — 그 파일 머리말. 누르면 마지막으로 본 탭으로 패널이 열린다.
+            데스크탑에서는 패널이 항상 인라인으로 보이므로 없다. 투어의 '전날 브리핑' 단계가 이 탭을 가리킨다
+            (data-tour="brief-mobile" — data-tour="brief" 는 화면 밖 서랍이라 휴대폰에서는 아무것도 안 가리켰다). */}
+        <BriefEdgeTab onOpen={() => setRightPanelOpen(true)} hidden={rightPanelOpen || tickerModal != null} shortWide={shortWide} />
 
         {/* ═══ RIGHT PANEL — 데스크탑엔 항상 보임, 모바일에선 배너를 눌러야 오른쪽에서
             왼쪽으로 슬라이드해 열리고, 닫기를 누르면 왼쪽에서 오른쪽으로 슬라이드해 닫힌다.
@@ -3822,7 +3807,11 @@ export default function AlphaTerminal() {
               ))}
             </div>
 
-            <div className="flex-1 min-h-0 overflow-hidden">
+            <div className="relative flex-1 min-h-0 overflow-hidden">
+            {/* 휴대폰 비로그인 — 패널이 화면 전체를 덮으므로 본문의 로그인 안내 카드가 그 뒤에 가려진다. 세 탭이
+                흐린 예시만 보이고 무엇을 하면 되는지 말이 없었다 (운영 감사 2026-12-04). 패널 안에도 같은 카드를
+                띄운다. 데스크탑은 위 AuthOverlay 하나가 이 패널까지 덮는다. */}
+            <div className={cn('contents', !shortWide && 'md:hidden')}><AuthOverlay /></div>
             {rightTab === 0 && (
               <LockedPreview silent>
                 <DailyBriefPanel />

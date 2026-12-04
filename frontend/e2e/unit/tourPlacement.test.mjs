@@ -91,10 +91,10 @@ test('스크롤 위치 — 휴대폰은 위쪽(시트가 아래를 덮는다), �
   assert.equal(T.tourScrollBlock(1440), 'center')
 })
 
-test('대상 고르기: 휴대폰은 화면 밖 서랍(brief) 대신 본문 안 카드 줄(brief-mobile)', () => {
+test('대상 고르기: 휴대폰은 화면 밖 서랍(brief) 대신 가장자리 탭(brief-mobile)', () => {
   assert.deepEqual(T.tourAnchorCandidates('brief'), ['brief-mobile', 'brief'])
-  // [brief-mobile, brief] — 서랍은 x=390..780 (화면 밖), 카드 줄은 본문 안
-  const mobile = { top: 900, left: 0, width: 390, height: 96 }
+  // [brief-mobile, brief] — 서랍은 x=390..780 (화면 밖), 탭은 오른쪽 끝 x=366..390 (BriefEdgeTab)
+  const mobile = { top: 626, left: 366, width: 24, height: 116 }
   const drawer = { top: 0, left: 390, width: 390, height: 664 }
   assert.equal(T.pickTourTarget([mobile, drawer], 390), 0)
 })
@@ -141,4 +141,31 @@ test('다시 스크롤: 넓은 화면은 세로로 화면에 전혀 안 걸칠 �
   assert.equal(T.tourNeedsScroll({ top: 600, left: 1000, width: 400, height: 500 }, vp), false)
   assert.equal(T.tourNeedsScroll({ top: 950, left: 100, width: 400, height: 200 }, vp), true)
   assert.equal(T.tourNeedsScroll({ top: -300, left: 100, width: 400, height: 200 }, vp), true)
+})
+
+// 휴대폰 '브리핑·뉴스' 가장자리 탭(BriefEdgeTab)은 화면에 고정돼 스크롤로 올릴 수 없다. 기본 자리가 아래쪽
+// (구간의 95%, 하단 탭 바 바로 위)라 하단 시트가 그것을 덮었다 — 그때는 시트를 위로 올린다 (2026-12-04).
+test('고정 대상(pinned): 화면 아래쪽 절반이면 시트를 위쪽에, 위쪽이면 그대로 아래', () => {
+  const vp = { w: 390, h: 844 }
+  const low = { top: 626, left: 366, width: 24, height: 116 }
+  assert.deepEqual(T.placeTourCard(low, vp, CARD, { pinned: true }), { mode: 'sheet', highlight: true, edge: 'top' })
+  const high = { top: 120, left: 366, width: 24, height: 116 }
+  assert.deepEqual(T.placeTourCard(high, vp, CARD, { pinned: true }), { mode: 'sheet', highlight: true })
+  // 고정이 아니면 예전 그대로 — 스크롤로 위에 올린 뒤 시트는 아래
+  assert.deepEqual(T.placeTourCard(low, vp, CARD), { mode: 'sheet', highlight: true })
+  // 숨어서 화면 밖이면(패널이 열려 오른쪽으로 비켜섬) 테두리 없이 아래 시트
+  assert.deepEqual(T.placeTourCard({ ...low, left: 390 }, vp, CARD, { pinned: true }), { mode: 'sheet', highlight: false })
+})
+
+test('고정 대상(pinned)은 다시 스크롤하지 않는다 — 스크롤해도 안 움직인다', () => {
+  const vp = { w: 390, h: 844 }
+  assert.equal(T.tourNeedsScroll({ top: 700, left: 366, width: 24, height: 92 }, vp, true), false)
+  assert.equal(T.tourNeedsScroll({ top: 700, left: 366, width: 24, height: 92 }, vp), true)
+})
+
+test('고정 대상(pinned): 넓은 화면(가로 휴대폰 844×390)은 대상 옆 자리 찾기 그대로', () => {
+  const vp = { w: 844, h: 390 }
+  const p = T.placeTourCard({ top: 200, left: 820, width: 24, height: 92 }, vp, CARD, { pinned: true })
+  assert.equal(p.mode, 'anchored')
+  assert.ok(p.left + CARD.w <= 820, 'card sits left of the tab')
 })
