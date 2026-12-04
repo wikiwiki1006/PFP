@@ -344,19 +344,68 @@ ul, ol { padding: 0; list-style: none; }
 .m-motion .why__bar { display: block; margin: 26px var(--gutter) 0; height: 2px; background: rgba(255, 255, 255, .14); }
 .m-motion .why__bar span { display: block; height: 100%; background: var(--accent); transform-origin: 0 50%; transform: scaleX(0); }
 
-/* ── 배경: 밤의 지구 수평선 · 흐릿한 캔들 (backdrop.ts) ─────────────────
- * 흰 장면용 캔버스는 화면에 고정되어 맨 뒤(z-index -1)에 깔린다. 스크립트가 첫 장을 그린 뒤 html.has-bgfx 를
- * 붙이면 흰 장면의 바탕이 투명해져 비쳐 보인다 — 그 전(또는 스크립트 실패)에는 원래의 흰 바탕 그대로다.
- * 검은 장면은 바탕을 그대로 두고, 장면 안의 캔버스가 바탕 위·글 아래에 붙어(sticky) 따라온다. */
-.bgfx { position: fixed; left: 0; top: 0; z-index: -1; display: block; width: 100%; height: 100vh; pointer-events: none; opacity: 0; transition: opacity 1.6s ease; }
-.bgfx.is-on { opacity: 1; }
-.brief, .why { position: relative; isolation: isolate; }
-.bgfx-host { position: absolute; inset: 0; z-index: -1; overflow: clip; pointer-events: none; opacity: 0; transition: opacity 1.6s ease; }
-.bgfx-host.is-on { opacity: 1; }
-.bgfx-host canvas { position: sticky; top: 0; display: block; width: 100%; height: 100vh; }
-.has-bgfx .scene { background: transparent; }
+/* ── 배경: 장면마다 그 내용의 사진 (backdrop.ts) ───────────────────────
+ * 각 장면 안의 .bgx 가 장면 바탕색 위·글 아래(z-index -1, 장면은 isolation)에 깔리고, 그 안의 무대(.bgx__stage)가
+ * 화면 높이로 붙어(sticky) 따라온다. 화면 가운데를 지나는 장면(.is-active)만 사진이 켜지고 겹쳐 바뀐다.
+ * 스크립트가 없거나 사진을 못 받으면 원래 흰/검은 바탕 그대로다.
+ * 손잡이: 아래 --bgx-* (진하기·전환·확대 속도). 캔들 띠는 backdrop.ts 의 CANDLE. */
+:root {
+  --bgx-light: .42;         /* 흰 장면 사진 진하기 (데스크톱 — 기기 쪽, 글 쪽은 0 으로 흐린다) */
+  --bgx-light-narrow: .05;  /* 흰 장면 사진 진하기 (휴대폰 — 글 뒤 전체라 결만 남긴다) */
+  --bgx-light-stage: .4;    /* 휴대폰: 위에 붙는 기기 자리에 까는 사진 진하기 */
+  --bgx-dark: .62;          /* 검은 장면 사진 진하기 */
+  --bgx-fade: .9s;          /* 장면이 바뀔 때 겹쳐 바뀌는 시간 */
+  --bgx-drift: 46s;         /* 사진이 천천히 확대·이동하는 한 번의 시간 (왕복) */
+  --bgx-edge: 140px;        /* 장면 위·아래 가장자리를 흐리는 폭 */
+}
+#portfolio, #brief, #scenario, #signals, #optimizer, #report, #why, .closing { position: relative; isolation: isolate; }
+.bgx {
+  position: absolute; inset: 0; z-index: -1; overflow: clip; pointer-events: none;
+  -webkit-mask-image: linear-gradient(transparent, #000 var(--bgx-edge), #000 calc(100% - var(--bgx-edge)), transparent);
+  mask-image: linear-gradient(transparent, #000 var(--bgx-edge), #000 calc(100% - var(--bgx-edge)), transparent);
+}
+.scene--hero .bgx { -webkit-mask-image: linear-gradient(#000 calc(100% - var(--bgx-edge)), transparent); mask-image: linear-gradient(#000 calc(100% - var(--bgx-edge)), transparent); }
+.bgx__stage { position: sticky; top: 0; height: 100vh; max-height: 100%; overflow: hidden; opacity: 0; transition: opacity var(--bgx-fade) ease; }
+.bgx-ready.bgx-active > .bgx .bgx__stage { opacity: 1; }
+.bgx__img {
+  position: absolute; inset: -3%; background: var(--bgx-src) center / cover no-repeat;
+  transform: scale(1.02); will-change: transform; animation: bgx-drift var(--bgx-drift) ease-in-out infinite alternate paused;
+}
+.bgx-active > .bgx .bgx__img, .bgx-active > .bgx .bgx__candles { animation-play-state: running; }
+@keyframes bgx-drift { from { transform: scale(1.02) translate3d(-1.2%, .6%, 0); } to { transform: scale(1.1) translate3d(1.2%, -.8%, 0); } }
+.bgx__candles { position: absolute; left: 0; top: 16%; height: 36%; animation: bgx-candles 300s linear infinite paused; }
+@keyframes bgx-candles { to { transform: translate3d(-50%, 0, 0); } }
+.bgx__veil { position: absolute; inset: 0; }
+/* 흰 장면: 글 쪽은 완전한 흰 바탕으로 두고, 기기 쪽으로 갈수록 사진이 옅게 드러난다 */
+.bgx--light .bgx__img {
+  opacity: var(--bgx-light); filter: saturate(.85);
+  -webkit-mask-image: linear-gradient(90deg, transparent 30%, #000 72%); mask-image: linear-gradient(90deg, transparent 30%, #000 72%);
+}
+.scene--flip .bgx--light .bgx__img { -webkit-mask-image: linear-gradient(270deg, transparent 30%, #000 72%); mask-image: linear-gradient(270deg, transparent 30%, #000 72%); }
+.closing .bgx--light .bgx__img { -webkit-mask-image: linear-gradient(transparent 35%, #000 95%); mask-image: linear-gradient(transparent 35%, #000 95%); }
+.bgx--light .bgx__veil { background: linear-gradient(180deg, rgba(255, 255, 255, .25), rgba(255, 255, 255, 0) 30%); }
+/* 검은 장면: 어둡고 차분하게 */
+.bgx--dark .bgx__img { opacity: var(--bgx-dark); }
+.bgx--dark .bgx__veil { background: linear-gradient(180deg, rgba(11, 11, 13, .7) 0%, rgba(11, 11, 13, .3) 45%, rgba(11, 11, 13, .55) 100%); }
+@media (max-width: 899px) {
+  /* 휴대폰: 글이 화면 폭 전체라 사진을 더 옅게, 가로 흐림 대신 위·아래만 */
+  .bgx--light .bgx__img, .scene--flip .bgx--light .bgx__img { opacity: var(--bgx-light-narrow); -webkit-mask-image: none; mask-image: none; }
+  .bgx--light .bgx__veil { background: none; }
+  .closing .bgx--light .bgx__img { opacity: .3; -webkit-mask-image: linear-gradient(transparent 50%, #000); mask-image: linear-gradient(transparent 50%, #000); }
+}
+.bgx-dev { display: none; }
+.has-bgx.m-motion .bgx-dev {
+  display: block; position: absolute; inset: 0; z-index: -1; pointer-events: none;
+  background: var(--bgx-src) center / cover no-repeat; filter: saturate(.85); opacity: 0; transition: opacity var(--bgx-fade) ease;
+  -webkit-mask-image: linear-gradient(transparent, #000 22%, #000 72%, transparent); mask-image: linear-gradient(transparent, #000 22%, #000 72%, transparent);
+}
+.has-bgx.m-motion .bgx-ready.bgx-active .bgx-dev { opacity: var(--bgx-light-stage); }
+@media (prefers-reduced-motion: reduce) {
+  .bgx__stage, .bgx-dev { transition: none; }
+  .bgx__img, .bgx__candles { animation: none; }
+}
 /* 휴대폰: 위에 붙는 기기 자리의 흰 바탕 — 위 가장자리를 흐려 배경과 이어지게 */
-.has-bgfx.m-motion .scene__device::before {
+.has-bgx.m-motion .scene__device::before {
   content: ''; position: absolute; left: 0; right: 0; bottom: 100%; height: 28px; pointer-events: none;
   background: linear-gradient(rgba(255, 255, 255, 0), var(--bg));
 }
