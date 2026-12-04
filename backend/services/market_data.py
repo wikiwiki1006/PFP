@@ -2037,35 +2037,113 @@ def _vol_lock(key: str) -> "threading.Lock":
         return _vol_locks.setdefault(key, threading.Lock())
 
 
-def _investing_daily(instrument_id: str, days: int = 14) -> list[dict]:
-    """인베스팅 일별 시세 (최신이 먼저). 실패하면 예외를 그대로 올린다."""
+_BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+# (연결, 읽기). 15초였을 때 출처가 멈추면 한국 /metrics 요청마다 그만큼 기다렸다 —
+# 이 값은 지표 한 칸이라 기다릴 가치가 없다. 읽기 상한은 바이트 사이 간격이라
+# 840KB 짜리 인베스팅 페이지도 이 값으로 받힌다.
+_VOL_HTTP_TIMEOUT = (3, 5)
+_CNBC_QUOTE_URL = "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
+_INVESTING_PAGE_URL = "https://kr.investing.com/indices/{slug}-historical-data"
+_NEXT_DATA_RE = None   # 첫 사용 때 컴파일
+
+
+def _positive_float(raw) -> float | None:
+    """'48.71' · '1,234.5' · 48.71 → float. 빈 값·0·음수·숫자 아님 → None."""
+    if raw is None:
+        return None
+    try:
+        v = float(str(raw).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+    if v != v or v <= 0 or v == float("inf"):
+        return None
+    return v
+
+
+def _cnbc_quote(symbol: str) -> dict:
+    """CNBC 시세 JSON 한 종목 → {"value", "prev_close", "as_of"}. 값이 없으면 예외.
+
+    `FormattedQuoteResult.FormattedQuote[0]` 의 필드는 전부 문자열이다:
+    last "48.71" · previous_day_closing "47.03" · last_time "2026-12-04T15:51:10.000+0900".
+    `last_timedate` 는 "JST" 라고 적지만 오프셋은 +09:00 이라 last_time 을 기준 시각으로 쓴다.
+    모르는 심볼은 `code: 1` 만 온다 — 값 없음이다(예외).
+    """
     import requests
-    from datetime import date, timedelta
-    end = date.today() + timedelta(days=1)
-    start = end - timedelta(days=days)
     r = requests.get(
-        f"https://api.investing.com/api/financialdata/historical/{instrument_id}",
-        params={"start-date": start.isoformat(), "end-date": end.isoformat(),
-                "time-frame": "Daily", "add-missing-rows": "false"},
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                          "AppleWebKit/537.36 Chrome/120 Safari/537.36",
-            "domain-id": "kr", "Accept": "application/json",
-            "Referer": "https://kr.investing.com/",
-        },
-        # (연결, 읽기). 15초였을 때 인베스팅이 멈추면 한국 /metrics 요청마다
-        # 그만큼 기다렸다 — 이 값은 지표 한 칸이라 기다릴 가치가 없다.
-        timeout=(3, 5),
+        _CNBC_QUOTE_URL,
+        params={"symbols": symbol, "requestMethod": "itv", "noform": "1", "partnerId": "2",
+                "fund": "1", "exthrs": "1", "output": "json", "events": "1"},
+        headers={"User-Agent": _BROWSER_UA, "Accept": "application/json"},
+        timeout=_VOL_HTTP_TIMEOUT,
     )
     r.raise_for_status()
-    rows = (r.json() or {}).get("data") or []
-    return sorted(rows, key=lambda x: x.get("rowDateRaw") or 0, reverse=True)
+    quotes = (((r.json() or {}).get("FormattedQuoteResult") or {}).get("FormattedQuote")) or []
+    q = quotes[0] if quotes and isinstance(quotes[0], dict) else {}
+    if str(q.get("code")) != "0":
+        raise ValueError(f"CNBC 시세 없음 (symbol={symbol}, code={q.get('code')!r})")
+    value = _positive_float(q.get("last"))
+    if value is None:
+        raise ValueError(f"CNBC 시세의 last 가 숫자가 아니다 ({q.get('last')!r})")
+    return {"value": value, "prev_close": _positive_float(q.get("previous_day_closing")),
+            "as_of": q.get("last_time") or None}
+
+
+def _investing_page_daily(slug: str) -> dict:
+    """인베스팅 '과거 데이터' 페이지 → {"value", "prev_close", "as_of"}. 값이 없으면 예외.
+
+    페이지 HTML 의 `<script id="__NEXT_DATA__">` JSON 에서
+    `props.pageProps.state.historicalDataStore.historicalData.data[]` (약 한 달, 최신이 먼저)를
+    읽는다. 최신 행이 값, 그 앞 거래일 행이 전일 종가다. 페이지가 840KB 쯤이라 성공값은
+    `volatility_index` 의 캐시(프로세스 10분 · DB 10분)로만 다시 쓰고 요청마다 받지 않는다.
+    """
+    import json
+    import re
+    import requests
+    global _NEXT_DATA_RE
+    if _NEXT_DATA_RE is None:
+        _NEXT_DATA_RE = re.compile(
+            r'<script[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
+    r = requests.get(
+        _INVESTING_PAGE_URL.format(slug=slug),
+        headers={"User-Agent": _BROWSER_UA, "Accept": "text/html",
+                 "Accept-Language": "ko-KR,ko;q=0.9"},
+        timeout=_VOL_HTTP_TIMEOUT,
+    )
+    r.raise_for_status()
+    m = _NEXT_DATA_RE.search(r.text or "")
+    if not m:
+        raise ValueError("인베스팅 페이지에 __NEXT_DATA__ 가 없다 (확인 화면이거나 구조가 바뀌었다)")
+    data = json.loads(m.group(1))
+    try:
+        rows = data["props"]["pageProps"]["state"]["historicalDataStore"]["historicalData"]["data"]
+    except (KeyError, TypeError) as e:
+        raise ValueError(f"인베스팅 페이지 JSON 구조가 바뀌었다 (없는 키 {e})") from None
+    parsed = []
+    for x in rows or []:
+        if not isinstance(x, dict):
+            continue
+        close = _positive_float(x.get("last_close"))
+        if close is None:
+            raw = _positive_float(x.get("last_closeRaw"))
+            close = round(raw, 2) if raw is not None else None
+        if close is None:
+            continue
+        parsed.append((x.get("rowDateRaw") or 0, close, x.get("rowDateTimestamp")))
+    if not parsed:
+        raise ValueError("인베스팅 페이지에 종가 행이 없다")
+    parsed.sort(key=lambda t: t[0], reverse=True)
+    return {"value": parsed[0][1],
+            "prev_close": parsed[1][1] if len(parsed) > 1 else None,
+            "as_of": parsed[0][2]}
 
 
 def volatility_index(market: str) -> dict:
     """그 시장의 변동성 지수 최신값.
 
     반환: {"value", "prev_close", "change_pct", "as_of", "label", "source"}.
+    출처는 시장 정의의 `source` 를 먼저, 값이 없으면 `fallbacks` 를 차례로 묻는다
+    (한국: CNBC → 인베스팅 페이지). `source` 에는 **실제로 값을 준 출처**를 적는다.
     값을 못 읽으면 value 가 None 이다 — **다른 시장의 지수로 메우지 않는다.**
     한국에 미국 VIX 를 채우면 '변동성 15' 라는 틀린 측정이 화면에 나간다(§1.3).
     """
@@ -2106,7 +2184,8 @@ def volatility_index(market: str) -> dict:
         hit = _vol_memo.get(key)                 # 기다리는 사이 다른 요청이 채웠을 수 있다
         if hit and hit[0] > time.time():
             return hit[1]
-        return _volatility_index_fetch(spec.code, key, source, symbol, empty)
+        chain = [(source, symbol)] + [tuple(f) for f in (vi.get("fallbacks") or ())]
+        return _volatility_index_fetch(spec.code, key, chain, empty)
     finally:
         lock.release()
 
@@ -2116,46 +2195,61 @@ def _fmp_symbol_of(symbol: str):
     return fmp_symbol(symbol)
 
 
-def _volatility_index_fetch(code: str, key: str, source: str, symbol: str, empty: dict) -> dict:
-    """volatility_index 의 실제 조회. `_vol_lock(key)` 를 쥔 채로만 부른다."""
+def _vol_from_source(source: str, symbol: str) -> dict | None:
+    """출처 하나에서 {"value", "prev_close", "as_of"}. 값이 없으면 None, 실패는 예외."""
+    if source == "cnbc":
+        return _cnbc_quote(symbol)
+    if source == "investing_page":
+        return _investing_page_daily(symbol)
+    if source == "yahoo" and _fmp_symbol_of(symbol):
+        # 미국 VIX — FMP quote (Starter 에서 ^VIX 허용, 실측). 정규장 기준 값이고
+        # previousClose 가 전일 종가다.
+        from backend.services import fmp
+        q = fmp.quote(_fmp_symbol_of(symbol)) or {}
+        px, prev = q.get("price"), q.get("previousClose")
+        if px is None or float(px) <= 0:
+            return None
+        got = {"value": float(px), "prev_close": None, "as_of": None}
+        ts = q.get("timestamp")
+        if ts:
+            from backend.services.market_calendar import ET
+            got["as_of"] = datetime.fromtimestamp(int(ts), tz=ET or timezone.utc).isoformat()
+        if prev is not None and float(prev) > 0:
+            got["prev_close"] = float(prev)
+        return got
+    if source == "yahoo":
+        import yfinance as yf
+        h = yf.Ticker(symbol).history(period="5d")["Close"].dropna()
+        if not len(h):
+            return None
+        return {"value": float(h.iloc[-1]), "as_of": h.index[-1].isoformat(),
+                "prev_close": float(h.iloc[-2]) if len(h) > 1 else None}
+    raise ValueError(f"알 수 없는 변동성 지수 출처: {source!r}")
+
+
+def _volatility_index_fetch(code: str, key: str, chain: list[tuple[str, str]], empty: dict) -> dict:
+    """volatility_index 의 실제 조회. `_vol_lock(key)` 를 쥔 채로만 부른다.
+
+    `chain` 의 출처를 차례로 묻고 처음 값을 준 것을 쓴다. 앞 출처의 실패는 뒤 출처가
+    메워도 경고로 남긴다 — 주 출처가 조용히 죽은 채 예비로만 돌면 알 길이 없다(§2.3).
+    """
     from backend.db.market_cache import save_common
     now = time.time()
     out = dict(empty)
-    try:
-        if source == "investing":
-            rows = _investing_daily(symbol)
-            closes = [(float(str(x["last_close"]).replace(",", "")), x.get("rowDateTimestamp"))
-                      for x in rows if x.get("last_close") not in (None, "")]
-            if closes:
-                out["value"], out["as_of"] = closes[0][0], closes[0][1]
-                if len(closes) > 1:
-                    out["prev_close"] = closes[1][0]
-        elif source == "yahoo" and _fmp_symbol_of(symbol):
-            # 미국 VIX — FMP quote (Starter 에서 ^VIX 허용, 실측). 정규장 기준 값이고
-            # previousClose 가 전일 종가다.
-            from backend.services import fmp
-            q = fmp.quote(_fmp_symbol_of(symbol)) or {}
-            px, prev = q.get("price"), q.get("previousClose")
-            if px is not None and float(px) > 0:
-                out["value"] = float(px)
-                ts = q.get("timestamp")
-                if ts:
-                    from backend.services.market_calendar import ET
-                    out["as_of"] = datetime.fromtimestamp(int(ts), tz=ET or timezone.utc).isoformat()
-                if prev is not None and float(prev) > 0:
-                    out["prev_close"] = float(prev)
-        elif source == "yahoo":
-            import yfinance as yf
-            h = yf.Ticker(symbol).history(period="5d")["Close"].dropna()
-            if len(h):
-                out["value"], out["as_of"] = float(h.iloc[-1]), h.index[-1].isoformat()
-                if len(h) > 1:
-                    out["prev_close"] = float(h.iloc[-2])
-        else:
-            raise ValueError(f"알 수 없는 변동성 지수 출처: {source!r}")
-    except Exception as e:
-        _logger.warning("변동성 지수 조회 실패 (%s %s:%s) — 값 없이 둔다: %s",
-                       code, source, symbol, e)
+    for source, symbol in chain:
+        try:
+            got = _vol_from_source(source, symbol)
+        except Exception as e:
+            _logger.warning("변동성 지수 조회 실패 (%s %s:%s) — 다음 출처로: %s",
+                            code, source, symbol, e)
+            continue
+        if not got or got.get("value") is None:
+            _logger.warning("변동성 지수 출처가 값을 주지 않았다 (%s %s:%s)", code, source, symbol)
+            continue
+        out.update(value=got["value"], prev_close=got.get("prev_close"),
+                   as_of=got.get("as_of"), source=source)
+        break
+    tried = " → ".join(f"{s}:{sym}" for s, sym in chain)
 
     if out["value"] is not None and out["prev_close"]:
         out["change_pct"] = round((out["value"] / out["prev_close"] - 1) * 100, 2)
@@ -2166,11 +2260,11 @@ def _volatility_index_fetch(code: str, key: str, source: str, symbol: str, empty
         # 화면이 요청마다 번갈아 바뀐다. 오래된 값을 쓴다는 사실은 남긴다.
         last = _vol_last_good.get(key)
         if last and now - last[0] <= _VOL_STALE_OK:
-            _logger.warning("변동성 지수 %s 조회 실패 — %d초 전 마지막 성공값을 쓴다 (%s:%s)",
-                            code, int(now - last[0]), source, symbol)
+            _logger.warning("변동성 지수 %s 조회 실패 — %d초 전 마지막 성공값을 쓴다 (%s)",
+                            code, int(now - last[0]), tried)
             _vol_memo[key] = (now + _VOL_TTL_FAIL, last[1])
             return last[1]
-        _logger.warning("변동성 지수 %s 값 없음 (%s:%s)", code, source, symbol)
+        _logger.warning("변동성 지수 %s 값 없음 — 모든 출처 실패 (%s)", code, tried)
         _vol_memo[key] = (now + _VOL_TTL_FAIL, out)
         return out
     save_common(key, out, ttl_seconds=_VOL_TTL_OK)

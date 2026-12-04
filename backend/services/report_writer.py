@@ -206,6 +206,30 @@ _BENCHMARK_ETF_MAP: dict[str, str] = {
 
 # ── Claude 호출 ───────────────────────────────────────────────────────────────────
 
+def cut_partial_word(text: str) -> str:
+    """토큰 한도로 끊긴 본문 끝의 **반쪽 단어**를 떼어 낸다 (끝의 공백까지는 남긴다).
+
+    한도는 토큰 경계에서 끊으므로 단어 한가운데서 멈출 수 있다 — 운영 한국 AI PICK
+    리포트(2026-12-04)가 "유가(현재 $87.29/b" 에서 끊겼고, 마무리 호출이 그 뒤에 "아) 상승, …"
+    를 붙여 "$87.29/b아)" 가 화면에 나갔다. 반쪽 단어를 떼고 그 앞에서부터 잇게 하면
+    접합부가 언제나 단어 경계다. 이미 공백으로 끝났거나 가까이(40자 안)에 경계가 없으면
+    그대로 둔다 — 문단 하나를 통째로 버리지는 않는다.
+    """
+    if not text or text[-1].isspace():
+        return text
+    i = max(text.rfind(" "), text.rfind("\n"), text.rfind("\t"))
+    if i < 0 or len(text) - i > 40:
+        return text
+    return text[: i + 1]
+
+
+def splice_tail(text: str, base: str, tail: str) -> str:
+    """`base`(= cut_partial_word(text)) 뒤에 마무리 조각을 잇는다. 조각이 비면 원문 그대로."""
+    if not tail.strip():
+        return text
+    return base + tail.lstrip() if base[-1:].isspace() else base + tail
+
+
 def _call_claude(
     model: str, prompt: str, system: str, max_tokens: int,
     should_cancel: Optional[Callable[[], bool]] = None,
@@ -246,7 +270,8 @@ def _call_claude(
         # 출력 200 토큰을 얻는 데 입력 9,000 토큰을 썼다 (전체 입력의 63%).
         # 문장을 잇는 데 필요한 것은 **끝부분 몇 줄뿐**이므로 꼬리만 보낸다.
         try:
-            tail_ctx = text[-600:]
+            base = cut_partial_word(text)
+            tail_ctx = base.rstrip()[-600:]
             tail, _ = _stream(
                 model=model,
                 max_tokens=200,
@@ -260,8 +285,7 @@ def _call_claude(
                     )},
                 ],
             )
-            if tail.strip():
-                text += tail
+            text = splice_tail(text, base, tail)
         except JobCancelled:
             raise
         except Exception:
