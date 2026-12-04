@@ -470,7 +470,8 @@ def portfolio_daily_change(
     · D 마감 **뒤** 날짜의 사건은 종류와 상관없이 다음 세션 몫이다 (`session_window`).
     · 보유 등록·✎ ADJUST·UPDATE 는 기록이지 성과가 아니다 — 그날 생긴 수량은 그날 손익도 분모도
       없다 (장부도 그날 종가로 들어온 것으로 본다). 전 세션 마감 이전 날짜의 기록은 P 마감 수량에
-      이미 있다.
+      이미 있다. 그 수량을 같은 날 팔아도 마찬가지다 — 매도 손익은 그날 기준 수량(P 마감 수량 +
+      그날 체결 매수)까지만 넣는다 (`holdings_returns.sale_share`, 그 docstring '같은 날 매도의 상한').
     · 오늘 다 판 종목도 센다 — 보유 목록에 없어도 원장에서 찾는다 (`_RECENT_TRADE_DAYS`).
     · 새 계정의 첫날(P 마감 보유 0)은 그날 매수 금액이 분모다 — '체결가부터의 수익률'.
     예전 정의는 분모에 현금(P 마감 현금 + 그날 매수를 치른 입금)이 있었다 — 현금이 없어지면서 뺐다.
@@ -481,6 +482,7 @@ def portfolio_daily_change(
     관여한 종목 수다 (P 마감 보유 · D 마감 보유 · D 체결 중 하나라도 있는 종목).
     """
     from datetime import date as _date, timedelta as _td
+    from backend.services.holdings_returns import sale_share as _hr_sale_share
     live = live or {}
 
     held: dict[str, float] = {}
@@ -566,6 +568,13 @@ def portfolio_daily_change(
         holdings_n += 1
         k = _key(up)
         bought = sum(s * p for s, p in trades_t if s > 0)   # 그날 매수 금액 — 분모에 든다
+        # 그날 매도 손익은 그날 기준 수량(분모에 든 주식)까지만 — 넘는 몫은 그날 기록으로 생긴 수량을
+        # 판 것이다 (`holdings_returns.sale_share`). 기록이 없는 날은 1 이다.
+        sell_k = _hr_sale_share(max(0.0, q_p) + sum(s for s, _p in trades_t if s > 0),
+                                -sum(s for s, _p in trades_t if s < 0))
+
+        def _trade_pnl(px: float) -> float:
+            return sum(s * (px - p) * (1.0 if s > 0 else sell_k) for s, p in trades_t)
         dc = dcs[up] if up in dcs else daily_change(raw_df, k, live.get(k), now)
         if dc is None:
             # 변동률을 못 구해도 보유 가치는 분모에 반영해 %가 과장되지 않게 한다.
@@ -573,7 +582,7 @@ def portfolio_daily_change(
             p0 = last_price(raw_df, k, live.get(k), now)
             if p0:
                 base += p0 * q_p + bought
-                chg_val += sum(s * (p0 - p) for s, p in trades_t)
+                chg_val += _trade_pnl(p0)
             elif trades_t or q_p:
                 _logger.warning("1DAY: %s 의 가격이 없다 — 이 종목의 세션 손익·분모가 빠진다", up)
             continue
@@ -583,7 +592,7 @@ def portfolio_daily_change(
             # 다 판 종목은 실시간가를 안 받을 수 있다 — 그러면 마지막 관측이 전 세션 종가다.
             prev = price
         # 그날 기록으로 생긴 수량(q_d − q_p − Σs)은 손익도 분모도 없다 — 장부가 그날 종가로 넣는다.
-        chg_t = q_p * (price - prev) + sum(s * (price - p) for s, p in trades_t)
+        chg_t = q_p * (price - prev) + _trade_pnl(price)
         chg_val += chg_t
         base    += q_p * prev + bought
         by_ticker[k] = {"q_session": q_d, "q_prev": q_p, "pnl": round(chg_t, 4),

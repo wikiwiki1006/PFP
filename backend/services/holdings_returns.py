@@ -54,9 +54,24 @@ $830.41' 은 100주 @ $83.041 로 재생된다 (원가는 그대로). 표식의 
 보유 등록 매수(origin 'registration' — '이미 갖고 있다' 는 신고라 평단은 그날 체결가가 아니다).
 그날 종가로 들어온 것으로 보고, 다음 세션부터 q_{D−1} 에 있다.
 
+**같은 날 매도의 상한** (2026-12-04). 셋째 줄(당일 매도분)은 그 주식이 그날 분모에 있었을 때만 뜻이
+있다 — 전 세션 보유분은 첫째 줄이 P_{D−1} 부터 P_D 까지 잰 것을 매도단가까지 이어 주고, 당일 매수분은
+둘째 줄이 매수단가부터 잰 것을 이어 준다. 그날 분모에 없는 주식을 같은 날 팔면 — 그날 기록으로 생긴
+수량(보유 등록·✎ 수량 증가)이나 전 세션 시세가 없어 r_t 에서 빠진 보유 — 셋째 줄만 남아 분모 없는
+손익이 된다 (등록 AAPL 10주 중 5주를 $230 에 팔고 종가 $220 이면 다른 보유 $1,000 위에 +$50 이 얹혀
+하루 +1% 가 +6% 로 보였다). 그래서 종목마다
+
+    그날 기준 수량  = q_{D−1}(P_{D−1}·P_D 시세가 있을 때) + Σ_D체결매수 q
+    셋째 줄에 넣는 비율 = min(1, 기준 수량 ÷ 그날 매도 수량)          (`sale_share`)
+
+로 매도 손익을 줄인다. 넘는 몫은 기록과 같이 그날 손익도 분모도 없다 — 같은 날 기록으로 생긴 수량은
+'그날 종가로 들어온 것' 이라 그 매도는 기록을 되돌린 것과 같다. 매도를 기준 수량부터 뺀다고 보는 것이고,
+여러 번 팔았으면 비율로 줄여 순서와 무관하다 (1DAY 카드는 그날 사건 순서를 모른다 — 같은 계산이어야
+카드 = 장부다). 기록이 없는 날은 매도 수량 ≤ 보유 ≤ 기준 수량이라 값이 바뀌지 않는다.
+
 **시세가 없는 종목**(그날 또는 전 세션 값이 없음)은 r_t 의 분자·분모에서 빠진다 — 원가로 평가하면
-0% 라는 단정이 섞인다 (§2.3). 곡선의 평가액에는 원가로 들어가고(총액이 줄지 않게) 평가손익률에서는
-빠진다 — `/metrics` 의 보유 평가액·보유 종목 수익과 같은 규칙이다 (ISSUES P-7).
+0% 라는 단정이 섞인다 (§2.3). 그 종목을 시세가 처음 생긴 날 팔아도 매도 손익은 빠진다 (위 상한).
+곡선의 평가액에는 원가로 들어가고(총액이 줄지 않게) 평가손익률에서는 빠진다 — `/metrics` 의 보유 평가액·보유 종목 수익과 같은 규칙이다 (ISSUES P-7).
 
 ## 날짜
 
@@ -100,6 +115,17 @@ def _is_record(row: dict) -> bool:
     if typ in ("ADJUST", "UPDATE"):
         return True
     return typ == "ADD" and row.get("origin") == ORIGIN_REGISTRATION
+
+
+def sale_share(base_qty: float, sold_qty: float) -> float:
+    """그날 매도 손익 중 r_t 에 넣을 비율 — 매도 수량이 그날 기준 수량(분모에 든 주식)을 넘으면
+    넘는 몫은 뺀다 (모듈 docstring '같은 날 매도의 상한'). 1DAY 카드(`price_series.portfolio_daily_change`)
+    도 이 함수를 쓴다 — 두 계산이 같은 규칙이어야 카드 = 장부다."""
+    if sold_qty <= _DUST:
+        return 0.0
+    if base_qty >= sold_qty - _DUST:
+        return 1.0
+    return max(0.0, base_qty) / sold_qty
 
 
 @dataclass
@@ -151,6 +177,7 @@ TRADED_FALLBACK_REASONS = {
     "unavailable": "체결가 이력을 받지 못했다",
     "empty": "출처에 체결가 이력이 없다",
     "split_mismatch": "수정 종가와 체결가 이력의 분할 반영이 어긋난다",
+    "no_overlap": "체결가 이력이 장부 기간의 수정 종가와 겹치는 날이 없다",
 }
 
 
@@ -174,7 +201,11 @@ def to_traded_prices(frame: "pd.DataFrame | None", raw: "dict | None",
       · 수정 종가가 없는 행(첫 관측 전)은 그대로 비어 있다 — 곡선이 시작하는 날을 바꾸지 않는다.
     못 바꾸는 경우 그 종목은 수정 종가 그대로 두고 이유를 돌려준다 (`TRADED_FALLBACK_REASONS`):
       unavailable 출처 실패 · empty 이력 없음 · split_mismatch 두 출처의 분할 반영이 다르다 (섞으면
-      보유 하나가 −90% 로 보인다 — 같은 날 값이 분할 비율만큼 갈린다).
+      보유 하나가 −90% 로 보인다 — 같은 날 값이 분할 비율만큼 갈린다) · no_overlap 체결가 이력이
+      있지만 마지막 행 앞의 수정 종가와 같은 날이 하루도 없다 (출처가 다른 기간만 줬다). 이때 F 를 잴
+      관측이 없어 예전에는 F = 1 로 메워 **수정 종가를 그대로 쓰면서 '체결가' 라고 말했다** (§2.3) —
+      값은 그대로(수정 종가)이고 이유만 알린다. 마지막 행 앞에 수정 종가가 없는 종목(오늘 처음 생긴
+      열)은 바꿀 것이 없어 이유도 없다.
     """
     if frame is None or frame.empty:
         return (frame if frame is not None else pd.DataFrame()), {}
@@ -197,6 +228,14 @@ def to_traded_prices(frame: "pd.DataFrame | None", raw: "dict | None",
         rv = pd.to_numeric(s, errors="coerce").reindex(days).to_numpy(dtype=float)
         ok = np.isfinite(a) & (a > 0) & np.isfinite(rv) & (rv > 0)
         ok[-1] = False                                    # 마지막 행은 그대로 (F = 1)
+        if not ok.any() and (np.isfinite(a[:-1]) & (a[:-1] > 0)).any():
+            fallback[t] = "no_overlap"
+            # 경고는 호출자(`routers/portfolio._traded_basis`)가 이유와 함께 10분에 한 번 남긴다 —
+            # 여기는 진단용 날짜 범위만.
+            logger.info("체결가 이력이 장부 기간과 겹치지 않는다 — %s 는 수정 종가로 남긴다 "
+                        "(체결가 %d개 %s~%s · 장부 %s~%s)", t, len(s),
+                        s.index.min(), s.index.max(), days[0].date(), days[-1].date())
+            continue
         f = np.full(n, np.nan)
         f[ok] = a[ok] / rv[ok]
         # 분할 판정은 수정 종가의 **실제 관측**에서만 — ffill 로 복제된 칸은 묵은 값이라 F 가 틀어진다.
@@ -275,10 +314,14 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
     markers: list[dict] = []
 
     def _apply(r: dict, point: "int | None", p_now: "float | None", flows: "list | None",
-               tf: "dict | None" = None, act: "set | None" = None) -> None:
+               tf: "dict | None" = None, act: "set | None" = None,
+               base: "dict | None" = None, sales: "dict | None" = None) -> None:
         """사건 하나를 상태에 반영하고 (체결이면) 그날 r_t 의 조각을 `flows` 에 더한다.
         flows = [분자, 분모]. `tf` 는 같은 조각의 종목 몫 {종목: [분자, 분모]}, `act` 는 그날 r_t 에
-        참여한 종목 (체결 매수). 표식은 체결·보유 등록만 (✎ 정정·UPDATE 는 표식이 없다)."""
+        참여한 종목 (체결 매수). 표식은 체결·보유 등록만 (✎ 정정·UPDATE 는 표식이 없다).
+        `base` 는 그날 r_t 의 기준 수량 {종목: 수량} (체결 매수가 늘린다), `sales` 는 그날 매도
+        {종목: [수량, Σ 수량 × (매도단가 − P_D)]} — 매도 몫은 하루 사건이 끝난 뒤 기준 수량까지만
+        `flows` 에 넣는다 (모듈 docstring '같은 날 매도의 상한')."""
         t, typ, q = r["ticker"], r["type"], float(r["q"] or 0)
         price = r["price"]
         p = float(price) if price is not None else 0.0
@@ -296,6 +339,8 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
                     f = tf.setdefault(t, [0.0, 0.0])
                     f[0] += q * (p_now - p)
                     f[1] += q * p
+                if base is not None:
+                    base[t] = base.get(t, 0.0) + q
             pos.cost += q * p
             pos.qty += q
             if pos.qty <= _DUST:
@@ -310,9 +355,14 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
                 realized = (p - avg) * sold
                 realized_pct = (p / avg - 1) * 100 if avg > 0 else None
             if flows is not None and p_now is not None and sold > 0 and price is not None:
-                flows[0] += sold * (p - p_now)
-                if tf is not None:
-                    tf.setdefault(t, [0.0, 0.0])[0] += sold * (p - p_now)
+                if sales is not None:
+                    sl = sales.setdefault(t, [0.0, 0.0])
+                    sl[0] += sold
+                    sl[1] += sold * (p - p_now)
+                else:
+                    flows[0] += sold * (p - p_now)
+                    if tf is not None:
+                        tf.setdefault(t, [0.0, 0.0])[0] += sold * (p - p_now)
             if q >= held - _DUST:
                 pos.qty, pos.cost = 0.0, 0.0
             else:
@@ -364,6 +414,8 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
             flows = [0.0, 0.0]
             tf: dict = {}
             act: set = set()
+            base: dict = {}             # 그날 r_t 의 기준 수량 — 분모에 든 주식 (같은 날 매도의 상한)
+            sales: dict = {}
             # 전 세션 마감 보유분의 가격 변화 (그날 사건 전 수량, 시세가 양쪽에 있는 종목만)
             for t, pos_ in positions.items():
                 if pos_.qty <= _DUST:
@@ -375,9 +427,16 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
                         flows[0] += pos_.qty * (float(p1) - float(p0))
                         flows[1] += pos_.qty * float(p0)
                         tf[t] = [pos_.qty * (float(p1) - float(p0)), pos_.qty * float(p0)]
+                        base[t] = pos_.qty
             for r in by_pos.get(i, []):
                 p1 = px[i, col[r["ticker"]]]
-                _apply(r, i, float(p1) if _finite_pos(p1) else None, flows, tf, act)
+                _apply(r, i, float(p1) if _finite_pos(p1) else None, flows, tf, act, base, sales)
+            for t, (sold_q, sold_pnl) in sales.items():
+                k = sale_share(base.get(t, 0.0), sold_q)
+                if k <= 0:
+                    continue
+                flows[0] += sold_pnl * k
+                tf.setdefault(t, [0.0, 0.0])[0] += sold_pnl * k
             if i == n - 1:
                 # 마지막 행보다 늦은 사건 — 다음 세션 몫. r_t 에는 넣지 않고 지금 보유(마지막 점)에만.
                 for r in by_pos.get(n, []):
