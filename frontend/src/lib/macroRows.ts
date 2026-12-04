@@ -94,7 +94,7 @@ const KR_ROWS: Spec[] = [
 
 /** 출처 표식 → 시장. 서버가 `market` 을 싣기 전의 응답은 `source` 로 가른다. */
 const SOURCE_MARKET: Record<string, Market> = {
-  'FRED': 'US', 'fallback': 'US', 'ECOS+FRED': 'KR', 'unavailable': 'KR',
+  'FRED': 'US', 'fallback': 'US', 'ECOS': 'KR', 'ECOS+FRED': 'KR', 'unavailable': 'KR',
 }
 
 /**
@@ -132,7 +132,7 @@ export function macroRows(data: MacroData | null | undefined, market: Market): M
 
 /** 출처 표기 — 시장마다 다르다. 한국 환율은 야후에서 온다 (services/korea_macro.py). */
 export function macroSourceLabel(market: Market): string {
-  return market === 'KR' ? '한국은행 ECOS · FRED · Yahoo(환율)' : 'FRED'
+  return market === 'KR' ? '한국은행 ECOS · Yahoo(환율)' : 'FRED'
 }
 
 /** 빠진 지표 안내. 다 있으면 null. 라벨로 적는다 — 서버 키('bamlh0a0hym2')는 사람이 못 읽는다. */

@@ -308,7 +308,7 @@ export interface SectorData {
   change_6m_pct?: number
 }
 
-/** `/api/market/macro` — **시장마다 키가 다르다** (US: FRED, KR: 한국은행 ECOS + FRED).
+/** `/api/market/macro` — **시장마다 키가 다르다** (US: FRED, KR: 한국은행 ECOS — 실업률은 실패 시 FRED 대체).
  *  화면은 `lib/macroRows.ts` 가 시장별 행으로 바꿔 그린다. 한국 화면이 미국 키를 읽어
  *  전부 '—' 였다 (QA 2026-11-30). */
 export interface MacroData {
@@ -336,7 +336,7 @@ export interface MacroData {
   as_of?: Record<string, string | null>
   /** 읽지 못한 지표의 키 (미국만). 비어 있으면 전부 실측이다. */
   missing?: string[]
-  /** 'FRED' · 'fallback'(미국 전부 실패) · 'ECOS+FRED' · 'unavailable'(한국 전부 실패) */
+  /** 'FRED' · 'fallback'(미국 전부 실패) · 'ECOS' · 'ECOS+FRED'(한국 실업률만 FRED 대체) · 'unavailable'(한국 전부 실패) */
   source?: string
   /** 이 응답의 시장 (routers/market.py). 화면 시장과 다르면 그리지 않는다. */
   market?: 'US' | 'KR'

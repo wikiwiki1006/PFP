@@ -5,9 +5,9 @@ services/korea_macro.py
 
 미국은 FRED 하나로 끝나지만 한국은 출처를 섞어야 한다.
 
-  · 기준금리·소비자물가·국고채  → 한국은행 ECOS (최신치가 당월/전일까지 온다)
-  · 실업률                    → FRED (ECOS 는 고용 통계 항목 코드가 복잡하고,
-                                FRED 시리즈가 같은 값을 더 단순하게 준다)
+  · 기준금리·소비자물가·국고채·실업률 → 한국은행 ECOS (최신치가 당월/전일까지 온다)
+  · 실업률 대체                → FRED (ECOS 가 실패했을 때만. OECD 경유라 두 달 늦다 —
+                                2026-12-04 운영자 결정으로 ECOS 를 먼저 쓴다)
   · 환율                      → yfinance USDKRW=X (실시간에 가깝다)
 
 한 지표가 실패해도 나머지는 살린다. 거시지표는 리포트의 배경 설명이라,
@@ -39,6 +39,10 @@ _BASE_RATE = ("722Y001", "M", "0101000")   # 한국은행 기준금리
 _CPI       = ("901Y009", "M", "0")         # 소비자물가지수 총지수
 _Y3        = ("817Y002", "D", "010200000") # 국고채 3년
 _Y10       = ("817Y002", "D", "010210000") # 국고채 10년
+# 경제활동인구(901Y027) · 실업률(I61BC) · 계절조정(I28B). 통계청 발표 다음 날쯤 ECOS 에 들어온다.
+# 계절조정 계열을 쓰는 이유: 옛 출처 FRED LRHUTTTTKRM156S 와 같은 계열이라 값이 이어진다
+# (실측 2026-12-04: 2026-09 둘 다 2.6). 원계열은 달마다 계절 요인으로 출렁여 지표 카드에 맞지 않는다.
+_UNEMP     = ("901Y027", "M", "I61BC/I28B")
 
 
 def _redact_ecos(text) -> str:
@@ -108,7 +112,8 @@ def _yoy_percent(series: list[tuple[str, float]]) -> Optional[float]:
 
 
 def _fred_unemployment() -> tuple[Optional[float], Optional[str]]:
-    """한국 실업률 (값, 기준 월 'YYYY-MM'). ECOS 대신 FRED 를 쓰는 이유는 모듈 상단 설명 참고."""
+    """한국 실업률 대체 출처 (값, 기준 월 'YYYY-MM'). ECOS 실업률을 못 받았을 때만 쓴다 —
+    OECD 경유라 ECOS 보다 두 달쯤 늦지만, 기준 월이 같이 나가므로 늦은 값임이 화면에 드러난다."""
     try:
         import pandas_datareader.data as web
         df = web.DataReader("LRHUTTTTKRM156S", "fred",
@@ -145,7 +150,13 @@ def get_korea_macro(ttl: int = 3600) -> dict[str, Any]:
         base_series = _ecos_series(*_BASE_RATE)
         y3_series, y10_series = _ecos_series(*_Y3), _ecos_series(*_Y10)
         y3, y10 = _last(y3_series), _last(y10_series)
-        unemployment, unemployment_as_of = _fred_unemployment()
+        unemp_series = _ecos_series(*_UNEMP, months_back=6)
+        unemployment, unemployment_as_of = _last(unemp_series), _ecos_as_of(unemp_series)
+        unemp_source = "ECOS"
+        if unemployment is None:
+            logger.warning("ECOS 한국 실업률 없음 — FRED(두 달 늦음)로 대체한다")
+            unemployment, unemployment_as_of = _fred_unemployment()
+            unemp_source = "FRED"
         usdkrw, usdkrw_as_of = _usdkrw()
 
         out: dict[str, Any] = {
@@ -176,12 +187,14 @@ def get_korea_macro(ttl: int = 3600) -> dict[str, Any]:
             "usdkrw":       usdkrw_as_of,
         }
         out["as_of"] = {k: (v if out.get(k) is not None else None) for k, v in as_of.items()}
-        out["source"] = "ECOS+FRED"
+        # 실업률까지 ECOS 면 'ECOS', FRED 대체를 썼으면 'ECOS+FRED' (화면 출처 표기가 이걸 읽는다).
+        out["source"] = "ECOS" if unemp_source == "ECOS" else "ECOS+FRED"
         return out
 
     # v2: 응답에 `as_of`(지표별 기준 시점)가 붙었다 — v1 행에는 없다.
+    # v3: 실업률 출처 FRED → ECOS (2026-12-04) — v2 행에는 두 달 늦은 FRED 값이 있다.
     out = shared_cache.get_or_fetch(
-        "korea_macro:v2:KR", _fetch, ttl=ttl, neg_ttl=120,
+        "korea_macro:v3:KR", _fetch, ttl=ttl, neg_ttl=120,
         # 일부 지표가 비었으면 10분만 둔다 — 빈칸이 한 시간 동안 박히지 않게.
         ttl_of=lambda v: ttl if all(v.get(k) is not None for k in _FIELDS) else min(ttl, 600),
         label="한국 거시지표")
