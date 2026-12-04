@@ -21,11 +21,12 @@ import { useIsMobile } from '@/lib/useIsMobile'
 import { useMarket } from '@/lib/useMarket'
 import { useTickerNames, tickerName } from '@/lib/useTickerNames'
 import {
-  pickOnEnter, moveHighlight, selectionLabel, resolveTickerInput, type Suggestion,
+  pickOnEnter, moveHighlight, selectionLabel, resolveTickerInput, looksLikeTicker, notFoundMessage,
+  type Suggestion,
 } from '@/lib/suggestions'
 import SuggestionList from './SuggestionList'
 import TradingViewChart from './TradingViewChart'
-import { tradingViewSymbol,
+import { tradingViewSymbol, priceMarketOf,
          MA_PERIODS, NO_OVERLAYS, type ChartOverlays, type MaPeriod } from '@/lib/chartProvider'
 import { formatUnitPrice, priceUnitOf } from '@/lib/priceAxis'
 import { toKoSector, toKoIndustry } from '@/lib/sectors'
@@ -384,6 +385,9 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
   const market = useMarket()
   const names = useTickerNames()
   const [ticker,   setTicker]   = useState(initialTicker || '')
+  // 이 종목 **시장의** 이름 사전 — 화면 사전(names)은 화면 시장 것이라, 미국 화면에서 연 한국 종목의
+  // 한글 이름이 없다 (영문 'Samsung Electronics Co., Ltd.' 가 보였다, 점검 2026-12-04).
+  const homeNames = useTickerNames(priceMarketOf(ticker))
   // 검색칸에 사용자가 **친** 글자. null 이면 아직 안 쳤다는 뜻이고, 칸에는 지금
   // 보고 있는 종목을 보여 준다(한국은 이름). 칸에 티커 문자열을 넣어 두면
   // 한국 종목을 열었을 때 '005930.KS' 가 그대로 보인다 — 이름 사전은 비동기로
@@ -401,14 +405,18 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
   const [suggests, setSuggests] = useState<Suggestion[]>([])
   const [showSug,  setShowSug]  = useState(false)
   const [sugIdx,   setSugIdx]   = useState(-1)
+  // Enter 가 아무 종목도 못 찾았을 때 목록 자리의 안내 — 친 이름을 티커로 열면 빈 화면이다.
+  const [sugNotice, setSugNotice] = useState<string | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const sugTimer  = useRef<ReturnType<typeof setTimeout> | null>(null)   // 자동완성 디바운스
-  const shownQuery = query ?? selectionLabel(market, ticker, tickerName(ticker, names))
+  // 칸의 글자는 **종목의 시장**으로 정한다 — 미국 화면에서 연 삼성전자도 '삼성전자' (화면 시장이 아니라).
+  const shownQuery = query ?? selectionLabel(priceMarketOf(ticker), ticker,
+                                            tickerName(ticker, homeNames) || tickerName(ticker, names))
   // 한국 화면의 이름: 이름 사전(한글) → 지수 사전(^KS11 → 코스피) → 야후 이름 → 티커.
   // 지수는 이름 사전에 없어 야후 영문명 "KOSPI Composite Index" 가 제목이 됐다.
   const krName = (t: string, infoName?: string | null) => {
     const idx = indexDisplayName(t)
-    return tickerName(t, names) || (idx !== t ? idx : '') || infoName || t
+    return tickerName(t, homeNames) || tickerName(t, names) || (idx !== t ? idx : '') || infoName || t
   }
   // null 이면 lightweight-charts (한국 종목·지수·암호화폐 등). 세 번째 경로는 없다 — lib/chartProvider.ts.
   const tvSymbol = data ? tradingViewSymbol(data.ticker) : null
@@ -473,18 +481,20 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
     resolveSeq.current++          // 해석 중이던 옛 입력은 버린다
     setQuery(v)
     setSugIdx(-1)
+    setSugNotice(null)
     if (sugTimer.current) clearTimeout(sugTimer.current)
     if (!v.trim()) { setSuggests([]); return }
     sugTimer.current = setTimeout(async () => {
-      // 종목 상세는 지수도 연다 ('코스피' → ^KS11).
-      try { setSuggests(await searchTickers(v, { indices: true })) } catch { setSuggests([]) }
+      // 종목 상세는 지수도 연다 ('코스피' → ^KS11). 보기만 하는 자리라 다른 시장 종목도 찾는다
+      // (미국 화면에서 '삼성전자' — api searchTickers crossMarket).
+      try { setSuggests(await searchTickers(v, { indices: true, crossMarket: true })) } catch { setSuggests([]) }
     }, 250)
   }
 
   const selectSuggest = (s: Suggestion) => {
     // 칸은 비워 두지 않고 고른 종목을 보여 준다 — query 를 null 로 돌리면
     // shownQuery 가 그 종목의 이름(한국)/티커(미국)를 그린다.
-    setQuery(null); setTicker(s.ticker); setSuggests([]); setShowSug(false); setSugIdx(-1)
+    setQuery(null); setTicker(s.ticker); setSuggests([]); setShowSug(false); setSugIdx(-1); setSugNotice(null)
   }
 
   /** Enter 와 검색 버튼이 같이 쓴다. 목록이 보이면 목록에서 고른다 —
@@ -501,9 +511,12 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
     if (!typed.trim()) return
     const my = ++resolveSeq.current
     if (sugTimer.current) clearTimeout(sugTimer.current)
-    const r = await resolveTickerInput(typed, names, suggests, q => searchTickers(q, { indices: true }))
+    const r = await resolveTickerInput(typed, names, suggests, q => searchTickers(q, { indices: true, crossMarket: true }))
     if (my !== resolveSeq.current || !r) return
-    if (r.kind === 'ticker') selectSuggest({ ticker: r.ticker, name: r.name ?? '' })
+    if (r.kind === 'ticker' && !looksLikeTicker(r.ticker)) {
+      setSuggests([]); setSugNotice(notFoundMessage(typed)); setShowSug(true); setSugIdx(-1)
+      searchRef.current?.focus()
+    } else if (r.kind === 'ticker') selectSuggest({ ticker: r.ticker, name: r.name ?? '' })
     else { setSuggests(r.items); setShowSug(true); setSugIdx(-1); searchRef.current?.focus() }
   }
 
@@ -573,6 +586,7 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
         open={showSug}
         items={suggests}
         highlighted={sugIdx}
+        emptyText={sugNotice}
         onPick={selectSuggest}
         minWidth={isMobile && typeof window !== 'undefined' ? Math.max(220, window.innerWidth - 28) : 220}
         palette={{ bg: C.inputBg, border: C.border, text: C.text, muted: C.muted, hover: C.hover }}
@@ -665,7 +679,12 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
   // 본다: data.info.name 은 야후가 준 영문명("Samsung Electronics Co.,
   // Ltd.")이라 화면의 다른 곳과 이름이 달라진다. 둘 다 없으면 티커.
   // 미국은 티커가 곧 이름이라 티커가 주, 회사명이 보조.
-  const nameEls = data && (market === 'KR' ? (
+  //
+  // 이름·종목 정보의 모양은 **종목의 시장**으로 정한다(§2.4 의 통화와 같은 규칙 — chartProvider.priceMarketOf).
+  // 화면 시장으로 가르던 때는 미국 화면의 삼성전자가 'Samsung Electronics Co., Ltd.', 한국 화면의 AAPL 은
+  // 티커 없이 'Apple Inc.' 로 보였다 (점검 2026-12-04).
+  const dataMarket = data ? priceMarketOf(data.ticker) : market
+  const nameEls = data && (dataMarket === 'KR' ? (
     <span style={{ ...oneLine, color: C.text, fontSize: isMobile ? 16 : 15, fontWeight: 700 }}
           title={krName(data.ticker, data.info.name)}>
       {krName(data.ticker, data.info.name)}
@@ -904,12 +923,13 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                   </div>
                   {[
                     // 한국은 코드 줄을 빼고 이름만 둔다 (제목과 같은 사전 이름).
-                    ...(market === 'KR' ? [] : [['티커', data.ticker]]),
-                    ['종목명',      market === 'KR' ? krName(data.ticker, data.info.name) : data.info.name],
+                    ...(dataMarket === 'KR' ? [] : [['티커', data.ticker]]),
+                    ['종목명',      dataMarket === 'KR' ? krName(data.ticker, data.info.name) : data.info.name],
                     // 섹터는 두 시장 모두 한글 — 페어는 "기술", 여기는 "Technology" 였다 (Q-15).
                     ['섹터',        toKoSector(data.info.sector) || data.info.sector],
-                    // 한국 화면은 한글 산업명이 있으면 그것을 (QA 2026-11-30 — 'Consumer Electronics').
-                    ['산업',        market === 'KR' ? (toKoIndustry(data.info.industry) || data.info.industry) : data.info.industry],
+                    // 산업도 두 시장 모두 한글 이름이 있으면 그것을 (QA 2026-11-30 — 'Consumer Electronics').
+                    // 사전에 없으면 받은 영문 그대로 — 지어내지 않는다 (lib/sectors toKoIndustry).
+                    ['산업',        toKoIndustry(data.info.industry) || data.info.industry],
                     ['시가총액',    data.info.market_cap],
                     ['P/E',         data.info.pe != null ? fn(data.info.pe, 1) : 'N/A'],
                     ['배당수익률',  data.info.div_yield == null ? 'N/A' : `${fn(data.info.div_yield, 2)}%`],

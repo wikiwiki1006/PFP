@@ -19,7 +19,8 @@ import { checkTickerExists, searchTickers } from '@/api'
 import { useMarket } from './useMarket'
 import { useTickerNames, tickerName } from './useTickerNames'
 import {
-  moveHighlight, pickOnEnter, resolveTickerInput, selectionLabel, type Suggestion,
+  looksLikeTicker, moveHighlight, notFoundMessage, pickOnEnter, resolveTickerInput, selectionLabel,
+  type Suggestion,
 } from './suggestions'
 
 interface Options {
@@ -29,9 +30,12 @@ interface Options {
   clearOnChoose?: boolean
   /** 지수(코스피 → ^KS11)도 찾을지 — 국면 칸만 켠다 (기본: 종목만). */
   indices?: boolean
+  /** 다른 시장의 종목도 찾을지 — **보기만 하는 칸**(상단 검색)만 켠다. 담는 칸은 끈다 (§2.1,
+   *  api `searchTickers`). 켜면 Enter 가 아무것도 못 찾은 이름을 티커로 열지 않고 안내를 보인다. */
+  crossMarket?: boolean
 }
 
-export function useTickerSearch({ onChoose, clearOnChoose = false, indices = false }: Options) {
+export function useTickerSearch({ onChoose, clearOnChoose = false, indices = false, crossMarket = false }: Options) {
   const market = useMarket()
   const names = useTickerNames()
   const [text, setTextState] = useState('')
@@ -39,6 +43,8 @@ export function useTickerSearch({ onChoose, clearOnChoose = false, indices = fal
   const [open, setOpen] = useState(false)
   const [highlighted, setHighlighted] = useState(-1)
   const [resolving, setResolving] = useState(false)
+  // Enter 가 아무 종목도 찾지 못했을 때 목록 자리에 보이는 안내 (crossMarket 칸만).
+  const [notice, setNotice] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   // 늦게 온 응답이 새 입력의 목록을 덮지 않게 — 요청마다 번호를 올리고 마지막 것만 받는다.
@@ -52,13 +58,13 @@ export function useTickerSearch({ onChoose, clearOnChoose = false, indices = fal
   // 시장을 바꾸면 이전 시장의 제안을 버린다 (§2.1 — 한국 화면에 미국 종목 목록이 남지 않게).
   useEffect(() => {
     seq.current++
-    setItems([]); setOpen(false); setHighlighted(-1)
+    setItems([]); setOpen(false); setHighlighted(-1); setNotice(null)
   }, [market])
 
   const setText = useCallback((v: string) => {
     seq.current++; resolveSeq.current++; setResolving(false)
     if (timer.current) clearTimeout(timer.current)
-    setTextState(v); setItems([]); setHighlighted(-1)
+    setTextState(v); setItems([]); setHighlighted(-1); setNotice(null)
   }, [])
 
   const choose = useCallback((ticker: string, name?: string) => {
@@ -66,18 +72,18 @@ export function useTickerSearch({ onChoose, clearOnChoose = false, indices = fal
     if (timer.current) clearTimeout(timer.current)
     const label = selectionLabel(market, ticker, name || tickerName(ticker, names))
     setTextState(clearOnChoose ? '' : label)
-    setItems([]); setOpen(false); setHighlighted(-1)
+    setItems([]); setOpen(false); setHighlighted(-1); setNotice(null)
     onChoose(ticker, label)
   }, [market, names, clearOnChoose, onChoose])
 
   const onChange = (v: string) => {
     if (resolving) { resolveSeq.current++; setResolving(false) }
-    setTextState(v); setOpen(true); setHighlighted(-1)
+    setTextState(v); setOpen(true); setHighlighted(-1); setNotice(null)
     if (timer.current) clearTimeout(timer.current)
     const my = ++seq.current
     if (!v.trim()) { setItems([]); return }
     timer.current = setTimeout(() => {
-      searchTickers(v, { indices })
+      searchTickers(v, { indices, crossMarket })
         .then(r => { if (my === seq.current) setItems(r) })
         .catch(() => { if (my === seq.current) setItems([]) })
     }, 250)
@@ -97,10 +103,14 @@ export function useTickerSearch({ onChoose, clearOnChoose = false, indices = fal
     setResolving(true)
     try {
       // 6자리 코드는 검색에 없어도 서버의 종목 확인으로 .KS/.KQ 를 붙인다 (QA 2026-11-30 '069500').
-      const r = await resolveTickerInput(typed, names, items, q => searchTickers(q, { indices }),
+      const r = await resolveTickerInput(typed, names, items, q => searchTickers(q, { indices, crossMarket }),
                                          checkTickerExists)
       if (my !== resolveSeq.current || !r) return    // 그사이 다시 쳤다 — 옛 입력은 버린다
-      if (r.kind === 'ticker') choose(r.ticker, r.name)
+      if (r.kind === 'ticker' && crossMarket && !looksLikeTicker(r.ticker)) {
+        // 아무것도 못 찾은 이름('삼성전자ㅁ')을 티커로 열면 빈 모달이다 — 안내를 목록 자리에 보인다.
+        setItems([]); setNotice(notFoundMessage(typed)); setOpen(true); setHighlighted(-1)
+        inputRef.current?.focus()
+      } else if (r.kind === 'ticker') choose(r.ticker, r.name)
       else { setItems(r.items); setOpen(true); setHighlighted(-1); inputRef.current?.focus() }
     } finally {
       if (my === resolveSeq.current) setResolving(false)
@@ -143,6 +153,7 @@ export function useTickerSearch({ onChoose, clearOnChoose = false, indices = fal
       open,
       items,
       highlighted,
+      emptyText: notice,
       onPick: (s: Suggestion) => choose(s.ticker, s.name),
     },
   }

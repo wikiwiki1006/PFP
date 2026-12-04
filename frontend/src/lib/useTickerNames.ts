@@ -13,14 +13,18 @@
  */
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/api'
+import type { Market } from './market'
 import { useMarket } from './useMarket'
 
-export function useTickerNames(): Record<string, string> {
-  const market = useMarket()
+/** `forMarket` — 화면 시장이 아닌 **종목의 시장** 사전이 필요할 때 (종목 상세: 미국 화면에서 연 삼성전자).
+ *  주지 않으면 화면 시장. 키가 시장별이라 한국 화면의 사전과 같은 캐시를 쓴다. */
+export function useTickerNames(forMarket?: Market): Record<string, string> {
+  const screen = useMarket()
+  const market = forMarket ?? screen
   const q = useQuery({
     queryKey: ['ticker-names', market],
     queryFn: async () =>
-      (await api.get('/api/market/ticker-names')).data as Record<string, string>,
+      (await api.get('/api/market/ticker-names', { params: { market } })).data as Record<string, string>,
     // 상장사 이름은 거의 변하지 않는다. 하루 캐시로 충분하다.
     staleTime: 86_400_000,
     gcTime: 86_400_000,

@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { getIdToken } from '@/lib/firebase'
-import { getMarket } from '@/lib/market'
+import { getMarket, type Market } from '@/lib/market'
+import { mergeCrossMarket, type Suggestion } from '@/lib/suggestions'
 import type {
   PortfolioMetrics, EquityCurve, PeriodReturns, PeriodInterval, HoldingsMap, HoldingDetail, HoldingDeletePreview,
   SectorWeights, Trade, TradeForm, MarketSnapshot, SectorData,
@@ -143,13 +144,26 @@ export const getTickerPrice = async (ticker: string): Promise<{
 export const getCloseOn = async (ticker: string, date: string): Promise<CloseOnAnswer> =>
   (await api.get('/api/portfolio/close-on', { params: { ticker, date } })).data
 
-/** `indices` — 지수(코스피 → ^KS11)도 찾는다. 국면·종목 상세 칸만 켠다 (포트폴리오·최적화 칸은 지수를 못 담는다). */
+/** `indices` — 지수(코스피 → ^KS11)도 찾는다. 국면·종목 상세 칸만 켠다 (포트폴리오·최적화 칸은 지수를 못 담는다).
+ *  `crossMarket` — 다른 시장의 결과도 `market` 표시를 달아 섞는다 (lib/suggestions `mergeCrossMarket`).
+ *  **보기만 하는 자리**(상단 검색·종목 상세)만 켠다 — 담는 칸에 켜면 한 포트폴리오에 두 시장이 섞인다 (§2.1). */
 export const searchTickers = async (
-  q: string, opts?: { indices?: boolean },
-): Promise<{ ticker: string; name: string }[]> =>
-  (await api.get('/api/portfolio/ticker-search', {
-    params: { q, limit: 5, ...(opts?.indices ? { indices: true } : {}) },
-  })).data
+  q: string, opts?: { indices?: boolean; crossMarket?: boolean },
+): Promise<Suggestion[]> => {
+  const one = async (market?: Market): Promise<Suggestion[]> =>
+    (await api.get('/api/portfolio/ticker-search', {
+      params: { q, limit: 5, ...(opts?.indices ? { indices: true } : {}), ...(market ? { market } : {}) },
+    })).data
+  if (!opts?.crossMarket) return one()
+  const here = getMarket()
+  const other: Market = here === 'KR' ? 'US' : 'KR'
+  // 화면 시장의 실패는 그대로 올린다(예전과 같다). 다른 시장은 덤이라 실패하면 빈 목록 — 로그로 남긴다.
+  const [mine, theirs] = await Promise.all([
+    one(here),
+    one(other).catch((e) => { console.warn('다른 시장 종목 검색 실패 — 화면 시장 결과만 보인다', e); return [] }),
+  ])
+  return mergeCrossMarket(q, mine, theirs, other, 5)
+}
 
 /** 티커가 실제 시장에 존재하는지 확인. 로그인 불필요. */
 export const checkTickerExists = async (ticker: string): Promise<{ ticker: string; exists: boolean; name: string | null }> =>

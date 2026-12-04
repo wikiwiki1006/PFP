@@ -328,8 +328,15 @@ def _no_kr_etf_listing_fetch_by_default(monkeypatch):
     def _offline():
         raise RuntimeError("tests: 한국 ETF 목록은 받지 않는다 (conftest)")
     monkeypatch.setattr(ku, "fetch_etf_etn_from_naver", _offline)
+    # 검색 정렬의 시총 순위 예비(`search_rank` — 스캔 유니버스가 비면 네이버 시총 순위, 2026-12-04)도
+    # 같다. 유니버스를 빈 대역으로 둔 검색 테스트가 그 길로 m.stock.naver.com 에 나가려 한다. 그 경로를
+    # 재는 테스트(test_korea_search_rank_fallback.py)는 원래 함수를 import 시점에 잡아 둔다.
+    def _offline_rank():
+        raise RuntimeError("tests: 한국 시총 순위는 받지 않는다 (conftest)")
+    monkeypatch.setattr(ku, "_fetch_cap_rank", _offline_rank)
     from backend.services import shared_cache as sc
     sc.forget(ku._ETF_KEY)
+    sc.forget(ku._CAP_RANK_KEY)
     ku.clear_memory_cache()
 
 

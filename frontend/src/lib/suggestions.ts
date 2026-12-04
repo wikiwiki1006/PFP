@@ -17,6 +17,60 @@ import { tickerName } from './tickerNames.ts'
 export interface Suggestion {
   ticker: string
   name: string
+  /** 화면과 **다른** 시장의 종목일 때만 붙는다 (`mergeCrossMarket`) — 목록이 시장 표시를 단다. */
+  market?: 'US' | 'KR'
+}
+
+/** 한글이 들어 있는가 — 한국 종목명 검색어. */
+const HANGUL = /[ㄱ-ㆎ가-힣]/
+
+/**
+ * 조회용 검색(상단 검색 · 종목 상세)에서 두 시장의 결과를 한 목록으로 (점검 2026-12-04).
+ *
+ * 미국 화면에서 '삼성전자' 를 치면 미국 목록만 찾아 제안이 0개였고, Enter 는 '삼성전자' 를 티커로
+ * 열어 빈 모달("삼성전자 데이터 없음")이었다. 종목을 **보는** 자리는 시장을 가를 이유가 없다 —
+ * 가격도 화면이 아니라 티커의 통화로 그린다 (§2.4). 그래서 다른 시장의 결과를 `market` 표시를 달아
+ * 뒤에 붙이고, 한글 검색어면 한국 결과를 앞에 둔다(한글 이름은 한국 종목의 이름이다).
+ *
+ * **담는 자리(거래 입력·설정 마법사·최적화)는 이 함수를 쓰지 않는다** — 한 포트폴리오에 두 시장이
+ * 섞이면 평가액이 단위 없이 더해진다 (§2.1). 같은 티커는 한 줄로 접는다(먼저 온 것).
+ */
+export function mergeCrossMarket(
+  query: string,
+  mine: readonly Suggestion[],
+  theirs: readonly Suggestion[],
+  otherMarket: 'US' | 'KR',
+  limit: number = 5,
+): Suggestion[] {
+  const tagged = theirs.map(s => ({ ...s, market: otherMarket }))
+  const ordered = otherMarket === 'KR' && HANGUL.test(query) ? [...tagged, ...mine] : [...mine, ...tagged]
+  const seen = new Set<string>()
+  const out: Suggestion[] = []
+  for (const s of ordered) {
+    const k = norm(s.ticker)
+    if (!k || seen.has(k)) continue
+    seen.add(k)
+    out.push(s)
+    if (out.length >= limit) break
+  }
+  return out
+}
+
+/**
+ * 티커 모양인가 — 영문·숫자와 `. - = ^` 만 (`AAPL` `BRK-B` `005930.KS` `^KS11` `CL=F`).
+ *
+ * `resolveTickerInput` 은 아무것도 못 찾으면 친 글자를 대문자 티커로 돌려준다(목록 밖 심볼·지수를
+ * 열 수 있게). 한글 이름이나 띄어쓴 말은 티커일 수 없다 — 그걸 그대로 열면 빈 모달("삼성전자 데이터
+ * 없음")이다. 조회 자리는 이 함수로 거르고 '찾지 못했다' 안내를 보인다.
+ */
+export function looksLikeTicker(s: string): boolean {
+  const t = (s ?? '').trim()
+  return t.length > 0 && t.length <= 20 && /^\^?[A-Z0-9][A-Z0-9.\-=]*$/i.test(t)
+}
+
+/** 조회 검색이 아무 종목도 찾지 못했을 때의 안내 (상단 검색 · 종목 상세). */
+export function notFoundMessage(typed: string): string {
+  return `'${typed.trim()}' 에 맞는 종목을 찾지 못했습니다 — 티커(예: AAPL)나 종목명(예: 삼성전자)으로 검색하세요`
 }
 
 /** 비교용 정규화 — 앞뒤 공백·대소문자·유니코드 조합형 차이를 지운다. */

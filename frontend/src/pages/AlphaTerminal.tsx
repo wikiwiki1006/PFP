@@ -3370,7 +3370,7 @@ export default function AlphaTerminal() {
   // 펼쳐 고르게 한다. 예전에는 한국 목록이 오기 전에 Enter 를 치면 친 글자("삼성",
   // "000660")를 그대로 티커로 열어 모달이 "데이터 없음" 을 띄웠다.
   const openTickerModal = useCallback((ticker: string) => setTickerModal(ticker), [])
-  const topSearch = useTickerSearch({ onChoose: openTickerModal, clearOnChoose: true })
+  const topSearch = useTickerSearch({ onChoose: openTickerModal, clearOnChoose: true, crossMarket: true })
 
   // 핵심 지표: 60초 주기 (30초는 너무 자주 백엔드 호출)
   // 개인 데이터 쿼리 — 비로그인이면 서버를 부르지 않고(어차피 401) 예시 데이터를
