@@ -198,15 +198,25 @@ def market_regime(
         for r in ["Bull", "Sideways", "Bear"]
     }
 
-    chart_data = [
-        {
-            "date":   date.strftime("%Y-%m-%d"),
-            "price":  round(float(price_window.loc[date]), 2),
-            "regime": regime,
-        }
-        for date, regime in rl_window.items()
-        if date in price_window.index
-    ]
+    # 날짜마다 `.loc` 로 찾지 않고 사전으로 — 같은 값이다 (종가 인덱스는 날짜당 한 행. 아니면 예전 방식).
+    # 5년이면 1,200점에 40ms 가 들었다 (2026-12-04 실측).
+    if price_window.index.is_unique:
+        _pw = dict(zip(price_window.index, price_window.to_numpy(dtype=float).tolist()))
+        chart_data = [
+            {"date": date.strftime("%Y-%m-%d"), "price": round(_pw[date], 2), "regime": regime}
+            for date, regime in rl_window.items()
+            if date in _pw
+        ]
+    else:
+        chart_data = [
+            {
+                "date":   date.strftime("%Y-%m-%d"),
+                "price":  round(float(price_window.loc[date]), 2),
+                "regime": regime,
+            }
+            for date, regime in rl_window.items()
+            if date in price_window.index
+        ]
 
     # 실제로 그린 구간의 첫날과, 그 구간이 요청 기간(`years`)보다 짧은가. 화면은 '5년 기간 내 비율'
     # 이라고 적었는데 한국 종목은 DB 에 2년 남짓만 있어 2024-10-08 부터의 비율이었다 (QA 2026-11-30).
@@ -242,6 +252,20 @@ def market_regime(
     _behind = data_freshness(ticker, data_as_of)["behind"] is True
     _cache_put(_ck, _payload, max_age=_BEHIND_FRAME_MAX_AGE if _behind else None)
     return _stamp(_payload)
+
+
+def _drop_funds(tickers: list[str]) -> list[str]:
+    """ETF·ETN·리츠·펀드를 뺀 목록 (순서 유지) — `korea_universe.is_fund` 를 종목마다 부른 것과 같은 결과.
+
+    판정 표(`_fund_lookup` — 캐시 세 칸)를 **한 번만** 읽는다. 종목마다 `is_fund` 를 부르면 그때마다 표를
+    읽었고, 칸 하나가 캐시에 없으면(비어 있는 사전은 메모리에 남지 않는다) 매번 DB 를 다녀왔다 — 한국 매매신호
+    목록 20종목에 6초 (2026-12-04 로컬 실측). `is_fund` 는 한국 접미사가 아닌 티커에 표를 보지 않으므로,
+    한국 종목이 없으면 여기서도 표를 읽지 않는다 (미국 페어가 표를 읽느라 느려지지 않게).
+    """
+    if not any((t or "").upper().strip().endswith((".KS", ".KQ")) for t in tickers):
+        return list(tickers)
+    from backend.services.korea_universe import drop_funds
+    return drop_funds(list(tickers))
 
 
 def _universe_for(market: str) -> list[str]:
@@ -348,6 +372,8 @@ def _pairs_tail_observed(ticker: str, res: dict) -> "bool | None":
     if obs is None:
         logger.warning("페어 차트를 실제 관측치와 맞춰 보지 못했다 (%s) — 기준일 '모름'", ticker)
         return None
+    # 차트 점의 날짜 문자열 → Timestamp 를 한 번만 푼다 (페어 5개 × 약 500점 × 두 종목, 대부분 같은 날짜).
+    parsed: dict = {}
     unknown = False
     for b, pts in charts.items():
         p = pts[-1]
@@ -361,7 +387,7 @@ def _pairs_tail_observed(ticker: str, res: dict) -> "bool | None":
             if ok is None:
                 unknown = True
         for t, field in ((ticker, "a"), (b, "b")):
-            moved = _history_moved(obs, t, pts, field)
+            moved = _history_moved(obs, t, pts, field, parsed)
             if moved is None:
                 unknown = True
             elif moved:
@@ -371,23 +397,50 @@ def _pairs_tail_observed(ticker: str, res: dict) -> "bool | None":
     return None if unknown else True
 
 
-def _history_moved(obs: "pd.DataFrame | None", ticker: str, pts: list, field: str) -> "list | None":
-    """차트 점들의 `field` 값 중 관측 창 안에서 지금 종가와 다른 날들. 관측치가 없으면 None."""
+_PARSE_FAILED = object()
+
+
+def _history_moved(obs: "pd.DataFrame | None", ticker: str, pts: list, field: str,
+                   parsed: "dict | None" = None) -> "list | None":
+    """차트 점들의 `field` 값 중 관측 창 안에서 지금 종가와 다른 날들. 관측치가 없으면 None.
+
+    `parsed` — 날짜 문자열 → Timestamp 메모 (한 결과를 맞춰 보며 여러 번 부를 때 나눠 쓴다). 종가는
+    점마다 `s.loc` 대신 사전으로 찾는다 — 같은 판정이다 (관측치 인덱스가 날짜당 한 행일 때. 아니면 예전
+    방식). 페어 결과 하나를 맞춰 보는 데 계산만 50ms 남짓 들던 부분이다 (2026-12-04 실측).
+    """
     if obs is None or ticker not in obs.columns:
         return None
     s = obs[ticker].dropna()
     if s.empty:
         return None
     first, last = s.index.min(), s.index.max()
+    memo = parsed if parsed is not None else {}
+
+    def _parse(raw):
+        key = raw if isinstance(raw, str) else None
+        if key is not None and key in memo:
+            return memo[key]
+        try:
+            ts = pd.Timestamp(raw)
+        except (TypeError, ValueError):
+            ts = _PARSE_FAILED
+        if key is not None:
+            memo[key] = ts
+        return ts
+
+    by_day = dict(zip(s.index, s.to_numpy().tolist())) if s.index.is_unique else None
     moved = []
     for p in pts:
-        try:
-            ts = pd.Timestamp(p.get("date"))
-        except (TypeError, ValueError):
+        ts = _parse(p.get("date"))
+        if ts is _PARSE_FAILED:
             continue
         if ts < first or ts > last:
             continue
-        if ts not in s.index or not _same_close(s.loc[ts], p.get(field)):
+        if by_day is not None:
+            v = by_day.get(ts, _PARSE_FAILED)
+            if v is _PARSE_FAILED or not _same_close(v, p.get(field)):
+                moved.append(p.get("date"))
+        elif ts not in s.index or not _same_close(s.loc[ts], p.get(field)):
             moved.append(p.get("date"))
     return moved
 
@@ -473,15 +526,18 @@ def signal_scan(top_n: int = Query(default=10, ge=1, le=30),
     # 한국 종목은 코드만 보여 주면 무슨 회사인지 알 수 없다. 미국은 티커가
     # 곧 이름 역할을 하지만 '044490.KQ' 는 아무것도 알려 주지 않는다.
     if market == "KR":
-        from backend.services.korea_universe import is_fund, name_map
+        from backend.services.korea_universe import name_map
         names = name_map()
         # ETF·ETN·리츠·인프라펀드는 목록에 올리지 않는다 (ISSUES Q-13 — 매수 목록에 'TIGER
         # CD금리투자KIS(합성)'·'KODEX 머니마켓액티브'(RSI 100)가 떴다). 유니버스가 이미
         # 거르지만, 그 전에 계산해 둔 스캔 캐시가 다음 수집 주기까지 남는다.
+        # 판정 표는 한 번만 읽는다 (`_drop_funds`) — 종목마다 `is_fund` 를 부르면 표를 20번 읽었고,
+        # 표 한 칸이 캐시에 없으면 그때마다 DB 를 다녀와 한국 목록이 6초 걸렸다 (2026-12-04 로컬 실측).
+        keep = set(_drop_funds([p.get("ticker") or "" for p in long_picks + short_picks]))
         long_picks  = [{**p, "name": names.get(p.get("ticker"), "")} for p in long_picks
-                       if not is_fund(p.get("ticker") or "")]
+                       if (p.get("ticker") or "") in keep]
         short_picks = [{**p, "name": names.get(p.get("ticker"), "")} for p in short_picks
-                       if not is_fund(p.get("ticker") or "")]
+                       if (p.get("ticker") or "") in keep]
 
     # `scores` 는 응답에 싣지 않는다 — 유니버스 전 종목이라 수백 KB 다. 상세 점수는
     # /signal-score 가 종목 하나씩 꺼내 준다.
@@ -969,12 +1025,13 @@ def pairs_auto(
     # 이었다 — 그 종목을 담은 ETF 라 상관이 높은 것은 당연하고 페어 매매의 근거가 안 된다.
     # 유니버스(`get_scan_universe`)가 이미 거르지만, 그 전에 저장된 사전 계산 결과
     # (25시간)가 남아 있을 수 있어 여기서도 본다.
-    from backend.services.korea_universe import is_fund
-
+    # 판정 표는 한 번만 읽는다 (`_drop_funds`) — 종목마다 `is_fund` 를 부르면 그때마다 표를 다시 읽었다
+    # (후보 유니버스 350종목 × 표 · 위 signal_scan 과 같은 이유).
     def _has_fund(res: dict) -> bool:
         tickers = [m.get("ticker") for m in (res.get("matches") or [])]
         tickers.append((res.get("best") or {}).get("ticker"))
-        return any(t and is_fund(t) for t in tickers)
+        tickers = [t for t in tickers if t]
+        return len(_drop_funds(tickers)) != len(tickers)
 
     # 기준일(1위 페어 차트의 마지막 날)과 뒤처짐 — 응답마다 다시 잰다 (ISSUES R-5). 사전 계산
     # 결과(25시간)도 그 시각의 market_prices 로 만든 것이라 막 끝난 세션이 빠져 있을 수 있다.
@@ -1070,7 +1127,7 @@ def pairs_auto(
 
     def _compute():
         universe   = _universe_for(market)
-        pool_all   = [t for t in universe if t != ticker and not is_fund(t)]
+        pool_all   = [t for t in _drop_funds(universe) if t != ticker]
         # 같은 섹터 우선 (ISSUES Q-13). 섹터는 공용 캐시만 읽는다 — 유니버스를 요청 안에서 조회하면
         # 60초 안에 끝나지 않는다. 기준 종목은 모르면 그 자리에서 조회한다 (7일 캐시).
         sectors = pair_sectors([ticker] + pool_all, market)
