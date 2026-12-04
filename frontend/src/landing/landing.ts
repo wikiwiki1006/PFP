@@ -87,7 +87,7 @@ mm.add(DESKTOP_QUERY, () => {
   gsap.from('.panel--hero .line, .panel--hero .lead, .panel--hero .cta-row', {
     y: 36, opacity: 0, duration: 1, ease: 'power3.out', stagger: .1, delay: .1,
   })
-  gsap.from('.scene--hero .device', { y: 70, opacity: 0, rotateY: -14, duration: 1.3, ease: 'power3.out', delay: .35 })
+  gsap.from('.scene--hero .device', { y: 70, opacity: 0, duration: 1.3, ease: 'power3.out', delay: .35 })
 
   document.querySelectorAll<HTMLElement>('[data-scene]').forEach((scene) => {
     const panels = Array.from(scene.querySelectorAll<HTMLElement>('.panel'))
@@ -125,9 +125,8 @@ mm.add(DESKTOP_QUERY, () => {
       const at = i - .4                     // 각 단계는 길이 1 — 앞 0.6 은 읽는 시간, 뒤 0.4 는 넘어가는 시간
       tl.to(panels[i - 1], { autoAlpha: 0, y: -24, duration: .18 }, at)
       tl.fromTo(panels[i], { y: 24 }, { autoAlpha: 1, y: 0, duration: .22 }, at + .18)
-      // 기기: 살짝 돌며 화면이 바뀌고, 모양이 다르면 그 사이 휴대폰 ↔ 노트북으로 변한다
-      tl.to(device, { rotateY: i % 2 ? -9 : 9, rotateX: 3, duration: .2 }, at)
-      tl.to(device, { rotateY: 0, rotateX: 0, duration: .2 }, at + .2)
+      // 기기: 제자리에서 화면이 바뀌고, 모양이 다르면 그 사이 휴대폰 ↔ 노트북으로 변한다.
+      // 예전에는 넘길 때마다 기기를 좌우로 9° 돌렸다 되돌렸는데, 스크롤에 묶여 흔들려 보여 뺐다 (운영자 요청 2026-12-04)
       // 화면은 겹쳐 바뀐다 — 새 화면이 먼저 켜지고 옛 화면이 그 뒤에 꺼져야 빈 화면이 보이지 않는다
       tl.to(shots[i], { opacity: 1, duration: .22 }, at + .06)
       tl.to(shots[i - 1], { opacity: 0, duration: .18 }, at + .14)
@@ -255,8 +254,9 @@ mm.add(MOTION_QUERY, () => {
       })
       tl.fromTo(shots[i], { opacity: 0, yPercent: 9 }, { opacity: 1, yPercent: 0, duration: .55, ease: 'power3.out' }, .1)
       tl.fromTo(shots[i - 1], { opacity: 1 }, { opacity: 0, duration: .3 }, .38)
-      tl.fromTo(device, { rotateY: 0, rotateX: 0 }, { rotateY: i % 2 ? -14 : 14, rotateX: 4, duration: .4 }, 0)
-      tl.to(device, { rotateY: 0, rotateX: 0, duration: .45 }, .45)
+      // 기기는 돌리지 않는다 — 예전 좌우 14° 회전이 스크롤에 묶여 흔들려 보였다 (운영자 요청 2026-12-04).
+      // 빈 구간으로 타임라인 길이(.9)를 그대로 둬 화면이 바뀌는 스크롤 위치는 예전과 같다.
+      tl.to({}, { duration: .9 }, 0)
       const from = formOf(i - 1), to = formOf(i)
       if (from !== to) {
         tl.fromTo(frame, { '--m': m(from) }, { '--m': m(to), duration: .6 }, .05)
