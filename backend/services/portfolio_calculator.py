@@ -198,6 +198,8 @@ def realized_pnl_from_log(trade_log: list | None) -> RealizedPnL:
       · 매도 — 그 시점 평단으로 손익 확정, 원가를 매도 비율만큼 차감
       · UPDATE — 수량 정정. **주당 평단을 보존한다**.
       · ADJUST — 보유 정정. 수량·원가 합계를 그만큼 옮긴다. 손익이 아니다.
+      · SPINOFF — 스핀오프 원가 배분 (원가 × f, 수량 그대로). 손익이 아니다. 환산된 거래의 `spinoffs`
+        표식에서 재생이 만든다 (`cash_ledger.with_spinoffs`, `services/splits` docstring '스핀오프').
 
     세 상태를 구별한다 (`calculate_metrics` 의 `trade_log` 와 같은 규약):
         None    호출자가 안 알려줬다 → pnl None + reason `no_trade_log`
@@ -208,7 +210,8 @@ def realized_pnl_from_log(trade_log: list | None) -> RealizedPnL:
         return RealizedPnL(None, None, None, _RPNL_NO_LOG, 0)
 
     # 날짜·id 순. 순서가 틀리면 평단이 틀린다 (`cash_ledger` 와 같은 정렬).
-    trades = sorted(trade_log, key=lambda t: (str(t.get("date", "")), t.get("id", 0)))
+    from backend.services.cash_ledger import SPINOFF, with_spinoffs
+    trades = sorted(with_spinoffs(trade_log), key=lambda t: (str(t.get("date", "")), t.get("id", 0)))
 
     qty: dict[str, float] = {}
     cost: dict[str, float] = {}
@@ -286,6 +289,15 @@ def realized_pnl_from_log(trade_log: list | None) -> RealizedPnL:
             else:
                 qty[ticker] = new_q
                 cost[ticker] = cost.get(ticker, 0.0) + (px or 0.0)
+
+        elif ttype == SPINOFF:
+            # 원가 배분 — 넘어간 몫의 원가가 손실 없이 떠난다 (cash_ledger.replay_ledger 와 같은 규칙)
+            try:
+                f = float(tr.get("factor"))
+            except (TypeError, ValueError):
+                f = 1.0
+            if ticker in cost and math.isfinite(f) and f > 0:
+                cost[ticker] *= f
 
     if reason is not None:
         # 한 건이라도 계산 못 한 매도가 있으면 합계를 내보내지 않는다. 부분

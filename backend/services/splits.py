@@ -40,14 +40,46 @@ holdings 는 쓰기 때 재생 결과로 맞춘 캐시다. 마지막 쓰기 **�
 ## 출처 — 가격과 같은 곳 (`price_source.route`)
 
   미국 주식·ETF (FMP)    `/stable/splits?symbol=` — date(= ex-date, NVDA 2024-06-10 실측), numerator/
-                         denominator, splitType. 'spin-off' 는 뺀다: 모회사 주식 수는 안 바뀐다 (가격 출처는
-                         그 비율로 과거 가격을 조정한다 — 분할과 별개 문제로 남긴다). 'stock-split' 이지만
-                         비율이 분할답지 않은 것(DHR 141:125, MRK 131:125 — 실제로는 스핀오프)도 뺀다.
+                         denominator, splitType. 'spin-off' 는 분할에서 뺀다: 모회사 주식 수는 안 바뀐다 (가격
+                         출처는 그 비율로 과거 가격을 조정한다 — 아래 '스핀오프'). 'stock-split' 이지만 비율이
+                         분할답지 않은 것(DHR 141:125, MRK 131:125 — 실제로는 스핀오프)도 스핀오프로 본다.
                          'stock-dividend' 는 주식 수가 바뀌므로 쓴다.
   그 밖 (한국 · 키 없음)  yfinance 일봉(period=max)의 `Stock Splits` 열 — 날짜는 거래소 현지 날짜(= ex-date,
                          에코프로 5:1 은 재상장일 2024-04-25). 한국은 비율을 그대로 쓰고, 그 밖(키 없는
                          미국)은 FMP 와 같은 '분할다운 비율' 거름을 쓴다 (야후는 GE 스핀오프를 1.253 분할로 싣는다).
   지수·환율·암호화폐·선물  분할이 없다 — 조회하지 않는다.
+
+## 스핀오프 — 원가 배분 (운영자 결정 2026-12-04, ISSUES '미국 스핀오프')
+
+모회사가 자회사 주식을 나눠 주면(GE 2024-04-02 → GE Vernova) 모회사 주가는 넘어간 가치만큼 떨어지고 주식
+수는 그대로다. 가격 출처는 그 비율 r(= 이전 종가 ÷ (이전 종가 − 넘어간 가치), FMP numerator/denominator ·
+야후 'Stock Splits' 의 분할답지 않은 비율)로 **그날 전의 가격을 모두 ÷ r** 해 둔다. 예전 장부는 r 을 버려
+그날 전 거래(실제 체결가)가 조정된 가격과 만나 매수일에 가짜 손실(GE −20%)이 났다.
+
+    남는 비율 f = 1 ÷ r     (GE 5000/6269 = 0.7976 · MMM 250/299 = 0.8361 · DHR 125/141 = 0.8865)
+
+세법·회계의 원가 배분과 같은 모양으로 처리한다 — 신설 회사 주식은 장부에 넣지 않는다:
+  · 스핀오프일(ex-date) 전에 산 보유는 그날 **원가 합계 × f** (주식 수 그대로). 넘어간 (1 − f) 몫은 손실
+    없이 포지션을 떠난 가치다. 그날 거래는 이미 그 뒤다 (분할과 같은 경계, 날짜로만 가른다).
+  · 장부 가격도 그날 전은 **실제 체결가**(출처 값 × r)로 되돌린다 — 곡선의 과거 평가액·매도 실현 손익은
+    실제 달러다. 그날 r_t 는 넘어간 가치를 흐름(매도)이 아닌 자본 반환으로 보고 전 세션 기준가를 f 배로 잰다
+    — 결과는 출처의 조정 가격 수익률(P_D ÷ (f·P_{D−1}) − 1)과 같다 (`holdings_returns` docstring).
+  · 그날 뒤 매도의 실현 손익은 배분된 원가(평단 × f) 기준이다.
+f 는 출처가 가격을 조정한 바로 그 비율이다 — 공시된 세법상 배분과는 조금 다르다 (공시는 그날 시장가로 다시
+잰다: GE 79.74%(예시) · 3M 84.48% · DHR 88.34%(예시) vs 위의 f). 장부 가격과 같은 잣대여야 그날 점프가 없다.
+
+데이터는 분할과 **같은 조회**에서 온다 (FMP `splits` 의 spin-off·분할답지 않은 비율 / 야후의 분할답지 않은
+비율 — 위 '출처'). 따로 묻지 않고 캐시·실패도 분할과 같다 — 이력을 모르면 스핀오프도 모르고 그 종목은
+`split_unavailable` 에 실린다. 한국은 야후가 비율을 그대로 분할로 싣고 그대로 쓰므로(인적분할 병합 포함)
+스핀오프가 없다. r ≤ 1 이거나 f < `_SPIN_MIN_FACTOR` 인 이상한 비율은 경고만 남기고 쓰지 않는다.
+분할답지 않은 진짜 주식 배당(21:20 'stock-split')을 스핀오프로 읽어도 평가손익률은 맞다 — 수량·평단만
+(1 − f) 만큼 작게 보인다.
+
+재생 규칙: `SplitInfo.adjust` 가 행에 `spinoffs`(그 거래일 **뒤**의 스핀오프 [(날짜, f)])를 싣고, 재생
+(`cash_ledger.replay_ledger` · `portfolio_calculator.realized_pnl_from_log`)이 그것으로 원가 배분 사건
+(유형 'SPINOFF', id −1 — 그날 거래보다 먼저)을 끼워 넣는다 (`cash_ledger.with_spinoffs`). 재생 일정에
+그 사건이 있으므로 일별 장부(`holdings_returns.build_book`)·1DAY·브리핑도 같은 사건을 본다. 사건 행은
+원장(trade_log)에 저장되지 않는다 — 거래 내역·거래 수에는 나오지 않는다.
 
 ## 캐시 · 실패 (§2.3 — 모름을 '분할 없음' 으로 위장하지 않는다)
 
@@ -76,6 +108,8 @@ _BACKUP_TTL = 60 * 86400       # 출처가 막혔을 때 쓸 예비 사본
 _NEG_TTL = 300
 _MAX_SIMPLE = 10               # '분할다운 비율' — 기약분수의 작은 쪽이 이 이하 (10:1 · 3:2 · 1:250 …)
 _KEY = "splits:v1"
+# 스핀오프의 남는 비율 f 가 이보다 작으면 이상한 행으로 본다 (모회사 가치의 95% 넘게 나간 스핀오프는 없다)
+_SPIN_MIN_FACTOR = 0.05
 _BACKUP_KEY = "splits_last:v1"
 
 STATUS_OK = "ok"
@@ -210,9 +244,37 @@ def _fetch(ticker: str) -> Optional[dict]:
     return val
 
 
+_warned_spin: set = set()
+
+
+def _spinoffs_of(val: dict, ticker: str) -> list[dict]:
+    """받은 이력의 `skipped`(분할에서 뺀 행) 중 스핀오프 — `{date, ratio, spinoff: True}` (ratio = r > 1).
+    r ≤ 1(분할답지 않은 병합) · 남는 비율이 너무 작은 행은 쓰지 않는다 (모듈 docstring '스핀오프')."""
+    out = []
+    for e in val.get("skipped") or []:
+        d = str(e.get("date") or "")[:10]
+        r = _num(e.get("ratio"))
+        try:
+            date.fromisoformat(d)
+        except ValueError:
+            continue
+        if r is None or r <= 1.0 or 1.0 / r < _SPIN_MIN_FACTOR:
+            # 캐시된 값을 읽을 때마다 부른다 — 같은 행은 프로세스마다 한 번만 말한다
+            wk = (ticker, d, e.get("ratio"))
+            if wk in _warned_spin:
+                continue
+            _warned_spin.add(wk)
+            logger.warning("분할답지 않은 비율을 스핀오프로도 쓰지 않는다 (%s %s, 비율 %r, 종류 %s) — "
+                           "가격 출처의 조정과 장부가 어긋날 수 있다", ticker, d, e.get("ratio"), e.get("kind"))
+            continue
+        out.append({"date": d, "ratio": r, "spinoff": True, "kind": e.get("kind")})
+    return out
+
+
 def histories(tickers) -> dict[str, tuple[Optional[list], str]]:
     """{티커: (분할 목록 | None, 상태)}. 상태는 ok · stale(출처 실패 — 예비 사본) ·
     unavailable(모름) · not_applicable(분할이 없는 종류). 공용 캐시를 거친다.
+    목록에는 스핀오프도 `spinoff: True` 표식을 달고 함께 들어 있다 (`_spinoffs_of`, `split_info` 가 가른다).
 
     블로킹 I/O 다 — `def` 엔드포인트(스레드풀)·잡 스레드에서만 부른다 (§2.8)."""
     from backend.services import shared_cache
@@ -235,7 +297,7 @@ def histories(tickers) -> dict[str, tuple[Optional[list], str]]:
     for t in targets:
         val = got.get(_key(t))
         if isinstance(val, dict) and isinstance(val.get("events"), list):
-            out[t] = (val["events"], STATUS_OK)
+            out[t] = (val["events"] + _spinoffs_of(val, t), STATUS_OK)
             continue
         try:
             found, old = shared_cache.peek(_key(t, _BACKUP_KEY), mem_ttl=_TTL)
@@ -245,7 +307,7 @@ def histories(tickers) -> dict[str, tuple[Optional[list], str]]:
         if found and isinstance(old, dict) and isinstance(old.get("events"), list):
             logger.warning("분할 이력을 지금 받지 못해 예비 사본(%s 에 받은 것)으로 계산한다 (%s)",
                            old.get("fetched_at"), t)
-            out[t] = (old["events"], STATUS_STALE)
+            out[t] = (old["events"] + _spinoffs_of(old, t), STATUS_STALE)
         else:
             logger.warning("분할 이력을 모른다 (%s) — 그 종목은 분할 환산 없이 계산하고 응답에 밝힌다", t)
             out[t] = (None, STATUS_UNAVAILABLE)
@@ -276,9 +338,14 @@ class SplitInfo:
     events   {티커: [(분할일 'YYYY-MM-DD', 비율), …]} — 날짜 오름차순, **이미 일어난 것만**
              (그 거래소의 오늘 이하). 모르는 종목은 키가 없다.
     status   {티커: ok | stale | unavailable | not_applicable}
+    spinoffs {티커: [(스핀오프일, 남는 비율 f), …]} — 날짜 오름차순, 이미 일어난 것만 (모듈 docstring '스핀오프')
+
+    `upto` (`stale_holdings` — holdings 캐시를 맞추던 때 알던 목록): {티커: k} 는 분할 앞 k 개 + 스핀오프 전부,
+    {티커: (k, m)} 는 분할 앞 k 개 + 스핀오프 앞 m 개.
     """
     events: dict = field(default_factory=dict)
     status: dict = field(default_factory=dict)
+    spinoffs: dict = field(default_factory=dict)
 
     @property
     def unavailable(self) -> list[str]:
@@ -295,6 +362,29 @@ class SplitInfo:
     def events_of(self, ticker: str) -> list:
         return self.events.get(str(ticker).upper().strip()) or []
 
+    def spinoffs_of(self, ticker: str) -> list:
+        return self.spinoffs.get(str(ticker).upper().strip()) or []
+
+    def last_event_date(self, ticker: str) -> str:
+        """마지막 분할·스핀오프일 ('' = 없음) — 출처 가격의 단위가 바뀐 마지막 날 (`close_on` 캐시 키)."""
+        ds = [d for d, _ in self.events_of(ticker)] + [d for d, _ in self.spinoffs_of(ticker)]
+        return max(ds) if ds else ""
+
+    def spinoffs_after(self, ticker: str, day: str, upto=None) -> list:
+        """`day` 뒤(초과)의 스핀오프 [(날짜, f)] — 그 날 거래한 보유가 앞으로 원가 배분을 받는 사건."""
+        evs = self.spinoffs_of(ticker)
+        if isinstance(upto, tuple):
+            evs = evs[:upto[1]]
+        d = str(day or "")[:10]
+        return [(ex, f) for ex, f in evs if ex > d]
+
+    def spin_factor_after(self, ticker: str, day: str) -> float:
+        """`day` 뒤 스핀오프의 남는 비율 곱 Π f — 출처 가격(조정됨) ÷ 이 값 = 그날 실제 가격 (`close_on`)."""
+        f = 1.0
+        for _, x in self.spinoffs_after(ticker, day):
+            f *= x
+        return f
+
     def extend(self, tickers) -> "SplitInfo":
         """아직 모르는 종목만 더 받아 합친다 (쓰기 중에 새로 생긴 종목). 자기 자신을 돌려준다."""
         missing = [t for t in dict.fromkeys(str(x).upper().strip() for x in (tickers or []))
@@ -303,6 +393,7 @@ class SplitInfo:
             more = split_info(missing)
             self.events.update(more.events)
             self.status.update(more.status)
+            self.spinoffs.update(more.spinoffs)
         return self
 
     @staticmethod
@@ -311,12 +402,12 @@ class SplitInfo:
         return [t for t in dict.fromkeys(str(r.get("ticker", "") or "").upper().strip()
                                          for r in (trades or [])) if t and t != "CASH"]
 
-    def ratio_after(self, ticker: str, day: str, upto: "Optional[int]" = None) -> float:
+    def ratio_after(self, ticker: str, day: str, upto=None) -> float:
         """`day` 뒤(초과)에 분할일이 온 분할의 누적 비율. `upto` 를 주면 목록의 앞 `upto` 개만 안다고 본다
-        (holdings 캐시를 맞추던 때의 분할 목록 — `stale_holdings`)."""
+        (holdings 캐시를 맞추던 때의 분할 목록 — `stale_holdings`, 클래스 docstring)."""
         evs = self.events_of(ticker)
         if upto is not None:
-            evs = evs[:upto]
+            evs = evs[:upto[0] if isinstance(upto, tuple) else upto]
         d = str(day or "")[:10]
         r = 1.0
         for ex, ratio in evs:
@@ -329,7 +420,9 @@ class SplitInfo:
 
         q·price 는 환산된 값, `q_raw`·`price_raw` 는 원본, `split_ratio` 는 적용한 R (분할 없음 1.0).
         유형별: ADD/BUY·SOLD/SELL 은 q×R · p÷R, ADJUST 는 q×R (price 는 원가 합계의 변화라 그대로),
-        UPDATE 는 q×R. CASH·빈 티커는 그대로 (재생이 건너뛴다). `upto` = {티커: 앞 k 개만}."""
+        UPDATE 는 q×R. CASH·빈 티커는 그대로 (재생이 건너뛴다). `upto` = {티커: 앞 k 개만} (클래스 docstring).
+        그 거래일 뒤에 스핀오프가 있으면 `spinoffs` = [[날짜, f], …] 를 싣는다 — 재생이 그 날 원가 배분
+        사건을 끼워 넣는다 (`cash_ledger.with_spinoffs`, 모듈 docstring '스핀오프'). 없으면 키도 없다."""
         out = []
         for t in trades or []:
             row = dict(t)
@@ -342,6 +435,9 @@ class SplitInfo:
                 continue
             r = self.ratio_after(tk, row.get("date"), (upto or {}).get(tk))
             row["split_ratio"] = r
+            spins = self.spinoffs_after(tk, row.get("date"), (upto or {}).get(tk))
+            if spins:
+                row["spinoffs"] = [[ex, f] for ex, f in spins]
             if r != 1.0:
                 typ = str(row.get("type", "") or "").upper().strip()
                 q = _num(q_raw)
@@ -356,21 +452,28 @@ class SplitInfo:
 
 
 def split_info(tickers, *, today: "Optional[dict]" = None) -> SplitInfo:
-    """종목들의 분할 정보 (`histories` + 아직 안 일어난 분할 거르기). `today` = {티커: 'YYYY-MM-DD'} (시험용)."""
+    """종목들의 분할 정보 (`histories` + 아직 안 일어난 분할 거르기). `today` = {티커: 'YYYY-MM-DD'} (시험용).
+    `spinoff: True` 표식이 달린 행은 스핀오프다 — 남는 비율 f = 1 ÷ 비율로 `spinoffs` 에 넣는다."""
     info = SplitInfo()
     for t, (evs, st) in histories(tickers).items():
         info.status[t] = st
         if not evs:
             continue
         cut = (today or {}).get(t) or _local_today(t)
-        seq = []
+        seq, spins = [], []
         for e in evs:
             d = str(e.get("date") or "")[:10]
             r = _num(e.get("ratio"))
             if len(d) == 10 and r is not None and r > 0 and d <= cut:
-                seq.append((d, r))
+                if e.get("spinoff"):
+                    if r > 1.0:
+                        spins.append((d, 1.0 / r))
+                else:
+                    seq.append((d, r))
         if seq:
             info.events[t] = sorted(seq)
+        if spins:
+            info.spinoffs[t] = sorted(spins)
     return info
 
 
@@ -402,7 +505,9 @@ def stale_holdings(trades, holdings: dict, info: SplitInfo) -> dict:
 
     예전 분할 목록 = 지금 목록의 앞 k 개(k < 전체). k = 0 은 분할 환산이 없던 때(이 규칙 전)다.
     holdings 행이 어느 k 의 재생 결과와 같으면 '분할 때문에 낡은 캐시' 다. 지금 단위 재생과 같거나,
-    어느 k 와도 다르면(분할과 무관한 옛 어긋남 — 정합화의 몫) 넣지 않는다."""
+    어느 k 와도 다르면(분할과 무관한 옛 어긋남 — 정합화의 몫) 넣지 않는다.
+    스핀오프(원가 배분)도 같다 — 분할 앞 k 개 × 스핀오프 앞 m 개의 모든 조합을 본다 (m = 0 은 원가 배분이
+    없던 때다. 그때의 캐시는 그 뒤 분할은 알고 스핀오프는 모른 채 맞춘 값일 수 있다)."""
     from backend.services.cash_ledger import replay_ledger, CASH_TICKER
     by: dict[str, list] = {}
     for t in trades or []:
@@ -416,18 +521,20 @@ def stale_holdings(trades, holdings: dict, info: SplitInfo) -> dict:
             hold[ku] = v
     out = {}
     for tk, rows in by.items():
-        evs = info.events_of(tk)
-        if not evs:
+        evs, spins = info.events_of(tk), info.spinoffs_of(tk)
+        if not evs and not spins:
             continue
         first = min(str(r.get("date", ""))[:10] for r in rows)
-        if not any(ex > first for ex, _ in evs):
+        if not any(ex > first for ex, _ in evs + spins):
             continue                                   # 모든 거래가 모든 분할 뒤 — 환산할 것이 없다
         full = replay_ledger(info.adjust(rows)).positions.get(tk)
         row = hold.get(tk)
         if _matches(row, full):
             continue
-        for k in range(len(evs)):
-            cand = replay_ledger(info.adjust(rows, upto={tk: k})).positions.get(tk)
+        combos = [(k, m) for k in range(len(evs) + 1) for m in range(len(spins) + 1)
+                  if (k, m) != (len(evs), len(spins))]
+        for k, m in combos:
+            cand = replay_ledger(info.adjust(rows, upto={tk: (k, m)})).positions.get(tk)
             if _matches(row, cand):
                 from backend.services.cash_ledger import Position
                 out[tk] = full if full is not None else Position()
@@ -467,6 +574,22 @@ class LedgerView:
         """분할 이력을 몰라 환산 없이 계산한 종목 — 응답 `split_unavailable` (§2.3)."""
         return self.info.unavailable
 
+    def spinoffs_applied(self) -> dict:
+        """{티커: [{date, factor}]} — 이 원장에서 원가 배분을 받은 스핀오프 (그 전에 거래가 있었던 것).
+        보유 표의 '스핀오프 반영' 표시용 (`routers/portfolio` holdings-detail)."""
+        return spinoffs_applied(self.trades)
+
+
+def spinoffs_applied(trades) -> dict:
+    """환산된 거래(`SplitInfo.adjust`)의 `spinoffs` 표식을 종목별로 모은다 — {티커: [{date, factor}]}."""
+    out: dict = {}
+    for r in trades or []:
+        tk = str(r.get("ticker", "") or "").upper().strip()
+        for ex, f in r.get("spinoffs") or []:
+            out.setdefault(tk, {})[ex] = f
+    return {t: [{"date": d, "factor": round(float(f), 6)} for d, f in sorted(v.items())]
+            for t, v in out.items()}
+
 
 def view(holdings: dict, market: str, *, trade_log: "Optional[list]" = None,
          load_trade_log: "Optional[Callable[[], list]]" = None) -> LedgerView:
@@ -478,7 +601,8 @@ def view(holdings: dict, market: str, *, trade_log: "Optional[list]" = None,
     held = [str(k).upper().strip() for k in (holdings or {})]
     info = split_info([t for t in dict.fromkeys(held + SplitInfo.tickers_of(trade_log))
                        if t and t != "CASH"])
-    if trade_log is None and load_trade_log is not None and any(info.events_of(t) for t in held):
+    if trade_log is None and load_trade_log is not None and any(
+            info.events_of(t) or info.spinoffs_of(t) for t in held):
         trade_log = load_trade_log()
         info.extend(SplitInfo.tickers_of(trade_log))
     if trade_log is None:

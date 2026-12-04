@@ -247,6 +247,8 @@ export interface HoldingDetail {
   ex_dividend?: boolean | null
   /** 그 배당락의 주당 배당 (그 종목 통화). 모르면 null. */
   ex_dividend_amount?: number | null
+  /** 원가 배분을 받은 스핀오프 (서버 `services/splits` '스핀오프') — 그날 원가 × factor. 없으면 필드가 없다. */
+  spinoffs?: { date: string; factor: number }[]
 }
 
 /** `GET /api/portfolio/holdings/{ticker}/delete-preview` — 보유를 '기록에서 지우기' 전에

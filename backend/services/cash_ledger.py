@@ -39,6 +39,9 @@ CASH 보유 행·현금만 옮기던 '원장 정정')은 `db/schema.py` 의 정�
     UPDATE    (옛 서버 유형) 수량을 q 로 — 주당 평단 유지
     ADJUST    (서버 전용, 2026-11-23) 보유 정정: 수량 += q (음수 가능), 원가 += price
               — price 는 **원가 합계의 변화량**(음수 가능).
+    SPINOFF   (재생 전용, 2026-12-04) 스핀오프 원가 배분: 원가 × factor, 수량 그대로. 원장에 저장되지
+              않는다 — 환산된 거래의 `spinoffs` 표식에서 재생이 만든다 (`with_spinoffs`, `services/splits`
+              docstring '스핀오프'). id −1 이라 같은 날 거래보다 먼저다 (스핀오프일 거래는 이미 그 뒤다).
 
 ADJUST 는 ✎ 보유 수정(P-2)과 옛 데이터 정합화(`reconciliation_records`)가 만든다.
 사용자가 직접 ADJUST/UPDATE 를 기록하지는 못한다 (라우터의 유형 화이트리스트).
@@ -211,8 +214,32 @@ def _normalized(trades: list) -> list[dict]:
             "split_ratio": t.get("split_ratio"),
             "q_raw": t.get("q_raw"),
             "price_raw": t.get("price_raw"),
+            "factor": t.get("factor"),
         })
     return rows
+
+
+SPINOFF = "SPINOFF"
+SPINOFF_ID = -1
+
+
+def with_spinoffs(trades: list) -> list:
+    """거래 + 스핀오프 원가 배분 사건. 환산된 행(`SplitInfo.adjust`)의 `spinoffs` 표식 [[날짜, f], …]을
+    (종목, 날짜)마다 한 번씩 SPINOFF 행으로 덧붙인다. 이미 SPINOFF 행이 있으면(재생 일정을 다시 재생 —
+    `effective_trade_log` 를 자른 것) 또 만들지 않는다. 표식이 없으면 입력 리스트를 그대로 돌려준다."""
+    have = {(str(t.get("ticker", "") or "").upper().strip(), str(t.get("date", ""))[:10])
+            for t in trades or [] if str(t.get("type", "") or "").upper() == SPINOFF}
+    extra: dict = {}
+    for t in trades or []:
+        tk = str(t.get("ticker", "") or "").upper().strip()
+        for ex, f in t.get("spinoffs") or []:
+            k = (tk, str(ex)[:10])
+            if k not in have and k not in extra:
+                extra[k] = {"id": SPINOFF_ID, "date": k[1], "ticker": tk, "type": SPINOFF,
+                            "q": 0.0, "price": None, "factor": float(f), "origin": "spinoff"}
+    if not extra:
+        return trades
+    return list(trades or []) + [extra[k] for k in sorted(extra)]
 
 
 def replay_ledger(trades: list, market: str = "US") -> LedgerState:
@@ -223,11 +250,12 @@ def replay_ledger(trades: list, market: str = "US") -> LedgerState:
     자른다(그리고 위반으로 기록).
 
     `market` 은 지금 쓰지 않는다 — 호출자 호환으로 받는다 (예전에는 현금 허용치를 골랐다).
+    스핀오프 표식이 있으면 원가 배분 사건(SPINOFF)을 끼워 재생하고 일정에도 싣는다 (`with_spinoffs`).
     """
-    rows = [r for r in _normalized(trades) if r["ticker"] and r["ticker"] != CASH_TICKER]
+    rows = [r for r in _normalized(with_spinoffs(trades)) if r["ticker"] and r["ticker"] != CASH_TICKER]
     rows.sort(key=lambda r: (r["date"], r["id"]))
 
-    st = LedgerState(trades=len(rows))
+    st = LedgerState(trades=sum(1 for r in rows if r["type"] != SPINOFF))
     for r in rows:
         t, typ, q = r["ticker"], r["type"], r["q"]
         px = r["price"] if r["price"] is not None else 0.0
@@ -272,13 +300,17 @@ def replay_ledger(trades: list, market: str = "US") -> LedgerState:
                 _violation(held, -pos.qty)
             if pos.qty <= QTY_DUST:
                 pos.qty, pos.cost = 0.0, 0.0
+        elif typ == SPINOFF:
+            # 원가 배분 — 넘어간 (1 − f) 몫의 원가가 손실 없이 포지션을 떠난다 (수량 그대로)
+            pos.cost *= _num(r.get("factor")) or 1.0
         else:
             # 모르는 유형(검증이 생기기 전의 'FOO' 등). 일별 곡선도 건너뛴다.
             logger.debug("원장 재생: 모르는 거래 유형 %r (%s) 을 건너뛴다", typ, t)
 
     st.schedule = [{"id": r["id"], "date": r["date"], "ticker": r["ticker"], "type": r["type"],
                     "q": r["q"], "price": r["price"], "origin": r["origin"], "memo": r["memo"],
-                    "split_ratio": r["split_ratio"], "q_raw": r["q_raw"], "price_raw": r["price_raw"]}
+                    "split_ratio": r["split_ratio"], "q_raw": r["q_raw"], "price_raw": r["price_raw"],
+                    **({"factor": r["factor"]} if r["type"] == SPINOFF else {})}
                    for r in rows]
     return st
 
