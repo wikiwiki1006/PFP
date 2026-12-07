@@ -24,12 +24,15 @@ from backend.services.job_store import JobCancelled, JobStore
 from backend.db.portfolio_repo import get_holdings, get_trade_log
 from backend.db.reports_repo import (
     save_report, list_reports, get_report_content,
-    find_fresh_shared_report, find_daily_brief, SHARED_TTL_HOURS,
+    find_fresh_shared_report, find_daily_brief, find_intraday_brief, SHARED_TTL_HOURS,
 )
 from backend.services.report_writer import (industries_for, industry_meta, report_data_version,
                                             write_equity_report, write_industry_report)
 from backend.services.daily_report import (brief_fingerprint, brief_session_date,
                                            generate_daily_report, session_label)
+from backend.services import intraday_report as intraday
+from backend.services.intraday_report import (INTRADAY_REUSE_MIN, IntradayClosed, IntradayUnverified,
+                                              generate_intraday_report)
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
@@ -232,6 +235,29 @@ def brief_session_text(row: dict, market: str) -> str | None:
     return f"{session_label(local)} 작성"
 
 
+def intraday_as_of_text(row: dict, market: str) -> str | None:
+    """장중 브리핑 행의 기준 시각 표기 (`2026년 12월 07일 (월) 10:32 ET`). 찾는 순서는 전날 브리핑과
+    같다 — metadata.session → 본문 머리말 → created_at(그 시장 시각, `작성` 을 붙여 구별). 모르면 None."""
+    meta = row.get("metadata") or {}
+    if meta.get("session"):
+        return str(meta["session"])
+    hit = intraday.as_of_from_text((row.get("head") or "")[:400])
+    if hit:
+        return hit
+    created = row.get("created_at")
+    if not created:
+        return None
+    try:
+        ts = created if isinstance(created, datetime) else datetime.fromisoformat(str(created))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+    except Exception:
+        logger.warning("장중 브리핑 이력 created_at 을 읽지 못했다 (%r) — 제목에 시각 없음", created,
+                       exc_info=True)
+        return None
+    return f"{intraday.as_of_label(market, ts)} 작성"
+
+
 def report_title(row: dict, market: str, names: dict[str, str] | None = None) -> str:
     """이력 한 줄의 사람이 읽는 제목. 모르는 종류는 파일명 그대로."""
     meta = row.get("metadata") or {}
@@ -249,6 +275,10 @@ def report_title(row: dict, market: str, names: dict[str, str] | None = None) ->
         title = f"전날 브리핑 ({_MARKET_KO.get(market, market)})"
         session = brief_session_text(row, market)
         return f"{title} — {session}" if session else title
+    if kind == "intraday_brief":
+        title = f"장중 브리핑 ({_MARKET_KO.get(market, market)})"
+        at = intraday_as_of_text(row, market)
+        return f"{title} — {at}" if at else title
     if kind == "macro_scenario":
         ev = str(meta.get("event") or "").strip()
         return f"매크로 시나리오 — {ev[:40]}" if ev else "매크로 시나리오"
@@ -434,10 +464,15 @@ def daily_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depe
     return {"job_id": job_id}
 
 
+#: 브리핑 기록에 함께 싣는 종류 → 응답의 `kind` (장중 브리핑 2026-12-07)
+_BRIEF_KINDS = {"daily_brief": "daily", "intraday_brief": "intraday"}
+
+
 @router.get("/daily-brief/history")
 def daily_brief_history(_auth: dict = Depends(current_user), market: str = Depends(market_param)):
+    """전날·장중 브리핑 기록 — 둘이 섞여 최신순, 행마다 `kind`('daily'|'intraday')."""
     uid = _auth["uid"]
-    rows = list_reports(uid, report_type="daily_brief", limit=20, market=market)
+    rows = list_reports(uid, report_type=tuple(_BRIEF_KINDS), limit=20, market=market)
     # `title`·`created_at`·`size_kb` 를 더했다 (Q-26 — 목록이 파일명과 `size: 28` 을
     # 보였다). `size` 는 바이트, 모르면 None.
     return [{"name": r["name"], "path": r["name"],
@@ -445,19 +480,188 @@ def daily_brief_history(_auth: dict = Depends(current_user), market: str = Depen
              "created_at": r.get("created_at"),
              "size": r.get("size") or None,
              "size_kb": _size_kb(r),
-             "market": market} for r in rows]
+             "market": market,
+             "kind": _BRIEF_KINDS.get(r.get("type") or "daily_brief", "daily")} for r in rows]
 
 
 @router.get("/daily-brief/file/{filename}")
 def get_daily_brief_file(filename: str, _auth: dict = Depends(current_user), market: str = Depends(market_param)):
-    if not filename.startswith("daily_brief_"):
+    """기록에서 연 브리핑 본문 — 전날(`daily_brief_`)·장중(`intraday_brief_`) 둘 다. 남의 것은 404."""
+    kind = next((k for k in _BRIEF_KINDS if filename.startswith(k + "_")), None)
+    if kind is None:
         raise HTTPException(status_code=400, detail="잘못된 파일명")
     content = get_report_content(filename, _auth["uid"])
     if content is None:
         raise HTTPException(status_code=404, detail="파일 없음")
-    # 제목은 이력 목록의 `title` 과 같은 규칙이다 — 기준 세션은 본문 머리말에서 읽는다.
-    return {"content": content, "name": filename,
-            "title": report_title({"type": "daily_brief", "head": content[:300]}, market)}
+    # 제목은 이력 목록의 `title` 과 같은 규칙이다 — 기준 세션(시각)은 본문 머리말에서 읽는다.
+    return {"content": content, "name": filename, "kind": _BRIEF_KINDS[kind],
+            "title": report_title({"type": kind, "head": content[:400]}, market)}
+
+
+# ── 장중 브리핑 (운영자 요청 2026-12-07) ──────────────────────────────────────────
+
+_INTRADAY_PENDING_FRESH_SEC = 600
+_INTRADAY_STATUS_FAILED = "장 상태를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요."
+
+
+@router.get("/intraday-brief/status")
+def intraday_brief_status(market: str = Depends(market_param)):
+    """그 시장 정규장 상태 — 화면이 장중 브리핑 버튼을 보일지 정한다. 로그인 불필요(공개 달력 정보).
+
+    `{"market", "open", "status": pre|open|post|closed, "closes_at": ISO|null}`. 휴일 확인(벤치마크
+    시세)은 하지 않는다 — 한국 평일 공휴일에는 버튼이 보일 수 있고, 누르면 시작 엔드포인트가 이유를
+    말한다. 캘린더가 실패하면 `open:false` 로 위장하지 않고 503 이다 (§2.3).
+    """
+    try:
+        return intraday.intraday_status(market)
+    except Exception as e:
+        log_hidden(logger, f"장중 브리핑 상태 ({market})", e)
+        raise HTTPException(status_code=503, detail=_INTRADAY_STATUS_FAILED)
+
+
+def _intraday_start_locked(uid: str, market: str, decide):
+    """`_brief_start_locked` 의 장중판 — 같은 규칙(사용자·시장별 `pg_advisory_xact_lock`, §2.2), 키만 다르다
+    (`intraday_start:` — 전날 브리핑 시작과 서로 막지 않는다). DB 가 없으면(메모리 잡) 락 없이 돈다."""
+    from backend.db import is_available, transaction
+    if not is_available():
+        return decide()
+    with transaction() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"intraday_start:{uid}:{market}",))
+        return decide()
+
+
+def _reused_intraday_note(meta: dict) -> str:
+    at = meta.get("session")
+    head = f"{at} 기준으로 " if at else ""
+    return (f"{head}{INTRADAY_REUSE_MIN}분 안에 같은 보유로 만든 장중 브리핑이 있어 새로 만들지 않고 그것을 "
+            "보여 드립니다. 그 뒤 시세가 움직였을 수 있습니다.")
+
+
+@router.post("/intraday-brief/start")
+def intraday_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depends(market_param)):
+    """장중 브리핑 백그라운드 잡 시작 — 응답·폴링은 전날 브리핑과 같다 (`{job_id, is_empty?, detail?,
+    reused?, joined?}` → GET /job/{id}).
+
+      · 정규장이 아니면 400 (미국 09:30~16:00 ET · 조기 폐장 13:00, 한국 09:00~15:30 KST — 시간외 아님)
+      · 보유가 없으면 200 `is_empty` (전날 브리핑과 같은 문장)
+      · 한국 평일 공휴일(벤치마크 시세 거래일 ≠ 오늘)이면 400, 그걸 확인하지 못하면 503
+      · 만드는 중이면 그 잡(`joined`), 같은 사용자·시장·오늘·같은 보유 지문으로 `INTRADAY_REUSE_MIN`분
+        안에 만든 완전한 장중 브리핑이 있으면 그 본문의 완료 잡(`reused`)
+    """
+    uid = _auth["uid"]
+    try:
+        intraday.ensure_regular_session(market)
+    except IntradayClosed as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        log_hidden(logger, f"장중 브리핑 장 상태 ({market})", e)
+        raise HTTPException(status_code=503, detail=_INTRADAY_STATUS_FAILED)
+
+    holdings = get_holdings(uid, market=market)
+    if not any(t != "CASH" for t in holdings):
+        return {"job_id": None, "is_empty": True,
+                "detail": "보유 종목이 없어 브리핑할 내용이 없습니다. 종목을 추가한 뒤 다시 시도해 주세요."}
+
+    # 휴일 확인은 출처(야후) 한 번 — 느릴 수 있어 락 밖에서 (§2.2).
+    try:
+        intraday.ensure_session_today(market)
+    except IntradayClosed as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except IntradayUnverified as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+    trade_log = get_trade_log(uid, market=market)
+    reuse_key: dict | None = None
+    try:
+        today = intraday.local_now(market).date()
+        reuse_key = {"session_date": today.isoformat(),
+                     "holdings_sig": intraday.intraday_fingerprint(trade_log, market, today)}
+    except Exception as e:
+        logger.warning("장중 브리핑 재사용 확인을 건너뛴다 (%s): %s", market, e)
+
+    tag = {"intraday_market": market}  # 진행 중 잡을 찾는 표식 — 갱신마다 싣는다 (find_pending)
+
+    def _decide() -> tuple[str, str]:
+        pending = _store.find_pending(uid, tag, _INTRADAY_PENDING_FRESH_SEC)
+        if pending:
+            return "joined", pending
+        jid = str(uuid.uuid4())
+        row = (find_intraday_brief(uid, market, max_age_min=INTRADAY_REUSE_MIN, **reuse_key)
+               if reuse_key else None)
+        if row is not None:
+            meta = row.get("metadata") or {}
+            note = _reused_intraday_note(meta)
+            _job_set(jid, {"status": "done", "result": {
+                "report": row["content"], "file_path": row["filename"],
+                "logs": [note],
+                "title": report_title({"type": "intraday_brief", "metadata": meta,
+                                       "head": row["content"][:400]}, market),
+                "market": market, "session": meta.get("session"), "saved": True,
+                "kind": "intraday", "reused": True, "created_at": row.get("created_at"),
+                "reused_note": note,
+            }}, owner=uid)
+            return "reused", jid
+        _job_set(jid, {"status": "pending", "pct": 0, "stage": "준비 중", **tag}, owner=uid)
+        return "new", jid
+
+    how, job_id = _intraday_start_locked(uid, market, _decide)
+    if how != "new":
+        logger.info("장중 브리핑 %s (%s) — 새로 만들지 않음 job=%s", how, market, job_id[:8])
+        return {"job_id": job_id, "reused": how == "reused", "joined": how == "joined"}
+    should_cancel = _store.cancel_token(job_id)
+
+    def _progress(pct: int, stage: str) -> None:
+        _store.update_if(job_id, "pending", {"status": "pending", "pct": pct, "stage": stage, **tag})
+
+    def _run() -> None:
+        logs: list[str] = []
+        try:
+            from backend.services import splits as _splits
+            _sv = _splits.view(holdings, market, trade_log=trade_log)
+            at = intraday.local_now(market)
+            report, price_data = generate_intraday_report(_sv.holdings, logs.append, market,
+                                                          on_progress=_progress, trade_log=_sv.trades,
+                                                          now=at)
+            if should_cancel():
+                return
+            price_data = price_data or {}
+            filename = intraday.intraday_filename(market, at)
+            session = price_data.get("__date") or intraday.as_of_label(market, at)
+            meta = {"user_id": uid, "kind": "intraday", "session": session,
+                    "as_of": price_data.get("__as_of")}
+            # 재사용 열쇠 — 실제로 다룬 날(오늘)로 다시 잰다. 시세가 빠진 종목이 있으면 complete=false.
+            try:
+                s_iso = price_data.get("__session")
+                if s_iso:
+                    meta.update(session_date=s_iso,
+                                holdings_sig=intraday.intraday_fingerprint(trade_log, market,
+                                                                           date.fromisoformat(s_iso)),
+                                complete=not price_data.get("__missing"))
+            except Exception as e:
+                logger.warning("장중 브리핑 재사용 열쇠를 기록하지 못했다 (%s) — 재사용되지 않는다: %s",
+                               market, e)
+            saved = save_report(filename, report, report_type="intraday_brief",
+                                metadata=meta, user_id=uid, market=market) is not None
+            if not saved:
+                logger.warning("장중 브리핑을 이력에 저장하지 못했다 (%s, %s)", market, filename)
+            result = {"report": report, "file_path": filename, "logs": logs,
+                      "title": report_title({"type": "intraday_brief", "metadata": meta}, market),
+                      "market": market, "session": session, "saved": saved, "kind": "intraday"}
+            if not _store.update_if(job_id, "pending", {"status": "done", "result": result}):
+                logger.info("장중 브리핑 잡 %s: 완료 시점에 이미 pending 이 아니다(취소)", job_id)
+        except Exception as e:
+            reason = user_sentence(e, _BRIEF_USER_REASONS) if isinstance(e, RuntimeError) else None
+            if reason is not None:
+                logger.warning("장중 브리핑을 만들지 않았다 (%s): %s", market, reason)
+                message = reason
+            else:
+                log_hidden(logger, f"장중 브리핑 잡 ({market})", e)
+                message = _BRIEF_FAILED
+            _store.update_if(job_id, "pending", {"status": "error", "message": message})
+
+    threading.Thread(target=_run, daemon=True, name=f"intraday-brief-{job_id[:8]}").start()
+    return {"job_id": job_id}
 
 
 # ── LENS 종목 레포트 (기존 동기 엔드포인트 유지) ─────────────────────────────────
