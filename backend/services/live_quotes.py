@@ -1079,13 +1079,16 @@ KR_LIVE_MAX_AGE = 120
 def live_max_age(ticker: str, max_age: float = DEFAULT_MAX_AGE) -> float:
     """이 티커의 실시간 스냅샷을 '신선하다' 고 볼 상한(초).
 
-    한국 종목은 `KR_LIVE_MAX_AGE` 까지 늘린다 — 단, 호출자가 기본보다 엄격한 값(max_age < 60)을
-    줬으면 그 값을 따른다. 미국·그 밖은 max_age 그대로. `get_quotes` 의 재수집 판정과, 받은 값을
-    실시간으로 내보낼지 거르는 쪽(`live_prices._get_live_prices`)이 **같은 이 함수**를 써야 한다 —
-    둘이 어긋나면 get_quotes 는 다시 받지 않은 90초짜리 한국 값을 호출자는 '묵었다' 로 버린다.
+    **지금 가격이 움직이는**(08:30–18:00 KST) 한국 종목만 `KR_LIVE_MAX_AGE` 까지 늘린다 — 단, 호출자가
+    기본보다 엄격한 값(max_age < 60)을 줬으면 그 값을 따른다. 미국·그 밖은 max_age 그대로.
+    장 밖의 한국 종목도 예전 60초 그대로다: 그때의 재수집은 '마지막 종가 이후 값'(`_predates_last_close`)
+    으로 이 프로세스의 공식 종가 기록을 채우는 일이고, 장중에 표식을 못 잡아 정산 경로를 안 돈
+    인스턴스는 18:00 직후 그 기록이 비어 있다 (`settled_closes`) — 늘리면 그 공백이 두 배가 된다.
+    `get_quotes` 의 재수집 판정과, 받은 값을 실시간으로 내보낼지 거르는 쪽(`live_prices._get_live_prices`)이
+    **같은 이 함수**를 써야 한다 — 둘이 어긋나면 get_quotes 는 다시 받지 않은 90초짜리 한국 값을
+    호출자는 '묵었다' 로 버린다.
     """
-    from backend.services.market_calendar import uses_kr_session_calendar
-    if max_age >= DEFAULT_MAX_AGE and uses_kr_session_calendar(ticker):
+    if max_age >= DEFAULT_MAX_AGE and _kr_shared_poll(ticker):
         return max(float(max_age), float(KR_LIVE_MAX_AGE))
     return max_age
 
@@ -1455,11 +1458,37 @@ def _poll_dedup_wait(waited: dict[str, threading.Event]) -> list[str]:
 # 대상은 **지금 가격이 움직이는** 한국 종목뿐이다. 장 밖의 '마지막 종가 이후 값' 재수집
 # (`_predates_last_close`)은 이 프로세스의 공식 종가 기록(`_kr_daily`·`_kr_meta_close`)을 채우는
 # 일이기도 해서 각자 받는다 — 남이 쓴 스냅샷만 읽으면 그 기록이 비어 `settled_closes` 가 빈다.
+#
+# **남의 실패·느림으로 묵은 값을 줄 때는 `retry_after_sec` 를 붙인다.** 호출자(`live_prices`)는 못 받은
+# 종목을 300초(`_LIVE_RETRY_FAIL`) 동안 다시 묻지 않는데, 그건 '이 인스턴스가 받으려다 실패했다' 는
+# 뜻이다. 남의 실패 표식(최대 60초)이나 기다림 시간 초과로 묵은 값을 받은 인스턴스까지 300초를 걸면
+# 한 인스턴스의 차단·지연이 모든 인스턴스의 한국 보유를 5분 동안 종가로 만든다 — 그 값의 남은 대기만 알린다.
+#
+# shared_cache 와의 결합: 심장박동은 shared_cache 의 비공개 `_hold`/`_unhold`/`LEASE_SECONDS` 를 그대로
+# 쓴다 (같은 스레드 하나로 표식을 민다). 그쪽의 표식 수명이나 심장박동 규칙이 바뀌면 여기 대기 상한
+# (`_kr_lease_wait_sec` — 표식 수명보다 길어야 죽은 쪽을 넘겨받는다)도 같이 본다.
 _KR_LIVE_KEY = "live_quote:KR:"
 _KR_LIVE_NEG_TTL = 60
-_KR_LEASE_WAIT_SEC = 10.0
-_KR_LEASE_TICK = 0.5
+# 기다리는 상한 = 표식 수명 × 이 배수. 표식 수명(LEASE_SECONDS)과 같으면 받던 쪽이 죽었을 때 표식이
+# 풀리기 전에(심장박동 직후 죽으면 남은 수명이 거의 LEASE_SECONDS) 기다림이 먼저 끝나 넘겨받지 못한다.
+_KR_LEASE_WAIT_FACTOR = 1.5
+_KR_LEASE_TICK = 0.25          # 첫 대기 간격 — 매번 1.5배, `_KR_LEASE_TICK_MAX` 까지
+_KR_LEASE_TICK_MAX = 1.0
+# 기다림이 시간 초과로 끝났을 때 호출자에게 알리는 재시도 대기(초) — 받던 쪽이 느렸을 뿐이다.
+_KR_WAIT_TIMEOUT_RETRY = 15
 _NEG_SUFFIX = "::neg"          # shared_cache.NEG_SUFFIX 와 같은 꼴
+
+
+def _kr_lease_wait_sec() -> float:
+    """다른 인스턴스가 받는 한국 시세를 기다리는 상한(초) — 표식 수명보다 길게."""
+    return _KR_LEASE_WAIT_FACTOR * _lease_seconds()
+
+
+def _with_retry_after(snap: dict, seconds: float) -> dict:
+    """남의 실패·느림으로 묵은 값을 줄 때 — 호출자가 그 종목을 얼마 뒤 다시 물으면 되는지."""
+    q = dict(snap)
+    q["retry_after_sec"] = max(1.0, float(seconds))
+    return q
 
 
 def _kr_live_key(ticker: str) -> str:
@@ -1506,26 +1535,27 @@ class _KrLease:
         save_and_release(rows, keys, self.token)      # 실패는 market_cache 가 로그로 남긴다
 
 
-def _kr_lease_begin(tickers: list[str], lease: _KrLease) -> tuple[list[str], list[str], list[str]]:
-    """(지금 받을 티커, 남이 받는 중이라 기다릴 티커, 최근 실패라 묵은 값으로 둘 티커).
+def _kr_lease_begin(tickers: list[str],
+                    lease: _KrLease) -> tuple[list[str], list[str], dict[str, float]]:
+    """(지금 받을 티커, 남이 받는 중이라 기다릴 티커, {최근 실패라 묵은 값으로 둘 티커: 실패 표식 남은 초}).
 
     받을 티커 중 표식을 잡은 것은 lease.held 에 들어간다 (끝나면 `_KrLease.finish`).
     """
     if not tickers:
-        return [], [], []
+        return [], [], {}
     from backend.db import ambient_connection
     from backend.db.market_cache import get_common_entries, try_lease_many
     if ambient_connection() is not None:
-        return list(tickers), [], []
+        return list(tickers), [], {}
     keys = {t: _kr_live_key(t) for t in tickers}
     rows = get_common_entries([k + _NEG_SUFFIX for k in keys.values()])
     if rows is None:
-        return list(tickers), [], []           # DB 를 못 읽는다 — 직접 받는다 (market_cache 가 로그)
-    negs = [t for t in tickers if keys[t] + _NEG_SUFFIX in rows]
+        return list(tickers), [], {}           # DB 를 못 읽는다 — 직접 받는다 (market_cache 가 로그)
+    negs = {t: _neg_left(rows[keys[t] + _NEG_SUFFIX]) for t in tickers if keys[t] + _NEG_SUFFIX in rows}
     rest = [t for t in tickers if t not in negs]
     if negs:
         logger.info("한국 실시간가 최근 실패 %d종목 — 실패 표식이 풀릴 때까지 묵은 스냅샷으로 응답 (예: %s)",
-                    len(negs), ", ".join(negs[:5]))
+                    len(negs), ", ".join(list(negs)[:5]))
     if not rest:
         return [], [], negs
     got = try_lease_many([keys[t] for t in rest], _lease_seconds(), lease.token)
@@ -1535,6 +1565,12 @@ def _kr_lease_begin(tickers: list[str], lease: _KrLease) -> tuple[list[str], lis
     contended = [t for t in rest if keys[t] not in got]
     lease.hold(owned)
     return owned, contended, negs
+
+
+def _neg_left(entry) -> float:
+    """get_common_entries 의 (값, 남은 초) 에서 실패 표식의 남은 수명. 모르면 표식 수명 전체."""
+    left = entry[1] if entry else None
+    return float(left) if left is not None and left > 0 else float(_KR_LIVE_NEG_TTL)
 
 
 def _lease_seconds() -> float:
@@ -1561,27 +1597,69 @@ def _poll_and_save(tickers: list[str], interval: str) -> dict[str, dict]:
     return out
 
 
+def _kr_recheck_after_lease(mine: list[str], limits: dict[str, float],
+                            lease: _KrLease) -> tuple[list[str], dict[str, dict]]:
+    """표식을 막 잡은 티커의 스냅샷을 다시 읽는다 → (아직 받아야 할 티커, 그새 신선해진 스냅샷).
+
+    스냅샷을 읽은 뒤·표식을 잡기 전에 받던 인스턴스가 쓰고 풀었을 수 있다 — 그러면 표식은 비어
+    있고 값은 이미 새것이다. 다시 읽지 않으면 방금 받은 값을 또 받는다. 신선해진 티커는 표식만 푼다.
+    다시 읽기가 실패하면 받는 쪽으로 간다 (중복 한 번이 묵은 값을 내보내는 것보다 낫다 — 로그는 남긴다).
+    """
+    if not mine:
+        return [], {}
+    try:
+        again = _read_snapshot(mine)
+    except Exception:
+        logger.warning("한국 실시간가 표식을 잡은 뒤 스냅샷 재확인 실패 — %d종목을 그대로 받는다",
+                       len(mine), exc_info=True)
+        return list(mine), {}
+    done = {t: s for t, s in again.items() if t in mine and _is_fresh(s, limits[t])}
+    if done:
+        lease.finish(list(done), done)
+    return [t for t in mine if t not in done], done
+
+
 def _kr_lease_wait(pending: list[str], limits: dict[str, float], lease: _KrLease,
-                   interval: str) -> dict[str, dict]:
+                   interval: str, seen: dict[str, dict]) -> dict[str, dict]:
     """다른 인스턴스가 받는 한국 티커를 기다린다. {티커: 스냅샷} — 못 받은 것은 마지막으로 본 값.
 
+    seen 은 이미 읽어 둔 스냅샷이다 (마지막으로 본 값의 출발점).
     틱마다 스냅샷을 읽어 신선해진 티커를 거두고, 남은 티커의 표식·실패 표식을 한 문장으로 본다.
       · 표식이 값 없이 사라졌다 — 실패 표식이 있으면 묵은 값 그대로(받던 쪽이 실패했다),
-        없으면 표식을 잡아 직접 받는다 (받던 쪽이 저장 없이 끝났거나 죽었다).
-      · DB 를 못 읽는다 — 직접 받는다.
-      · `_KR_LEASE_WAIT_SEC` 가 지났다 — 마지막으로 본 스냅샷(실제 나이)으로 응답한다.
+        없으면 표식을 잡고, 스냅샷을 **다시 읽은 뒤**(`_kr_recheck_after_lease`) 여전히 묵었으면 받는다
+        (받던 쪽이 저장 없이 끝났거나 죽었다).
+      · DB 를 못 읽는다 — 직접 받는다. 스냅샷 읽기가 예외면 마지막으로 본 값으로 끝낸다 (경고 로그).
+      · `_kr_lease_wait_sec()`(표식 수명 × 1.5)가 지났다 — 마지막으로 본 스냅샷(실제 나이)으로 응답한다.
+    남의 실패·느림으로 묵은 값을 주는 티커에는 `retry_after_sec` 가 붙는다 (위 주석).
+    틱은 점점 늘리되(`_KR_LEASE_TICK` × 1.5, `_KR_LEASE_TICK_MAX` 까지) 남이 쥔 표식이 끝나는 시각을
+    넘기지 않는다 — 죽은 쪽 표식이 풀리자마자 넘겨받는다.
     """
     from backend.db.market_cache import _LEASE_PREFIX, get_common_entries, try_lease_many
     out: dict[str, dict] = {}
-    deadline = time.monotonic() + _KR_LEASE_WAIT_SEC
+    last = dict(seen)
+    retry: dict[str, float] = {}          # 남의 실패·느림으로 묵은 값을 줄 티커 → 재시도 대기(초)
+    wait = _kr_lease_wait_sec()
+    deadline = time.monotonic() + wait
+    tick = nap = _KR_LEASE_TICK
     while pending:
-        if time.monotonic() >= deadline:
+        left = deadline - time.monotonic()
+        if left <= 0:
             logger.info("다른 인스턴스가 받는 한국 실시간가 %d종목이 %.0f초 안에 안 들어왔다 — 있는 "
-                        "스냅샷으로 응답한다 (예: %s)", len(pending), _KR_LEASE_WAIT_SEC,
-                        ", ".join(pending[:5]))
+                        "스냅샷(실제 나이)으로 응답하고 %d초 뒤 다시 물으라고 알린다 (예: %s)",
+                        len(pending), wait, _KR_WAIT_TIMEOUT_RETRY, ", ".join(pending[:5]))
+            retry.update({t: _KR_WAIT_TIMEOUT_RETRY for t in pending})
             break
-        time.sleep(_KR_LEASE_TICK)
-        snaps = _read_snapshot(pending)
+        time.sleep(max(0.0, min(nap, left)))
+        tick = min(tick * 1.5, _KR_LEASE_TICK_MAX)
+        nap = tick
+        try:
+            snaps = _read_snapshot(pending)
+        except Exception:
+            logger.warning("다른 인스턴스가 받는 한국 실시간가를 기다리다 스냅샷을 못 읽었다 — %d종목은 "
+                           "마지막으로 본 값(실제 나이)으로 응답한다", len(pending), exc_info=True)
+            retry.update({t: _KR_WAIT_TIMEOUT_RETRY for t in pending})
+            break
+        last.update(snaps)
         out.update(snaps)
         pending = [t for t in pending if not (t in snaps and _is_fresh(snaps[t], limits[t]))]
         if not pending:
@@ -1593,16 +1671,24 @@ def _kr_lease_wait(pending: list[str], limits: dict[str, float], lease: _KrLease
             logger.info("한국 실시간가 표식을 기다리다 DB 를 못 읽었다 — %d종목을 직접 받는다", len(pending))
             out.update(_poll_and_save(pending, interval))
             break
-        free = [t for t in pending if _LEASE_PREFIX + keys[t] not in rows]
-        failed = [t for t in free if keys[t] + _NEG_SUFFIX in rows]
-        free = [t for t in free if t not in failed]
-        pending = [t for t in pending if t not in failed]   # 받던 쪽이 실패 — 묵은 값 그대로
+        held = {t: rows[_LEASE_PREFIX + keys[t]][1] for t in pending if _LEASE_PREFIX + keys[t] in rows}
+        failed = {t: _neg_left(rows[keys[t] + _NEG_SUFFIX]) for t in pending
+                  if t not in held and keys[t] + _NEG_SUFFIX in rows}
+        retry.update(failed)                                  # 받던 쪽이 실패 — 묵은 값 그대로
+        pending = [t for t in pending if t not in failed]
+        free = [t for t in pending if t not in held]
+        ends = [r for r in held.values() if r is not None and r > 0]
+        if ends:
+            nap = min(nap, min(ends) + 0.05)                  # 남의 표식이 끝나는 시각 직후에 다시 본다
         if not free:
             continue
         got = try_lease_many([keys[t] for t in free], _lease_seconds(), lease.token)
         mine = free if got is None else [t for t in free if keys[t] in got]
         if got is not None:
             lease.hold(mine)
+            mine, done = _kr_recheck_after_lease(mine, limits, lease)
+            out.update(done)
+            pending = [t for t in pending if t not in done]
         polled: dict[str, dict] = {}
         try:
             polled = _poll_and_save(mine, interval)
@@ -1610,6 +1696,10 @@ def _kr_lease_wait(pending: list[str], limits: dict[str, float], lease: _KrLease
             lease.finish(mine, polled)
         out.update(polled)
         pending = [t for t in pending if t not in mine]     # 그 사이 또 남이 잡은 것은 계속 기다린다
+    for t, ra in retry.items():
+        s = out.get(t) or last.get(t)
+        if s is not None and not _is_fresh(s, limits[t]):
+            out[t] = _with_retry_after(s, ra)
     return out
 
 
@@ -1633,9 +1723,10 @@ def get_quotes(
       · 그 시간대라도 **마지막 확정 종가가 DB 에 없으면** 받아온다.
         '변하지 않는다'와 '최신이다'는 다르기 때문 — 티어1 이 아닌 종목은
         스케줄러가 갱신하지 않으므로 며칠 전 종가가 남아 있을 수 있다.
-      · 신선도 상한은 티커마다 `live_max_age` — 한국 종목은 KR_LIVE_MAX_AGE(120초).
+      · 신선도 상한은 티커마다 `live_max_age` — 장중 한국 종목은 KR_LIVE_MAX_AGE(120초).
       · 장중 한국 종목은 인스턴스 사이에서도 한 번만 받는다 — 표식을 못 잡으면 받는 쪽이
-        스냅샷에 쓰기를 기다렸다가 그 값을 쓴다 (`_kr_lease_*`).
+        스냅샷에 쓰기를 기다렸다가 그 값을 쓴다 (`_kr_lease_*`). 남의 실패 표식·기다림 시간 초과로
+        묵은 값을 주면 그 시세에 `retry_after_sec`(다시 물어도 되는 시각까지 초)가 붙는다.
 
     backfill=False 를 주면 확정 종가 백필을 건너뛴다. 화면에 현재가 하나만
     띄우면 되는 경로(거래 입력 폼 등)에서 쓴다 — 백필은 yfinance 를 한 번 더
@@ -1674,21 +1765,21 @@ def get_quotes(
             # '언제나 받는다' 는 뜻이라 표식을 보지 않는다.
             shared = [] if force else [t for t in mine if _kr_shared_poll(t)]
             direct = [t for t in mine if t not in set(shared)]
-            owned, contended, _negs = _kr_lease_begin(shared, lease)
-            if lease.held:
-                # 표식을 잡기 직전에 다른 인스턴스가 쓰고 풀었을 수 있다 — 다시 읽고, 그새 신선해진
-                # 티커는 받지 않는다 (표식만 푼다).
-                again = _read_snapshot(lease.held)
-                done = {t: s for t, s in again.items() if _is_fresh(s, limits[t])}
-                if done:
-                    cached.update(done)
-                    lease.finish(list(done), done)
-                    owned = [t for t in owned if t not in done]
+            owned, contended, negs = _kr_lease_begin(shared, lease)
+            # 남의 실패 표식으로 묵은 값을 준다 — 호출자가 그 표식이 풀린 뒤 다시 묻게 (300초 대기 아님).
+            for t, left in negs.items():
+                if t in cached:
+                    cached[t] = _with_retry_after(cached[t], left)
+            # 표식을 잡기 직전에 다른 인스턴스가 쓰고 풀었을 수 있다 — 다시 읽고, 그새 신선해진
+            # 티커는 받지 않는다 (표식만 푼다).
+            _, done = _kr_recheck_after_lease([t for t in owned if t in lease.held], limits, lease)
+            cached.update(done)
+            owned = [t for t in owned if t not in done]
             polled = _poll_and_save(direct + owned, interval)
             cached.update(polled)
             lease.finish(owned, polled)
             if contended:
-                cached.update(_kr_lease_wait(contended, limits, lease, interval))
+                cached.update(_kr_lease_wait(contended, limits, lease, interval, seen=cached))
         finally:
             if lease.held:
                 lease.finish(list(lease.held), polled)   # 예외로 끝났다 — 표식을 남기지 않는다
