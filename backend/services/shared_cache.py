@@ -222,7 +222,10 @@ SHARED_PREFIXES = ["ticker_recent_bars", "ticker_long_hist", "ticker_raw_year", 
                    # routers/auth._firebase_signin_config (켜진 로그인 수단 — 한 행)
                    "auth_providers",
                    # services/daily_report 전날 브리핑 섹션 2 의 공용 종목 블록 (종목 시장·세션·티커마다 한 행, 4일)
-                   "brief_why"]
+                   "brief_why",
+                   # services/live_quotes 한국 실시간가 단일 수집의 실패 표식 'live_quote:KR:<티커>::neg'
+                   # (get_common_entries 로만 읽어 만료를 지킨다 — 표식 자체는 'lease:' 로 위에서 정리)
+                   "live_quote"]
 # 이 모듈을 거치지 않는 종목·조합별 캐시 — 키 수가 종목 수만큼 늘고, 한 번 보고 다시 안 보는 종목의
 # 행은 만료된 채 남는다 (개발 DB 실측 2026-11-27: 두 달 전 만료된 pairs_precomputed 47행, ohlc_df 99행,
 # sector_info 62행). 넣는 조건: **그 키의 모든 읽기가 만료를 지킨다** — market_cache.get_common /
