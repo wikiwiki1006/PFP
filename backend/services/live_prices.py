@@ -105,7 +105,7 @@ def _get_live_prices(tickers: list[str]) -> dict[str, float]:
         `price_source:'close'`(전 세션 종가·등락)로 나갔다 (48회 중 2회, 부하 중 더 잦다).
         → 판정은 시작 시각에 한 번. 그때 신선했던 값과 이번에 받은 값을 그대로 돌려준다.
     """
-    from backend.services.live_quotes import get_quotes
+    from backend.services.live_quotes import get_quotes, live_max_age
     from backend.services.market_calendar import price_can_move
 
     # 가격이 변할 수 없는 종목은 여기서 뺀다. 게이트가 티커별이어야 하는
@@ -163,7 +163,10 @@ def _get_live_prices(tickers: list[str]) -> dict[str, float]:
                             px, age = float(q.get("price")), float(q.get("age_sec"))
                         except (TypeError, ValueError):
                             px = None
-                    if px is None or not (px > 0) or age != age or age >= _LIVE_TTL:
+                    # 한국 종목은 get_quotes 가 KR_LIVE_MAX_AGE(120초)까지 다시 받지 않는다 — 같은
+                    # 상한으로 거른다 (`live_max_age`). 60초로 거르면 61~120초 값이 '묵음' 으로 버려져
+                    # 장중 한국 보유가 300초 동안 종가로 떨어진다.
+                    if px is None or not (px > 0) or age != age or age >= live_max_age(t, _LIVE_TTL):
                         dead.append(t)    # 없거나 묵은 스냅샷 — 실시간으로 내보내지 않는다
                         continue
                     cached[t] = (px, got_at)
