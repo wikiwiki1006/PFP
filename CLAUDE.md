@@ -102,7 +102,7 @@ GET `/…/job/{id}` 폴링 → DELETE 로 취소. Firebase Hosting→Cloud Run �
 - 보유 종목을 입력으로 쓰는 분석(전날 브리핑, AI 피드백, 종목 상세의 '내 포트폴리오 내 위치', 최적화의 '포트폴리오에서 불러오기')은 **허용한다** — 운영자 결정 2026-11-30: 지금은 테스트 단계라 투자자문업 관련 법률 제약은 고려하지 않는다(예전 규칙 "보유 종목을 입력으로 쓰는 분석을 새로 만들지 않는다"는 폐지). 공개 서비스로 바꿀 때 다시 검토한다. 리포트·브리핑·피드백 끝에는 `disclaimer.py`/`Disclaimer.tsx` 의 고지와 AI 생성물 표기가 붙고 두 사본은 같이 고친다.
 - 외부 API 비용이 나가는 경로는 전부 관리자 스위치 `ai_enabled`(`services/auth.ai_enabled_for`) 를 지난다 — 로그인 필수 경로는 `ai_feature_user`, 비로그인 허용 경로(`/api/optimizer/ai-optimize-job`)는 직접 부른다. 비로그인은 거기에 **IP 레이트리밋**(3회/시간/IP + 전체 60회/시간, `db/rate_limit_repo.py`)이 붙고, 확인이 불가능하면 503 으로 닫는다. 새 비로그인 AI 경로를 열면 둘 다 붙인다.
 - 사용자별 쓰기 락 `user_write_lock` 은 **트랜잭션 락**이어야 한다. DB 주소가 Neon pooler(PgBouncer 트랜잭션 모드)라 세션 락은 요청에 붙지 않는다 — 실제로 운영에서 락이 동작하지 않고 있었다. 새 advisory lock 도 `pg_advisory_xact_lock` 으로 쓴다. 락 블록 안의 `get_conn()` 은 **락 커넥션을 그대로**(savepoint 로) 쓴다 — 블록 전체가 한 트랜잭션이라 중간 실패 시 반쪽 기록이 남지 않는다. 느린 네트워크 일(티커 확인·시세 조회)은 락을 잡기 **전에** 한다.
-- 토큰 **폐기 확인**은 성공 결과를 60초(≤ 토큰 exp) 기억한다 (운영자 결정 2026-12-04, 요청당 0.25초). 서명·만료는 매 요청 로컬 검증. 다른 곳에서 폐기된 토큰은 인스턴스당 최대 60초 통과하고, 우리 탈퇴는 즉시 지운다 (`services/auth`).
+- 토큰 **폐기 확인**은 성공 결과를 60초(≤ 토큰 exp) 기억한다 (운영자 결정 2026-12-04, 요청당 0.25초). 서명·만료는 매 요청 로컬 검증. 다른 곳에서 폐기된 토큰은 워커(프로세스)당 최대 60초 통과하고, 우리 탈퇴는 즉시 지운다 (`services/auth`).
 - 서버가 토큰 없이 신원을 믿는 경로는 **없다.** `ALLOW_INSECURE_DEV_AUTH`/`X-User-Id` 는 2026-11 에 제거했다. 운영 런타임(K_SERVICE/GAE_ENV)에 그 변수나 `FIREBASE_AUTH_EMULATOR_HOST` 가 있으면 `main.py` 가 기동을 거부한다 — 에뮬레이터 모드는 토큰 서명 검증을 건너뛰기 때문이다.
 
 ### 2.3 실패는 신호를 남긴다
@@ -185,7 +185,7 @@ DB 를 채우는 쪽은 `services/price_source.refresh_prices` 다 (수집기·`
 
 | 데이터 | 출처 | 비고 |
 |---|---|---|
-| 미국 시세·재무 | **FMP** stable API (Starter: 분당 300, 미국만) | `services/fmp.py` 가 속도 조절(초당 5·분당 200/프로세스)·429 재시도·402(플랜 밖)는 재시도 안 함. 티커별 출처는 `price_source.route()` 한 곳 — Starter 실측 매핑(^TNX 류는 treasury-rates, CL=F·NG=F·DXY 는 yfinance). 키는 Secret `FMP_API_KEY`, 없으면 전부 yfinance (pytest 는 conftest 가 키를 지운다). FMP ratios 는 분수 — 경계에서 Yahoo 단위로 바꾼다 |
+| 미국 시세·재무 | **FMP** stable API (Starter: 분당 300, 미국만) | `services/fmp.py` 가 속도 조절(인스턴스당 초당 5·분당 200 — 워커가 여럿이면 나눠 쓴다: 분당 내림·초당 올림)·429 재시도·402(플랜 밖)는 재시도 안 함. 티커별 출처는 `price_source.route()` 한 곳 — Starter 실측 매핑(^TNX 류는 treasury-rates, CL=F·NG=F·DXY 는 yfinance). 키는 Secret `FMP_API_KEY`, 없으면 전부 yfinance (pytest 는 conftest 가 키를 지운다). FMP ratios 는 분수 — 경계에서 Yahoo 단위로 바꾼다 |
 | 한국 시세·재무 | yfinance | IP 단위 레이트리밋 — 창 여럿이 같이 두드리면 전부 막힌다 |
 | 미국 매크로 | FRED (키 불필요) | |
 | 한국 매크로 | 한국은행 ECOS | `KOREA_BANK_API_KEY`. 실업률도 ECOS(901Y027 계절조정, 2026-12-04 — FRED 는 두 달 늦어 대체로만) |
@@ -219,14 +219,15 @@ Firebase 에 없는 고아 users 행(운영만, 5건 상한)). 이 정리는 `/p
 장중 실시간은 요청 시점에 처리된다(`live_quotes`, 60초 캐시). 일봉은 캘린더 가드 때문에 장 마감 후에 들어온다 — 의도된 동작.
 
 **공용 데이터는 한 번만 받는다 (`services/shared_cache.get_or_fetch`, 2026-11-27).** Cloud Run 은 인스턴스가 여럿이라
-프로세스 메모리 캐시는 인스턴스 수만큼 외부 호출을 곱한다. 사용자와 무관한 공용 데이터(종목 일봉·재무·뉴스·실적·매크로·섹터)는
-메모리 → DB `common_cache` → 출처 순으로 읽고, 동시에 몰린 요청은 키별 락(프로세스 안)과 `lease:<키>` 행(인스턴스 사이)으로 한 번만 받는다.
+프로세스 메모리 캐시는 인스턴스 수 × 워커 수만큼 외부 호출을 곱한다. 사용자와 무관한 공용 데이터(종목 일봉·재무·뉴스·실적·매크로·섹터)는
+메모리 → DB `common_cache` → 출처 순으로 읽고, 동시에 몰린 요청은 키별 락(프로세스 안)과 `lease:<키>` 행(워커·인스턴스 사이)으로 한 번만 받는다.
+한국 실시간가도 같은 lease 로 한 곳에서만 받는다 (`live_quotes._kr_lease_*`, yfinance IP 차단 대비, 2026-12-08).
 - 키에는 **시장을 넣는다**(§2.1). **개인 데이터는 공용 키에 넣지 않는다**(§2.2 — `opt_ctx_{sym}_{uid}` 같은 사용자 키는 이 경로 밖).
 - 실패는 값으로 저장하지 않는다 — `<키>::neg` 로 짧게(`neg_ttl`)만 기억한다. 일부만 실패한 값은 `ttl_of` 로 짧게(§2.3). 빈 결과(뉴스 0건)는 실패가 아니다.
 - 확정 전 봉은 짧은 TTL 로만, `market_prices` 와 24h 본문 캐시에는 쓰지 않는다(§2.6).
 - 만료 24시간이 지난 행은 `SHARED_PREFIXES + OTHER_CACHE_PREFIXES` 접두사만 지운다 — 새 공용 캐시 접두사를 만들면 거기에 넣는다.
 - 다중 행 문장(`try_lease_many` 등)은 키를 정렬해 잠근다 — 인스턴스끼리 교착하지 않게.
-- DB 풀은 기동 때 2개만 열고, 반납된 연결을 `DB_POOL_KEEP_IDLE`(기본 8)개까지 남긴다 — psycopg2 풀은 `minconn` 을 넘는 반납 연결을 닫아 병렬 경로마다 TLS 연결을 새로 열었다.
+- DB 풀은 기동 때 2개만 열고, 반납된 연결을 `DB_POOL_KEEP_IDLE`(기본 8)개까지 남긴다(풀은 워커마다 따로, 최대 `DB_POOL_MAX` 80) — psycopg2 풀은 `minconn` 을 넘는 반납 연결을 닫아 병렬 경로마다 TLS 연결을 새로 열었다.
 
 ---
 
@@ -333,6 +334,12 @@ cd frontend && npm run build && cd .. && npx firebase-tools deploy --only hostin
 ```
 
 - 스키마는 기동 시 `init_schema()` 가 적용한다. 로그에 `DB 스키마 초기화 완료` 가 찍히는지 본다.
+  `_DDL` 이 지난번과 같으면(`site_settings.schema_ddl_hash`) 표를 잠그지 않고 `… 생략 (해시 …)` 으로 끝난다 (2026-12-08).
+  DB 를 손으로 고쳤거나 해시 이전 리비전으로 롤백했다가 다시 올릴 때는 그 행을 지우고 재기동해야 DDL 이 다시 돈다.
+- 운영은 컨테이너마다 uvicorn **워커 2개**다 (`WEB_CONCURRENCY=2`, Cloud Run 환경변수, 2026-12-08). Dockerfile 기본값은 1 이다.
+  요금은 인스턴스 크기·시간으로 매겨져 워커 수와 무관하고, 1개일 때 2 vCPU 중 하나가 GIL 로 놀았다. 메모리는 워커 1개 때 최대 29%.
+  바꾸거나 되돌릴 때는 `gcloud run services update pfp-backend --region asia-southeast1 --update-env-vars=WEB_CONCURRENCY=1`
+  (`--set-env-vars` 금지). 워커마다 메모리 캐시·DB 풀(80)·잡 스레드가 따로고, FMP·yfinance 한도는 워커 수로 나눈다. 기동 정비는 컨테이너에서 한 번.
 - 환경변수는 Secret Manager. `gcloud run deploy --set-env-vars` 는 **기존 값을 전부 날린다** → `--update-secrets`.
 - `.dockerignore` 의 비밀값 패턴은 `**/.env` 여야 한다(`backend/.env` 가 이미지에 들어간 적이 있다. 옛 태그에는 아직 남아 있다).
 - `/api/**` 응답은 `Cache-Control: no-store` 다 (`firebase.json` + `main.py` 미들웨어 둘 다). Hosting 이 기본 10분 캐시를 해서 고친 뒤에도 옛 응답이 나가고 사용자 데이터가 섞일 수 있었다.
