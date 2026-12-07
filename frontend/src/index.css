@@ -273,10 +273,3 @@
 [data-theme="dark"] .text-\[\#e2e8f0\]  { color: #ffffff  !important; }
 [data-theme="dark"] .text-\[\#f1f5f9\]  { color: #ffffff  !important; }
 
-/* ── 로고 — 다크 모드는 밝은 도토리 (components/Layout.tsx LogoMark) ─────────────
- * 원본 로고는 남색 도토리라 다크 바탕(#060b14·#0b0f1a)에서 거의 보이지 않았다 (점검 2026-12-04).
- * 다크 변형(logo-mark-dark.webp)은 몸통만 #cbd5e1 로 바꾸고 화살표 녹색은 그대로 둔 것이다.
- * 라이트 모드는 예전 그림 그대로 — 테마는 <html data-theme> 라 두 그림을 놓고 하나만 보인다. */
-.logo-mark-dark { display: none; }
-[data-theme="dark"] .logo-mark-light { display: none; }
-[data-theme="dark"] .logo-mark-dark { display: block; }

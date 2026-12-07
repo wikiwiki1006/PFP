@@ -380,7 +380,7 @@ class OAuthTokenIn(BaseModel):
 # 옛 화면이 옛 버전을 보내면 새로 고침을 안내한다.
 # '개인정보 수집 동의' 체크박스는 두지 않는다: 계정 운영에 필요한 정보는 계약 이행 근거로
 # 처리하고(개인정보 보호법 제15조①4호) 가입 화면 고지·처리방침으로 알린다.
-TERMS_VERSION = "2026-12-02"
+TERMS_VERSION = "2026-12-07"
 
 
 class ConsentIn(BaseModel):
@@ -428,7 +428,7 @@ def _require_consent(age14: bool, terms_version: Optional[str], *, fields_sent: 
 # 네이버 개발자센터에 등록한 '약관 태그'. **TERMS_VERSION 과 1:1** 이다 — 약관을 고쳐 TERMS_VERSION 을
 # 올리면 네이버에 새 태그로 약관을 다시 등록하고 이 값도 같이 바꾼다 (test_naver_terms.py 가 날짜를
 # 대조한다). 어긋나면 네이버 동의가 하나도 인정되지 않아 모든 네이버 가입이 체크박스로 내려간다.
-NAVER_TERMS_TAG = "terms_20261202"
+NAVER_TERMS_TAG = "terms_20261207"
 NAVER_AGREEMENT_URL = "https://openapi.naver.com/v1/nid/agreement"
 # 네이버 동의가 '이번 가입' 의 동의로 인정되는 시간. 탈퇴해도 네이버의 동의 기록은 남으므로(네이버
 # 연동은 끊지 않는다) 몇 달 전 동의로 재가입이 끝나지 않게 한다 — 그때는 체크박스로 다시 받는다.

@@ -22,7 +22,7 @@
  * 이용약관 버전. backend/routers/auth.py 의 TERMS_VERSION 과 **같아야 한다**
  * (backend/tests/test_signup_consent.py 가 두 값을 대조한다). 약관을 고치면 둘을 같이 올린다.
  */
-export const TERMS_VERSION = '2026-12-02'
+export const TERMS_VERSION = '2026-12-07'
 
 /** 정책 페이지 주소 — 페이지 자체는 다른 화면(docs)이 만든다. 가입 창에서는 새 탭으로 연다. */
 export const PRIVACY_PATH = '/privacy'

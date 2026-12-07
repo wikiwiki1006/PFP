@@ -16,8 +16,8 @@ import { resolveExtensionlessTs } from '../lib/resolveTs.mjs'
 const item = (ticker, tickers, headline, datetime = 1) => ({ ticker, tickers, headline, url: `https://x/${headline}`, source: '', datetime })
 
 describe('기본 갈래', () => {
-  test('칩 순서는 시장·매크로, 종목', () => {
-    assert.deepEqual(NEWS_KINDS.map(k => k.label), ['시장·매크로', '종목'])
+  test('칩 순서는 시장, 종목 (칩 글자는 운영자 결정 2026-12-07)', () => {
+    assert.deepEqual(NEWS_KINDS.map(k => k.label), ['시장', '종목'])
   })
   test('저장된 선택이 먼저, 없으면 보유가 있을 때 종목', () => {
     assert.equal(defaultNewsKind('macro', true), 'macro')

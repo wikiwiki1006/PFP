@@ -1,7 +1,7 @@
 /**
  * lib/newsFeed.ts
  * ───────────────
- * 포트폴리오 뉴스 탭의 두 갈래 — [시장·매크로 | 종목] (운영자 요청 2026-12-04).
+ * 포트폴리오 뉴스 탭의 두 갈래 — [시장 | 종목] (운영자 요청 2026-12-04).
  *
  * 서버: `GET /api/market/news/macro` · `GET /api/market/news/stocks` (services/news_feed.py).
  * 여기에는 화면이 쓰는 순수 함수만 둔다 — React·`@/` 별칭을 import 하지 않는다. node 가 진짜
@@ -58,7 +58,7 @@ export const NEWS_KIND_STORAGE_KEY = 'pfp_news_kind'
 
 /** 칩 순서와 글자. */
 export const NEWS_KINDS: { key: NewsKind; label: string }[] = [
-  { key: 'macro', label: '시장·매크로' },
+  { key: 'macro', label: '시장' },
   { key: 'stocks', label: '종목' },
 ]
 
@@ -67,7 +67,7 @@ export function isNewsKind(v: unknown): v is NewsKind {
 }
 
 /**
- * 처음 보여 줄 갈래. 저장된 선택이 있으면 그것, 없으면 보유 종목이 있을 때 '종목', 없으면 '시장·매크로'.
+ * 처음 보여 줄 갈래. 저장된 선택이 있으면 그것, 없으면 보유 종목이 있을 때 '종목', 없으면 '시장'.
  * (보유가 없으면 종목 칸은 빈 안내뿐이다.)
  */
 export function defaultNewsKind(stored: string | null | undefined, hasHoldings: boolean): NewsKind {

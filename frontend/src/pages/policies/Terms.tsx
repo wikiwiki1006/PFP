@@ -18,7 +18,7 @@ import { TERMS_VERSION } from '@/components/auth/signupConsent'
 import { OPERATOR, PRIVACY_PATH } from '@/lib/operator'
 
 /** 이 약관 본문의 시행일 (버전 TERMS_VERSION 과 같은 날). */
-const TERMS_EFFECTIVE = '2026년 12월 2일'
+const TERMS_EFFECTIVE = '2026년 12월 7일'
 
 const mail = <a href={`mailto:${OPERATOR.email}`}>{OPERATOR.email}</a>
 
@@ -46,7 +46,6 @@ const sections: PolicySection[] = [
           <li>트레이딩 신호: 기술적 지표와 시장 국면을 보여 줍니다.</li>
           <li>AI 리서치: 종목·산업 리포트와 전날 브리핑을 만듭니다.</li>
         </ul>
-        <p>서비스는 현재 <strong>테스트 단계이며 무료</strong>입니다. 유료로 바꾸게 되면 미리 알리고 따로 동의를 받습니다.</p>
       </>
     ),
   },
@@ -130,10 +129,8 @@ const sections: PolicySection[] = [
     title: '서비스의 변경과 중단',
     body: (
       <ul>
-        <li>테스트 단계이므로 기능이 바뀌거나, 추가되거나, 없어질 수 있습니다. 중요한 변경은 미리 서비스 화면에 알립니다.</li>
         <li>점검, 장애, 외부 데이터·AI 업체의 사정으로 서비스 전부나 일부가 잠시 멈출 수 있습니다.</li>
         <li>서비스를 완전히 끝낼 때는 30일 전에 알리고, 회원이 기록을 확인할 수 있는 기간을 둡니다.</li>
-        <li>서비스는 무료이므로 변경·중단에 따른 별도 보상은 하지 않습니다. 다만 운영자의 고의나 중대한 과실로 생긴 손해는 예외입니다.</li>
       </ul>
     ),
   },
@@ -218,7 +215,15 @@ const sections: PolicySection[] = [
   {
     id: 'appendix',
     title: '부칙',
-    body: <p>이 약관은 <strong>{TERMS_EFFECTIVE}</strong>부터 시행합니다. (약관 버전 {TERMS_VERSION})</p>,
+    body: (
+      <>
+        <p>이 약관은 <strong>{TERMS_EFFECTIVE}</strong>부터 시행합니다. (약관 버전 {TERMS_VERSION})</p>
+        <ul>
+          <li>2026년 12월 2일 제정</li>
+          <li>2026년 12월 7일 개정</li>
+        </ul>
+      </>
+    ),
   },
 ]
 

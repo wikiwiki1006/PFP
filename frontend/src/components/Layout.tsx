@@ -7,9 +7,8 @@ import ThemeToggle from './ThemeToggle'
 import MarketSwitch from './MarketSwitch'
 // 화면에는 28~36px 로 그린다 — 원본(1337×1176, 546KB)은 앱 첫 방문 전송량의 절반 가까이를 먹었다.
 // 136×120 webp(약 4KB)면 3배 화면에서도 충분하다. 원본은 src/assets/image_logo.png 에 남겨 둔다.
+// 다크 모드에서도 이 원본 한 장만 쓴다 (운영자 결정 2026-12-07 — 몸통만 밝힌 다크 변형은 회색으로 보여 지웠다).
 import logo from '@/assets/logo-mark.webp'
-// 다크 모드용 — 같은 그림의 몸통만 밝게(#cbd5e1). 남색 도토리가 다크 바탕에 묻혔다 (점검 2026-12-04).
-import logoDark from '@/assets/logo-mark-dark.webp'
 import { useAuth } from '@/lib/AuthContext'
 import RouteErrorBoundary from './RouteErrorBoundary'
 import { Suspense, useEffect, useLayoutEffect, useRef } from 'react'
@@ -33,14 +32,9 @@ const navItems = [
   { to: '/lens',        icon: BookOpen,   label: 'AI 리서치',        short: '리서치' },
 ]
 
-/** 로고 그림 — 테마마다 한 장만 보인다 (index.css `.logo-mark-light/-dark`, 테마는 <html data-theme>). */
+/** 로고 그림 — 라이트·다크 모두 원본 한 장. */
 function LogoMark({ size, className }: { size: number; className: string }) {
-  return (
-    <>
-      <img src={logo} alt="ZOOPZOOP" width={size} height={size} className={cn('logo-mark-light', className)} />
-      <img src={logoDark} alt="ZOOPZOOP" width={size} height={size} className={cn('logo-mark-dark', className)} />
-    </>
-  )
+  return <img src={logo} alt="ZOOPZOOP" width={size} height={size} className={className} />
 }
 
 export default function Layout() {
