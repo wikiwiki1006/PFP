@@ -331,6 +331,19 @@ NO_NEWS_NOTICE = (
     "기억으로 채우지 마세요. 해당 섹션에는 뉴스를 확보하지 못했다고 밝히세요.)"
 )
 
+# 뉴스 검색이 (재시도 뒤에도) **실패**했을 때 사용자에게 보이는 한 줄 (2026-12-08).
+# 프롬프트의 NO_NEWS_NOTICE 만으로는 모델이 밝힐지 말지에 달려 있고, 밝혀도 접힌 섹션 안이다.
+# 자동 검사 경고(`quality_warnings` + 본문 끝 경고 블록)로 낸다 — 화면이 섹션을 접어도 결과 머리에
+# 그리는 자리이고, 공용 캐시·이력 저장본에도 같이 실린다. 빈 결과(뉴스 0건)는 실패가 아니라 붙이지 않는다.
+NO_NEWS_WARNING = "최신 뉴스 검색에 실패해 이 리포트는 뉴스 근거 없이 작성되었습니다."
+
+
+def _add_no_news_warning(raw: str, warnings: list[str]) -> tuple[str, list[str]]:
+    """경고 목록 끝에 NO_NEWS_WARNING 을 더하고 본문 끝 경고 블록을 다시 붙인다."""
+    warnings = [*warnings, NO_NEWS_WARNING]
+    raw = _strip_quality_block(raw).rstrip() + "\n\n" + _quality_warning_block(warnings) + "\n"
+    return raw, warnings
+
 
 def _fmt_amount(value, currency: str) -> str:
     """금액을 그 통화의 단위 체계로 적는다.
@@ -1932,9 +1945,12 @@ def write_equity_report(
     _check()
     company_name, yf_text, raw_dict = gather_equity_yfinance(ticker, market)
 
-    # 2) Perplexity 뉴스
+    # 2) Perplexity 뉴스 — 실패(재시도 뒤에도)였는지 빈 결과였는지를 기록으로 가른다.
     _check()
-    news_text = gather_equity_perplexity(ticker, company_name, market)
+    from backend.services import perplexity as _pplx
+    with _pplx.tracking(should_cancel=should_cancel) as news_log:
+        news_text = gather_equity_perplexity(ticker, company_name, market)
+    news_unavailable = _pplx.evidence_missing(news_log)
 
     _check()
 
@@ -1975,6 +1991,10 @@ def write_equity_report(
                                      max_tokens=tokens, should_cancel=should_cancel),
         label=f"equity {ticker} {market} {model_tier}",
     )
+    if news_unavailable:
+        logger.warning("종목 리포트 %s(%s, %s): 뉴스 검색 실패 %s — 근거 없음 경고를 붙여 낸다",
+                       ticker, market, model_tier, news_log.failures)
+        raw, warnings = _add_no_news_warning(raw, warnings)
     # 규칙 11 의 사후 점검 — 지시형·보유 전제 표현이 남았으면 경고만 (글은 그대로, 2026-12-07).
     from backend.services.ai_analysis import opinion_tone_pass
     opinion_tone_pass(raw, f"종목 리포트 {ticker}({market}, {model_tier})")
@@ -1998,6 +2018,8 @@ def write_equity_report(
         # 규칙 검사 결과. 비어 있지 않으면 본문 끝에도 같은 문장이 경고 블록으로 있다.
         "quality_warnings": warnings,
         "quality_repaired": repaired,
+        # 뉴스 검색이 재시도 뒤에도 실패해 뉴스 근거 없이 썼다 (빈 결과는 False).
+        "news_unavailable": news_unavailable,
         # 공용 캐시 재사용 결과(`routers/reports._cached_shared_result`)와 같은 키를 둔다.
         "from_cache":   False,
         "cached_at":    None,
@@ -2028,9 +2050,12 @@ def write_industry_report(
     _check()
     yf_text, raw_dict = gather_industry_yfinance(meta, market)
 
-    # 2) Perplexity 뉴스
+    # 2) Perplexity 뉴스 — write_equity_report 와 같다.
     _check()
-    news_text = gather_industry_perplexity(meta, market)
+    from backend.services import perplexity as _pplx
+    with _pplx.tracking(should_cancel=should_cancel) as news_log:
+        news_text = gather_industry_perplexity(meta, market)
+    news_unavailable = _pplx.evidence_missing(news_log)
 
     _check()
 
@@ -2065,6 +2090,10 @@ def write_industry_report(
                                      max_tokens=tokens, should_cancel=should_cancel),
         label=f"industry {industry_id} {market} {model_tier}",
     )
+    if news_unavailable:
+        logger.warning("산업 리포트 %s(%s, %s): 뉴스 검색 실패 %s — 근거 없음 경고를 붙여 낸다",
+                       industry_id, market, model_tier, news_log.failures)
+        raw, warnings = _add_no_news_warning(raw, warnings)
     # 규칙 11 의 사후 점검 — 지시형·보유 전제 표현이 남았으면 경고만 (글은 그대로, 2026-12-07).
     from backend.services.ai_analysis import opinion_tone_pass
     opinion_tone_pass(raw, f"산업 리포트 {industry_id}({market}, {model_tier})")
@@ -2088,6 +2117,7 @@ def write_industry_report(
         "market":           market,
         "quality_warnings": warnings,
         "quality_repaired": repaired,
+        "news_unavailable": news_unavailable,
         "from_cache":       False,
         "cached_at":        None,
         "generated_at":     datetime.now(timezone.utc).isoformat(timespec="seconds"),

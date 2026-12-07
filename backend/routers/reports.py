@@ -60,6 +60,12 @@ _BRIEF_USER_REASONS = (
 
 _store = JobStore(kind="reports", max_jobs=50)
 
+# 뉴스 검색이 (재시도 뒤에도) 실패해 **뉴스 근거 없이** 만든 공용 리포트를 다른 사용자에게 다시 주는
+# 시간(시간 단위). 보통 공용 리포트는 종목 24h · 산업 72h 를 그대로 재사용하는데, 근거 없는 결과가
+# 그만큼 퍼지지 않게 이 시간이 지나면 새로 만든다 (2026-12-08). 짧게라도 재사용하는 것은 같은
+# 실패(429 폭주) 중에 모든 요청이 다시 만들어 비용을 키우지 않으려는 것이다.
+NO_NEWS_SHARED_TTL_HOURS = 1.0
+
 
 def _cached_shared_result(
     report_type: str, subject_key: str, model_tier: str = "basic",
@@ -84,6 +90,11 @@ def _cached_shared_result(
     if saved_ver != report_data_version(report_type):
         logger.info("공용 리포트 캐시 무시 (%s %s %s) — 데이터 버전 %s ≠ 현재 %s, 새로 만든다",
                     report_type, subject_key, market, saved_ver, report_data_version(report_type))
+        return None
+    news_unavailable = bool(meta.get("news_unavailable", False))
+    if news_unavailable and float(hit.get("age_hours") or 0.0) > NO_NEWS_SHARED_TTL_HOURS:
+        logger.info("공용 리포트 캐시 무시 (%s %s %s) — 뉴스 근거 없이 만든 것이 %.1f시간 지났다, 새로 만든다",
+                    report_type, subject_key, market, float(hit.get("age_hours") or 0.0))
         return None
     # 예전에 저장된 리포트는 metadata 에 sections 가 없다 → 원문에서 파싱해 복원
     sections = meta.get("sections")
@@ -125,6 +136,8 @@ def _cached_shared_result(
         # 저장 당시 남은 규칙 검사 경고 (옛 저장본은 지금 다시 잰 것, 잴 수 없으면 None)
         "quality_warnings": warnings,
         "quality_repaired": bool(meta.get("quality_repaired", False)),
+        # 뉴스 검색이 실패해 근거 없이 만든 리포트 (새로 만든 결과와 같은 키 — 옛 저장본은 False).
+        "news_unavailable": news_unavailable,
         "title":          report_title({"type": report_type, "metadata": meta}, market),
     }
     if report_type == "equity_research":
@@ -761,6 +774,8 @@ def equity_research_start(
                     # 규칙 검사에서 남은 경고 — 공용 캐시로 다른 사용자가 받아도 보이게 (Q-23).
                     "quality_warnings": write_result.get("quality_warnings") or [],
                     "quality_repaired": bool(write_result.get("quality_repaired")),
+                    # 뉴스 근거 없이 만들었다 — 공용 재사용을 짧게(NO_NEWS_SHARED_TTL_HOURS) 하고 이력에도 싣는다.
+                    "news_unavailable": bool(write_result.get("news_unavailable")),
                     "generated_at": write_result.get("generated_at"),
                 },
                 user_id=uid,
@@ -854,6 +869,8 @@ def industry_research_start(
                     "industry_name_en": write_result.get("industry_name_en"),
                     "quality_warnings": write_result.get("quality_warnings") or [],
                     "quality_repaired": bool(write_result.get("quality_repaired")),
+                    # 뉴스 근거 없이 만들었다 — 공용 재사용을 짧게(NO_NEWS_SHARED_TTL_HOURS) 하고 이력에도 싣는다.
+                    "news_unavailable": bool(write_result.get("news_unavailable")),
                     "generated_at": write_result.get("generated_at"),
                 },
                 user_id=uid,
@@ -931,6 +948,8 @@ def report_history(_auth: dict = Depends(current_user), market: str = Depends(ma
             # 검사에 걸려 한 번 고쳐 썼는가 — 화면이 경고와 함께 머리에 보인다 (QA 2026-11-25:
             # 두 값 모두 화면이 읽지 않아 경고가 접힌 마지막 섹션에만 있었다).
             "quality_repaired": bool((r.get("metadata") or {}).get("quality_repaired", False)),
+            # 뉴스 검색이 실패해 근거 없이 만든 리포트 (옛 저장본은 False). 문장은 quality_warnings 에 있다.
+            "news_unavailable": bool((r.get("metadata") or {}).get("news_unavailable", False)),
             # 종목 리포트의 티커. 화면은 파일명(`lens_005930KS_…`)이 아니라 이 값으로
             # 종목 이름을 찾는다 — 파일명의 티커는 점이 빠진 형태라 되짚으려면 추측이
             # 필요하다. 저장 때 metadata 에 넣는다(두 생성 경로 모두). 산업은 None.

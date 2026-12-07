@@ -501,6 +501,9 @@ function buildPdfHtml(
       <div class="lbl">분석 이벤트</div>
       <div class="txt">${(result.event ?? '').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div>
     </div>
+    ${result.news_unavailable && result.news_notice
+      ? `<div style="border:1px solid #f59e0b;background:#fffbeb;color:#92400e;border-radius:6px;padding:10px 14px;margin-bottom:16px;font-size:12px">${result.news_notice.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div>`
+      : ''}
     <div class="sec-title">에이전트 분석 (${result.agents?.length ?? 0}개)</div>
     ${agentSections}
     <div class="footer">${DISCLAIMER_TEXT}<br/><br/>${AI_LABEL_SCENARIO}</div>
@@ -543,6 +546,17 @@ function ScenarioResultView({
         <p className="text-sm text-[#cbd5e1] leading-relaxed">{result.event}</p>
         {extra}
       </div>
+
+      {/* 뉴스 검색이 실패해 근거 없이 만든 결과 — 에이전트 카드는 접혀 있으므로 목록 위에 늘 보인다. */}
+      {result.news_unavailable && result.news_notice && (
+        <div
+          data-testid="scenario-news-unavailable"
+          role="note"
+          className="border border-[#f59e0b]/50 bg-[#f59e0b]/10 rounded-lg px-3 py-2 text-xs text-[#f59e0b] leading-relaxed"
+        >
+          {result.news_notice}
+        </div>
+      )}
 
       {result.agents && result.agents.length > 0 && (
         <div>

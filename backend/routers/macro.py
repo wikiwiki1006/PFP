@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from backend.models.macro import MacroAnalysisRequest
 from backend.services.ai_analysis import (
     run_macro_agents,
+    scenario_news_fields,
     parse_verdict_cards,
     parse_ticker_impacts,
     get_ai_analyst_feedback,
@@ -142,6 +143,9 @@ def analyze_macro(
                 # 포트폴리오에 대한 행동 지시" 라는 뜻이라 같이 바꿨다 — 지금
                 # 담기는 것은 입력된 종목별 이벤트 영향이다.
                 "ticker_impacts":    ticker_impacts,
+                # 뉴스 검색이 실패해 근거 없이 만들었으면 화면이 에이전트 목록 위에 한 줄을 늘 보인다
+                # (에이전트 카드는 접혀 있다). news_unavailable · news_notice.
+                **scenario_news_fields(agent_results),
             }
 
             date_str   = datetime.now().strftime("%Y%m%d_%H%M")
