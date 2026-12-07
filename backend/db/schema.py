@@ -27,6 +27,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
+import threading
 import time
 
 from backend.db import get_conn, is_available
@@ -55,7 +57,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS disabled      BOOLEAN DEFAULT FALSE;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS username      TEXT;
 -- 나이: 2026-12-02 부터 받지 않는다. 가입 완료 창에서 선택 입력으로 받았지만 쓰는 곳이 한 군데도
 -- 없었다 — 쓰지 않는 개인정보는 받지 않는다(최소 수집, 개인정보 보호법 제16조). 이미 받은 값은
--- 기동 때마다 비운다(멱등 — 두 번째부터는 0행).
+-- 아래 UPDATE 가 비운다(멱등 — 두 번째부터는 0행). 2026-12-08 부터 이 `_DDL` 은 **내용이 바뀔 때만**
+-- 돈다(`apply_ddl` 의 해시) — 지금은 age 를 쓰는 코드가 없어 한 번 비우면 충분하다.
 -- 컬럼을 DROP 하지 않는 이유: 병렬 작업 창들과 배포 중의 옛 인스턴스가 같은 DB 를 쓰는데, 옛 코드의
 -- users_repo.get_user 는 `SELECT ..., age` 를 한다. 컬럼이 사라지면 그 조회가 예외 → None 이 되어
 -- 옛 코드 쪽 로그인 화면이 프로필을 잃는다. 모든 창·배포가 이 커밋 뒤로 넘어간 다음에 DROP 해도 된다.
@@ -172,6 +175,8 @@ CREATE INDEX IF NOT EXISTS idx_reports_user_market
 --   있어야 한다. 없으면 익명화가 FK 위반으로 실패하고 **탈퇴 전체가 롤백된다** —
 --   실제로 그래서 탈퇴가 계속 실패하고 DB 행만 남는 계정이 쌓였다.
 --   이메일이 없으므로 로그인·가입 경로에 걸리지 않는다.
+--   이 INSERT 도 `_DDL` 이 바뀔 때만 돈다(`apply_ddl`) — 이 행을 지우는 코드 경로는 없다(delete_user 가
+--   거부하고 고아 정리가 뺀다). 지우는 경로를 만들면 매 기동 보정은 `_DDL` 밖(purge_* 옆)으로 옮긴다.
 INSERT INTO users (id, name, email)
 VALUES ('__deleted__', '(탈퇴한 사용자)', NULL)
 ON CONFLICT (id) DO NOTHING;
@@ -585,39 +590,144 @@ def purge_kakao_accounts() -> dict[str, int]:
 # 있으면 ALTER 는 기다리고, PostgreSQL 은 **뒤에 온 모든 조회를 그 ALTER 뒤에 줄 세운다** —
 # 스케일아웃·배포 때 새 인스턴스 하나가 기동하는 것만으로 서비스 전체가 멈출 수 있었다.
 #
-# 그래서 두 가지:
+# 그래서 셋:
 #   1) `_DDL` 원문의 SHA-256 을 `site_settings.schema_ddl_hash` 에 남긴다. 기동 때 저장된 해시가
 #      지금 코드의 해시와 같으면 DDL 을 아예 돌리지 않는다 — 해시 확인은 잠금을 다투지 않는 SELECT
 #      하나다. 해시 기록은 DDL 과 **같은 트랜잭션**이라, DDL 이 실패하면 해시도 남지 않는다.
 #      해시가 없는 DB(이 코드가 처음 배포되는 운영 DB 포함)는 한 번 DDL 을 돌려 해시를 남긴다.
-#   2) 실제로 돌릴 때는 `SET LOCAL lock_timeout` 을 건다. 잠금을 못 얻으면 그 트랜잭션은 통째로
-#      롤백되고(반쪽 적용 없음), 짧게 쉬고 다시 시도한다. 끝내 못 얻으면 logger.error 와 False —
-#      `init_schema` 의 계약 그대로다. 기동은 멈추지 않는다(main.on_startup 이 로그만 남긴다).
-#      줄을 서는 조회가 기다리는 시간도 한 번에 lock_timeout 까지로 묶인다.
+#   2) 실제로 돌릴 때는 `_DDL` 이 잠글 표를 **DDL 앞에서 미리, 짧은 lock_timeout 으로** 잡는다
+#      (`_ddl_lock_plan`). lock_timeout 은 잠금 대기 **한 번마다** 걸리는 상한이고, 이미 얻은 배타
+#      잠금은 트랜잭션 끝까지 쥐므로 — DDL 을 그대로 돌리면 users·holdings… 를 쥔 채 뒤쪽
+#      market_prices 를 기다려, 그 사이 로그인·포트폴리오 조회가 '표 수 × 상한' 만큼 멈춘다(리뷰
+#      2026-12-08). 미리 잡을 때는 ① 오래 쥐이기 쉬운 표(수집기의 market_prices·실시간가의
+#      market_snapshot)부터 — 가장 흔한 경합에서는 아무것도 쥐지 않은 채 포기한다, ② 쓰기만 막는
+#      SHARE 표(인덱스만 만드는 표)를 그다음, ③ 모든 조회를 막는 users·holdings·trade_log·reports
+#      를 마지막에 잡는다. 한 시도 동안 다른 조회가 이 기동 때문에 기다리는 시간은 '그 시도에서
+#      다툰 표 수 × `_TABLE_LOCK_TIMEOUT`' + DDL 실행 시간이고, 다 잡은 뒤의 DDL 은 대기 없이 돈다.
+#      잠금을 못 얻으면 그 트랜잭션은 통째로 롤백되고(반쪽 적용 없음) 간격을 늘려 다시 해 본다.
+#      끝내 못 얻으면 logger.error 와 False — `init_schema` 의 계약 그대로고 기동은 멈추지 않는다.
+#   3) 잠금 경합으로 실패했으면 이 프로세스 안에서 **백그라운드로 계속 다시 해 본다**
+#      (`_background_retry_loop`, 30초 → 5분). 재연결 훅(`db._maybe_reconnect`)은 풀을 잃었을 때만
+#      불리므로 그것만 믿으면 다음 콜드 스타트까지 새 열 없이 돈다. 매 시도의 첫 단계는 잠금 없는
+#      해시 확인이라, 다른 인스턴스가 먼저 적용했으면 그대로 끝난다.
 #
 # 인스턴스 여럿이 동시에 기동하면 `pg_advisory_xact_lock(hashtext('init_schema'))` 로 한 줄로
-# 세운다(이 대기에도 lock_timeout 이 걸린다). 락을 얻은 뒤 해시를 **다시** 본다 — 앞 인스턴스가
-# 막 적용했으면 뒤 인스턴스는 표 잠금을 하나도 잡지 않고 끝난다.
+# 세운다. 이 대기는 표를 하나도 쥐지 않은 채라 조회를 줄 세우지 않으므로 표 잠금 상한과 따로 긴
+# 상한(`_ADVISORY_WAIT`)을 쓴다 — 같은 짧은 상한을 걸면 앞 인스턴스가 적용하는 동안 뒤 인스턴스가
+# '표 잠금 실패' 라는 엉뚱한 원인으로 error 를 남겼다. 락을 얻은 뒤 해시를 **다시** 본다 — 앞
+# 인스턴스가 막 적용했으면 뒤 인스턴스는 표 잠금을 하나도 잡지 않고 끝난다.
 #
 # 해시는 원문 그대로라 `_DDL` 의 주석만 고쳐도 다음 기동에 DDL 이 한 번 더 돈다 — 멱등이고 잠금
 # 대기에 상한이 있으므로 그대로 둔다(주석을 걷어내는 파서가 문자열 안의 '--' 를 잘못 읽는 쪽이 더 위험).
-# 해시를 믿는다는 것은 "누가 DB 를 손으로 고치지 않았다" 를 믿는다는 뜻이다 — 손으로 열·인덱스를
-# 지웠다면 `DELETE FROM site_settings WHERE key = 'schema_ddl_hash'` 뒤 재기동하면 다시 맞춘다.
-# 현금·카카오 정리와 중복 인덱스 정리는 해시와 무관하게 매 기동 돈다 — 앞 둘은 행 잠금뿐이라 조회를
-# 줄 세우지 않고, 배포 중 옛 리비전이 쓴 행까지 치우려면 매번 돌아야 한다. 인덱스 정리는 이미 없으면
-# 아무것도 잠그지 않고 자기 lock_timeout 이 있다.
+# 해시를 믿는다는 것은 "누가 DB 를 손으로 고치지 않았다" 를 믿는다는 뜻이다. 다시 맞추려면
+# `DELETE FROM site_settings WHERE key = 'schema_ddl_hash'` 뒤 재기동한다. 이 절차가 필요한 경우:
+#   · 열·인덱스를 손으로 지웠을 때.
+#   · **해시를 모르는 옛 리비전(2026-12-08 이전)으로 롤백했다가 다시 올릴 때.** 옛 코드는 해시를
+#     갱신하지 않고 옛 `_DDL` 을 돌린다 — 새 `_DDL` 이 지운 것(DROP INDEX·DROP CONSTRAINT 등)을 옛
+#     `_DDL` 이 되살렸어도 저장된 해시는 새 코드의 것과 같아 다시 올린 뒤 건너뛴다. 해시를 아는
+#     리비전끼리의 롤백은 해시가 바뀌므로 저절로 다시 돈다.
+#
+# **매 기동 돌아야 하는 데이터 정리·보정은 `_DDL` 에 넣지 않는다** — `_DDL` 은 내용이 바뀔 때만
+# 돈다. 현금·카카오 정리와 중복 인덱스 정리가 `_DDL` 밖(`init_schema` 의 DDL 뒤 단계)에 있는 이유다: 앞 둘은 행
+# 잠금뿐이라 조회를 줄 세우지 않고 배포 중 옛 리비전이 쓴 행까지 치우려면 매번 돌아야 한다. 인덱스
+# 정리는 이미 없으면 아무것도 잠그지 않고 자기 lock_timeout 이 있다.
 SCHEMA_HASH_KEY = "schema_ddl_hash"
 _SCHEMA_LOCK_KEY = "init_schema"
-_DDL_LOCK_TIMEOUT = "3s"
-# 시도 사이 대기(초). 길이 + 1 번 시도한다 — 최악이어도 기동이 15초 남짓 늦어질 뿐이다.
-_DDL_RETRY_WAITS: tuple[float, ...] = (1.0, 3.0)
+# 표 하나의 잠금 대기 상한. 그 대기 동안 앞에서 잡은 표의 조회가 함께 기다린다 — 짧게 두고 재시도를
+# 늘리는 쪽이다. 짧은 조회 트랜잭션(수십 ms)은 이 안에 끝나고, 몇 초씩 쥐는 수집 트랜잭션은 기다리지 않는다.
+_TABLE_LOCK_TIMEOUT = "300ms"
+# 다른 인스턴스가 스키마를 적용하는 동안 기다리는 상한. 표를 쥐지 않은 대기라 표 잠금보다 길게 둔다.
+# 앞 인스턴스의 한 시도는 '표 수 × 표 잠금 상한 + DDL 실행' 이라 몇 초다. 넘기면 기동 안에서 다시 기다리지
+# 않고 백그라운드 재시도로 넘긴다 — 기동(lifespan)이 이 대기만큼 늦어지므로 너무 길게 두지 않는다.
+_ADVISORY_WAIT = "20s"
+# 표 잠금 경합 때 시도 사이 대기(초). 길이 + 1 번 시도한다 — 대기 합 15초 + 시도마다 (다툰 표 수 ×
+# `_TABLE_LOCK_TIMEOUT`). 흔한 경우(앞쪽 표 하나) 기동이 17초 남짓 늦어지고, 그동안 조회는 기다리지 않거나
+# 시도마다 상한만큼만 기다린다. advisory 대기 초과는 여기서 다시 하지 않는다(위 `_ADVISORY_WAIT`).
+_DDL_RETRY_WAITS: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
+# 기동 때 끝내 못 했으면 이 간격으로 백그라운드 재시도 (마지막 값을 계속 쓴다).
+_BACKGROUND_RETRY_WAITS: tuple[float, ...] = (30.0, 60.0, 120.0, 300.0)
+# 오래 쥐이기 쉬운 표 — 먼저 잡아, 다툴 때 다른 표를 쥔 채 기다리지 않게 한다.
+_HOT_TABLES: tuple[str, ...] = ("market_prices", "market_snapshot")
 # 다시 해 볼 만한 실패: 잠금 대기 초과 · 교착(다른 창의 conftest 가 같은 DDL 을 잠금 순서 없이 돌린다).
 _RETRYABLE_PGCODES = {"55P03": "잠금 대기 초과", "40P01": "교착"}
+
+_IDENT = r"([a-z_][a-z0-9_]*)"
+_ALTER_RE = re.compile(r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:public\.)?" + _IDENT, re.I)
+_INDEX_RE = re.compile(
+    r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?[a-z_][a-z0-9_]*\s+"
+    r"ON\s+(?:ONLY\s+)?(?:public\.)?" + _IDENT, re.I)
+_DROP_INDEX_RE = re.compile(r"\bDROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?(?:public\.)?" + _IDENT, re.I)
+
+
+class _LockBusy(Exception):
+    """잠금을 못 얻어 이번 시도를 접었다 (다시 해 볼 만하다). `reason` 은 사람이 읽는 원인."""
+
+    def __init__(self, reason: str, cause: Exception, stage: str = ""):
+        super().__init__(f"{reason}: {cause}")
+        self.reason = reason
+        self.stage = stage
 
 
 def ddl_hash() -> str:
     """지금 코드의 `_DDL` 해시 (SHA-256 hex)."""
     return hashlib.sha256(_DDL.encode("utf-8")).hexdigest()
+
+
+def _ddl_lock_plan(ddl: str) -> tuple[list[str], list[str], list[str]]:
+    """`_DDL` 이 잠글 표: (ACCESS EXCLUSIVE 표, SHARE 표, DROP INDEX 대상 인덱스 이름). 등장 순서.
+
+    ALTER TABLE 의 표는 배타, 인덱스만 만드는 표는 SHARE(CREATE INDEX 가 잡는 것 — 쓰기만 막는다).
+    DO 블록 안의 동적 `ALTER TABLE %I` 는 글자로 못 읽는다 — 그 대상(holdings·trade_log)이 위
+    ALTER 에도 나오는 표라 이미 들어 있다. 새 DO 블록이 다른 표를 바꾸면 그 표의 ALTER 를 밖에도 둔다
+    (빠뜨리면 DDL 실행 중 잠금 대기가 나고, 그 사실이 'DDL 실행 중 잠금 대기 초과' 로 로그에 남는다).
+    """
+    text = re.sub(r"--[^\n]*", "", ddl)          # 주석 속 문장으로 표를 더 잡지 않게
+    exclusive: list[str] = []
+    for t in _ALTER_RE.findall(text):
+        t = t.lower()
+        if t not in exclusive:
+            exclusive.append(t)
+    share: list[str] = []
+    for t in _INDEX_RE.findall(text):
+        t = t.lower()
+        if t not in exclusive and t not in share:
+            share.append(t)
+    drop_indexes = list(dict.fromkeys(n.lower() for n in _DROP_INDEX_RE.findall(text)))
+    return exclusive, share, drop_indexes
+
+
+def _lock_order(exclusive: list[str], share: list[str]) -> list[tuple[str, str]]:
+    """잡는 순서: 오래 쥐이기 쉬운 배타 표 → SHARE 표 → 나머지 배타 표 (위 설명 2)."""
+    hot = [t for t in _HOT_TABLES if t in exclusive]
+    return ([(t, "ACCESS EXCLUSIVE") for t in hot]
+            + [(t, "SHARE") for t in share if t not in hot]
+            + [(t, "ACCESS EXCLUSIVE") for t in exclusive if t not in hot])
+
+
+def _existing_lock_plan(cur) -> list[tuple[str, str]]:
+    """지금 DB 에 있는 표만, 잡을 순서대로. 없는 표는 이 DDL 이 만들므로 다툴 상대가 없다."""
+    exclusive, share, drop_indexes = _ddl_lock_plan(_DDL)
+    if drop_indexes:
+        # DROP INDEX 는 그 인덱스의 표를 배타로 잡는다 — 인덱스가 아직 있을 때만.
+        cur.execute(
+            "SELECT c.relname FROM unnest(%s::text[]) AS n(name) "
+            "JOIN pg_index i ON i.indexrelid = to_regclass('public.' || n.name) "
+            "JOIN pg_class c ON c.oid = i.indrelid",
+            (drop_indexes,),
+        )
+        for (t,) in cur.fetchall() or []:
+            if t not in exclusive:
+                exclusive.append(t)
+            if t in share:
+                share.remove(t)
+    order = _lock_order(exclusive, share)
+    cur.execute(
+        "SELECT u.t FROM unnest(%s::text[]) WITH ORDINALITY AS u(t, n) "
+        "WHERE to_regclass('public.' || u.t) IS NOT NULL ORDER BY u.n",
+        ([t for t, _ in order],),
+    )
+    existing = {r[0] for r in cur.fetchall() or []}
+    return [(t, mode) for t, mode in order if t in existing]
 
 
 def _stored_ddl_hash(cur) -> str | None:
@@ -631,46 +741,84 @@ def _stored_ddl_hash(cur) -> str | None:
     return row[0] if row else None
 
 
+def _run_ddl(cur) -> None:
+    """`_DDL` 실행 (테스트가 횟수를 센다)."""
+    cur.execute(_DDL)
+
+
+def _busy_reason(stage: str, code: str) -> str:
+    if code == "40P01":
+        return f"교착 ({stage})"
+    if stage == "advisory":
+        return (f"기동 직렬화 락 대기 초과 — 다른 인스턴스가 {_ADVISORY_WAIT} 넘게 스키마를 "
+                f"적용하고 있다 (표 잠금 문제가 아니다)")
+    if stage.startswith("table:"):
+        return (f"표 잠금 대기 초과 ({stage[6:]}, 상한 {_TABLE_LOCK_TIMEOUT}) — 긴 트랜잭션이 "
+                f"이 표를 쥐고 있다")
+    if stage == "ddl":
+        return ("DDL 실행 중 잠금 대기 초과 — 미리 잡지 못한 표가 있다 (`_ddl_lock_plan` 이 "
+                "그 표를 읽어 내는지 본다)")
+    return f"잠금 대기 초과 ({stage})"
+
+
 def _apply_ddl_once(target: str) -> bool:
-    """한 트랜잭션: 잠금 상한 → 기동 직렬화 락 → 해시 재확인 → DDL → 해시 기록.
+    """한 트랜잭션: 기동 직렬화 락 → 해시 재확인 → 표 미리 잠금 → DDL → 해시 기록.
 
     DDL 을 실제로 돌렸으면 True, 그사이 다른 인스턴스가 적용해 건너뛰었으면 False.
-    실패는 예외 그대로 — 트랜잭션은 get_conn 이 롤백한다.
+    잠금 실패(55P03·40P01)는 `_LockBusy`, 그 밖의 실패는 예외 그대로 — 트랜잭션은 get_conn 이 롤백한다.
     """
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(f"SET LOCAL lock_timeout = '{_DDL_LOCK_TIMEOUT}'")
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (_SCHEMA_LOCK_KEY,))
-            if _stored_ddl_hash(cur) == target:
-                return False
-            cur.execute(_DDL)
-            cur.execute(
-                "INSERT INTO site_settings (key, value, updated_by, updated_at) "
-                "VALUES (%s, %s::jsonb, %s, NOW()) "
-                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "
-                "updated_by = EXCLUDED.updated_by, updated_at = NOW()",
-                (SCHEMA_HASH_KEY, json.dumps(target), "init_schema"),
-            )
+            stage = "advisory"
+            try:
+                # 표를 하나도 쥐지 않은 대기 — 조회를 줄 세우지 않으므로 긴 상한.
+                cur.execute(f"SET LOCAL lock_timeout = '{_ADVISORY_WAIT}'")
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (_SCHEMA_LOCK_KEY,))
+                # 여기부터는 표 잠금 — 짧은 상한.
+                cur.execute(f"SET LOCAL lock_timeout = '{_TABLE_LOCK_TIMEOUT}'")
+                stage = "recheck"
+                if _stored_ddl_hash(cur) == target:
+                    return False
+                for table, mode in _existing_lock_plan(cur):
+                    stage = f"table:{table}"
+                    cur.execute(f"LOCK TABLE public.{table} IN {mode} MODE")
+                stage = "ddl"
+                _run_ddl(cur)
+                cur.execute(
+                    "INSERT INTO site_settings (key, value, updated_by, updated_at) "
+                    "VALUES (%s, %s::jsonb, %s, NOW()) "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "
+                    "updated_by = EXCLUDED.updated_by, updated_at = NOW()",
+                    (SCHEMA_HASH_KEY, json.dumps(target), "init_schema"),
+                )
+            except Exception as e:
+                code = getattr(e, "pgcode", None) or ""
+                if code in _RETRYABLE_PGCODES:
+                    raise _LockBusy(_busy_reason(stage, code), e, stage) from e
+                raise
     return True
 
 
-def apply_ddl() -> bool:
-    """`_DDL` 을 맞춘다. 이미 같은 DDL 이 적용돼 있으면 잠금 없이 True. 실패는 logger.error + False."""
+# apply_ddl 의 결과: 적용됨(또는 이미 같음) · 잠금 경합으로 못 함(다시 해 볼 만함) · 그 밖의 실패.
+_OK, _BUSY, _ERROR = "ok", "busy", "error"
+
+
+def _apply_ddl_outcome() -> str:
     target = ddl_hash()
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
                 # site_settings 는 이 DDL 이 ALTER 하지 않지만, 혹시라도 줄을 서지 않게 상한을 건다.
-                cur.execute(f"SET LOCAL lock_timeout = '{_DDL_LOCK_TIMEOUT}'")
+                cur.execute(f"SET LOCAL lock_timeout = '{_TABLE_LOCK_TIMEOUT}'")
                 stored = _stored_ddl_hash(cur)
     except Exception as e:
-        # 모르면 '다르다' 로 친다 — 아래 DDL 경로가 실패하면 거기서 False 가 난다.
+        # 모르면 '다르다' 로 친다 — 아래 DDL 경로가 실패하면 거기서 실패가 난다.
         logger.warning(f"스키마 해시 확인 실패 — DDL 을 적용해 본다: {e}")
         stored = None
     if stored == target:
         # 문구 앞머리를 적용 때와 같게 둔다 — 배포 확인(CLAUDE.md §6)이 이 문장을 찾는다.
         logger.info("DB 스키마 초기화 완료 — 같은 DDL 이 이미 적용돼 있어 생략 (해시 %s)", target[:12])
-        return True
+        return _OK
 
     waits = list(_DDL_RETRY_WAITS)
     attempts = 0
@@ -678,28 +826,80 @@ def apply_ddl() -> bool:
         attempts += 1
         try:
             ran = _apply_ddl_once(target)
-        except Exception as e:
-            reason = _RETRYABLE_PGCODES.get(getattr(e, "pgcode", None) or "")
-            if reason is None:
-                logger.error(f"스키마 초기화 오류: {e}")
-                return False
+        except _LockBusy as e:
+            if e.stage == "advisory":
+                # 다른 인스턴스가 상한 넘게 적용 중이다 — 기동 안에서 또 기다리면 기동이 분 단위로 늘어
+                # (lifespan 이 끝나야 요청을 받는다) 백그라운드 재시도에 맡긴다. 그 재시도의 첫 단계는
+                # 해시 확인이라, 앞 인스턴스가 끝냈으면 잠금 없이 끝난다.
+                logger.error(f"스키마 적용 보류 — {e.reason}. 백그라운드에서 다시 시도한다: {e}")
+                return _BUSY
             if not waits:
                 logger.error(
-                    f"스키마 적용 포기 — {attempts}번 시도 모두 {reason} (lock_timeout "
-                    f"{_DDL_LOCK_TIMEOUT}). 긴 트랜잭션이 표를 쥐고 있다. 다음 기동·재연결 때 다시 "
-                    f"시도한다: {e}"
+                    f"스키마 적용 포기 — {attempts}번 시도 모두 잠금을 못 얻었다. 마지막 원인: "
+                    f"{e.reason}. 백그라운드에서 다시 시도한다: {e}"
                 )
-                return False
+                return _BUSY
             wait = waits.pop(0)
-            logger.warning(f"스키마 적용 {attempts}번째 시도 {reason} — {wait:.0f}초 뒤 다시: {e}")
+            logger.warning(f"스키마 적용 {attempts}번째 시도 실패 — {e.reason}. {wait:g}초 뒤 다시: {e}")
             time.sleep(wait)
             continue
+        except Exception as e:
+            logger.error(f"스키마 초기화 오류: {e}")
+            return _ERROR
         if ran:
             logger.info("DB 스키마 초기화 완료 (해시 %s → %s)",
                         (stored or "없음")[:12], target[:12])
         else:
             logger.info("DB 스키마 초기화 완료 — 다른 인스턴스가 방금 적용했다 (해시 %s)", target[:12])
-        return True
+        return _OK
+
+
+def apply_ddl() -> bool:
+    """`_DDL` 을 맞춘다. 이미 같은 DDL 이 적용돼 있으면 잠금 없이 True. 실패는 logger.error + False."""
+    return _apply_ddl_outcome() == _OK
+
+
+# ── 잠금 경합으로 못 했으면 백그라운드에서 계속 ─────────────────────────────────────────
+_retry_guard = threading.Lock()
+_retry_thread: threading.Thread | None = None
+
+
+def _background_retry_loop() -> bool:
+    """`_BACKGROUND_RETRY_WAITS` 간격으로 DDL 을 다시 해 본다. 적용되면 init_schema 로 나머지 단계까지 돌고 True.
+
+    잠금 경합이 아닌 실패(문법 오류 등)는 다시 해 봐야 같으므로 멈추고 False. DB 가 끊겨 있으면
+    기다린다 — 재연결 훅도 init_schema 를 부르고, 둘이 겹쳐도 advisory 락과 해시가 한 번만 돌게 한다.
+    """
+    n = 0
+    while True:
+        wait = _BACKGROUND_RETRY_WAITS[min(n, len(_BACKGROUND_RETRY_WAITS) - 1)]
+        n += 1
+        time.sleep(wait)
+        if not is_available():
+            continue
+        outcome = _apply_ddl_outcome()
+        if outcome == _OK:
+            logger.warning(f"스키마를 백그라운드 재시도 {n}번째에 맞췄다 — 이제 새 스키마로 돈다")
+            # 나머지 정리 단계는 init_schema 에 있다. 다시 부르면 DDL 은 해시가 같아 SELECT 한 번으로 넘어간다.
+            init_schema()
+            return True
+        if outcome == _ERROR:
+            logger.error("스키마 백그라운드 재시도를 멈춘다 — 잠금이 아닌 실패다 (위 로그). 재기동이 필요하다")
+            return False
+
+
+def _start_background_retry() -> bool:
+    """재시도 스레드를 하나만 띄운다. 이미 돌고 있으면 False."""
+    global _retry_thread
+    with _retry_guard:
+        if _retry_thread is not None and _retry_thread.is_alive():
+            return False
+        _retry_thread = threading.Thread(target=_background_retry_loop, name="schema-ddl-retry",
+                                         daemon=True)
+        _retry_thread.start()
+    logger.warning(f"스키마 백그라운드 재시도 시작 — {_BACKGROUND_RETRY_WAITS[0]:g}초 뒤 첫 시도, "
+                   f"최대 {_BACKGROUND_RETRY_WAITS[-1]:g}초 간격")
+    return True
 
 
 def init_schema() -> bool:
@@ -716,16 +916,20 @@ def init_schema() -> bool:
     트랜잭션이다 — 정리가 실패해도 스키마는 적용된 채로 남고 False 를 준다. 그동안
     남은 현금 행은 읽기(`portfolio_repo`)가 거르므로 화면·계산에 나오지 않는다.
 
-    DDL 은 `apply_ddl` 로 돈다 — 같은 DDL 이 이미 적용돼 있으면 표 잠금 없이 건너뛰고, 적용할 때는
-    잠금 대기에 상한(lock_timeout)과 재시도가 있다. 끝내 잠금을 못 얻으면 False 다.
+    DDL 은 `apply_ddl` 경로로 돈다 — 같은 DDL 이 이미 적용돼 있으면 표 잠금 없이 건너뛰고, 적용할
+    때는 표를 짧은 상한으로 미리 잡고 재시도한다. 끝내 잠금을 못 얻으면 False 를 주고, 백그라운드
+    스레드가 계속 다시 해 본다(성공하면 그 스레드가 init_schema 를 다시 불러 나머지 정리 단계도 돈다).
     """
     if not is_available():
         logger.error("DB 미연결 — 스키마를 적용하지 못했다")
         return False
-    # 이미 같은 DDL 이 적용돼 있으면 표 잠금을 하나도 잡지 않는다. 적용할 때는 잠금 대기에 상한이 있다
-    # (위 `apply_ddl` 설명). 실패는 apply_ddl 이 이미 logger.error 로 남겼다.
-    if not apply_ddl():
+    # 실패는 _apply_ddl_outcome 이 이미 logger.error 로 남겼다.
+    outcome = _apply_ddl_outcome()
+    if outcome == _BUSY:
+        _start_background_retry()
+    if outcome != _OK:
         return False
+    # 여기부터는 DDL 뒤 매 기동 도는 정리 — `_DDL` 밖에 두는 이유는 위 'DDL 적용' 설명.
     # 중복 인덱스 정리도 스키마 적용 여부와 무관하다 — 잠금을 못 잡으면 다음 기동에 다시 한다.
     try:
         dropped = drop_redundant_indexes()
