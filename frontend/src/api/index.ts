@@ -14,6 +14,7 @@ import type {
 } from '@/types'
 import type { CloseOnAnswer } from '@/lib/tradeEntry'
 import type { MacroNewsResponse, StockNewsResponse } from '@/lib/newsFeed'
+import type { IntradayStatus } from '@/lib/intradayBrief'
 
 // 개발(로컬+LAN): VITE_API_URL 미설정 → undefined → axios 상대경로 → Vite proxy가 /api/* 를 localhost:8000 으로 중계
 // 배포(단일서버): VITE_API_URL 미설정 → FastAPI 가 /api/* 직접 처리, 정적파일도 FastAPI 서빙
@@ -319,8 +320,21 @@ export const getAnalystFeedback = async (metrics?: {
 export const startDailyBrief = async (): Promise<{ job_id: string | null; is_empty?: boolean; detail?: string; reused?: boolean; joined?: boolean }> =>
   (await api.post('/api/reports/daily-brief/start')).data
 
-/** `title` — 서버가 붙이는 사람이 읽는 제목 (없으면 파일명에서 만든다, lib/reportHistory.ts). */
-export const getDailyBriefHistory = async (): Promise<{ name: string; path: string; size: number; title?: string | null }[]> =>
+/** 장중 브리핑 버튼을 보일지 — 지금 시장의 정규장 여부 (로그인 불필요, 공개 달력 정보).
+ *  서버는 판정에 실패하면 `open:false` 로 위장하지 않고 5xx 를 준다 — 화면은 숨기고 경고를 남긴다
+ *  (lib/intradayBrief.ts). `closes_at` 은 열려 있을 때 오늘 정규장 마감 시각(시간대 포함). */
+export const getIntradayBriefStatus = async (): Promise<IntradayStatus> =>
+  (await api.get('/api/reports/intraday-brief/status')).data
+
+/** 장중 브리핑 — 전날 브리핑과 같은 잡 흐름·같은 응답 모양 (`getReportJob` 으로 폴링).
+ *  정규장이 아니면(휴일 포함) 400 + 사용자 문장. 만드는 중이면 그 잡(`joined`), 같은 세션·같은 보유로
+ *  30분 안에 만든 것이 있으면 완료 잡(`reused`, 결과에 `reused_note`). */
+export const startIntradayBrief = async (): Promise<{ job_id: string | null; is_empty?: boolean; detail?: string; reused?: boolean; joined?: boolean }> =>
+  (await api.post('/api/reports/intraday-brief/start')).data
+
+/** `title` — 서버가 붙이는 사람이 읽는 제목 (없으면 파일명에서 만든다, lib/reportHistory.ts).
+ *  전날·장중 브리핑이 최신순으로 섞여 온다 — `kind` 로 가른다 (옛 서버는 없음 → 파일 이름 앞머리). */
+export const getDailyBriefHistory = async (): Promise<{ name: string; path: string; size: number; title?: string | null; kind?: 'daily' | 'intraday' | null }[]> =>
   (await api.get('/api/reports/daily-brief/history')).data
 
 export const getDailyBriefFile = async (filename: string): Promise<{ content: string; name: string }> =>

@@ -12,7 +12,8 @@ import {
   getMarketSnapshot, getMacroData, getEarnings,
   getAnalystFeedback, getMarketSectors,
   postTrade, deleteHolding, getHoldings, getHoldingDeletePreview,
-  startDailyBrief, getReportJob, cancelReportJob, getDailyBriefHistory, getDailyBriefFile,
+  startDailyBrief, startIntradayBrief, getIntradayBriefStatus,
+  getReportJob, cancelReportJob, getDailyBriefHistory, getDailyBriefFile,
   getTrades, updateTrade, deleteTrade, getTickerPrice, searchTickers,
   autoDetectSectors,
 } from '@/api'
@@ -49,6 +50,10 @@ import { macroRows, macroMissingNote, macroSourceLabel, macroMatchesMarket } fro
 import { formatEventDate } from '@/lib/eventDate'
 import { pctTone, signedPct } from '@/lib/pct'
 import { briefToRestore, createLoadGuard } from '@/lib/briefRestore'
+import {
+  intradayButtonVisible, msUntilIntradayClose, intradayPollMs, briefKindOf, briefKindLabel, briefPdfKind,
+  parseBriefKind, intradayFallbackTitle, reusedNoteText, type BriefKind,
+} from '@/lib/intradayBrief'
 import { BRIEF_MD_COMPONENTS, briefUrlTransform } from '@/lib/briefLinks'
 import { collectLinkRects, pdfLinkBoxes, snapLinkRectsToInk, PDF_LINK_COLOR } from '@/lib/pdfLinks'
 import { useMarket } from '@/lib/useMarket'
@@ -2856,6 +2861,9 @@ function reusedBriefText(createdAt?: string | null): string {
 const SK_PENDING  = 'pfp_brief_pending'
 const SK_START    = 'pfp_brief_start'
 const SK_JOB      = 'pfp_brief_job'
+// 진행 중인 생성이 전날·장중 중 어느 것인지 ('daily' | 'intraday'). 새로 고침 뒤에도 '생성 중…' 이
+// 맞는 버튼에 붙어야 한다 — 이게 없으면 장중 브리핑을 만들던 중에 새로 고치면 전날 버튼이 돈다.
+const SK_KIND     = 'pfp_brief_kind'
 
 // 이 시각을 넘기면 '진행 중' 표시를 스스로 접는다.
 //
@@ -2907,6 +2915,35 @@ function DailyBriefPanel() {
   // (`result.reused`, 운영자 요청 2026-12-07). 그 파일을 보고 있을 때만 보인다 — 기록에서 다른
   // 브리핑을 열면 사라진다. PDF 에 들어가지 않게 본문 캡처 영역(contentRef) 밖에 그린다.
   const [reuseNote,   setReuseNote]   = useState<{ market: string; file: string | null; text: string } | null>(null)
+  // 지금(또는 마지막으로) 생성한 브리핑의 종류. 한 번에 하나만 돈다 — 도는 동안 두 버튼 모두 잠긴다.
+  const [genKind,     setGenKind]     = useState<BriefKind>(() => parseBriefKind(marketSession.get(SK_KIND)))
+
+  // ── 장중 브리핑 버튼 노출 (운영자 요청 2026-12-07) ──
+  // 지금 시장의 정규장일 때만 보인다. 판정은 서버(`/intraday-brief/status`, 공개 달력 정보 — 로그인
+  // 불필요)가 하고, 화면은 마감 시각이 지나면 다음 조회를 기다리지 않고 숨긴다 (lib/intradayBrief).
+  // 키에 시장을 넣는다 (§2.1) — 시장을 바꾸면 그 시장 상태를 새로 묻는다. 열려 있으면 1분마다,
+  // 닫혀 있으면 5분마다 다시 묻는다 (화면을 띄워 둔 채 개장을 맞으면 버튼이 나타나야 한다).
+  const statusQ = useQuery({
+    queryKey: ['intraday-brief-status', market],
+    queryFn:  getIntradayBriefStatus,
+    staleTime: 30_000,
+    refetchInterval: q => intradayPollMs(q.state.data, market),
+    retry: 1,
+  })
+  // 마감 시각에 다시 그리고 다시 묻는다 — 1분 주기 사이에 장이 닫히면 버튼이 최대 1분 남아, 누르면 400 이다.
+  const [, setCloseTick] = useState(0)
+  const { refetch: refetchStatus } = statusQ
+  useEffect(() => {
+    const ms = msUntilIntradayClose(statusQ.data, market)
+    if (ms == null) return
+    const id = setTimeout(() => { setCloseTick(t => t + 1); void refetchStatus() }, ms + 250)
+    return () => clearTimeout(id)
+  }, [statusQ.data, market, refetchStatus])
+  // 상태를 모르면 숨긴다. '모름' 을 '닫힘' 으로 조용히 바꾸지 않고 흔적을 남긴다 (§2.3).
+  useEffect(() => {
+    if (statusQ.isError) console.warn('[intraday-brief] 장중 여부를 확인하지 못해 장중 브리핑 버튼을 숨깁니다', statusQ.error)
+  }, [statusQ.isError, statusQ.error])
+  const intradayOpen = !statusQ.isError && intradayButtonVisible(statusQ.data, market)
 
   // 과거 브리프는 개인 이력이다. 로그인 전에는 목록을 비운다 — 가입 확인과 함께 미리 받되
   // (AuthContext `prefetch`) 값은 로그인이 확인된 뒤에만 쓴다 (`histData`).
@@ -2943,9 +2980,13 @@ function DailyBriefPanel() {
       })
       .finally(() => { if (briefLoad.isCurrent(token)) setLoadingFile(false) })
   }
+  // 전날·장중 두 버튼이 같은 잡 흐름(시작 → 폴링 → 본문, 취소·복원·빈 안내·실패·재사용/합류)을 쓴다.
+  // 다른 것은 시작 경로뿐이다.
   const genMut = useMutation({
-    mutationFn: startDailyBrief,
-    onMutate: () => {
+    mutationFn: (kind: BriefKind) => (kind === 'intraday' ? startIntradayBrief() : startDailyBrief()),
+    onMutate: (kind: BriefKind) => {
+      setGenKind(kind)
+      marketSession.set(SK_KIND, kind)
       // 진행 중인 불러오기 응답은 이제 버린다 — 이 생성의 결과(성공·실패·빈 안내)가 이긴다.
       briefLoad.invalidate()
       setLoadingFile(false)
@@ -2983,7 +3024,11 @@ function DailyBriefPanel() {
     // 서버가 준 사유(detail)를 먼저 쓴다. e.message 는 "Request failed with status
     // code 500" 이라 무엇을 기다려야 하는지 알려 주지 않는다 — 브리핑은 기준일
     // 종가가 아직 수집되지 않았으면 그 사실을 detail 로 말한다 (main e0545d3).
-    onError: (e: unknown) => failBrief(`오류: ${errorText(e)}`),
+    onError: (e: unknown, kind: BriefKind) => {
+      failBrief(`오류: ${errorText(e)}`)
+      // 장중이 아니라고 거절됐을 수 있다(휴일·마감 직후) — 버튼 노출을 서버 판정으로 바로 맞춘다.
+      if (kind === 'intraday') void refetchStatus()
+    },
   })
 
   // 잡 폴링. 진행 중이면 서버가 pct·stage 를 싣는다.
@@ -3015,6 +3060,7 @@ function DailyBriefPanel() {
     marketSession.remove(SK_PENDING)
     marketSession.remove(SK_START)
     marketSession.remove(SK_JOB)
+    marketSession.remove(SK_KIND)
     histQ.refetch()
   }
 
@@ -3033,6 +3079,7 @@ function DailyBriefPanel() {
     marketSession.remove(SK_PENDING)
     marketSession.remove(SK_START)
     marketSession.remove(SK_JOB)
+    marketSession.remove(SK_KIND)
   }
 
   /** 보유 종목이 없어 만들 것이 없다 — 생성 상태를 풀고 중립 안내만 남긴다 (실패 아님). */
@@ -3046,16 +3093,23 @@ function DailyBriefPanel() {
     marketSession.remove(SK_PENDING)
     marketSession.remove(SK_START)
     marketSession.remove(SK_JOB)
+    marketSession.remove(SK_KIND)
   }
 
   useEffect(() => {
     const d = jobQ.data
     if (!d) return
     if (d.status === 'done' && d.result) {
-      const r = d.result as { report?: string; logs?: string[]; file_path?: string; reused?: boolean; created_at?: string | null }
+      const r = d.result as {
+        report?: string; logs?: string[]; file_path?: string; reused?: boolean; created_at?: string | null
+        reused_note?: string | null
+      }
       if (typeof r.report === 'string' && r.report) {
         finishBrief(r.report, r.logs?.length ? r.logs : ['완료'], r.file_path ?? null)
-        if (r.reused) setReuseNote({ market, file: r.file_path ?? null, text: reusedBriefText(r.created_at) })
+        // 장중 브리핑은 재사용 규칙(30분 안)이 달라 서버가 문장을 준다 — 있으면 그것, 없으면 전날 브리핑 문장.
+        if (r.reused) {
+          setReuseNote({ market, file: r.file_path ?? null, text: reusedNoteText(r.reused_note, reusedBriefText(r.created_at)) })
+        }
       } else {
         // 완료라는데 본문이 없다 — 성공으로 보이게 두지 않는다 (§1.3).
         failBrief('오류: 브리핑 결과를 받지 못했습니다. 다시 생성해 주세요.')
@@ -3103,7 +3157,9 @@ function DailyBriefPanel() {
 
       const dateStr  = new Date().toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric' })
       // 제목은 사람의 말로 — 예전에는 파일명(daily_brief_20261122_2352)이 그대로 찍혔다 (Q-26).
-      const titleStr = ['전날 브리핑', MARKETS[market].label, (file && reportStamp(file)) || dateStr].join(' · ')
+      // 종류(전날·장중)는 보고 있는 파일 이름에서 — 장중 브리핑 PDF 가 '전날 브리핑' 으로 찍히면 안 된다.
+      const shownKind = briefKindOf(file)
+      const titleStr = [briefKindLabel(shownKind), MARKETS[market].label, (file && reportStamp(file)) || dateStr].join(' · ')
 
       const wrap = document.createElement('div')
       wrap.style.cssText = 'position:fixed;top:0;left:0;width:800px;background:#fff;z-index:-9999;pointer-events:none'
@@ -3175,7 +3231,7 @@ function DailyBriefPanel() {
       }
       // 파일 이름에 시장을 넣는다 — 미·한 브리핑이 둘 다 daily_brief_20261122_2352.pdf 였다 (Q-26).
       // 날짜는 브리핑 파일의 시각, 없으면 로컬 날짜 (toISOString 은 UTC 라 한국 오전에 어제가 된다).
-      pdf.save(pdfFileName('daily_brief', market, (file && reportStampRaw(file)) || localDateStamp()))
+      pdf.save(pdfFileName(briefPdfKind(shownKind), market, (file && reportStampRaw(file)) || localDateStamp()))
     } catch (err) {
       console.error('[PDF]', err)
       setPdfError('PDF 생성 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.')
@@ -3185,6 +3241,7 @@ function DailyBriefPanel() {
   }
 
   const isActivelyGenerating = generating || !!jobId || (wasPending && !content)
+  const showIntradayBtn = intradayOpen || (isActivelyGenerating && genKind === 'intraday')
   // 서버가 알려 준 실제 진행 — 없으면(잡 시작 전·옛 세션) 경과 시간 기반 표시.
   const serverPct   = jobQ.data?.status === 'pending' ? jobQ.data.pct : undefined
   const serverStage = jobQ.data?.status === 'pending' ? jobQ.data.stage : undefined
@@ -3200,6 +3257,7 @@ function DailyBriefPanel() {
     marketSession.remove(SK_PENDING)
     marketSession.remove(SK_START)
     marketSession.remove(SK_JOB)
+    marketSession.remove(SK_KIND)
     // 시간 초과·사용자 중단도 결과 없이 끝난 이유다 — 같은 자리에 보여 준다.
     const noteFail = (line: string) => {
       setFailNote(line)
@@ -3255,7 +3313,7 @@ function DailyBriefPanel() {
   // 단계 표시는 서버가 알려 준 실제 단계다. 예전에는 경과 시간으로 흉내 냈는데
   // (10초·30초에 다음 단계), 종목 수에 따라 걸리는 시간이 달라 맞지 않았다.
   const displayLogs = isActivelyGenerating
-    ? [serverStage ?? (jobId ? '서버 응답 기다리는 중...' : '브리핑 생성 요청 중...')]
+    ? [serverStage ?? (jobId ? '서버 응답 기다리는 중...' : `${briefKindLabel(genKind)} 생성 요청 중...`)]
     : logs
   const shownProgress = isActivelyGenerating && serverPct != null ? serverPct : progress
 
@@ -3272,29 +3330,36 @@ function DailyBriefPanel() {
         onCancel={() => setPdfError('')}
       />
       <div className="flex-shrink-0 flex gap-2 p-3 border-b border-[#1e2d40]">
-        <button onClick={() => genMut.mutate()} disabled={isActivelyGenerating}
-          className="btn-primary flex-1 gap-2 py-2 text-[11px]">
-          <Play className="w-3.5 h-3.5" />
-          {isActivelyGenerating ? '생성 중…' : '브리핑 생성'}
+        {/* 두 버튼 글자는 서로 달라야 한다 — 예전 '브리핑 생성' 은 장중 브리핑 옆에서 어느 것인지
+            알 수 없다. 한 번에 하나만 돈다: 도는 동안 둘 다 잠기고, 도는 쪽에만 '생성 중…'.
+            패널 폭이 데스크톱에서도 약 340px 라(휴대폰 390px) 두 버튼이 나란히 있으면 PDF 는 아이콘만
+            두고, '중단' 은 아래 진행 표시로 옮겼다 — 이 줄에 다섯 개를 넣으면 두 버튼 글자가 잘렸다. */}
+        <button onClick={() => genMut.mutate('daily')} disabled={isActivelyGenerating}
+          data-testid="brief-gen-daily"
+          className="btn-primary flex-1 min-w-0 gap-1.5 px-2 py-2 text-[11px] whitespace-nowrap">
+          {/* 두 버튼이 나란히 있으면 아이콘을 뺀다 — 데스크톱 패널(약 340px)에서 아이콘까지 넣으면 '전날 …' 로 잘렸다. */}
+          {!showIntradayBtn && <Play className="w-3.5 h-3.5 flex-shrink-0" />}
+          <span className="truncate">{isActivelyGenerating && genKind === 'daily' ? '생성 중…' : '전날 브리핑'}</span>
         </button>
-        {/* 생성 중에는 언제든 접을 수 있어야 한다. 진행 표시가 응답을 기다리는
-            동안 화면이 잠기면, 요청이 유실됐을 때 사용자가 할 수 있는 일이 없다. */}
-        {isActivelyGenerating && (
-          <button onClick={() => clearPending('사용자가 중단했습니다.')}
-            title="진행 표시 중단"
-            className="btn-danger px-3 py-2 text-[11px]">
-            중단
+        {/* 장중 브리핑 — 지금 시장의 정규장일 때만 (위 statusQ). 장중 브리핑을 만드는 중이면 그 사이
+            장이 닫혀도 '생성 중…' 이 사라지지 않게 남긴다. */}
+        {showIntradayBtn && (
+          <button onClick={() => genMut.mutate('intraday')} disabled={isActivelyGenerating}
+            data-testid="brief-gen-intraday"
+            title="지금 장중의 보유 종목 등락·뉴스와 그 이유를 정리합니다 (정규장 시간에만)"
+            className="btn-primary flex-1 min-w-0 gap-1.5 px-2 py-2 text-[11px] whitespace-nowrap">
+            <span className="truncate">{isActivelyGenerating && genKind === 'intraday' ? '생성 중…' : '장중 브리핑'}</span>
           </button>
         )}
-        <button onClick={downloadPDF} disabled={!shownContent || pdfBusy} title="PDF로 다운로드"
-          className="btn-secondary px-3 py-2 text-[11px] font-bold">
+        <button onClick={downloadPDF} disabled={!shownContent || pdfBusy} title="PDF로 다운로드" aria-label="PDF로 다운로드"
+          className={cn('btn-secondary py-2 text-[11px] font-bold flex-shrink-0', showIntradayBtn ? 'px-2.5' : 'px-3')}>
           {pdfBusy
             ? <span className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />
             : <Download className="w-3.5 h-3.5" />}
-          <span>PDF</span>
+          {!showIntradayBtn && <span>PDF</span>}
         </button>
         <button onClick={() => setShowHist(h => !h)} aria-label="지난 브리핑 기록" title="지난 브리핑 기록"
-          className={cn('btn-secondary px-3 py-2', showHist && 'bg-[#1e2d40]')}>
+          className={cn('btn-secondary py-2 flex-shrink-0', showIntradayBtn ? 'px-2.5' : 'px-3', showHist && 'bg-[#1e2d40]')}>
           <FileText className="w-4 h-4" />
         </button>
       </div>
@@ -3314,7 +3379,12 @@ function DailyBriefPanel() {
               )}>
               {/* 서버 제목 → 없으면 파일명 해석 ("전날 브리핑 · 2026.11.22 23:52"). 예전에는
                   daily_brief_….md 원시 파일명이 그대로 보였다 (ISSUES Q-26). 원래 이름은 툴팁에. */}
-              {historyRowTitle({ name: f.name, title: f.title })}
+              {/* 전날·장중이 최신순으로 섞여 온다. 서버 제목에도 종류가 들어 있지만 줄이 잘리면 안 보여
+                  장중에만 앞에 작은 표지를 붙인다. */}
+              {briefKindOf(f) === 'intraday' && (
+                <span data-testid="brief-hist-intraday" className="badge mr-1.5 px-1 py-0 text-[9px] align-[1px]">장중</span>
+              )}
+              {intradayFallbackTitle(f) ?? historyRowTitle({ name: f.name, title: f.title })}
             </button>
           ))}
         </div>
@@ -3322,11 +3392,22 @@ function DailyBriefPanel() {
 
       {isActivelyGenerating && (
         <div className="flex-shrink-0 border-b border-[#1e2d40] px-3 py-2.5 space-y-1.5 bg-[#060b14]">
-          {displayLogs.map((l, i) => (
-            <div key={i} className="text-[12px] text-[#10b981] font-mono flex items-center gap-2">
-              <ChevronRight className="w-3.5 h-3.5 flex-shrink-0" />{l}
+          <div className="flex items-start gap-2">
+            <div className="flex-1 min-w-0 space-y-1.5">
+              {displayLogs.map((l, i) => (
+                <div key={i} className="text-[12px] text-[#10b981] font-mono flex items-center gap-2">
+                  <ChevronRight className="w-3.5 h-3.5 flex-shrink-0" />{l}
+                </div>
+              ))}
             </div>
-          ))}
+            {/* 생성 중에는 언제든 접을 수 있어야 한다. 진행 표시가 응답을 기다리는
+                동안 화면이 잠기면, 요청이 유실됐을 때 사용자가 할 수 있는 일이 없다. */}
+            <button onClick={() => clearPending('사용자가 중단했습니다.')}
+              title="진행 표시 중단"
+              className="btn-danger flex-shrink-0 px-3 py-1 text-[11px]">
+              중단
+            </button>
+          </div>
           <div className="flex items-center gap-2 pt-0.5">
             <span className="w-2 h-2 rounded-full bg-[#10b981] animate-pulse flex-shrink-0" />
             <span className="text-[11px] text-[#94a3b8]">
@@ -3386,7 +3467,11 @@ function DailyBriefPanel() {
                 </p>
               </>
             ) : (
-              <p className="text-sm text-[#94a3b8] leading-relaxed">브리핑 생성 버튼을 눌러<br/>AI 데일리 브리핑을 생성하세요</p>
+              <p className="text-sm text-[#94a3b8] leading-relaxed">
+                {showIntradayBtn
+                  ? <>전날·장중 브리핑 버튼을 눌러<br/>AI 브리핑을 생성하세요</>
+                  : <>전날 브리핑 버튼을 눌러<br/>AI 데일리 브리핑을 생성하세요</>}
+              </p>
             )}
             </>
             )}
