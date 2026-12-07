@@ -30,6 +30,7 @@ import { dailyChangeHeader, movingNow } from '@/components/portfolio/dailyChange
 import { useTour } from '@/lib/TourContext'
 import ConfirmDialog from '@/components/auth/ConfirmDialog'
 import { useDemoQuery } from '@/lib/useDemoQuery'
+import { portfolioPollMs } from '@/lib/pollInterval'
 import { useAuth } from '@/lib/AuthContext'
 import { likelySignedIn, type ReadableStore } from '@/lib/authHint'
 import { useIsMobile } from '@/lib/useIsMobile'
@@ -3595,14 +3596,17 @@ export default function AlphaTerminal() {
   const openTickerModal = useCallback((ticker: string) => setTickerModal(ticker), [])
   const topSearch = useTickerSearch({ onChoose: openTickerModal, clearOnChoose: true, crossMarket: true })
 
-  // 핵심 지표: 60초 주기 (30초는 너무 자주 백엔드 호출)
+  // 핵심 지표: 60초 주기 (30초는 너무 자주 백엔드 호출). 가격이 움직일 수 없는 시간(장외·주말·휴장)에는
+  // 5분 — 판정은 서버의 `prices_can_move`(티커별 게이트, §2.7)를 그대로 쓴다 (`lib/pollInterval.ts`).
+  // 아래 보유 상세·시장 스냅샷도 같은 간격을 따른다.
   // 개인 데이터 쿼리 — 비로그인이면 서버를 부르지 않고(어차피 401) 예시 데이터를
   // 돌려준다. 화면은 정상적으로 그려지고 LockedPreview 가 그 위에 흐림을 씌운다.
-  const metricsQ  = usePortfolioQuery(['portfolio-metrics'], getPortfolioMetrics, demoMetrics(),        { refetchInterval: 60_000, staleTime: 55_000 })
+  const metricsQ  = usePortfolioQuery(['portfolio-metrics'], getPortfolioMetrics, demoMetrics(),        { refetchInterval: (q) => portfolioPollMs(q.state.data), staleTime: 55_000 })
+  const pollMs    = portfolioPollMs(metricsQ.data)
   // 에쿼티 커브/섹터: 5분 캐시 (자주 변하지 않음)
   const curveQ    = usePortfolioQuery(['equity-curve'],      getEquityCurve,      demoEquityCurve(),  { staleTime: 300_000 })
-  // 보유 종목 상세: 60초 (현재가 업데이트용)
-  const holdQ     = usePortfolioQuery(['holdings-detail'],   getHoldingsDetail,   demoHoldingsDetail(), { refetchInterval: 60_000, staleTime: 55_000 })
+  // 보유 종목 상세: 60초 (현재가 업데이트용) — 가격이 움직일 수 없으면 5분 (pollMs)
+  const holdQ     = usePortfolioQuery(['holdings-detail'],   getHoldingsDetail,   demoHoldingsDetail(), { refetchInterval: pollMs, staleTime: 55_000 })
   // 직전 값을 잠깐 보여 주는 것은 **같은 시장일 때만** — 키에 시장이 들어가 시장이 바뀌면
   // 직전 값은 다른 시장의 보유다.
   const rawHoldQ  = usePortfolioQuery(['holdings-raw'],      getHoldings,         demoHoldingsRaw(),  { staleTime: 300_000,
@@ -3612,8 +3616,9 @@ export default function AlphaTerminal() {
   // 기본 시장)에서 키가 같으면 다른 시장의 응답이 그대로 그려진다 (검증 2026-11-30: 한국 탭에
   // 미국 10년물이 '국고채 10Y 4.850%' 로). 개인 조회는 usePortfolioQuery(→ useDemoQuery)가 붙인다.
   const sectorTableQ = useQuery({ queryKey: ['sector-table', market], queryFn: getMarketSectors,   staleTime: 300_000, refetchInterval: 300_000 })
-  // 시장 스냅샷: 60초 주기 (마커 바 업데이트)
-  const snapQ     = useQuery({ queryKey: ['market-snapshot', market], queryFn: getMarketSnapshot,      refetchInterval: 60_000,  staleTime: 55_000 })
+  // 시장 스냅샷: 60초 주기 (마커 바 업데이트) — 이 시장 가격이 움직일 수 없으면 5분 (pollMs). 비로그인은
+  // 지표가 예시 데이터라 판정이 없다 → 60초.
+  const snapQ     = useQuery({ queryKey: ['market-snapshot', market], queryFn: getMarketSnapshot,      refetchInterval: pollMs,  staleTime: 55_000 })
   const macroQ    = useQuery({ queryKey: ['macro-data', market], queryFn: getMacroData,           staleTime: 600_000 })
   const holdTickers = Object.keys(rawHoldQ.data || {}).join(',')
   // analyst-feedback(LLM): AI Feed 탭 활성 시에만 요청 (느린 LLM 호출 — 페이지 로드에서 제외)

@@ -1,9 +1,11 @@
 """
 포트폴리오 첫 화면 성능 (2026-12-04) — 값은 그대로, 같은 일을 한 번만.
 
-  · 장부 공유 (`routers/portfolio._shared_book`) — /metrics·/equity-curve·/period-returns 가 같은 원장이면
-    프레임·장부를 한 번만 만든다. 키 = (사용자, 시장, 원장 내용, 분). 원장이 바뀌면(다른 인스턴스의 쓰기도)
-    새로 만들고, 사용자·시장이 다르면 섞이지 않는다 (§2.1·§2.2). 동시에 물어도 한 번만 만든다.
+  · 장부 공유 (`routers/portfolio._shared_book`) — /metrics·/equity-curve·/period-returns·/holdings-detail 이
+    같은 원장이면 장부를 한 번만 만든다. (사용자, 시장) 마다 하나, **입력 지문**(원장 내용 + 장부에 들어가는
+    가격 프레임)이 같으면 다시 쓴다 (2026-12-08 — 예전 키의 '분' 은 60초 폴링마다 다시 만들게 했다).
+    원장이 바뀌면(다른 인스턴스의 쓰기도) · 실시간가가 바뀌면 새로 만들고, 사용자·시장이 다르면 섞이지
+    않는다 (§2.1·§2.2). 수명 상한(입력 일부 실패면 60초)·크기 상한. 동시에 물어도 한 번만 만든다.
     원장 쓰기(`_ledger_write`)는 그 사용자의 장부를 비운다.
   · 장부 프레임과 분할 이력을 나란히 — 환산 전 원장으로 만든 프레임이 환산 뒤 원장의 프레임과 같아야 한다.
   · 이름 일괄 조회 (`markets.name_map_for`) — 미국 종목 이름을 한 문장으로. 규칙은 `display_name` 과 같다.
@@ -46,7 +48,7 @@ def api(monkeypatch):
     monkeypatch.setattr(pc, "_trim_to_session", lambda df, market="US": df)
     state = {"ledger": {("u1", "US"): ({"AAPL": {"q": 10, "avg": 100.0, "sector": "Tech"}},
                                        [_t(1, "2026-11-02", "AAPL", "ADD", 10, 100.0)])},
-             "frames": 0, "ledger_reads": 0}
+             "frames": 0, "ledger_reads": 0, "builds": 0}
 
     def get_ledger(uid, market="US"):
         state["ledger_reads"] += 1
@@ -69,6 +71,13 @@ def api(monkeypatch):
     monkeypatch.setattr("backend.services.markets.name_map_for",
                         lambda tickers, market=None: {t: f"{t} Inc." for t in tickers})
     monkeypatch.setattr(market_data, "volatility_index", lambda market: {"value": None})
+    real_build = prt._build_shared_book
+
+    def counted_build(*a, **k):
+        # 장부를 몇 번 만드는지 — 가격 프레임(지문)은 요청마다 다시 읽는다 (운영에서는 메모리 캐시라 싸다).
+        state["builds"] += 1
+        return real_build(*a, **k)
+    monkeypatch.setattr(prt, "_build_shared_book", counted_build)
     return prt, state
 
 
@@ -81,8 +90,8 @@ def _three(prt, uid="u1", market="US"):
 def test_three_endpoints_share_one_frame_and_book(api):
     prt, state = api
     m, curve, per = _three(prt)
-    # 프레임은 한 번 (예전: 엔드포인트마다 한 번 = 3번). 원장은 엔드포인트마다 읽는다 — 그게 키다.
-    assert state["frames"] == 1
+    # 장부는 한 번 (예전: 엔드포인트마다 한 번 = 3번). 원장은 엔드포인트마다 읽는다 — 그게 키다.
+    assert state["builds"] == 1
     assert state["ledger_reads"] == 3
     assert curve["points"][-1]["return_pct"] == pytest.approx(20.0)
     assert m["total_return_pct"] is not None and per["periods"]
@@ -95,7 +104,7 @@ def test_shared_values_equal_a_fresh_build(api):
     prt._book_clear()
     again = _three(prt)
     assert first == again
-    assert state["frames"] == 2
+    assert state["builds"] == 2
 
 
 def test_a_ledger_change_rebuilds_even_without_forget(api):
@@ -105,19 +114,36 @@ def test_a_ledger_change_rebuilds_even_without_forget(api):
     h, log = state["ledger"][("u1", "US")]
     state["ledger"][("u1", "US")] = (h, log + [_t(2, "2026-11-04", "AAPL", "SOLD", 5, 105.0)])
     after = prt.get_equity_curve({"uid": "u1"}, "US")
-    assert state["frames"] == 2
+    assert state["builds"] == 2
     assert len(after["trades"]) == len(before["trades"]) + 1
+
+
+def test_a_trade_edit_with_same_count_rebuilds(api):
+    """거래 수·id 가 그대로인 ✎ 수정(수량만 바뀜)도 바로 반영된다 — 지문은 거래 내용 전부다."""
+    prt, state = api
+    before = prt.get_metrics({"uid": "u1"}, "US")
+    h, log = state["ledger"][("u1", "US")]
+    edited = [dict(log[0], q=20)]
+    state["ledger"][("u1", "US")] = ({"AAPL": {**h["AAPL"], "q": 20}}, edited)
+    after = prt.get_metrics({"uid": "u1"}, "US")
+    assert state["builds"] == 2
+    assert after["holdings_value"] == pytest.approx(2 * before["holdings_value"])
 
 
 def test_users_and_markets_do_not_share(api):
     prt, state = api
     state["ledger"][("u2", "US")] = state["ledger"][("u1", "US")]      # 같은 원장 내용, 다른 사용자
+    state["ledger"][("u1", "KR")] = state["ledger"][("u1", "US")]      # 같은 원장 내용, 다른 시장
     prt.get_equity_curve({"uid": "u1"}, "US")
     prt.get_equity_curve({"uid": "u2"}, "US")
-    assert state["frames"] == 2
-    out = prt.get_equity_curve({"uid": "u1"}, "KR")                    # 한국 원장은 비었다
+    assert state["builds"] == 2
+    prt.get_equity_curve({"uid": "u1"}, "KR")
+    assert state["builds"] == 3
+    assert set(prt._book_cache) == {("u1", "US"), ("u2", "US"), ("u1", "KR")}
+    assert prt._book_cache[("u1", "US")].sb is not prt._book_cache[("u2", "US")].sb
+    assert prt._book_cache[("u1", "US")].sb is not prt._book_cache[("u1", "KR")].sb
+    out = prt.get_equity_curve({"uid": "u3"}, "KR")                    # 빈 원장
     assert out["is_empty"] is True
-    assert {k[:2] for k in prt._book_cache} == {("u1", "US"), ("u2", "US"), ("u1", "KR")}
 
 
 def test_ledger_write_forgets_that_users_book(api):
@@ -126,7 +152,7 @@ def test_ledger_write_forgets_that_users_book(api):
     prt.get_equity_curve({"uid": "u1"}, "US")
     prt.get_equity_curve({"uid": "u2"}, "US")
     prt._book_forget("u1", "US")
-    assert {k[:2] for k in prt._book_cache} == {("u2", "US")}
+    assert set(prt._book_cache) == {("u2", "US")}
 
 
 def test_ledger_write_path_calls_forget():
@@ -137,19 +163,144 @@ def test_ledger_write_path_calls_forget():
     assert "_book_forget(uid, market)" in src
 
 
-def test_the_minute_is_part_of_the_key(api, monkeypatch):
-    """분이 바뀌면 새 장부 — 실시간가 캐시(60초)보다 오래 묵지 않는다."""
+def test_same_inputs_reuse_the_book_across_minutes(api, monkeypatch):
+    """원장·가격이 그대로면 분이 바뀌어도(60초 폴링) 다시 만들지 않는다 — 수명 상한까지만."""
     prt, state = api
-    clock = {"t": 1_800_000_000.0}            # 분의 시작 (60 으로 나누어떨어진다)
+    clock = {"t": 1_800_000_000.0}
     monkeypatch.setattr(time, "time", lambda: clock["t"])
+    first = prt.get_metrics({"uid": "u1"}, "US")
+    for step in (30, 60, 60, 300):               # 30초 · 90초 · 150초 · 450초
+        clock["t"] += step
+        assert prt.get_metrics({"uid": "u1"}, "US") == first
+    assert state["builds"] == 1
+    clock["t"] += prt._BOOK_MAX_AGE              # 상한을 넘기면 지문이 같아도 새로 만든다
+    prt.get_metrics({"uid": "u1"}, "US")
+    assert state["builds"] == 2
+
+
+def test_a_live_price_change_rebuilds(api, monkeypatch):
+    """장부에 들어가는 실시간가가 바뀌면 새 장부 — 바뀐 값이 응답에 들어간다. 그대로면 다시 쓴다."""
+    prt, state = api
+    live = {"AAPL": 120.0}
+
+    def inject(df, market=None, extended_out=None):
+        df = df.copy()
+        df.loc[df.index[-1], "AAPL"] = live["AAPL"]
+        return df
+    monkeypatch.setattr(prt, "_inject_live", inject)
+    c1 = prt.get_equity_curve({"uid": "u1"}, "US")
+    c2 = prt.get_equity_curve({"uid": "u1"}, "US")
+    assert state["builds"] == 1 and c1 == c2
+    live["AAPL"] = 130.0
+    c3 = prt.get_equity_curve({"uid": "u1"}, "US")
+    assert state["builds"] == 2
+    assert c3["points"][-1]["return_pct"] == pytest.approx(30.0)
+    assert c1["points"][-1]["return_pct"] == pytest.approx(20.0)
+
+
+def test_extended_hours_cell_is_part_of_the_price_fingerprint(api, monkeypatch):
+    """값이 같아도 시간외 체결 칸 표시가 바뀌면 새 장부 (곡선 마지막 점의 '시간외 가격' 판정, O-3)."""
+    prt, state = api
+    ext = {}
+
+    def inject(df, market=None, extended_out=None):
+        if extended_out is not None:
+            extended_out.update(ext)
+        return df
+    monkeypatch.setattr(prt, "_inject_live", inject)
     prt.get_equity_curve({"uid": "u1"}, "US")
-    clock["t"] += 30                           # 같은 분
+    ext["AAPL"] = "2026-11-05"
     prt.get_equity_curve({"uid": "u1"}, "US")
-    assert state["frames"] == 1
-    clock["t"] += 60                           # 다음 분
+    assert state["builds"] == 2
+    assert prt._book_cache[("u1", "US")].sb.extended == {"AAPL": "2026-11-05"}
+
+
+def test_session_cutoff_change_rebuilds(api, monkeypatch):
+    """같은 프레임이라도 세션 자르기(시계 — 장이 열리면 오늘 행)가 달라지면 새 장부."""
+    prt, state = api
+    cut = {"rows": 3}
+    monkeypatch.setattr(pc, "_trim_to_session", lambda df, market="US": df.iloc[:cut["rows"]])
+    a = prt.get_equity_curve({"uid": "u1"}, "US")
+    cut["rows"] = 4
+    b = prt.get_equity_curve({"uid": "u1"}, "US")
+    assert state["builds"] == 2
+    assert len(b["points"]) == len(a["points"]) + 1
+
+
+def test_degraded_book_lives_only_60s(api, monkeypatch):
+    """체결가 이력을 못 받아 수정 종가로 잰 장부는 예전처럼 60초만 — 출처가 살아나면 곧 따라간다."""
+    prt, state = api
+    clock = {"t": 1_800_000_000.0}
+    monkeypatch.setattr(time, "time", lambda: clock["t"])
+    monkeypatch.setattr(prt, "unadjusted_closes", lambda tickers: {t: None for t in tickers})
+    m = prt.get_metrics({"uid": "u1"}, "US")
+    assert m["price_basis"] == "adjusted"
+    clock["t"] += 30
+    prt.get_metrics({"uid": "u1"}, "US")
+    assert state["builds"] == 1
+    clock["t"] += prt._BOOK_DEGRADED_MAX_AGE
+    monkeypatch.setattr(prt, "unadjusted_closes",
+                        lambda tickers: {t: _FRAME[t].copy() for t in tickers if t in _FRAME.columns})
+    assert prt.get_metrics({"uid": "u1"}, "US")["price_basis"] == "traded"
+    assert state["builds"] == 2
+
+
+def test_cache_size_is_capped_lru(api, monkeypatch):
+    prt, state = api
+    monkeypatch.setattr(prt, "_BOOK_MAX_ENTRIES", 3)
+    for u in ("a", "b", "c"):
+        state["ledger"][(u, "US")] = state["ledger"][("u1", "US")]
+        prt.get_equity_curve({"uid": u}, "US")
+    prt.get_equity_curve({"uid": "a"}, "US")            # a 를 최근으로
+    state["ledger"][("d", "US")] = state["ledger"][("u1", "US")]
+    prt.get_equity_curve({"uid": "d"}, "US")
+    assert set(prt._book_cache) == {("a", "US"), ("c", "US"), ("d", "US")}   # 가장 오래 안 쓴 b 가 빠졌다
+
+
+def test_expired_entries_are_swept_on_insert(api, monkeypatch):
+    prt, state = api
+    clock = {"t": 1_800_000_000.0}
+    monkeypatch.setattr(time, "time", lambda: clock["t"])
+    state["ledger"][("u2", "US")] = state["ledger"][("u1", "US")]
     prt.get_equity_curve({"uid": "u1"}, "US")
-    assert state["frames"] == 2
-    assert all(k[3] == int(clock["t"] // 60) for k in prt._book_cache)   # 지난 분의 장부는 버렸다
+    clock["t"] += prt._BOOK_MAX_AGE + 1
+    prt.get_equity_curve({"uid": "u2"}, "US")
+    assert set(prt._book_cache) == {("u2", "US")}
+
+
+def test_holdings_detail_uses_the_same_book(api, monkeypatch):
+    """/holdings-detail 도 같은 장부(분할 환산 · 채움 프레임)를 쓴다 — 60초 폴링마다 따로 만들지 않는다."""
+    prt, state = api
+    monkeypatch.setattr(prt, "_attach_ex_dividend", lambda rows: None)
+    prt.get_metrics({"uid": "u1"}, "US")
+    rows = prt.get_holdings_detail_endpoint({"uid": "u1"}, "US")
+    rows2 = prt.get_holdings_detail_endpoint({"uid": "u1"}, "US")
+    assert state["builds"] == 1
+    assert rows == rows2
+    assert [r["ticker"] for r in rows] == ["AAPL"] and rows[0]["current_price"] == pytest.approx(120.0)
+
+
+def test_metrics_says_whether_prices_can_move(api, monkeypatch):
+    """화면의 주기 조회 간격 판정 (`prices_can_move`) — 보유·기준 지수 중 하나라도 움직일 수 있으면 true.
+    판정은 티커별 게이트(`market_calendar.price_can_move`, §2.7) 그대로다."""
+    prt, state = api
+    from backend.services import market_calendar as cal
+    moving = set()
+    monkeypatch.setattr(cal, "price_can_move", lambda t: t in moving)
+    assert prt.get_metrics({"uid": "u1"}, "US")["prices_can_move"] is False
+    moving.add("AAPL")
+    assert prt.get_metrics({"uid": "u1"}, "US")["prices_can_move"] is True
+    moving.clear()
+    moving.add("^KS11")                                  # 빈 한국 원장 — 기준 지수로 판정
+    out = prt.get_metrics({"uid": "u9"}, "KR")
+    assert out["is_empty"] is True and out["prices_can_move"] is True
+    # AI 피드백의 metrics_snapshot 도 화면의 /metrics 와 같다 (같은 함수)
+    assert prt.portfolio_metrics("u1", "US") == prt.get_metrics({"uid": "u1"}, "US")
+
+    def boom(t):
+        raise RuntimeError("calendar down")
+    monkeypatch.setattr(cal, "price_can_move", boom)
+    assert prt.get_metrics({"uid": "u1"}, "US")["prices_can_move"] is True   # 모르면 예전처럼 60초
 
 
 def test_concurrent_requests_build_once(api, monkeypatch):
@@ -179,7 +330,7 @@ def test_concurrent_requests_build_once(api, monkeypatch):
     for t in ts:
         t.join(5)
     assert not errs and len(out) == 3
-    assert state["frames"] == 1
+    assert state["builds"] == 1
 
 
 def test_frame_from_unadjusted_ledger_equals_adjusted(api, monkeypatch):

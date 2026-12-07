@@ -153,6 +153,8 @@ def _endpoint_rows(monkeypatch, market: str, holdings: dict, closes: dict, as_of
     monkeypatch.setattr(pr, "get_ledger",
                         lambda uid, market="US": (pr.get_holdings(uid, market), pr.get_trade_log(uid, market)))
     monkeypatch.setattr(pr, "_portfolio_close_df", lambda *a, **k: raw)
+    # 보유 표는 /metrics 와 같은 장부를 쓴다 (`_shared_book`, 2026-12-08) — 장부의 체결가 이력도 대역으로
+    monkeypatch.setattr(pr, "unadjusted_closes", lambda tickers: {t: raw[t].copy() for t in tickers if t in raw.columns})
     import backend.services.markets as mkts
     import backend.services.market_calendar as cal
     monkeypatch.setattr(mkts, "name_map_for", lambda ts, m: {t: t for t in ts})
