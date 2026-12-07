@@ -97,9 +97,16 @@ r_t 가 출처 조정 가격과 같아서 기간 막대·종목 몫·기여·베
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import logging
 import math
-from dataclasses import dataclass, field
+import os
+import pickle
+import random
+import threading
+import time
+from dataclasses import dataclass, field, fields as _dc_fields
 from datetime import date as _date, timedelta as _td
 
 import numpy as np
@@ -423,19 +430,26 @@ def _prepare(trade_log, close_df, market: str) -> "_Prep | None":
 
 
 def _sched_digest(prep: _Prep, k: int) -> str:
-    """위치 ≤ k 인 재생 일정 행 전부(일정 순서, 모든 필드, 그 위치)의 지문."""
-    import hashlib
-    h = hashlib.sha256()
-    for w, r in zip(prep.where, prep.sched):
-        if w <= k:
-            h.update(repr((w, sorted(r.items()))).encode("utf-8"))
-            h.update(b"\x1e")
-    return h.hexdigest()
+    """위치 ≤ k 인 재생 일정 행 전부(일정 순서, 모든 필드, 그 위치)의 지문.
+
+    pickle 로 직렬화한다 — 값과 **형**(1 · 1.0 · True 가 다르다)을 그대로 담고 되읽으면 같은 값이 나오므로
+    바이트가 같으면 내용이 같다(놓치는 변화가 없다). 행마다 repr 하던 것보다 약 7배 빠르다 (3000건 27ms → 4ms).
+    메모(같은 객체를 두 번 만나면 참조로 쓰기)를 끄는 fast 모드라 객체 동일성에 따라 바이트가 갈리지 않는다.
+    fast 모드가 없는 파이썬이면 동일성에 따라 갈릴 수 있지만 그건 '다르다' 쪽(처음부터 재생)이라 값은 맞다.
+    dict 는 넣은 순서로 쓰인다 — 일정 행은 `cash_ledger.replay_ledger` 가 같은 순서로 만든다."""
+    rows = [(w, r) for w, r in zip(prep.where, prep.sched) if w <= k]
+    buf = io.BytesIO()
+    pk = pickle.Pickler(buf, protocol=pickle.HIGHEST_PROTOCOL)
+    try:
+        pk.fast = True
+    except AttributeError:                       # pragma: no cover — 없어지면 느려질 뿐 값은 맞다
+        pass
+    pk.dump(rows)
+    return hashlib.sha256(buf.getvalue()).hexdigest()
 
 
 def _input_digest(prep: _Prep, k: int) -> str:
     """세션 인덱스[:k+1] 와 가격 행렬 px[:k+1] (체결가 변환 · 스핀오프 ÷f 뒤) 의 지문. NaN 은 한 모양으로."""
-    import hashlib
     h = hashlib.sha256()
     idx = prep.frame.index[:k + 1]
     h.update(repr((prep.market, tuple(prep.tickers), prep.s0, str(idx.dtype), k)).encode("utf-8"))
@@ -573,8 +587,9 @@ def _replay(prep: _Prep, benchmarks: "list[str] | None", start: "BookPrefix | No
     cap: "BookPrefix | None" = None
 
     def _capture(rows: int) -> BookPrefix:
-        """지금 상태(행 rows−1 처리 뒤)를 체크포인트로 — 사본만 담는다. 이어 간 체크포인트와 같은 행이면
-        그 지문을 그대로 쓴다 (`_resume_mismatch` 가 이 입력으로 다시 잰 값과 같음을 확인했다)."""
+        """지금 상태(행 rows−1 처리 뒤)를 체크포인트로 — 컨테이너(배열·보유·표식 목록)는 사본이고 그 안의
+        객체(일별 종목 튜플·종목 몫 dict·참여 frozenset·표식 dict)는 장부와 같이 쓴다 (`BookPrefix`). 이어 간
+        체크포인트와 같은 행이면 그 지문을 그대로 쓴다 (`_resume_mismatch` 가 이 입력으로 다시 잰 값과 같음을 확인했다)."""
         if start is not None and start.rows == rows:
             sd, idg = start.sched_digest, start.input_digest
         else:
@@ -651,9 +666,10 @@ def _replay(prep: _Prep, benchmarks: "list[str] | None", start: "BookPrefix | No
                 for r in by_pos.get(n, []):
                     _apply(r, i, None, None)
             mv, cost, pmv, pcost, held, per = _value(i)
-            book.holdings.append(per)
+            # 바꿀 수 없는 모양으로 — 체크포인트와 이어 간 장부가 같은 객체를 쓴다 (`BookPrefix`)
+            book.holdings.append(tuple(per))
             book.ticker_flows.append({t: (f[0], f[1]) for t, f in tf.items()})
-            book.active.append(act)
+            book.active.append(frozenset(act))
             book.flow_den.append(flows[1])
             book.dates.append(frame.index[i].strftime("%Y-%m-%d"))
             book.market_value.append(mv if held else 0.0)
@@ -708,24 +724,123 @@ def _prefix_broken(p: BookPrefix) -> "str | None":
     return None
 
 
-def _resume_mismatch(p: BookPrefix, prep: _Prep) -> "str | None":
-    """체크포인트가 이 입력의 앞부분과 같은가 — 다르면 이유 (처음부터 재생). 싼 비교부터."""
+def _resume_mismatch(p: BookPrefix, prep: _Prep) -> "tuple[str, str] | None":
+    """체크포인트가 이 입력의 앞부분과 같은가 — 다르면 (이유 코드, 이유) (처음부터 재생). 싼 비교부터.
+    코드는 `resume_stats` 의 이유별 횟수 키다."""
     if p.market != prep.market:
-        return f"시장이 다르다 ({p.market} → {prep.market})"
+        return "market", f"시장이 다르다 ({p.market} → {prep.market})"
     if prep.n < 2 or p.rows > prep.n - 1:
-        return f"세션 행이 체크포인트보다 적다 (체크포인트 {p.rows}행 · 지금 {prep.n}행)"
+        return "rows", f"세션 행이 체크포인트보다 적다 (체크포인트 {p.rows}행 · 지금 {prep.n}행)"
     if p.tickers != tuple(prep.tickers):
-        return "종목 집합이 바뀌었다"
+        return "tickers", "종목 집합이 바뀌었다"
     if p.s0 != prep.s0:
-        return f"첫 거래 세션 행이 바뀌었다 ({p.s0} → {prep.s0})"
+        return "s0", f"첫 거래 세션 행이 바뀌었다 ({p.s0} → {prep.s0})"
     k = p.rows - 1
     if p.as_of != prep.frame.index[k].strftime("%Y-%m-%d"):
-        return "체크포인트 마지막 행의 날짜가 다르다"
+        return "as_of", "체크포인트 마지막 행의 날짜가 다르다"
     if p.sched_digest != _sched_digest(prep, k):
-        return "체크포인트가 덮는 거래(분할 환산 · 스핀오프 포함)가 바뀌었다"
+        return "sched", "체크포인트가 덮는 거래(분할 환산 · 스핀오프 포함)가 바뀌었다"
     if p.input_digest != _input_digest(prep, k):
-        return "체크포인트가 덮는 가격(체결가 · 스핀오프 조정)·세션이 바뀌었다"
+        return "input", "체크포인트가 덮는 가격(체결가 · 스핀오프 조정)·세션이 바뀌었다"
     return None
+
+
+# ── 이어 계산이 실제로 되고 있는지 (운영에서 보이게) ──────────────────────────────────
+#
+# 정상적인 무효화는 debug 로만 남는다. 생각하지 못한 출처가 장중에 과거 행(px[:k+1])을 틱마다 조금씩 흔들면
+# 값은 맞지만 기능이 조용히 꺼진다(매 틱 처음부터). 그래서 결과를 이유별로 세고 `_STATS_LOG_EVERY` 마다
+# info 한 줄을 남긴다 — 프로세스(워커)마다 따로 센다.
+#   resumed 이어 계산 · first 체크포인트 없음(첫 조회·버린 항목) · empty 재생할 거래 없음 ·
+#   market/rows/tickers/s0/as_of/sched/input 입력이 다름(`_resume_mismatch`) · not_prefix/broken 체크포인트가 아님·깨짐 ·
+#   check_error/resume_error 확인·이어 계산 중 예외 · shadow_ok/shadow_mismatch 그림자 검증 결과
+
+_STATS_LOG_EVERY = 600.0
+_stats_lock = threading.Lock()
+_stats: dict = {}
+_stats_since = time.monotonic()
+
+
+def _note(code: str) -> None:
+    global _stats_since
+    now = time.monotonic()
+    with _stats_lock:
+        _stats[code] = _stats.get(code, 0) + 1
+        if now - _stats_since < _STATS_LOG_EVERY:
+            return
+        snap, span = dict(_stats), now - _stats_since
+        _stats.clear()
+        _stats_since = now
+    resumed = snap.get("resumed", 0)
+    full = sum(v for c, v in snap.items() if c not in ("resumed", "shadow_ok", "shadow_mismatch"))
+    detail = " · ".join(f"{c} {v}" for c, v in sorted(snap.items()) if c != "resumed")
+    logger.info("장부 증분 재생 (지난 %d초): 이어 %d · 처음부터 %d (%s)", int(span), resumed, full, detail or "-")
+
+
+def resume_stats(reset: bool = False) -> dict:
+    """지난 주기 로그 뒤 이유별 횟수 (위 '이어 계산이 실제로 되고 있는지'). `reset` 이면 비운다."""
+    global _stats_since
+    with _stats_lock:
+        out = dict(_stats)
+        if reset:
+            _stats.clear()
+            _stats_since = time.monotonic()
+    return out
+
+
+# ── 그림자 검증 (기본 꺼짐) ─────────────────────────────────────────────────────────
+#
+# `PFP_BOOK_SHADOW_RATE` (0~1, 기본 0) 의 비율로 이어 계산 결과를 처음부터 재생한 것과 **정확히**(NaN 은 NaN)
+# 비교한다. 다르면 error 를 남기고 처음부터 재생한 값과 체크포인트를 쓴다 — 지문이 놓친 무효화가 있어도 그
+# 요청은 맞는 값을 내고 운영자가 안다. 비용은 회당 처음부터 재생 한 번(5년·30종목 약 150ms).
+
+def _shadow_rate_from(raw) -> float:
+    if raw is None or str(raw).strip() == "":
+        return 0.0
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        logger.warning("PFP_BOOK_SHADOW_RATE=%r 를 읽을 수 없다 — 그림자 검증을 끈다", raw)
+        return 0.0
+    if not math.isfinite(v):
+        logger.warning("PFP_BOOK_SHADOW_RATE=%r 를 읽을 수 없다 — 그림자 검증을 끈다", raw)
+        return 0.0
+    return min(1.0, max(0.0, v))
+
+
+_SHADOW_RATE = _shadow_rate_from(os.environ.get("PFP_BOOK_SHADOW_RATE"))
+
+
+def _first_diff(a, b, path: str = "") -> "str | None":
+    """두 장부 값의 첫 차이 (같으면 None) — 정확히 같아야 한다. 수는 형을 가리지 않고 값으로, NaN 은 NaN 과 같다."""
+    if a is b:
+        return None
+    if isinstance(a, Book) and isinstance(b, Book):
+        for f in _dc_fields(Book):
+            d = _first_diff(getattr(a, f.name), getattr(b, f.name), f.name)
+            if d:
+                return d
+        return None
+    num = (int, float, np.integer, np.floating)
+    if isinstance(a, num) and isinstance(b, num) and not isinstance(a, bool) and not isinstance(b, bool):
+        fa, fb = float(a), float(b)
+        return None if fa == fb or (fa != fa and fb != fb) else f"{path}: {a!r} ≠ {b!r}"
+    if isinstance(a, dict) and isinstance(b, dict):
+        if a.keys() != b.keys():
+            return f"{path}: 키가 다르다"
+        for k in a:
+            d = _first_diff(a[k], b[k], f"{path}[{k!r}]")
+            if d:
+                return d
+        return None
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        if len(a) != len(b):
+            return f"{path}: 길이 {len(a)} ≠ {len(b)}"
+        for i, (x, y) in enumerate(zip(a, b)):
+            d = _first_diff(x, y, f"{path}[{i}]")
+            if d:
+                return d
+        return None
+    return None if (type(a) is type(b) and a == b) else f"{path}: {a!r} ≠ {b!r}"
 
 
 def resume_book(prefix: "BookPrefix | None", trade_log: "list | None",
@@ -735,36 +850,52 @@ def resume_book(prefix: "BookPrefix | None", trade_log: "list | None",
 
     `prefix` 가 이 입력의 앞부분과 같으면(위 '증분 재생' — 내용 지문) 그 뒤 행만 재생하고, 아니면 처음부터
     재생한다. 체크포인트가 아닌 값·모양이 깨진 체크포인트·이어 계산 중 예외는 경고를 남기고 처음부터 (§2.3).
-    입력이 달라서(정상적인 무효화) 처음부터 하는 것은 debug 로그와 `reason` 으로만 알린다."""
+    입력이 달라서(정상적인 무효화) 처음부터 하는 것은 debug 로그와 `reason` 으로만 알린다 — 횟수는
+    `resume_stats` 와 주기 info 로그로 보인다. 그림자 검증이 켜져 있으면 이어 계산 결과를 대조한다."""
     prep = _prepare(trade_log, close_df, market)
     if prep is None:
+        _note("empty")
         return ResumedBook(book=Book(), prefix=None, resumed=False, replayed_rows=0,
                            reason=None if prefix is None else "재생할 거래가 없다")
-    reason = None
+    reason, code = None, "first"
     if prefix is not None:
         if not isinstance(prefix, BookPrefix):
-            reason = f"체크포인트가 아니다 ({type(prefix).__name__})"
+            reason, code = f"체크포인트가 아니다 ({type(prefix).__name__})", "not_prefix"
             logger.warning("장부 증분 재생: %s — 처음부터 재생한다", reason)
         else:
             try:
                 reason = _prefix_broken(prefix)
                 if reason is not None:
+                    code = "broken"
                     logger.warning("장부 증분 재생: 깨진 체크포인트 — %s. 처음부터 재생한다", reason)
                 else:
-                    reason = _resume_mismatch(prefix, prep)
-                    if reason is not None:
+                    mm = _resume_mismatch(prefix, prep)
+                    if mm is not None:
+                        code, reason = mm
                         logger.debug("장부 증분 재생: %s — 처음부터 재생한다 (%s)", reason, market)
             except Exception:
-                reason = "체크포인트 확인 중 예외"
+                reason, code = "체크포인트 확인 중 예외", "check_error"
                 logger.warning("장부 증분 재생: %s — 처음부터 재생한다", reason, exc_info=True)
             if reason is None:
                 try:
                     book, cap = _replay(prep, benchmarks, start=prefix, capture=True)
+                    if _SHADOW_RATE > 0 and random.random() < _SHADOW_RATE:
+                        full, full_cap = _replay(prep, benchmarks, capture=True)
+                        diff = _first_diff(book, full)
+                        if diff is not None:
+                            _note("shadow_mismatch")
+                            logger.error("장부 증분 재생: 그림자 검증 불일치 — %s (%s, 체크포인트 %s까지 %d행). "
+                                         "처음부터 재생한 값을 쓴다", diff, market, prefix.as_of, prefix.rows)
+                            return ResumedBook(book=full, prefix=full_cap, resumed=False,
+                                               replayed_rows=prep.n - prep.s0, reason="그림자 검증 불일치")
+                        _note("shadow_ok")
+                    _note("resumed")
                     return ResumedBook(book=book, prefix=cap, resumed=True,
                                        replayed_rows=prep.n - prefix.rows, reason=None)
                 except Exception:
-                    reason = "이어 계산 중 예외"
+                    reason, code = "이어 계산 중 예외", "resume_error"
                     logger.warning("장부 증분 재생: %s — 처음부터 재생한다", reason, exc_info=True)
+    _note(code)
     book, cap = _replay(prep, benchmarks, capture=True)
     return ResumedBook(book=book, prefix=cap, resumed=False,
                        replayed_rows=(prep.n - prep.s0) if prep.n else 0, reason=reason)

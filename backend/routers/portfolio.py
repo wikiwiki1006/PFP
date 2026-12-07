@@ -1888,6 +1888,9 @@ def _book_resumed(close_df: pd.DataFrame, trade_log: list, market: str, prefix=N
 #     세션 인덱스)으로 다시 잰다 — 과거 거래·과거 가격(배당·분할 교체 · 체결가 이력)·분할·스핀오프가 바뀌면
 #     처음부터 재생한다. 원장 지문이 다르면(다른 인스턴스의 쓰기 포함) 체크포인트를 아예 넘기지 않고,
 #     `_book_forget` 은 항목째(체크포인트 포함) 버린다. 체크포인트는 그 (사용자, 시장) 항목 안에만 있다.
+#     체크포인트의 수명은 장부 재사용 수명과 따로다(`_BOOK_PREFIX_MAX_AGE`) — 내용 지문으로 다시 재므로 오래돼도
+#     틀린 값을 내지 않는다. 60초짜리 일시 실패 장부는 폴링(60초)마다 만료돼 매 틱 처음부터 재생했다(리뷰 재현).
+#     그래도 항목이 남는 기한은 보통 장부 수명을 넘지 않는다 (아래 '수명 상한' 의 정리 주기 그대로).
 #   · 수명 상한 — 지문이 같아도 `_BOOK_MAX_AGE` 를 넘기지 않는다. 지문 밖의 입력(분할 이력 12시간 캐시 ·
 #     체결가 이력)이 바뀌어도 그 안에 따라온다. 입력 일부가 **일시적으로** 실패한 장부(체결가 이력 출처
 #     실패 · 분할 이력 모름 · 빈 프레임 · 환산 뒤 프레임 재구성)는 예전처럼 `_BOOK_DEGRADED_MAX_AGE`(60초)만 —
@@ -1904,12 +1907,16 @@ def _book_resumed(close_df: pd.DataFrame, trade_log: list, market: str, prefix=N
 
 _BOOK_MAX_AGE = 600
 _BOOK_DEGRADED_MAX_AGE = 60
+# 체크포인트를 든 항목을 남기는 기한 — 장부 재사용 수명(`max_age`)이 더 짧아도 이만큼은 체크포인트를 이어 쓴다.
+# 보통 장부 수명과 같게 둔다: 탈퇴자 장부가 메모리에 남는 최대 기한이 그대로다.
+_BOOK_PREFIX_MAX_AGE = _BOOK_MAX_AGE
 _BOOK_MAX_ENTRIES = 256
 # 어림 바이트 상한 (`_book_entry_bytes`). 인스턴스 메모리 2GB 중 실사용 약 600MB(2026-12-08 점검) ·
 # 프로세스 2개를 전제로 프로세스당 160MB — 5년·10종목 장부면 약 35명, 1년·5종목이면 수백 명이 남는다.
 # 폴링으로 재사용되는 것은 지금 화면을 열어 둔 사용자뿐이라 그 이상은 이득이 없다.
 _BOOK_MAX_BYTES = 160 * 1024 * 1024
 _BOOK_BYTES_PER_CELL = 320        # 장부 하루 × (프레임 열+1) 당 실측 약 260~280 바이트 → 넉넉히
+_BOOK_PREFIX_BYTES_PER_DAY = 72   # 체크포인트의 튜플 칸 (배열 9개 × 8바이트) — 안의 객체는 장부와 같이 쓴다
 _BOOK_SWEEP_EVERY = 60            # 읽기 경로의 만료 정리 간격 (초)
 _book_cache: "OrderedDict[tuple, _BookEntry]" = OrderedDict()   # (uid, market) → _BookEntry (LRU 순)
 _book_bytes = 0                   # _book_cache 의 nbytes 합
@@ -1968,8 +1975,8 @@ class _BookEntry:
 def _book_entry_bytes(sb: "_SharedBook") -> int:
     """장부 묶음의 어림 크기 — 프레임(numpy) + 장부의 일별 파이썬 객체(날짜 × (종목+1) 칸).
     정확한 값이 아니라 상한을 거는 잣대다 (실측은 위 '크기 상한'). 항목의 증분 재생 체크포인트는 일별 값·
-    표식을 장부와 **같은 객체**로 가리키고 튜플 칸(하루 9개 × 8바이트)만 더 쓴다 — 하루 칸 어림
-    (`_BOOK_BYTES_PER_CELL` × (열+1) ≥ 640바이트)의 여유 안이라 따로 세지 않는다."""
+    표식을 장부와 **같은 객체**로 가리키고 튜플 칸(하루 9개 × 8바이트)만 더 쓴다 — 그만큼(`_BOOK_PREFIX_BYTES_PER_DAY`)
+    을 날짜 수에 곱해 더한다."""
     n = 0
     df = sb.close_df
     if df is not None:
@@ -1980,7 +1987,8 @@ def _book_entry_bytes(sb: "_SharedBook") -> int:
     book = sb.book
     if book is not None:
         width = len(df.columns) if df is not None else 1
-        n += len(getattr(book, "dates", []) or []) * (width + 1) * _BOOK_BYTES_PER_CELL
+        days = len(getattr(book, "dates", []) or [])
+        n += days * ((width + 1) * _BOOK_BYTES_PER_CELL + _BOOK_PREFIX_BYTES_PER_DAY)
     n += 1024 * (1 + len(sb.trades or []) + len(sb.holdings or {}))   # 원장 사본 · 보유 dict
     return n
 
@@ -2032,11 +2040,17 @@ def _book_pop_locked(key) -> None:
         _book_bytes -= e.nbytes
 
 
+def _book_entry_alive(e: _BookEntry, now: float) -> bool:
+    """항목을 남길지 — 장부 재사용 수명(`max_age`) 또는, 체크포인트가 있으면 `_BOOK_PREFIX_MAX_AGE` 중 긴 쪽."""
+    keep = max(e.max_age, _BOOK_PREFIX_MAX_AGE) if e.prefix is not None else e.max_age
+    return now - e.built_at < keep
+
+
 def _book_sweep_locked(now: float) -> None:
-    """`_book_guard` 안에서만 — 수명이 지난 항목을 전부 뺀다."""
+    """`_book_guard` 안에서만 — 남길 기한(`_book_entry_alive`)이 지난 항목을 전부 뺀다."""
     global _book_last_sweep
     _book_last_sweep = now
-    for k in [k for k, e in _book_cache.items() if now - e.built_at >= e.max_age]:
+    for k in [k for k, e in _book_cache.items() if not _book_entry_alive(e, now)]:
         _book_pop_locked(k)
 
 
@@ -2066,6 +2080,16 @@ def _book_peek(uid: str, market: str, ledger_fp: str, now: float) -> "_BookEntry
             return None
         _book_cache.move_to_end((uid, market))
         return e
+
+
+def _book_checkpoint(uid: str, market: str, ledger_fp: str, now: float):
+    """같은 원장으로 만든 항목의 증분 재생 체크포인트 — 장부 재사용 수명이 지났어도 남길 기한 안이면 준다
+    (위 '증분 재생'). 맞는지는 `holdings_returns.resume_book` 이 내용 지문으로 다시 잰다."""
+    with _book_guard:
+        e = _book_cache.get((uid, market))
+        if e is None or e.ledger_fp != ledger_fp or not _book_entry_alive(e, now):
+            return None
+        return e.prefix
 
 
 def _book_put(uid: str, market: str, entry: _BookEntry) -> None:
@@ -2110,7 +2134,8 @@ def _shared_book(uid: str, market: str, holdings: dict, trade_log: list) -> _Sha
             # 화면이 네 엔드포인트를 동시에 부를 때 한 번만 만든다). 가격이 빌드 시간만큼 이를 수 있다.
             return e.sb
         # 같은 원장(지문)·같은 사용자·같은 시장 항목의 체크포인트만 넘긴다 — 맞는지는 resume_book 이 다시 잰다.
-        prefix = e.prefix if e is not None else None
+        # 장부 재사용 수명이 지난 항목(60초짜리 일시 실패 장부)의 것도 준다 (`_book_checkpoint`).
+        prefix = _book_checkpoint(uid, market, ledger_fp, _time_mod.time())
         sb, price_fp, max_age, new_prefix = _build_shared_book(
             holdings, trade_log, market, priced=priced,
             extended=extended if priced is not None else None, prefix=prefix)
