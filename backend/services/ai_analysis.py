@@ -864,35 +864,15 @@ def scenario_opinion_rule(market: str) -> str:
     )
 
 
-# 생성물에 남은 보유 전제·지시형 표현 — `daily_report._DIRECT_ADVICE`(권유 말투)가 못 잡는 꼴.
-# 막지 않고 경고만 남긴다 (전날 브리핑의 `review_tone_pass` 와 같은 동작). 역사 사례 서술
-# ("외국인이 전량 매도했다")도 걸릴 수 있다 — 경고만 하므로 그 비용은 로그 한 줄이다.
-_OPINION_TONE_PATTERNS = (
-    # "현재 보유분 50% 매도" · "보유 물량의 절반 정리" · "보유분 전량 처분"
-    re.compile(r"보유\s*(?:분|물량|주식|지분|포지션)(?:의|을|를)?\s*(?:\d+(?:\.\d+)?\s*%|절반|전량|일부)?\s*"
-               r"(?:매도|매수|정리|처분|축소|청산|차익\s*실현)"),
-    # "전량 매도" · "전량 정리" — 서술형("전량 매도했다")도 걸린다(경고만)
-    re.compile(r"전량\s*(?:매도|정리|처분|청산)"),
-    # "사야 할 것" · "팔아야 할 종목"
-    re.compile(r"(?:사야|팔아야|매수해야|매도해야)\s*할\s*(?:것|종목|자산)"),
-    # "매도하라" 류는 daily_report 쪽이 잡는다. 여기서는 '~해라' 로 끝나는 짧은 명령만 더한다.
-    re.compile(r"(?:정리|처분|청산)(?:하라|해라|하세요|하십시오)"),
-)
-
-
 def check_opinion_tone(text: str) -> list[str]:
     """남아 있는 직접 권유·보유 전제·지시형 표현 (중복 없이, 나온 순서). 비면 규칙을 지킨 것.
 
-    권유 말투는 전날 브리핑과 같은 검사(`daily_report.check_review_tone`)를 그대로 쓰고,
-    시나리오에서 실제로 나온 꼴(보유분 x% 매도 · 전량 매도 · 사야 할 것)을 더한다.
+    전날 브리핑과 **같은 검사**(`daily_report.check_review_tone`)다 — 보유분 x% 매도 · 전량 매도 ·
+    사야 할 것 꼴도 그쪽 `_DIRECT_ADVICE` 에 있다(사본 하나). 막지 않고 경고만 남긴다. 역사 사례
+    서술("외국인이 전량 매도했다")도 걸릴 수 있다 — 경고만 하므로 그 비용은 로그 한 줄이다.
     """
     from backend.services.daily_report import check_review_tone
-    hits = check_review_tone(text or "")
-    for pat in _OPINION_TONE_PATTERNS:
-        for m in pat.finditer(text or ""):
-            if m.group(0) not in hits:
-                hits.append(m.group(0))
-    return hits
+    return check_review_tone(text or "")
 
 
 def opinion_tone_pass(text: str, what: str) -> str:
