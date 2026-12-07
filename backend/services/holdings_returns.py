@@ -293,15 +293,98 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
     **분할 환산을 거친 것**이어야 같은 단위다 (모듈 docstring '분할').
     `benchmarks` 의 종가는 `bench_close`·`bench_prev` 로 같이 싣는다 — 기간 막대의 지수 쪽이
     **같은 프레임·같은 세션 행**에서 잰다 (확정 전 봉·캘린더 규칙이 같다, §2.5/§2.6).
+
+    처음부터 재생하는 기준 경로다 — 증분 재생(`resume_book`)은 이 결과와 같아야 한다.
     """
+    prep = _prepare(trade_log, close_df, market)
+    if prep is None:
+        return Book()
+    book, _ = _replay(prep, benchmarks)
+    return book
+
+
+# ── 증분 재생 (2026-12-08) ──────────────────────────────────────────────────────────
+#
+# 장중에는 실시간가가 1분마다 바뀌어 5년 재생을 통째로 다시 했다. 그런데 재생은 행 순서대로만 상태를
+# 넘긴다 — 행 k 를 '마지막 행이 아닌 행' 규칙으로 처리한 뒤의 작은 상태(보유 · 단가 없는 매수 종목 · 표식)와
+# 장부 배열 앞부분만 있으면 k+1 행부터 **같은 루프 본문**으로 이어 가 비트 단위로 같은 결과를 낸다.
+#
+# 체크포인트(`BookPrefix`)는 마지막 행 바로 앞 행(n−2)까지다. 마지막 행만 미확정(장중 실시간가 · 애프터마켓)
+# 일 수 있고, 그 행에만 '마지막 행 뒤 사건(tail)' 이 붙는다.
+#
+# **맞는지는 시계·쓰기 이벤트가 아니라 내용 지문으로 정한다.** 과거 행의 입력이 미래 정보로 바뀌는 길이
+# 많다 — 과거 거래 추가·수정·삭제 · 새 분할(과거 거래 전부의 q·price 가 바뀐다) · 스핀오프(그 전 행 전부 ÷f) ·
+# 배당·분할로 수정 종가 통째 교체 · 체결가 이력의 구멍·지연·분할 어긋남(`to_traded_prices` 의 bfill·마지막
+# 행 규칙) · 늦게 온 과거 관측 · 프레임 창이 밀리는 것. 그래서 루프가 실제로 읽는 입력 앞부분을 통째로 잰다:
+#   · `sched_digest` — 위치 ≤ k 인 재생 일정 행 전부(분할 환산 뒤 · SPINOFF 사건 포함, 모든 필드, 그 위치)
+#   · `input_digest` — 세션 인덱스[:k+1] 와 가격 행렬 px[:k+1] (체결가 변환 · 스핀오프 ÷f 뒤)
+#   · 종목 집합 · s0 · 시장
+# 하나라도 다르면(또는 확인이 불확실하면) 처음부터 재생한다 — 틀린 숫자보다 느린 게 낫다 (§2.3).
+
+_PREFIX_VERSION = 1
+
+
+@dataclass(frozen=True)
+class BookPrefix:
+    """프레임 행 0 … rows−1 (= n−2) 까지 재생한 상태 — `resume_book` 이 이어 간다. **읽기 전용.**
+
+    배열은 그 행들의 장부 값(행 s0 … rows−1)이고, 안의 객체(종목별 튜플 목록·dict·set·표식 dict)는 이
+    체크포인트를 만든 Book 과 이어 간 Book 이 함께 쓴다 — 누구도 바꾸지 않는다 (Book 도 읽기 전용이다).
+    메모리도 그래서 튜플 칸만 더 든다."""
+    version: int
+    market: str
+    rows: int                    # 덮은 세션 행 수 (절대 프레임 행 기준)
+    as_of: str                   # 덮은 마지막 행(rows−1)의 날짜
+    s0: int
+    tickers: tuple
+    sched_digest: str
+    input_digest: str
+    positions: tuple             # ((종목, 수량, 원가 합계), …) — 행 rows−1 처리 뒤, `tickers` 순서
+    no_buy_px: frozenset
+    markers: tuple               # 표식 dict (Book.trades 와 같은 객체 — 만든 뒤 아무도 바꾸지 않는다)
+    dates: tuple
+    market_value: tuple
+    cost_basis: tuple
+    return_pct: tuple
+    daily_return: tuple
+    holdings: tuple
+    ticker_flows: tuple
+    active: tuple
+    flow_den: tuple
+
+
+@dataclass
+class ResumedBook:
+    book: Book
+    prefix: "BookPrefix | None"  # 이 입력의 새 체크포인트 (다음 요청이 이어 간다)
+    resumed: bool                # 넘겨받은 체크포인트 끝부터 이어 계산했다
+    replayed_rows: int           # 이번에 재생한 세션 행 수
+    reason: "str | None" = None  # 체크포인트가 있었는데 처음부터 다시 한 이유
+
+
+@dataclass
+class _Prep:
+    """재생 앞부분 — 일정 · 세션 프레임 · 가격 행렬(스핀오프 ÷f 뒤) · 사건 위치. 두 경로가 같이 쓴다."""
+    market: str
+    sched: list
+    tickers: list
+    frame: pd.DataFrame
+    n: int
+    px: np.ndarray
+    col: dict
+    where: list
+    by_pos: dict
+    s0: int
+    spinoffs: list
+
+
+def _prepare(trade_log, close_df, market: str) -> "_Prep | None":
     from backend.services.cash_ledger import effective_trade_log
     from backend.services.portfolio_calculator import _price_matrix
 
-    book = Book()
     sched = effective_trade_log(trade_log or [], market)
     if not sched:
-        return book
-    book.first_trade_date = sched[0]["date"]
+        return None
     tickers = sorted({r["ticker"] for r in sched})
 
     frame = _session_frame(close_df, market)
@@ -309,8 +392,8 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
     px = _price_matrix(frame, tickers) if n else np.zeros((0, len(tickers)))
     col = {t: j for j, t in enumerate(tickers)}
     spins = [r for r in sched if r["type"] == "SPINOFF"]
-    book.spinoffs = [{"ticker": r["ticker"], "date": r["date"], "factor": round(_spin_factor(r), 6)}
-                     for r in spins]
+    spinoffs = [{"ticker": r["ticker"], "date": r["date"], "factor": round(_spin_factor(r), 6)}
+                for r in spins]
     if n and spins:
         # 스핀오프일 전 행을 실제 체결가로 (모듈 docstring '스핀오프')
         px = np.array(px, dtype=float, copy=True)
@@ -333,6 +416,48 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
     by_pos: dict[int, list[dict]] = {}
     for w, r in zip(where, sched):
         by_pos.setdefault(w, []).append(r)
+    starts = [w for w in where if w < n]
+    s0 = (max(0, min(starts)) if starts else n - 1) if n else 0
+    return _Prep(market=market, sched=sched, tickers=tickers, frame=frame, n=n, px=px, col=col,
+                 where=where, by_pos=by_pos, s0=s0, spinoffs=spinoffs)
+
+
+def _sched_digest(prep: _Prep, k: int) -> str:
+    """위치 ≤ k 인 재생 일정 행 전부(일정 순서, 모든 필드, 그 위치)의 지문."""
+    import hashlib
+    h = hashlib.sha256()
+    for w, r in zip(prep.where, prep.sched):
+        if w <= k:
+            h.update(repr((w, sorted(r.items()))).encode("utf-8"))
+            h.update(b"\x1e")
+    return h.hexdigest()
+
+
+def _input_digest(prep: _Prep, k: int) -> str:
+    """세션 인덱스[:k+1] 와 가격 행렬 px[:k+1] (체결가 변환 · 스핀오프 ÷f 뒤) 의 지문. NaN 은 한 모양으로."""
+    import hashlib
+    h = hashlib.sha256()
+    idx = prep.frame.index[:k + 1]
+    h.update(repr((prep.market, tuple(prep.tickers), prep.s0, str(idx.dtype), k)).encode("utf-8"))
+    h.update(np.ascontiguousarray(idx.asi8).tobytes())
+    block = np.array(prep.px[:k + 1], dtype=np.float64, copy=True)
+    block[np.isnan(block)] = np.nan
+    h.update(np.ascontiguousarray(block).tobytes())
+    return h.hexdigest()
+
+
+def _replay(prep: _Prep, benchmarks: "list[str] | None", start: "BookPrefix | None" = None,
+            capture: bool = False) -> "tuple[Book, BookPrefix | None]":
+    """재생 루프 — 처음부터(`start` 없음) 또는 체크포인트 `start` 의 끝부터. 두 경로가 **같은 루프 본문**을
+    쓴다 (따로 두면 언젠가 갈린다). `capture` 면 행 n−2 를 처리한 뒤(마지막 행 규칙 전)의 체크포인트를 같이 낸다.
+    `start` 는 호출자가 이 입력과 맞는지 확인한 것이어야 한다 (`_resume_mismatch`)."""
+    market = prep.market
+    sched, tickers, frame, n, px, col = prep.sched, prep.tickers, prep.frame, prep.n, prep.px, prep.col
+    by_pos, s0 = prep.by_pos, prep.s0
+
+    book = Book()
+    book.first_trade_date = sched[0]["date"]
+    book.spinoffs = [dict(s) for s in prep.spinoffs]
 
     positions: dict[str, _Pos] = {t: _Pos() for t in tickers}
     no_buy_px: set[str] = set()               # 매수 단가가 비어 평단을 모르는 종목 (실현손익 None)
@@ -444,15 +569,57 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
                 per.append((t, pos_.cost, pos_.cost, False))
         return mv, cost, pmv, pcost, held, per
 
-    # 첫 행 전의 사건 — 이미 있던 보유 (그날 손익·분모 없음)
-    for r in by_pos.get(-1, []):
-        _apply(r, 0 if n else None, None, None)
+    k = n - 2 if capture and n >= 2 else None
+    cap: "BookPrefix | None" = None
+
+    def _capture(rows: int) -> BookPrefix:
+        """지금 상태(행 rows−1 처리 뒤)를 체크포인트로 — 사본만 담는다. 이어 간 체크포인트와 같은 행이면
+        그 지문을 그대로 쓴다 (`_resume_mismatch` 가 이 입력으로 다시 잰 값과 같음을 확인했다)."""
+        if start is not None and start.rows == rows:
+            sd, idg = start.sched_digest, start.input_digest
+        else:
+            sd, idg = _sched_digest(prep, rows - 1), _input_digest(prep, rows - 1)
+        return BookPrefix(
+            version=_PREFIX_VERSION, market=market, rows=rows,
+            as_of=frame.index[rows - 1].strftime("%Y-%m-%d"), s0=s0, tickers=tuple(tickers),
+            sched_digest=sd, input_digest=idg,
+            positions=tuple((t, p_.qty, p_.cost) for t, p_ in positions.items()),
+            no_buy_px=frozenset(no_buy_px), markers=tuple(markers),
+            dates=tuple(book.dates), market_value=tuple(book.market_value),
+            cost_basis=tuple(book.cost_basis), return_pct=tuple(book.return_pct),
+            daily_return=tuple(book.daily_return), holdings=tuple(book.holdings),
+            ticker_flows=tuple(book.ticker_flows), active=tuple(book.active),
+            flow_den=tuple(book.flow_den),
+        )
+
+    if start is None:
+        # 첫 행 전의 사건 — 이미 있던 보유 (그날 손익·분모 없음)
+        for r in by_pos.get(-1, []):
+            _apply(r, 0 if n else None, None, None)
+        i0 = s0
+    else:
+        # 체크포인트에서 상태를 되살린다 — 새 객체로 (체크포인트를 바꾸지 않는다). 종목 순서는 `tickers`
+        # (`_resume_mismatch` 가 같은 집합임을 확인했다) — 합산 순서가 처음부터 재생한 것과 같다.
+        for t, qty, cost in start.positions:
+            positions[t].qty, positions[t].cost = qty, cost
+        no_buy_px.update(start.no_buy_px)
+        markers.extend(start.markers)
+        book.dates = list(start.dates)
+        book.market_value = list(start.market_value)
+        book.cost_basis = list(start.cost_basis)
+        book.return_pct = list(start.return_pct)
+        book.daily_return = list(start.daily_return)
+        book.holdings = list(start.holdings)
+        book.ticker_flows = list(start.ticker_flows)
+        book.active = list(start.active)
+        book.flow_den = list(start.flow_den)
+        i0 = max(s0, start.rows)
 
     if n:
-        starts = [w for w in where if w < n]
-        s0 = max(0, min(starts)) if starts else n - 1
         book.start_row = s0
-        for i in range(s0, n):
+        if k is not None and i0 > k:
+            cap = _capture(k + 1)
+        for i in range(i0, n):
             flows = [0.0, 0.0]
             tf: dict = {}
             act: set = set()
@@ -474,11 +641,11 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
                 p1 = px[i, col[r["ticker"]]]
                 _apply(r, i, float(p1) if _finite_pos(p1) else None, flows, tf, act, base, sales)
             for t, (sold_q, sold_pnl) in sales.items():
-                k = sale_share(base.get(t, 0.0), sold_q)
-                if k <= 0:
+                kk = sale_share(base.get(t, 0.0), sold_q)
+                if kk <= 0:
                     continue
-                flows[0] += sold_pnl * k
-                tf.setdefault(t, [0.0, 0.0])[0] += sold_pnl * k
+                flows[0] += sold_pnl * kk
+                tf.setdefault(t, [0.0, 0.0])[0] += sold_pnl * kk
             if i == n - 1:
                 # 마지막 행보다 늦은 사건 — 다음 세션 몫. r_t 에는 넣지 않고 지금 보유(마지막 점)에만.
                 for r in by_pos.get(n, []):
@@ -493,6 +660,8 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
             book.cost_basis.append(cost if held else 0.0)
             book.return_pct.append((pmv / pcost - 1) * 100 if held and pcost > 0 else None)
             book.daily_return.append(flows[0] / flows[1] if flows[1] > 0 else None)
+            if i == k:
+                cap = _capture(k + 1)
         for b in benchmarks or []:
             if b in frame.columns:
                 s = pd.to_numeric(frame[b], errors="coerce").to_numpy(dtype=float)
@@ -506,7 +675,99 @@ def build_book(trade_log: "list | None", close_df: "pd.DataFrame | None", market
             _apply(r, None, None, None)
 
     book.trades = markers
-    return book
+    return book, cap
+
+
+def book_prefix(trade_log: "list | None", close_df: "pd.DataFrame | None", market: str = "US",
+                benchmarks: "list[str] | None" = None) -> "BookPrefix | None":
+    """`build_book` 과 같은 입력의 체크포인트 — 마지막 세션 행 바로 앞(n−2)까지 재생한 상태.
+    재생 일정이 비었거나 세션 행이 2개 미만이면 None."""
+    prep = _prepare(trade_log, close_df, market)
+    if prep is None or prep.n < 2:
+        return None
+    _, cap = _replay(prep, benchmarks, capture=True)
+    return cap
+
+
+_PREFIX_ARRAYS = ("dates", "market_value", "cost_basis", "return_pct", "daily_return", "holdings",
+                  "ticker_flows", "active", "flow_den")
+
+
+def _prefix_broken(p: BookPrefix) -> "str | None":
+    """체크포인트 자체의 모양이 맞지 않으면 그 이유 (입력과의 비교 전)."""
+    if p.version != _PREFIX_VERSION:
+        return f"체크포인트 판 {p.version!r} ≠ {_PREFIX_VERSION}"
+    if not isinstance(p.rows, int) or p.rows < 1 or not isinstance(p.s0, int) or p.s0 < 0:
+        return "체크포인트 행 수·시작 행이 잘못됐다"
+    want = max(0, p.rows - p.s0)
+    for name in _PREFIX_ARRAYS:
+        if len(getattr(p, name)) != want:
+            return f"체크포인트 배열 {name} 길이 {len(getattr(p, name))} ≠ {want}"
+    if tuple(t for t, _, _ in p.positions) != tuple(p.tickers):
+        return "체크포인트 보유 종목이 종목 목록과 다르다"
+    return None
+
+
+def _resume_mismatch(p: BookPrefix, prep: _Prep) -> "str | None":
+    """체크포인트가 이 입력의 앞부분과 같은가 — 다르면 이유 (처음부터 재생). 싼 비교부터."""
+    if p.market != prep.market:
+        return f"시장이 다르다 ({p.market} → {prep.market})"
+    if prep.n < 2 or p.rows > prep.n - 1:
+        return f"세션 행이 체크포인트보다 적다 (체크포인트 {p.rows}행 · 지금 {prep.n}행)"
+    if p.tickers != tuple(prep.tickers):
+        return "종목 집합이 바뀌었다"
+    if p.s0 != prep.s0:
+        return f"첫 거래 세션 행이 바뀌었다 ({p.s0} → {prep.s0})"
+    k = p.rows - 1
+    if p.as_of != prep.frame.index[k].strftime("%Y-%m-%d"):
+        return "체크포인트 마지막 행의 날짜가 다르다"
+    if p.sched_digest != _sched_digest(prep, k):
+        return "체크포인트가 덮는 거래(분할 환산 · 스핀오프 포함)가 바뀌었다"
+    if p.input_digest != _input_digest(prep, k):
+        return "체크포인트가 덮는 가격(체결가 · 스핀오프 조정)·세션이 바뀌었다"
+    return None
+
+
+def resume_book(prefix: "BookPrefix | None", trade_log: "list | None",
+                close_df: "pd.DataFrame | None", market: str = "US",
+                benchmarks: "list[str] | None" = None) -> ResumedBook:
+    """`build_book(trade_log, close_df, market, benchmarks)` 와 같은 Book 과 이 입력의 새 체크포인트.
+
+    `prefix` 가 이 입력의 앞부분과 같으면(위 '증분 재생' — 내용 지문) 그 뒤 행만 재생하고, 아니면 처음부터
+    재생한다. 체크포인트가 아닌 값·모양이 깨진 체크포인트·이어 계산 중 예외는 경고를 남기고 처음부터 (§2.3).
+    입력이 달라서(정상적인 무효화) 처음부터 하는 것은 debug 로그와 `reason` 으로만 알린다."""
+    prep = _prepare(trade_log, close_df, market)
+    if prep is None:
+        return ResumedBook(book=Book(), prefix=None, resumed=False, replayed_rows=0,
+                           reason=None if prefix is None else "재생할 거래가 없다")
+    reason = None
+    if prefix is not None:
+        if not isinstance(prefix, BookPrefix):
+            reason = f"체크포인트가 아니다 ({type(prefix).__name__})"
+            logger.warning("장부 증분 재생: %s — 처음부터 재생한다", reason)
+        else:
+            try:
+                reason = _prefix_broken(prefix)
+                if reason is not None:
+                    logger.warning("장부 증분 재생: 깨진 체크포인트 — %s. 처음부터 재생한다", reason)
+                else:
+                    reason = _resume_mismatch(prefix, prep)
+                    if reason is not None:
+                        logger.debug("장부 증분 재생: %s — 처음부터 재생한다 (%s)", reason, market)
+            except Exception:
+                reason = "체크포인트 확인 중 예외"
+                logger.warning("장부 증분 재생: %s — 처음부터 재생한다", reason, exc_info=True)
+            if reason is None:
+                try:
+                    book, cap = _replay(prep, benchmarks, start=prefix, capture=True)
+                    return ResumedBook(book=book, prefix=cap, resumed=True,
+                                       replayed_rows=prep.n - prefix.rows, reason=None)
+                except Exception:
+                    reason = "이어 계산 중 예외"
+                    logger.warning("장부 증분 재생: %s — 처음부터 재생한다", reason, exc_info=True)
+    book, cap = _replay(prep, benchmarks, capture=True)
+    return ResumedBook(book=book, prefix=cap, resumed=False,
+                       replayed_rows=(prep.n - prep.s0) if prep.n else 0, reason=reason)
 
 
 def _spin_factor(r: dict) -> float:
