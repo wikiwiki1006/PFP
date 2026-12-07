@@ -95,7 +95,8 @@ def test_history_routes_carry_titles(monkeypatch):
              "size": 1_684}]
     monkeypatch.setattr(reports, "list_reports",
                         lambda uid, report_type=None, limit=30, market="US":
-                        [r for r in rows if report_type in (None, r["type"])])
+                        [r for r in rows if report_type is None
+                         or r["type"] in ((report_type,) if isinstance(report_type, str) else report_type)])
     app = FastAPI()
     app.include_router(reports.router)
     app.dependency_overrides[current_user] = lambda: {"uid": "u1"}
@@ -108,7 +109,7 @@ def test_history_routes_carry_titles(monkeypatch):
     assert brief == [{"name": rows[1]["name"], "path": rows[1]["name"],
                       "title": "전날 브리핑 (한국) — 2026년 11월 21일 (금)",
                       "created_at": rows[1]["created_at"], "size": 1_684, "size_kb": 1.6,
-                      "market": "KR"}]
+                      "market": "KR", "kind": "daily"}]
 
 
 def test_macro_history_has_mode_labels(monkeypatch):

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Optional
+from typing import Optional, Sequence
 
 from backend.db import get_conn, is_available, require_uid
 from backend.db.jsonb import as_dict
@@ -138,13 +138,16 @@ def find_fresh_shared_report(
 
 def list_reports(
     user_id: str,
-    report_type: Optional[str] = None,
+    report_type: "str | Sequence[str] | None" = None,
     limit: int = 30,
     market: str = "US",
 ) -> list[dict]:
     """DB에서 **본인이 만든** 레포트 목록 조회.
 
     scope 와 무관하게 작성자 본인 것만 돌려준다.
+
+    `report_type` 은 한 종류(문자열) 또는 여러 종류(순서열)다 — 브리핑 기록은 전날·장중 브리핑을
+    한 목록에 최신순으로 싣는다 (2026-12-07). 여러 종류도 한 문장이라 `limit` 은 합친 목록의 상한이다.
 
     예전에는 공용(scope='shared') 리포트를 작성자와 무관하게 전부 포함했다.
     그 결과 '과거 레포트' 목록에 남이 만든 리포트가 섞여 보였다 — 목록은
@@ -166,13 +169,21 @@ def list_reports(
             # (routers/reports.report_title). 다른 종류는 본문을 읽지 않는다.
             "SELECT filename, report_type, metadata, created_at, scope, user_id, "
             "octet_length(content), "
-            "CASE WHEN report_type='daily_brief' THEN left(content, 300) END "
+            # 장중 브리핑도 머리말(기준 시각)을 싣는다 — 같은 이유의 폴백 (routers/reports.intraday_as_of_text).
+            "CASE WHEN report_type IN ('daily_brief', 'intraday_brief') THEN left(content, 300) END "
             "FROM reports WHERE user_id=%s AND market=%s"
         )
         params: list = [user_id, market]
-        if report_type:
-            sql += " AND report_type=%s"
-            params.append(report_type)
+        if isinstance(report_type, str):
+            if report_type:
+                sql += " AND report_type=%s"
+                params.append(report_type)
+        elif report_type is not None:
+            types = [str(t) for t in report_type]
+            if not types:
+                return []
+            sql += " AND report_type = ANY(%s)"
+            params.append(types)
         sql += " ORDER BY created_at DESC LIMIT %s"
         params.append(limit)
 
@@ -233,6 +244,44 @@ def find_daily_brief(user_id: str, market: str, session_date: str, holdings_sig:
         }
     except Exception as e:
         logger.warning(f"DB find_daily_brief 실패 — 기존 브리핑 재사용을 건너뛴다: {e}")
+        return None
+
+
+def find_intraday_brief(user_id: str, market: str, session_date: str, holdings_sig: str,
+                        max_age_min: int) -> Optional[dict]:
+    """같은 사용자·시장·날짜(그 시장의 오늘)·보유 지문으로 **`max_age_min` 분 안에** 만든 완전한 장중
+    브리핑 (2026-12-07 — `find_daily_brief` 의 장중판). 장중 값은 계속 움직이므로 시간 창을 둔다.
+
+    시간은 DB 시계(`NOW()` vs `created_at`)로 잰다 — 쓰는 시계와 읽는 시계를 맞춘다 (`save_analysis`
+    docstring 의 교훈). 시세가 빠진 종목이 있던 것(`complete=false`)은 다시 쓰지 않는다.
+    조회 실패는 None (새로 만든다) + 경고.
+    """
+    if not is_available():
+        return None
+    user_id = require_uid(user_id)
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT filename, content, metadata, created_at FROM reports
+                       WHERE user_id=%s AND market=%s AND report_type='intraday_brief'
+                         AND metadata->>'session_date'=%s AND metadata->>'holdings_sig'=%s
+                         AND metadata->>'complete'='true'
+                         AND created_at >= NOW() - (%s * INTERVAL '1 minute')
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (user_id, market, session_date, holdings_sig, int(max_age_min)),
+                )
+                r = cur.fetchone()
+        if not r or not r[1]:
+            return None
+        return {
+            "filename":   r[0],
+            "content":    r[1],
+            "metadata":   as_dict(r[2], what="reports.metadata") or {},
+            "created_at": r[3].isoformat() if r[3] else None,
+        }
+    except Exception as e:
+        logger.warning(f"DB find_intraday_brief 실패 — 기존 장중 브리핑 재사용을 건너뛴다: {e}")
         return None
 
 

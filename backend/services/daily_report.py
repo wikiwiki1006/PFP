@@ -933,19 +933,24 @@ def _session_line(session: date | None) -> str:
             "after that session's close.\n")
 
 
-def _collect_korean_news(tickers: list[str], names: dict, session: date | None = None) -> str:
+def _collect_korean_news(tickers: list[str], names: dict, session: date | None = None,
+                         *, session_note: str | None = None) -> str:
     """한국 종목 뉴스를 국내 경제지에서 모은다.
 
     yfinance 의 news 는 한국 종목에서 거의 비어 있고, 있어도 영문 통신사
     기사다. 그 재료로는 국내 수급·정책 맥락이 나오지 않는다.
+
+    `session_note` 를 주면 기준 세션 줄(`_session_line`) 대신 그 줄을 싣는다 — 장중 브리핑
+    (`intraday_report`)이 '오늘 장이 진행 중' 을 알린다. 전날 브리핑은 주지 않는다.
     """
     if not tickers:
         return ""
     from backend.services.news_sources import focus_block
     today = datetime.now().strftime("%Y-%m-%d")
     listed = ", ".join(f"{names.get(t, t)}({t})" for t in tickers[:12])
+    line = session_note if session_note is not None else _session_line(session)
     prompt = f"""Today: {today}
-{_session_line(session)}Korean stocks in this portfolio: {listed}
+{line}Korean stocks in this portfolio: {listed}
 
 Collect **in English**, concise bullets, last 48 hours:
 {_SOURCE_RULE_EN}
@@ -956,8 +961,9 @@ Collect **in English**, concise bullets, last 48 hours:
     return _perplexity_search(prompt, market="KR")
 
 
-def _collect_us_news(tickers: list[str], session: date | None = None) -> str:
-    """미국 종목 뉴스를 웹에서 모은다 (Perplexity).
+def _collect_us_news(tickers: list[str], session: date | None = None,
+                     *, session_note: str | None = None) -> str:
+    """미국 종목 뉴스를 웹에서 모은다 (Perplexity). `session_note` 는 `_collect_korean_news` 와 같다.
 
     예전에는 미국 브리프가 야후 헤드라인에만 기댔고, 웹 수집은 3% 넘게 움직인
     종목이 있을 때만 돌았다. 야후 헤드라인이 끊기자 평범한 날의 미국 브리프는
@@ -967,8 +973,9 @@ def _collect_us_news(tickers: list[str], session: date | None = None) -> str:
         return ""
     from backend.services.news_sources import focus_block
     today = datetime.now().strftime("%Y-%m-%d")
+    line = session_note if session_note is not None else _session_line(session)
     prompt = f"""Today: {today}
-{_session_line(session)}US stocks in this portfolio: {", ".join(tickers[:12])}
+{line}US stocks in this portfolio: {", ".join(tickers[:12])}
 
 Collect concise bullets, last 48 hours:
 {_SOURCE_RULE_EN}
@@ -1033,7 +1040,7 @@ def _collect_news(price_data: dict, market: str = "US") -> dict:
 
 
 def _news_section(news_text: str, kr_press: str | None, web_ctx: str,
-                  market: str = "KR") -> str:
+                  market: str = "KR", *, movers_window: str = "전 거래일") -> str:
     """'=== 관련 뉴스 ===' 섹션 본문.
 
     뉴스는 세 곳에서 온다 — 종목별 yfinance 헤드라인, 한국이면 국내 매체 수집
@@ -1045,6 +1052,9 @@ def _news_section(news_text: str, kr_press: str | None, web_ctx: str,
     한국 종목은 yfinance 뉴스가 거의 비어 있어서, 급등락 원인을 받아 온 한국
     브리프도 같은 프롬프트 안에서 "뉴스 없음" 지시를 함께 받았다 (미국도 헤드라인이
     빈 날은 같다). 어느 쪽을 따르라는 말은 프롬프트 어디에도 없었다.
+
+    `movers_window` 는 급등락 원인 수집이 요청한 범위의 표기다 — 전날 브리핑은 '전 거래일',
+    장중 브리핑(`intraday_report`)은 오늘 장중.
 
     `kr_press` 는 None 과 "" 가 다르다. None 은 수집하지 않은 경로(미국)이고,
     "" 는 수집했는데 받은 것이 없다 — 한국 지시문이 "근거는 국내 경제지를 우선한다"
@@ -1068,7 +1078,7 @@ def _news_section(news_text: str, kr_press: str | None, web_ctx: str,
             press_missing_at = len(blocks)
     if web_ctx and web_ctx.strip():
         # 급등락 원인 질의는 '전일' 을 요청한다.
-        blocks.append(f"[급등락 종목 원인 수집]\n{window_notice('전 거래일')}\n{web_ctx.strip()}")
+        blocks.append(f"[급등락 종목 원인 수집]\n{window_notice(movers_window)}\n{web_ctx.strip()}")
 
     if not blocks:
         return "수집된 뉴스 없음. 뉴스에 근거한 서술을 하지 말고, 뉴스를 확보하지 못했다고 밝혀라."
