@@ -42,7 +42,7 @@ export const ROUTE_META: RouteMeta[] = [
   {
     path: '/macro',
     title: '시장 시나리오 분석 | ZOOPZOOP(줍줍)',
-    description: '금리·환율·유가 같은 사건을 넣으면 AI 분석가 9명이 과거 사례, 업종 영향, 내 종목 영향을 나눠 분석해요. 매주 시나리오 8개를 준비해요.',
+    description: '금리·환율·유가 같은 사건을 넣으면 AI 가 과거 사례, 시장·금리·환율 반응, 산업 영향을 나눠 설명해요. 매주 시나리오 8개를 준비해요.',
   },
   {
     path: '/optimizer',

@@ -1,10 +1,10 @@
 /**
- * 시장별 프리셋·매크로 링크·분석 대상 입력 — `lib/macroScenario.ts` (ISSUES Q-26 · Q-15).
+ * 시장별 프리셋·매크로 링크·직접 시나리오 결과 형식 — `lib/macroScenario.ts` (ISSUES Q-26 · Q-15).
  *
  * 2026-11-22 화면: 한국 매크로 프리셋이 미국과 같은 목록("Fed 긴축 충격" "부채 한도 위기"),
  * 렌즈 '매크로 링크' 가 Fed·FRED·BLS·FedWatch, 한국 종목 입력 예시가 `005930.KS`.
  *
- * `lib/macroScenario.ts` 는 `./suggestions` 를 확장자 없이 부른다 → resolve 훅 뒤 동적 import.
+ * (예전에는 `lib/macroScenario.ts` 가 `./suggestions` 를 확장자 없이 불러 resolve 훅이 필요했다 — 남겨 둬도 무해하다.)
  */
 import assert from 'node:assert/strict'
 import test, { before, describe } from 'node:test'
@@ -16,10 +16,6 @@ before(async () => {
   resolveExtensionlessTs()
   M = await import('../../src/lib/macroScenario.ts')
 })
-
-const NAMES = {
-  '005930.KS': '삼성전자', '000660.KS': 'SK하이닉스', '035420.KS': 'NAVER', '247540.KQ': '에코프로비엠',
-}
 
 const US_ONLY = /\bFed\b|FOMC|부채 한도|FRED|BLS|BEA|FedWatch|Treasury/i
 const US_HOSTS = /federalreserve\.gov|stlouisfed\.org|bls\.gov|bea\.gov|cmegroup\.com|treasury\.gov|cboe\.com/
@@ -75,28 +71,29 @@ describe('매크로 링크', () => {
   })
 })
 
-describe('분석 대상 종목 입력', () => {
-  test('미국: 쉼표·공백 구분, 대문자, 중복 제거', () => {
-    assert.deepEqual(M.parseScenarioTickers('aapl, msft  nvda,AAPL', 'US', {}), { tickers: ['AAPL', 'MSFT', 'NVDA'], unresolved: [] })
+describe('직접 시나리오 결과 형식 (2026-12-08 — 산업·요인 설명만)', () => {
+  test('지금 형식 · 서버가 걸러 낸 옛 기록만 그린다', () => {
+    assert.equal(M.DIRECT_SCENARIO_KIND, 'direct')
+    assert.ok(M.isShowableDirectResult({ event: 'e', agents: [], scenario_kind: 'direct' }))
+    assert.ok(M.isShowableDirectResult({ event: 'e', agents: [{ id: 1 }], legacy_trimmed: true }))
   })
 
-  test('한국: 이름을 코드로 — 예시 그대로 치면 그대로 풀린다', () => {
-    assert.deepEqual(M.parseScenarioTickers('삼성전자, SK하이닉스', 'KR', NAMES), { tickers: ['005930.KS', '000660.KS'], unresolved: [] })
+  test('표지 없는 옛 결과(투자 전략·종목별 영향·최종 판정 포함)는 되살리지 않는다', () => {
+    const old = { event: 'e', agents: [{ id: 6 }, { id: 8 }, { id: 9 }], verdict_cards: [{}], ticker_impacts: [{}] }
+    assert.equal(M.isShowableDirectResult(old), false)
+    assert.equal(M.isShowableDirectResult({ ...old, portfolio_actions: [] }), false)
+    assert.equal(M.isShowableDirectResult({ scenario_kind: 'direct' }), false, 'agents 없는 값')
+    assert.equal(M.isShowableDirectResult(null), false)
+    assert.equal(M.isShowableDirectResult('direct'), false)
   })
 
-  test('한국: 공백 구분 · 6자리 코드 · 접미사 코드 · 대소문자', () => {
-    assert.deepEqual(
-      M.parseScenarioTickers('삼성전자 sk하이닉스\n247540, 035420.ks', 'KR', NAMES),
-      { tickers: ['005930.KS', '000660.KS', '247540.KQ', '035420.KS'], unresolved: [] },
-    )
+  test('종목 입력 도우미는 없다 (화면·API 에서 종목 입력을 없앴다)', () => {
+    for (const k of ['parseScenarioTickers', 'currentToken', 'replaceCurrentToken', 'holdingsToInput']) {
+      assert.equal(M[k], undefined, k)
+    }
   })
 
-  test('한국: 못 찾은 조각은 버리지 않고 그대로 보내며 알린다 (부분 일치로 고르지 않는다)', () => {
-    assert.deepEqual(M.parseScenarioTickers('삼성, NAVER', 'KR', NAMES), { tickers: ['삼성', '035420.KS'], unresolved: ['삼성'] })
-  })
-
-  test('빈 입력', () => {
-    assert.deepEqual(M.parseScenarioTickers('  ,  ', 'KR', NAMES), { tickers: [], unresolved: [] })
-    assert.deepEqual(M.parseScenarioTickers('', 'US', {}), { tickers: [], unresolved: [] })
+  test('옛 기록 안내는 무엇이 빠졌는지 말한다', () => {
+    for (const w of ['투자 전략', '종목별 영향', '최종 판정']) assert.ok(M.LEGACY_TRIMMED_NOTICE.includes(w), w)
   })
 })

@@ -675,14 +675,20 @@ export interface VerdictCard {
 export interface MacroAnalysisResult {
   event: string
   agents: MacroAgent[]
-  verdict_cards: VerdictCard[]
-  ticker_impacts: Array<{
+  /** 최종 판정 카드 — AI PICK 리포트에만 있다 (직접 시나리오는 2026-12-08 부터 산업·요인 설명만). */
+  verdict_cards?: VerdictCard[] | null
+  /** 종목별 이벤트 영향 — AI PICK 리포트에만 있다. */
+  ticker_impacts?: Array<{
     impact: string
     ticker?: string
     reason?: string
     horizon?: string
     [key: string]: unknown
-  }>
+  }> | null
+  /** 직접 시나리오 지금 형식의 표지 ('direct'). 서버 routers/macro.DIRECT_KIND. */
+  scenario_kind?: string
+  /** 옛 형식 직접 시나리오 기록 — 서버가 종목 판정·비중 항목을 걷어 냈다. */
+  legacy_trimmed?: boolean
   /** 뉴스 검색이 (재시도 뒤에도) 실패해 뉴스 근거 없이 만들었다 — 옛 저장본에는 없다. */
   news_unavailable?: boolean
   /** 그때 사용자에게 보일 한 줄 (서버 문장 — perplexity.NO_EVIDENCE_NOTICE). */

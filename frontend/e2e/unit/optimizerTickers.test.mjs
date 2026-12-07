@@ -188,9 +188,4 @@ describe('칩 상태', () => {
     chips = m.settleChip(m.addChip([], 'aapl', 2), 2, { status: 'ok', ticker: 'AAPL', name: 'Apple Inc. - Common Stock' })
     assert.equal(m.chipLabel(chips[0], {}), 'AAPL', 'US chips show the ticker, not the long listing name')
   })
-
-  test('불러온 보유는 확정 칩이고 중복이 없다', () => {
-    const chips = m.chipsFromTickers(['AAPL', 'msft', 'AAPL'], 10)
-    assert.deepEqual(chips.map(c => [c.id, c.ticker, c.status]), [[10, 'AAPL', 'ok'], [11, 'MSFT', 'ok']])
-  })
 })

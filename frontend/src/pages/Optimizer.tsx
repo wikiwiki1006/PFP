@@ -5,10 +5,9 @@ import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, Cell,
 } from 'recharts'
-import { Brain, Plus, X, Download, ChevronRight, TrendingUp, TrendingDown, Minus, Square, Info, Lock } from 'lucide-react'
-import { useLoginPrompt } from '@/components/auth/LockedPreview'
+import { Brain, Plus, X, ChevronRight, TrendingUp, TrendingDown, Minus, Square, Info } from 'lucide-react'
 import LoadingSpinner from '@/components/LoadingSpinner'
-import { startAIOptimizeJob, getAIOptimizeJob, cancelAIOptimizeJob, getHoldings, checkTickerExists, searchTickers } from '@/api'
+import { startAIOptimizeJob, getAIOptimizeJob, cancelAIOptimizeJob, checkTickerExists, searchTickers } from '@/api'
 import { AiGeneratedNote, AI_LABEL_OPTIMIZER_VIEW } from '@/components/Disclaimer'
 import type { AIOptimizationResult, OptimizationMode } from '@/types'
 import { cn, colorForValue } from '@/lib/utils'
@@ -19,7 +18,7 @@ import { useTickerNames, displayTicker, tickerName } from '@/lib/useTickerNames'
 import TickerLabel from '@/components/TickerLabel'
 import { priceMarketOf } from '@/lib/chartProvider'
 import {
-  addChip, settleChip, removeChip, pickCandidate, chipsFromTickers, confirmedTickers,
+  addChip, settleChip, removeChip, pickCandidate, confirmedTickers,
   runBlocker, resolveOptimizerInput, chipLabel, type TickerChip,
 } from '@/lib/optimizerTickers'
 import { priorSummary, posteriorNote, type BLPrior, type PosteriorSource } from '@/lib/optimizerPrior'
@@ -1152,7 +1151,6 @@ function ProgressBar({ stage, stageText, elapsed }: { stage: number; stageText: 
 export default function Optimizer() {
   const market = useMarket()
   const names = useTickerNames()
-  const { isAuthed, requireLogin, modalEl } = useLoginPrompt()
   // 종목 칩 — 칩마다 확인 상태를 든다 (ISSUES Q-25 · Q-14). 요청 본문은 확정(ok) 칩만이다.
   const [chips, setChipsState]            = useState<TickerChip[]>([])
   // 클릭 순간의 최신 칩. 핸들러가 렌더 시점의 `chips` 를 닫아 두면, 확인이 끝난 칩이
@@ -1171,7 +1169,6 @@ export default function Optimizer() {
   const [tickerInput, setTickerInput]     = useState('')
   const [targetReturn, setTargetReturn]   = useState(10)
   const [holdingYears, setHoldingYears]   = useState(1.0)
-  const [loadingPortfolio, setLoadingPortfolio] = useState(false)
   const [result, setResult]               = useState<OptimizerResult | null>(_cachedResult)
   // 결과에 쓴 무위험이자율 — 서버가 시장의 국채 3년 금리로 정한다.
   const resultRf = resultRiskFree(result)
@@ -1302,32 +1299,9 @@ export default function Optimizer() {
   const runBlocked  = runBlocker(chips)
   const checkingAny = chips.some(c => c.status === 'checking')
   const errorChips  = chips.filter(c => c.status === 'error')
-  // 이 화면은 로그인 없이도 쓸 수 있다 — 종목을 직접 입력하면 공개 시세만으로
-  // 최적화가 돌아간다. "포트폴리오에서 불러오기"만 개인 데이터가 필요하므로
-  // 그 버튼에서만 로그인을 요구한다. (2026-10 에 없앴다가 사용자 요청으로 되살렸다.)
-  const loadFromPortfolio = () => {
-    if (!requireLogin()) return
-    void (async () => {
-      setLoadingPortfolio(true)
-      try {
-        const holdings = await getHoldings()
-        // 보유는 종목뿐이다 — 현금 행(CASH)은 2026-12-03 현금 개념과 함께 없앴다.
-        const list = Object.keys(holdings)
-        // 보유가 없으면 입력해 둔 종목을 지우지 않고 알린다.
-        if (list.length) {
-          const first = chipSeq.current + 1
-          chipSeq.current += list.length
-          updateChips(() => chipsFromTickers(list, first))
-          setJobError(null)
-        }
-        else setJobError('불러올 보유 종목이 없습니다.')
-      } catch (e: any) {
-        // 실패를 삼키면 '보유 없음' 과 구별되지 않는다 (§1.3).
-        setJobError(`보유 종목을 불러오지 못했습니다: ${e?.response?.data?.detail || e?.message || '알 수 없는 오류'}`)
-      }
-      finally { setLoadingPortfolio(false) }
-    })()
-  }
+  // 이 화면은 로그인 없이 쓴다 — 종목을 직접 입력하면 공개 시세만으로 최적화가 돌아간다.
+  // '포트폴리오에서 불러오기'(보유 종목 조회)는 2026-12-08 에 없앴다 (운영자 결정 — 개인 보유를
+  // 입력으로 쓰는 분석을 없애 투자자문업 위험을 걷어 낸다). 보유를 읽는 경로가 이 화면에 없다.
 
   const isRunning = !!jobId
   const stage     = jobData?.stage ?? 0
@@ -1336,8 +1310,6 @@ export default function Optimizer() {
   // ── Render ────────────────────────────────────────────────────────────────────
   return (
     <div className="p-6 space-y-6 min-h-full bg-[#0b0f1a]">
-      {modalEl}
-
       {/* Header */}
       <div className="flex items-center gap-3">
         <div>
@@ -1356,15 +1328,6 @@ export default function Optimizer() {
         <div>
           <div className="flex items-center justify-between mb-2">
             <label className="text-xs text-[#64748b] uppercase tracking-wider">종목 입력</label>
-            <button onClick={loadFromPortfolio} disabled={loadingPortfolio || isRunning}
-              title={isAuthed ? '내 보유 종목을 불러옵니다' : '로그인 후 사용 가능합니다'}
-              className="btn-secondary flex-nowrap gap-1 px-2.5 py-1 text-xs min-h-[40px] -my-2 -mr-2 md:min-h-0 md:my-0 md:mr-0">
-              {loadingPortfolio
-                ? <LoadingSpinner size="sm" />
-                : isAuthed ? <Download className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
-              포트폴리오에서 불러오기
-              {!isAuthed && <span className="text-[10px] text-[#4a5568]">· 로그인 필요</span>}
-            </button>
           </div>
           <div
             className="min-h-[44px] bg-[#0b0f1a] border border-[#1e2d40] rounded-lg px-3 py-2 flex flex-wrap gap-1.5 items-center cursor-text focus-within:border-[#10b981] transition-colors"
@@ -1446,7 +1409,7 @@ export default function Optimizer() {
           )}
           <p className="text-[10px] text-[#374151] mt-1">
             Enter로 추가. 서로 다른 종목 2개 이상 — 지금 확정 {confirmed.length}개
-            {checkingAny ? ' · 확인 중' : ''}. ‘포트폴리오에서 불러오기’로 보유 종목을 채울 수도 있습니다.
+            {checkingAny ? ' · 확인 중' : ''}.
           </p>
         </div>
 

@@ -258,8 +258,9 @@ export const cancelAIOptimizeJob = async (jobId: string): Promise<CancelJobResul
 export const getMacroModes = async (): Promise<MacroModes> =>
   (await api.get('/api/macro/modes')).data
 
+// 직접 시나리오 — 종목 입력이 없다 (2026-12-08, 산업·요인 설명만). 서버는 옛 `tickers` 를 받아도 버린다.
 export const startMacroAnalysis = async (body: {
-  event: string; model?: string; mode?: string; tickers?: string[]
+  event: string; model?: string; mode?: string
 }): Promise<{ job_id: string }> =>
   (await api.post('/api/macro/analyze', body)).data
 

@@ -1,7 +1,7 @@
 """
 routers/macro.py
 ─────────────────
-9-에이전트 거시경제 분석 + 데일리 브리프 API
+매크로 시나리오 API — 직접 시나리오(산업·요인 설명) · AI PICK 조회 · AI 피드백
 분석은 백그라운드 스레드에서 실행되어 프론트엔드 새로고침에도 중단되지 않는다.
 """
 from __future__ import annotations
@@ -26,11 +26,10 @@ from backend.models.macro import MacroAnalysisRequest
 from backend.services.ai_analysis import (
     run_macro_agents,
     scenario_news_fields,
-    parse_verdict_cards,
-    parse_ticker_impacts,
     get_ai_analyst_feedback,
-    ANALYSIS_MODES,
+    DIRECT_ANALYSIS_MODES,
     MODEL_OPTIONS,
+    VARIANT_DIRECT,
 )
 from backend.services.job_store import JobCancelled, JobStore
 from backend.db.reports_repo import save_report, list_reports, get_report_content
@@ -43,6 +42,9 @@ router = APIRouter(prefix="/api/macro", tags=["macro"])
 # ── 백그라운드 분석 잡 스토어 ─────────────────────────────────────────────────
 # { job_id: { "status": "pending"|"done"|"error", "result"?: dict, "message"?: str, "_ts": float } }
 _store = JobStore(kind="macro", max_jobs=50)
+
+# 직접 시나리오 결과의 형식 표지 (2026-12-08 부터 — 산업·요인 설명만). 화면(lib/macroScenario.ts)도 이 값을 본다.
+DIRECT_KIND = "direct"
 
 
 def _job_set(job_id: str, data: dict, owner: str | None = None) -> None:
@@ -74,9 +76,13 @@ def analyze_macro(
     market: str = Depends(market_param),
 ):
     """
-    9-에이전트 거시경제 이벤트 분석 (백그라운드 잡).
+    직접 시나리오 분석 (백그라운드 잡) — **산업·요인 설명만** (운영자 결정 2026-12-08).
     즉시 { job_id } 를 반환하고, 분석은 백그라운드 스레드에서 계속 실행된다.
     GET /api/macro/job/{job_id} 로 완료 여부를 폴링하면 된다.
+
+    이벤트 분석 · 역사적 유사 사례 · 시장 반응 전망 · 섹터(산업) 영향 · 현재와 과거 비교 · 리스크 요인.
+    투자 전략·종목별 영향·최종 판정은 없다 (`ai_analysis.VARIANT_DIRECT`). AI PICK(공용 주간
+    리포트, services/scenario_picks)은 이 경로가 아니고 예전 구성 그대로다.
     """
     if not req.event.strip():
         raise HTTPException(status_code=400, detail="이벤트를 입력하세요.")
@@ -85,10 +91,11 @@ def analyze_macro(
     ev           = req.event
     req_model    = req.model
     req_mode     = req.mode
-    # 분석 대상은 **요청에 적힌 티커만**이다. 예전에는 이 값이 비면
-    # `_load_holdings(uid)` 로 보유 종목을 읽어 채웠고, 그 결과 같은 이벤트를
-    # 물어도 사용자마다 다른 답이 나갔다(개별성 → 투자자문업). 폴백을 없앴다.
-    req_tickers  = [str(t).strip().upper() for t in (req.tickers or []) if str(t).strip()]
+    # 종목 입력은 없다 (2026-12-08). 종목별 판정을 없앴으므로 종목을 받을 이유가 없다 —
+    # 옛 화면(새로고침 전 탭)이 `tickers` 를 보내도 422 로 막지 않고 **버린다**. 버렸다는 사실은 남긴다.
+    if req.tickers:
+        logger.warning("직접 시나리오: 옛 클라이언트가 종목 %d개를 보냈다 — 쓰지 않는다 (%s)",
+                       len(req.tickers), market)
     uid          = _auth["uid"]
 
     # 심층 분석이 잠겨 있으면 sonnet 요청을 basic(haiku)으로 낮춘다.
@@ -120,29 +127,20 @@ def analyze_macro(
         try:
             agent_results = run_macro_agents(
                 event=ev,
-                tickers=req_tickers,
+                tickers=[],
                 model_key="sonnet" if tier == "deep" else "haiku",
                 mode=req_mode,
                 should_cancel=should_cancel,
                 market=market,
+                variant=VARIANT_DIRECT,
             )
 
-            verdict_cards = None
-            ticker_impacts = None
-            for ag in agent_results:
-                if ag["id"] == 9:
-                    verdict_cards = parse_verdict_cards(ag["text"])
-                if ag["id"] == 8:
-                    ticker_impacts = parse_ticker_impacts(ag["text"])
-
+            # verdict_cards · ticker_impacts 는 싣지 않는다 — 최종 판정·종목별 영향 항목이 없다.
             result = {
                 "event":             ev,
                 "agents":            agent_results,
-                "verdict_cards":     verdict_cards,
-                # 키 이름이 `portfolio_actions` 였다. 그 이름 자체가 "이 사람의
-                # 포트폴리오에 대한 행동 지시" 라는 뜻이라 같이 바꿨다 — 지금
-                # 담기는 것은 입력된 종목별 이벤트 영향이다.
-                "ticker_impacts":    ticker_impacts,
+                # 지금 형식의 표지. 이것이 없는 저장본(옛 형식)은 읽을 때 걸러 낸다 (`_direct_view`).
+                "scenario_kind":     DIRECT_KIND,
                 # 뉴스 검색이 실패해 근거 없이 만들었으면 화면이 에이전트 목록 위에 한 줄을 늘 보인다
                 # (에이전트 카드는 접혀 있다). news_unavailable · news_notice.
                 **scenario_news_fields(agent_results),
@@ -247,9 +245,40 @@ def get_macro_report(filename: str, _auth: dict = Depends(current_user), market:
     if content is None:
         raise HTTPException(status_code=404, detail="레포트를 찾을 수 없습니다.")
     try:
-        return json.loads(content)
+        data = json.loads(content)
     except Exception:
+        logger.warning("시나리오 레포트 파싱 실패: %s", filename, exc_info=True)
         raise HTTPException(status_code=500, detail="레포트 파싱 실패")
+    return _direct_view(data)
+
+
+# 옛 형식 저장본에서 보여 줄 항목 — 이벤트 분석 · 역사적 유사 사례 · 시장 반응 전망 · 현재 vs 과거 비교.
+# 옛 투자 전략(6)·리스크 관리(7, 헤지·관점 무효화)·종목별 영향(8)·최종 판정(9)과, 대표 종목·예상 수익률
+# 칸이 있던 옛 섹터 영향(4)은 내보내지 않는다 — 지금 직접 시나리오가 하지 않는 종목 판정·비중 의견이다.
+_LEGACY_KEEP_IDS = frozenset({1, 2, 3, 5})
+
+
+def _direct_view(data):
+    """직접 시나리오 저장본 → 응답. 지금 형식이면 그대로, 옛 형식이면 종목 판정·비중 항목을 걷어 낸다.
+
+    걷어 냈으면 `legacy_trimmed: true` — 화면이 '예전 형식이라 일부 항목을 표시하지 않는다' 를 알린다
+    (조용히 빠지면 왜 항목이 줄었는지 모른다, §2.3).
+    """
+    if not isinstance(data, dict) or data.get("scenario_kind") == DIRECT_KIND:
+        return data
+    agents = data.get("agents") if isinstance(data.get("agents"), list) else []
+    kept = []
+    for a in agents:
+        try:
+            if isinstance(a, dict) and int(a.get("id")) in _LEGACY_KEEP_IDS:
+                kept.append(a)
+        except (TypeError, ValueError):
+            continue    # id 를 못 읽는 항목은 무엇인지 모르므로 내보내지 않는다 (닫힌 쪽)
+    out = {k: v for k, v in data.items()
+           if k not in ("agents", "verdict_cards", "ticker_impacts", "portfolio_actions")}
+    out["agents"] = kept
+    out["legacy_trimmed"] = True
+    return out
 
 
 @router.get("/presets")
@@ -308,9 +337,9 @@ def get_scenario_pick_report(
 
 @router.get("/modes")
 def list_modes():
-    """사용 가능한 분석 모드 + 모델 목록."""
+    """직접 시나리오의 분석 모드 + 모델 목록. 모드별 항목은 `DIRECT_ANALYSIS_MODES` (AI PICK 과 다르다)."""
     return {
-        "modes":  {k: v for k, v in ANALYSIS_MODES.items()},
+        "modes":  {k: v for k, v in DIRECT_ANALYSIS_MODES.items()},
         "models": list(MODEL_OPTIONS.keys()),
     }
 
