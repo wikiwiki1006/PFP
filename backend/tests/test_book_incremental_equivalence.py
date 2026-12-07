@@ -1397,3 +1397,267 @@ def test_router_broken_checkpoint_warns_and_rebuilds(router, clock, caplog):
     assert any(r.levelno >= logging.WARNING and r.name.startswith("backend.") for r in caplog.records), \
         "깨진 체크포인트를 조용히 넘겼다"
     _assert_same(r2, _fresh(prt, st, market="US"), "깨진 체크포인트 뒤 응답")
+
+
+# ════════════════════════════════════════════════════════════════════════════════
+# 리뷰 반영 (2026-12-08) — 시나리오 추가. 위의 단언은 그대로 둔다.
+#   15 짧은 수명(60초) 장부도 체크포인트는 남는다 — 폴링 간격과 같아 매 틱 처음부터 재생하던 것 (재현)
+#   16 응답을 만드는 소비자가 체크포인트(장부와 같이 쓰는 객체)를 바꾸지 않는다
+#   17 여러 단계 연쇄 — 체크포인트를 이어 가며 거래·가격·분할·시계를 무작위로 바꿔도 매 단계 = 전체 재계산
+#   18 이어 계산/처음부터 횟수를 이유별로 세고 주기적으로 info 로그 (운영에서 기능이 조용히 꺼지는 것을 보이게)
+#   19 그림자 검증 — 켜면(PFP_BOOK_SHADOW_RATE) 이어 계산을 처음부터 재생한 것과 대조, 다르면 error + 처음부터 값
+# ════════════════════════════════════════════════════════════════════════════════
+
+def _router_clock(monkeypatch, prt) -> dict:
+    """라우터의 장부 캐시 시계(`_time_mod.time`)만 민다 — 세션 시계(`clock`)와 따로."""
+    import time as _time
+    holder = {"off": 0.0}
+    monkeypatch.setattr(prt, "_time_mod", SimpleNamespace(time=lambda: _time.time() + holder["off"]))
+    return holder
+
+
+@pytest.mark.parametrize("change,resumes", [("tick", True), ("past_add", False)])
+@pytest.mark.parametrize("market", MARKETS)
+def test_15_short_lived_book_keeps_its_checkpoint(router, market, change, resumes, clock, monkeypatch):
+    """일시 실패 장부(분할 이력 모름 등)는 60초만 다시 쓴다 — 화면 폴링도 60초라 거의 매 틱 만료됐고, 항목째
+    사라져 체크포인트도 잃었다(매 틱 5년 재생). 체크포인트는 내용 지문으로 다시 재므로 장부 재사용 수명과 떼어
+    둔다: 61초 뒤 틱은 이어 계산. 원장이 바뀌었으면(과거 매수 추가) 여전히 처음부터."""
+    prt, st = router
+    _router_api(prt)
+    tm = _router_clock(monkeypatch, prt)
+    T2 = _tk(market)[2]
+    st.split_unavailable.add(T2)
+    _responses(prt, st, market=market)
+    e = prt._book_cache[("u1", market)]
+    assert e.max_age == prt._BOOK_DEGRADED_MAX_AGE and e.prefix is not None
+    tm["off"] += prt._BOOK_DEGRADED_MAX_AGE + 1
+    _rchange(change, prt, st, market, clock)
+    if change != "tick":
+        _tick(st.prices[market])
+    st.resumes.clear()
+    st.counts.update(build_book=0, book_prefix=0)
+    r2 = _responses(prt, st, market=market)
+    assert st.resumes == [(("u1", market), resumes)], f"{change}: {st.resumes}"
+    assert st.counts == {"build_book": 0, "book_prefix": 0}, st.counts
+    assert r2["metrics"]["split_unavailable"] == [T2]
+    _assert_same(r2, _fresh(prt, st, market=market), f"{change}: 응답 ≠ 새로 만든 응답")
+    assert not st.violations, st.violations
+
+
+@pytest.mark.parametrize("degraded", [False, True])
+def test_15_checkpoint_does_not_outlive_the_book_horizon(router, degraded, clock, monkeypatch):
+    """체크포인트를 남겨도 항목이 남는 기한은 보통 장부 수명(`_BOOK_MAX_AGE`)을 넘지 않는다 — 조용한 인스턴스에
+    탈퇴자 장부가 오래 남지 않게(읽기 경로의 정리). 그 뒤 조회는 처음부터."""
+    prt, st = router
+    _router_api(prt)
+    tm = _router_clock(monkeypatch, prt)
+    if degraded:
+        st.split_unavailable.add(_tk("US")[2])
+    _responses(prt, st, market="US")
+    tm["off"] += max(prt._BOOK_MAX_AGE, prt._BOOK_SWEEP_EVERY) + 1
+    assert prt._book_peek("someone", "US", "fp", prt._time_mod.time()) is None
+    assert not prt._book_cache and prt._book_bytes == 0
+    _tick(st.prices["US"])
+    st.resumes.clear()
+    r2 = _responses(prt, st, market="US")
+    assert st.resumes == [(("u1", "US"), False)], st.resumes
+    _assert_same(r2, _fresh(prt, st, market="US"), "응답 ≠ 새로 만든 응답")
+
+
+@pytest.mark.parametrize("market", MARKETS)
+def test_16_responses_never_mutate_the_checkpoint(router, market, clock):
+    """체크포인트는 일별 값·표식을 장부와 **같은 객체**로 가리킨다 — 응답을 만드는 소비자(라우터 ·
+    portfolio_calculator · holdings_returns)가 하나라도 제자리에서 바꾸면 다음 틱 결과에 영구히 남는다.
+    캐시 적중 · 이어 계산 · 다시 적중을 거친 뒤에도 체크포인트가 만든 때와 같다. 종목별 일별 목록과 참여 종목은
+    바꿀 수 없는 모양이다."""
+    prt, st = router
+    _router_api(prt)
+    _responses(prt, st, market=market)
+    p1 = prt._book_cache[("u1", market)].prefix
+    keep1 = copy.deepcopy(p1)
+    _responses(prt, st, market=market)               # 캐시 적중 — 같은 Book 을 소비자가 다시 읽는다
+    _tick(st.prices[market])
+    st.resumes.clear()
+    _responses(prt, st, market=market)               # 이어 계산 — 새 Book·체크포인트가 p1 의 객체를 같이 쓴다
+    assert st.resumes == [(("u1", market), True)], st.resumes
+    p2 = prt._book_cache[("u1", market)].prefix
+    keep2 = copy.deepcopy(p2)
+    _responses(prt, st, market=market)
+    _assert_same(p1, keep1, "응답을 만들면서 첫 체크포인트가 바뀌었다")
+    _assert_same(p2, keep2, "응답을 만들면서 이어 간 체크포인트가 바뀌었다")
+    for p in (p1, p2):
+        assert all(isinstance(d, tuple) for d in p.holdings), "종목별 일별 목록이 바꿀 수 있는 모양이다"
+        assert all(isinstance(a, frozenset) for a in p.active), "참여 종목이 바꿀 수 있는 모양이다"
+    book = prt._book_cache[("u1", market)].sb.book
+    assert all(isinstance(d, tuple) for d in book.holdings) and all(isinstance(a, frozenset) for a in book.active)
+
+
+_CHAIN_CLOCKS = [_et(2026, 12, 8, 8, 0), _et(2026, 12, 8, 9, 31), _et(2026, 12, 8, 11, 0),
+                 _et(2026, 12, 8, 16, 1), _et(2026, 12, 8, 19, 30), _et(2026, 12, 8, 21, 0),
+                 _kst(2026, 12, 8, 8, 59), _kst(2026, 12, 8, 9, 1), _kst(2026, 12, 8, 15, 59),
+                 _kst(2026, 12, 8, 16, 1), _kst(2026, 12, 9, 0, 30)]
+_CHAIN_KINDS = ["tick", "tick", "tick", "clock", "past_trade", "edit_q", "edit_px", "move_date", "delete",
+                "price_cell", "today_trade", "last_row_trade", "k_row_trade", "burst_same_day", "split",
+                "spin", "raw_hole", "nan_last", "nan_k", "window_shift", "div", "raw_bump"]
+
+
+def _chain_trade(rng, w, m, days, d=None):
+    tks = _tk(m) + ([SPEC[m]["foreign"][0]] if rng.random() < 0.1 else [])
+    t = rng.choice(tks)
+    d = d or rng.choice(days + ["2026-02-10", "2026-12-09", "2026-12-05", "2026-12-06"])
+    typ = rng.choice(["ADD", "ADD", "SOLD", "SOLD", "ADJUST", "ADD_REG", "UPDATE"])
+    q = rng.choice([1, 2, 3, 0.5, 10])
+    origin = "user"
+    if typ == "ADD_REG":
+        typ, origin = "ADD", "registration"
+    if typ == "ADJUST" and rng.random() < 0.5:
+        q = -q
+    price = _p(w, t, min(d, "2026-12-08"), rng.uniform(0.95, 1.05)) if rng.random() > 0.05 else None
+    return _t(_next_id(w), d, t, typ, q, price, origin=origin)
+
+
+def _chain_mutate(rng, w, m, days, clock) -> str:
+    kind = rng.choice(_CHAIN_KINDS)
+    tks = _tk(m)
+    if kind == "tick":
+        _tick(w, rng.uniform(0.98, 1.02))
+    elif kind == "clock":
+        clock["now"] = rng.choice(_CHAIN_CLOCKS)
+    elif kind == "past_trade":
+        w.log.append(_chain_trade(rng, w, m, days))
+    elif kind == "edit_q" and w.log:
+        r = rng.choice(w.log)
+        r["q"] = (r["q"] or 0) + 1
+    elif kind == "edit_px" and w.log:
+        r = rng.choice(w.log)
+        r["price"] = None if r["price"] is None else r["price"] * 1.01
+    elif kind == "move_date" and w.log:
+        rng.choice(w.log)["date"] = rng.choice(days)
+    elif kind == "delete" and w.log:
+        w.log.pop(rng.randrange(len(w.log)))
+    elif kind == "price_cell":
+        t, i = rng.choice(tks), rng.randrange(len(w.prices))
+        w.prices.iloc[i, w.prices.columns.get_loc(t)] *= 1.01
+    elif kind == "today_trade":
+        w.log.append(_chain_trade(rng, w, m, days, "2026-12-08"))
+    elif kind == "last_row_trade":
+        w.log.append(_chain_trade(rng, w, m, days, days[-1]))
+    elif kind == "k_row_trade":
+        w.log.append(_chain_trade(rng, w, m, days, days[-2]))
+    elif kind == "burst_same_day":
+        d = rng.choice(days[-3:])
+        for _ in range(4):
+            w.log.append(_chain_trade(rng, w, m, days, d))
+    elif kind == "split":
+        w.split_events = {rng.choice(tks): [(rng.choice(days[100:]), rng.choice([2.0, 0.5, 3.0]))]}
+    elif kind == "spin" and m == "US":
+        t, d = rng.choice(tks), rng.choice(days[150:])
+        w.source_spins = {t: [(d, 0.9)]}
+        w.spinoffs = {t: [(d, 0.9)]}
+    elif kind == "raw_hole":
+        w.raw_holes = {rng.choice(tks): [rng.choice(days[-5:-1])]}
+    elif kind == "nan_last":
+        w.prices.iloc[-1, w.prices.columns.get_loc(rng.choice(tks))] = np.nan
+    elif kind == "nan_k":
+        w.prices.iloc[-2, w.prices.columns.get_loc(rng.choice(tks))] = np.nan
+    elif kind == "window_shift":
+        w.prices = w.prices.iloc[1:].copy()
+    elif kind == "div":
+        w.divs = {rng.choice(tks): [(rng.choice(days[50:]), 0.98)]}
+    elif kind == "raw_bump":
+        w.raw_bump = {(rng.choice(tks), rng.choice(days[-10:-1])): 1.001}
+    return kind
+
+
+@pytest.mark.parametrize("seed", [20261208, 1306])
+def test_17_chained_checkpoints_random_walk(seed, clock):
+    """체크포인트를 여러 번 이어 가며(한 사례 최대 8단계) 거래(과거·행 n−2·마지막 행·tail·같은 날 몰림·ADJUST
+    음수·UPDATE·등록)·가격(과거 칸·행 n−2 칸 NaN·체결가 구멍·배당 재조정·창 이동)·분할·스핀오프·시계(장 전·
+    개장·확정·자정 넘김)를 무작위로 바꾼다. 매 단계: 이어 계산 결과 = 처음부터 재계산 · 넘겨받은 체크포인트 불변 ·
+    새 체크포인트(지문 포함 모든 필드) = 같은 입력으로 새로 만든 체크포인트. 시드 고정 — 실패는 재현된다."""
+    import random
+    rng = random.Random(seed)
+    days = [d.strftime("%Y-%m-%d") for d in _IDX]
+    stats = {"resumed": 0, "full": 0}
+    for case in range(6):
+        clock["now"] = rng.choice(_CHAIN_CLOCKS)
+        m = rng.choice(MARKETS)
+        w = _world(m)
+        for _ in range(rng.randrange(0, 6)):
+            w.log.append(_chain_trade(rng, w, m, days))
+        a = _inp(w)
+        p = _prefix(a)
+        chain = []
+        for _ in range(rng.randrange(1, 9)):
+            chain.append(_chain_mutate(rng, w, m, days, clock))
+            b = _inp(w)
+            keep = copy.deepcopy(p)
+            res = _resume(p, b)
+            where = f"seed={seed} case={case} {m} {chain} now={clock['now']} resumed={res.resumed} ({res.reason})"
+            _assert_same(_snapshot(res.book, b), _snapshot(_full(b), b), f"이어 계산 ≠ 전체 — {where}")
+            _assert_same(p, keep, f"체크포인트가 바뀌었다 — {where}")
+            pb = _prefix(b)
+            assert (pb is None) == (res.prefix is None), where
+            if pb is not None:
+                _assert_same(res.prefix, pb, f"새 체크포인트 ≠ 새로 만든 체크포인트 — {where}")
+            stats["resumed" if res.resumed else "full"] += 1
+            p = res.prefix
+    assert stats["resumed"] and stats["full"], f"두 경로를 다 거치지 않았다 {stats} — 시드를 바꾼다"
+
+
+def test_18_resume_outcomes_are_counted_and_logged(clock, monkeypatch, caplog):
+    """이어 계산/처음부터를 이유별로 센다 — 정상 무효화는 debug 라 운영에서 '매 틱 처음부터' 로 조용히 돌아가도
+    아무도 모른다. 주기(`_STATS_LOG_EVERY`)마다 info 한 줄을 남기고 센 값을 비운다."""
+    monkeypatch.setattr(hr, "_STATS_LOG_EVERY", 3600.0)
+    hr.resume_stats(reset=True)
+    w = _world("US")
+    a = _inp(w)
+    p = _prefix(a)
+    x = _inp(_tick(w))
+    assert _resume(p, x).resumed
+    _resume(None, x)
+    c = sc_past_buy("US")
+    assert not _resume(_prefix(c.a), c.b).resumed
+    assert not _resume(object(), x).resumed
+    assert hr.resume_stats() == {"resumed": 1, "first": 1, "sched": 1, "not_prefix": 1}
+    monkeypatch.setattr(hr, "_STATS_LOG_EVERY", 0.0)
+    with caplog.at_level(logging.INFO, logger=hr.logger.name):
+        _resume(p, x)
+    lines = [r.getMessage() for r in caplog.records
+             if r.name == hr.logger.name and r.levelno == logging.INFO and "증분 재생" in r.getMessage()]
+    assert lines, "주기 로그가 없다"
+    assert "이어 2" in lines[-1] and "처음부터 3" in lines[-1] and "sched 1" in lines[-1], lines[-1]
+    assert hr.resume_stats() == {}, "로그를 남긴 뒤 센 값을 비운다"
+
+
+@pytest.mark.parametrize("market", MARKETS)
+def test_19_shadow_check_catches_a_checkpoint_the_digests_missed(market, clock, monkeypatch, caplog):
+    """지문은 맞는데 상태가 틀린 체크포인트(지문이 놓친 무효화의 흉내) — 그림자 검증이 꺼져 있으면 틀린 값이
+    나가고(검출력), 켜면 error 를 남기고 처음부터 재생한 값·체크포인트를 쓴다. 맞는 체크포인트는 그대로 이어 간다."""
+    w = _world(market)
+    p = _prefix(_inp(w))
+    x = _inp(_tick(w))
+    want = _snapshot(_full(x), x)
+    bad = dataclasses.replace(p, market_value=tuple(v * 1.5 for v in p.market_value))
+    monkeypatch.setattr(hr, "_SHADOW_RATE", 0.0)
+    off = _resume(bad, x)
+    assert off.resumed and _diff(_snapshot(off.book, x), want) is not None, "흉내가 결과를 바꾸지 않는다"
+    monkeypatch.setattr(hr, "_SHADOW_RATE", 1.0)
+    with caplog.at_level(logging.WARNING, logger=hr.logger.name):
+        res = _resume(bad, x)
+    assert not res.resumed and res.reason
+    assert any(r.levelno >= logging.ERROR for r in caplog.records if r.name == hr.logger.name), "불일치를 조용히 넘겼다"
+    _assert_same(_snapshot(res.book, x), want, "그림자 검증 뒤 값 ≠ 전체 재계산")
+    _assert_same(res.prefix, _prefix(x), "그림자 검증 뒤 체크포인트 ≠ 새로 만든 체크포인트")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=hr.logger.name):
+        ok = _resume(p, x)
+    assert ok.resumed and not [r for r in caplog.records if r.name == hr.logger.name]
+    _assert_same(_snapshot(ok.book, x), want, "그림자 검증을 통과한 이어 계산 ≠ 전체 재계산")
+
+
+@pytest.mark.parametrize("raw,want", [(None, 0.0), ("", 0.0), ("0", 0.0), ("0.05", 0.05), ("1", 1.0),
+                                      ("7", 1.0), ("-1", 0.0), ("abc", 0.0), ("nan", 0.0)])
+def test_19_shadow_rate_parsing(raw, want):
+    """`PFP_BOOK_SHADOW_RATE` — 기본 0(꺼짐). 읽을 수 없는 값은 0 (경고), 범위 밖은 [0, 1] 로."""
+    assert hr._shadow_rate_from(raw) == want
