@@ -222,10 +222,61 @@ def _pool_keep_idle(minconn: int, maxconn: int) -> int:
 # Cloud Run 은 cpu=2 라 파이썬 스레드가 실제로 동시에 DB 를 기다리는 수는 그 정도에서 막힌다.
 # 상한(maxconn 80)은 그대로다 — 열어 두는 수만 바꾼다. 유휴 커넥션은 Neon pooler(PgBouncer 트랜잭션
 # 모드) 쪽 클라이언트 연결이라 서버 연결을 붙잡지 않는다. 인스턴스 5 × 8 = 40 은 pooler 한도에 비해 작다.
+# 이 수는 **워커마다**다 — 요청 하나의 펼침 폭은 그 요청을 받은 프로세스 안의 일이라 워커 수로 나누지
+# 않는다. 워커 2개(WEB_CONCURRENCY=2)면 5 × 2 × 8 = 80 (pooler 클라이언트 연결 한도 10000 에 비해 작다).
 # 기동 때는 여전히 minconn(2)만 연다 — 나머지는 쓰일 때 열리고, 반납 뒤에 남는다 (기동 지연 없음).
 # 바꾸려면 Secret/환경변수 `DB_POOL_KEEP_IDLE`. 오래 쉰 유휴 커넥션이 죽어 있으면 get_conn 이 그것만
 # 버리고 다음 것을 쓴다 (아래 '죽은 유휴 커넥션').
 _DEFAULT_KEEP_IDLE = 8
+
+# 프로세스(워커)당 커넥션 상한의 기본값. 워커가 여럿이어도 나누지 않는다 (`default_pool_max`).
+_DEFAULT_POOL_MAX = 80
+
+# 잘못된 WEB_CONCURRENCY 경고는 값마다 한 번만 — web_workers 는 기동·정비 여러 곳에서 불린다.
+_warned_bad_workers: set = set()
+
+
+def web_workers(env: "Optional[Any]" = None) -> int:
+    """이 컨테이너의 uvicorn 워커(프로세스) 수 — `WEB_CONCURRENCY` (Dockerfile 이 정하고 uvicorn 도
+    같은 변수로 `--workers` 를 정한다). 없거나 잘못된 값이면 1.
+
+    워커가 여럿일 때만 하는 일(기동 정비를 컨테이너에서 한 번, 프로세스 안 스케줄러 끄기, FMP 속도 조절
+    나누기)이 이 값을 본다 (2026-12-08). `services/fmp._workers` 가 같은 규칙을 따로 갖고 있다
+    (fmp 가 db 를 import 하지 않게 — 테스트가 둘을 대조한다).
+    """
+    raw = ((env if env is not None else os.environ).get("WEB_CONCURRENCY") or "").strip()
+    if not raw:
+        return 1
+    try:
+        n = int(raw)
+    except ValueError:
+        if raw not in _warned_bad_workers:
+            _warned_bad_workers.add(raw)
+            logger.warning("WEB_CONCURRENCY=%r 는 정수가 아니다 — 워커 1개로 본다", raw)
+        return 1
+    return max(1, n)
+
+
+def default_pool_max(env: "Optional[Any]" = None) -> int:
+    """이 프로세스의 커넥션 상한 — `DB_POOL_MAX`(기본 80), 하한 4. **워커 수로 나누지 않는다.**
+
+    풀은 프로세스마다 따로 생기므로 워커 2개면 인스턴스 합계가 160 이 된다. 그래도 나누지 않는 이유
+    (리뷰 2026-12-08): 커넥션을 쓰는 쪽도 전부 프로세스마다 따로다 — 동기 엔드포인트의 스레드풀
+    (anyio 기본 40), 요청 안에서 펼치는 풀(ticker 상세 16+8, shared_cache·market_data·splits 8~12폭),
+    잡 스레드. 그리고 요청은 커널 accept 로 나뉘어 고르게 가지 않아 한 워커에 거의 다 몰릴 수 있다.
+    40 으로 나누면 여유가 80/40 에서 40/40 으로 줄어 PoolExhausted(503)가 가까워진다. 반면 나눠서
+    얻는 것은 없다 — Neon pooler(PgBouncer 트랜잭션 모드) 클라이언트 연결 한도는 10000 이고 서버 연결은
+    pooler 의 풀 크기가 묶는다 (인스턴스 5 × 워커 2 × 80 = 800 — 아래 docstring 의 Neon 900 보다도 작다).
+    줄이려면 `pg_stat_activity` 로 워커당 동시 커넥션을 먼저 잰다 (init_pool docstring).
+    """
+    e = env if env is not None else os.environ
+    raw = (e.get("DB_POOL_MAX") or "").strip()
+    try:
+        n = int(raw) if raw else _DEFAULT_POOL_MAX
+    except ValueError:
+        logger.warning("DB_POOL_MAX=%r 는 정수가 아니다 — 기본 %d 을 쓴다", raw, _DEFAULT_POOL_MAX)
+        n = _DEFAULT_POOL_MAX
+    return max(4, n)
 
 
 def init_pool(minconn: int = 2, maxconn: Optional[int] = None) -> bool:
@@ -249,10 +300,13 @@ def init_pool(minconn: int = 2, maxconn: Optional[int] = None) -> bool:
     조회 스레드·수집기)이 얼마나 되는지 잰 적이 없어서, 줄였을 때 고갈이 나는지
     모른다. 줄이려면 `pg_stat_activity` 로 인스턴스당 동시 커넥션을 먼저 잰다 —
     그 전까지 80 은 "근거 있는 값" 이 아니라 "여유" 다.
+
+    **80 은 워커(프로세스)당이다 (2026-12-08).** 워커가 여럿이면(`WEB_CONCURRENCY`) 풀도 워커마다
+    하나라 인스턴스 합계는 워커 수만큼 커진다 — 나누지 않는 이유는 `default_pool_max`.
     """
     global _pool
     if maxconn is None:
-        maxconn = max(4, int(os.getenv("DB_POOL_MAX", "80")))
+        maxconn = default_pool_max()
     if not _PSYCOPG2_OK:
         logger.warning("psycopg2 미설치 → 파일 폴백 모드")
         return False
