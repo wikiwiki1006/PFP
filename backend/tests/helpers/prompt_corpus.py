@@ -11,7 +11,7 @@ backend/tests/helpers/prompt_corpus.py
 
     ai_analysis.py          _format_portfolio · build_macro_block
                             _build_agents (에이전트 9개) · generate_daily_brief
-                            _analyst_feedback_prompt
+                            (_analyst_feedback_prompt 는 기능과 함께 2026-12-08 에 지웠다)
     daily_report.py         _build_prompt (+ 변동성·뉴스 섹션 변형)
     report_writer.py        _equity_prompt(+part1/part2) · _industry_prompt
     portfolio_optimizer.py  _build_ticker_section
@@ -164,30 +164,6 @@ def _daily_prompts_with_news(daily_report, kr_prices: dict, us_prices: dict) -> 
     ]
 
 
-def _analyst_feedback_prompts() -> list[Prompt]:
-    """`_analyst_feedback_prompt` — 포트폴리오 AI 피드백 (f2b7802). 시장 × 값 있음/없음.
-
-    변동성 지수의 **이름**이 시장마다 다르다 (US VIX · KR VKOSPI). 이 빌더가 시장을
-    모르던 동안 한국 피드백에도 "VIX 지수" 가 붙었다. 라우트가 쓰는 섹터 분석 모양
-    (`is_portfolio_sectors=True`)을 두 경우 다 넣고, 주도 섹터 모양은 값 있는 경우만.
-    """
-    from backend.services import ai_analysis
-
-    out: list[Prompt] = []
-    for market, vol, sectors in (
-        ("KR", 43.02, "Information Technology(60%, 오늘+1.2%) / Financials(40%)"),
-        ("US", 17.7, "Technology(60%, 오늘+1.2%) / Financials(40%)"),
-    ):
-        out.append(Prompt("ai_analysis._analyst_feedback_prompt(값)", market,
-                          ai_analysis._analyst_feedback_prompt(vol, 1.12, 0.85, sectors, True, market)))
-        out.append(Prompt("ai_analysis._analyst_feedback_prompt(값-없음)", market,
-                          ai_analysis._analyst_feedback_prompt(None, None, None, "섹터 데이터 없음",
-                                                               True, market)))
-        out.append(Prompt("ai_analysis._analyst_feedback_prompt(주도섹터)", market,
-                          ai_analysis._analyst_feedback_prompt(vol, 1.12, -0.4, sectors, False, market)))
-    return out
-
-
 def _report_prompts() -> list[Prompt]:
     from backend.services import report_writer
 
@@ -329,7 +305,6 @@ def _build_corpus_offline(ai_analysis) -> list[Prompt]:
     out += _agent_prompts()
     out += _daily_brief_prompt()
     out += _daily_prompts()
-    out += _analyst_feedback_prompts()
     out += _report_prompts()
     out += _optimizer_prompts()
     return out

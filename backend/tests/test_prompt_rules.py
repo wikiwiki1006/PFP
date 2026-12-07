@@ -293,7 +293,6 @@ def test_corpus_covers_every_known_builder():
         "report_writer._equity_prompt_part2",
         "report_writer._industry_prompt",
         "portfolio_optimizer._build_ticker_section",
-        "ai_analysis._analyst_feedback_prompt",
     }
     missing = expected - builders
     assert not missing, f"prompt corpus lost {sorted(missing)} -- rules stopped covering them"
@@ -311,10 +310,6 @@ _PATH_MARKS = {
         [r"\bVKOSPI\b[^\n]*43\.02", r"\[국내 매체 수집\]", r"\[급등락 종목 원인 수집\]"],
     "daily_report._build_prompt(국내매체-빈수집)[KR]": [r"\[국내 매체 수집\][^\n]*없음"],
     "daily_report._build_prompt(변동성·뉴스)[US]": [r"\[급등락 종목 원인 수집\]"],
-    "ai_analysis._analyst_feedback_prompt(값)[KR]": [r"^- VKOSPI\b[^\n]*43\.0"],
-    "ai_analysis._analyst_feedback_prompt(값)[US]": [r"^- VIX\b[^\n]*17\.7"],
-    "ai_analysis._analyst_feedback_prompt(값-없음)[KR]": [r"^- VKOSPI\b[^\n]*산출 불가"],
-    "ai_analysis._analyst_feedback_prompt(값-없음)[US]": [r"^- VIX\b[^\n]*산출 불가"],
     "daily_report._build_prompt(결손·섹터없음)[KR]":
         [r"000660\.KS: 데이터 없음 — \S", r"합산 불가", r"005930\.KS:[^\n]*섹터 정보 없음"],
     "daily_report._build_prompt(결손·섹터없음)[US]":

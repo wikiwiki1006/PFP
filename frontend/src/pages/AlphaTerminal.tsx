@@ -3,14 +3,13 @@ import { useQuery, useMutation, useQueryClient, useIsMutating, type UseQueryOpti
 import { PieChart, Pie, Cell, Sector } from 'recharts'
 import ReactMarkdown from 'react-markdown'
 import {
-  MessageSquare, RefreshCw,
   Plus, Trash2, Edit3, Check, X, Play, FileText, ChevronRight, ChevronLeft, ChevronDown,
   Download, History, Search, Briefcase, Loader2,
 } from 'lucide-react'
 import {
   getPortfolioMetrics, getEquityCurve, getPeriodReturns, getHoldingsDetail, getSectorWeights,
   getMarketSnapshot, getMacroData, getEarnings,
-  getAnalystFeedback, getMarketSectors,
+  getMarketSectors,
   postTrade, deleteHolding, getHoldings, getHoldingDeletePreview,
   startDailyBrief, startIntradayBrief, getIntradayBriefStatus,
   getReportJob, cancelReportJob, getDailyBriefHistory, getDailyBriefFile,
@@ -38,12 +37,12 @@ import { useShortWideTouch } from '@/components/timing/compactLayout'
 // 예시 데이터는 **전부 시장별 접근자(함수)로** 받고, 렌더할 때 부른다. 상수로 받으면
 // 모듈 최상위에서 한 번 고른 값이 박히고, 그건 시장 전환이 전체 새로고침을 유지하는
 // 동안만 맞다.
-// 예전에는 곡선·실적·뉴스·AI 피드백 넷을 "시장 중립" 이라 보고 미국 상수를 그대로
-// 넘겼다 — 실적·뉴스에는 AAPL·NVDA 가, AI 피드백에는 미국 VIX 문장이 들어 있어
+// 예전에는 곡선·실적·뉴스를 "시장 중립" 이라 보고 미국 상수를 그대로
+// 넘겼다 — 실적·뉴스에는 AAPL·NVDA 가 들어 있어
 // 한국 미리보기에 그대로 나갔다 (곡선도 총자산이 달러 규모였다).
 import {
   demoMetrics, demoHoldingsDetail, demoHoldingsRaw, demoSectorWeights,
-  demoEquityCurve, demoPeriodReturns, demoAnalystFeedback, demoEarnings,
+  demoEquityCurve, demoPeriodReturns, demoEarnings,
 } from '@/lib/demoData'
 import { formatPrice, formatIndex, formatCompact,
          MARKETS, marketSymbol, type Market } from '@/lib/market'
@@ -69,8 +68,8 @@ import {
 import { useTheme } from '@/lib/ThemeContext'
 import SuggestionList from '@/components/SuggestionList'
 import { errorText, stringDetail } from '@/components/serverError'
-import Disclaimer, {
-  AiGeneratedNote, AI_LABEL_BRIEF, AI_LABEL_FEEDBACK, endsWithAiLabel,
+import {
+  AiGeneratedNote, AI_LABEL_BRIEF, endsWithAiLabel,
 } from '@/components/Disclaimer'
 import {
   pickOnEnter, moveHighlight, selectionLabel, uniqueExactMatch, resolveTickerInput, type Suggestion,
@@ -3504,15 +3503,18 @@ function DailyBriefPanel() {
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 const BOT_TABS   = ['실적/배당', '시장지표']
-const RIGHT_TABS = ['브리핑', 'AI 피드백', '뉴스']   // '브리핑' 탭 안에 전날·장중 두 버튼 (2026-12-07)
+// '브리핑' 탭 안에 전날·장중 두 버튼 (2026-12-07). 가운데 있던 AI 의견 탭은 2026-12-08 에 지웠다 — 보유를 넣고
+// AI 가 검토 의견을 쓰는 기능이라 투자자문업 위험이 있다 (운영자 결정). 탭은 번호가 아니라 이름으로 가른다.
+const RIGHT_TABS = ['브리핑', '뉴스'] as const
+const RT_BRIEF = RIGHT_TABS.indexOf('브리핑')
+const RT_NEWS  = RIGHT_TABS.indexOf('뉴스')
 
 export default function AlphaTerminal() {
   const names = useTickerNames()
   const market = useMarket()
-  const qc = useQueryClient()
   const [botTab,       setBotTab]       = useState(0)
-  const [rightTab,     setRightTab]     = useState(0)
-  // 모바일 전용 — 브리핑·피드백·뉴스 패널을 기본은 접어 두고(배너만), 배너를
+  const [rightTab,     setRightTab]     = useState<number>(RT_BRIEF)
+  // 모바일 전용 — 브리핑·뉴스 패널을 기본은 접어 두고(배너만), 배너를
   // 누르면 전체화면으로 연다. 데스크탑은 이 값과 무관하게 항상 인라인으로 보인다.
   const [rightPanelOpen, setRightPanelOpen] = useState(false)
   // 휴대폰 로그인 안내 카드를 본문 흐름 맨 앞에 둘지 (AuthOverlay 가 카드를 숨기는 조건과 같다).
@@ -3548,7 +3550,7 @@ export default function AlphaTerminal() {
     })
   }, [])
 
-  // ── 우측 패널(브리핑·피드백·뉴스) 폭 — 드래그로 조절, 값은 기억해 둔다.
+  // ── 우측 패널(브리핑·뉴스) 폭 — 드래그로 조절, 값은 기억해 둔다.
   // 인라인 style 로 CSS 변수만 세팅하고 실제 width 는 Tailwind 클래스
   // (md:w-[var(--right-panel-w)])가 md 이상에서만 적용하므로, 모바일에서는
   // 이 값과 무관하게 항상 w-full 이다 — JS 로 화면폭을 따로 판별할 필요가 없다.
@@ -3622,18 +3624,6 @@ export default function AlphaTerminal() {
   const snapQ     = useQuery({ queryKey: ['market-snapshot', market], queryFn: getMarketSnapshot,      refetchInterval: 60_000,  staleTime: 55_000 })
   const macroQ    = useQuery({ queryKey: ['macro-data', market], queryFn: getMacroData,           staleTime: 600_000 })
   const holdTickers = Object.keys(rawHoldQ.data || {}).join(',')
-  // analyst-feedback(LLM): AI Feed 탭 활성 시에만 요청 (느린 LLM 호출 — 페이지 로드에서 제외)
-  const feedbackQ = usePortfolioQuery(
-    ['analyst-feedback'],
-    () => getAnalystFeedback(m ? {
-      vix: m.vix,
-      portfolio_beta: m.portfolio_beta,
-      today_chg_pct: m.today_change_pct,
-    } : undefined),
-    demoAnalystFeedback(),
-    { staleTime: 300_000, enabled: rightTab === 1 && !!holdTickers },
-  )
-
   // 뉴스: 탭 안의 NewsPanel 이 갈래(시장·매크로 / 종목)별로, 그 탭이 열렸을 때만 요청한다
   // 실적/배당: Earnings 탭 활성 시에만 요청 (병렬화했지만 여전히 yfinance N개 호출)
   const earningsQ = usePortfolioQuery(
@@ -3757,7 +3747,7 @@ export default function AlphaTerminal() {
                     value={fn(m.portfolio_beta)} />
               {/* 포트폴리오 v2(2026-12-03, 계약서 5번): 칸의 값은 **보유 종목 변동성**(`volatility_pct`, 보유 종목
                   일별 수익률의 연율 표준편차 %)이다 — 예전에는 그 시장의 변동성 지수(VIX·VKOSPI, `m.vix`)를
-                  구간 색(20·30)으로 칠해 보였다. 시장 지수는 이제 AI 피드백 입력만 쓴다. 보유 종목 변동성에는
+                  구간 색(20·30)으로 칠해 보였다. 보유 종목 변동성에는
                   좋고 나쁨의 경계가 없어 색을 칠하지 않는다 (null 은 '—'). */}
               <Pill phone={shortWide} label="변동성" value={fp(m.volatility_pct, 1, false)} className="col-span-3 md:order-8"
                     title="보유 종목 값이 하루하루 얼마나 출렁였는지를 1년 기준으로 나타낸 값이에요. 클수록 오르내림이 커요." />
@@ -3998,7 +3988,7 @@ export default function AlphaTerminal() {
           className="hidden md:block w-1.5 flex-shrink-0 cursor-col-resize hover:bg-[#2d3f56] active:bg-[#3d5270] transition-colors"
         />}
 
-        {/* 휴대폰 전용 — 브리핑·AI 피드백·뉴스로 들어가는 자리는 오른쪽 가장자리에 붙은 탭이다(BriefEdgeTab,
+        {/* 휴대폰 전용 — 브리핑·뉴스로 들어가는 자리는 오른쪽 가장자리에 붙은 탭이다(BriefEdgeTab,
             document.body 로 포털). 예전에는 본문 흐름 안(보유 종목 다음)의 카드였는데 스크롤해야 보여 눈에 띄지
             않았다 (운영자 요청 2026-12-04). 더 예전의 가장자리 탭이 아래 버튼을 덮던 일(T-02)은 좁은 폭·끌어서
             옮기기·자리 기억으로 막는다 — 그 파일 머리말. 누르면 마지막으로 본 탭으로 패널이 열린다.
@@ -4035,7 +4025,7 @@ export default function AlphaTerminal() {
               >
                 <ChevronRight className="w-5 h-5" />
               </button>
-              <span className="text-sm font-bold text-[#e2e8f0]">브리핑 · 피드백 · 뉴스</span>
+              <span className="text-sm font-bold text-[#e2e8f0]">브리핑 · 뉴스</span>
             </div>
             <div className="tab-row flex-shrink-0 bg-[#060b14] border-b border-[#1e2d40] flex">
               {RIGHT_TABS.map((t, i) => (
@@ -4048,85 +4038,19 @@ export default function AlphaTerminal() {
             </div>
 
             <div className="relative flex-1 min-h-0 overflow-hidden">
-            {/* 휴대폰 비로그인 — 패널이 화면 전체를 덮으므로 본문의 로그인 안내 카드가 그 뒤에 가려진다. 세 탭이
+            {/* 휴대폰 비로그인 — 패널이 화면 전체를 덮으므로 본문의 로그인 안내 카드가 그 뒤에 가려진다. 탭들이
                 흐린 예시만 보이고 무엇을 하면 되는지 말이 없었다 (운영 감사 2026-12-04). 패널 안에도 같은 카드를
                 띄운다. 데스크탑은 왼쪽 잠긴 구역의 안내(AuthOverlay sticky) 하나로 둔다 — 화면당 한 번. */}
             <div className={cn('contents', !shortWide && 'md:hidden')}><AuthOverlay /></div>
-            {rightTab === 0 && (
+            {rightTab === RT_BRIEF && (
               <LockedPreview silent>
                 <DailyBriefPanel />
               </LockedPreview>
             )}
 
-            {rightTab === 1 && (
-              <LockedPreview silent>
-              <div className="h-full flex flex-col overflow-hidden">
-                <div className="flex-shrink-0 flex items-center justify-between px-4 py-2.5 border-b border-[#1e2d40] bg-[#060b14]">
-                  <div className="flex items-center gap-2">
-                    <MessageSquare className="w-4 h-4 text-[#10b981]" />
-                    <span className="text-[11px] text-[#10b981] font-bold tracking-widest">AI 분석</span>
-                  </div>
-                  <button
-                    onClick={() => {
-                      qc.invalidateQueries({ queryKey: ['analyst-feedback'] })
-                      feedbackQ.refetch()
-                    }}
-                    disabled={feedbackQ.isFetching}
-                    className="flex items-center gap-1.5 text-[11px] text-[#94a3b8] hover:text-[#e2e8f0] disabled:opacity-40 transition-colors">
-                    <RefreshCw className={cn('w-3 h-3', feedbackQ.isFetching && 'animate-spin')} />
-                    다시 불러오기
-                  </button>
-                </div>
-                <div className="flex-1 overflow-y-auto p-4">
-                  {feedbackQ.isFetching && (
-                    <div className="flex items-center gap-2 py-4 justify-center">
-                      <span className="w-2 h-2 rounded-full bg-[#10b981] animate-pulse" />
-                      <span className="text-sm text-[#94a3b8]">AI 분석 중…</span>
-                    </div>
-                  )}
-                  {/* 실패하면 아무것도 안 그려 '분석 중' 도 결과도 없는 빈 패널이 남았다.
-                      브리핑과 같은 방식으로 사유를 보여 준다 (서버 detail → 예외 메시지). */}
-                  {feedbackQ.isError && !feedbackQ.isFetching && (
-                    <div className="py-4 text-center">
-                      <p className="text-sm text-[#ef4444]">AI 분석을 불러오지 못했습니다</p>
-                      <p className="mt-1 text-[12px] text-[#cbd5e1] leading-relaxed whitespace-pre-wrap break-words">
-                        {errorText(feedbackQ.error)}
-                      </p>
-                    </div>
-                  )}
-                  {/* 보유가 없으면 묻지 않는다 — 서버는 400 "보유 종목 없음" 을 주고, 그게 '불러오지
-                      못했습니다' 로 보였다. 빈 것은 실패가 아니다 (§2.3). */}
-                  {!holdTickers && !rawHoldQ.isLoading && !feedbackQ.isFetching && (
-                    <EmptyHoldings label="보유 종목 없음" />
-                  )}
-                  {feedbackQ.data && !feedbackQ.isFetching && (
-                    <>
-                      {/* 한글은 어절 단위로 꺾는다 — 기본(음절)이면 '포트폴/리오' 로 끊겼다 (모바일 감사 T-10). */}
-                      <p className="text-sm text-[#cbd5e1] leading-relaxed whitespace-pre-wrap break-keep [overflow-wrap:anywhere]">{feedbackQ.data.feedback}</p>
-                      {/* 한 장에 한 번 만들고 다음 장이 열리기 전까지 재사용한다 — 같은 장에서
-                          '다시 불러오기' 는 저장본을 다시 보여 줄 뿐 새로 만들지 않는다. */}
-                      {feedbackQ.data.generated_at && (
-                        <p className="mt-3 text-[11px] text-[#64748b] leading-relaxed">
-                          {feedbackQ.data.session ? `${feedbackQ.data.session} 장 기준 · ` : ''}
-                          {new Date(feedbackQ.data.generated_at).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} 생성.
-                          {' '}다음 장이 시작되면 새로 생성됩니다.
-                        </p>
-                      )}
-                      {/* 법정 고지와 AI 생성물 표기 — 전날 브리핑·렌즈·매크로에는 있고 이 카드에만
-                          없었다 (ISSUES L-2. 운영자 결정: 보유 기반 기능은 유지하고 고지를 붙인다).
-                          문구는 Disclaimer.tsx 한 곳의 것을 쓴다. AI 표기는 산출물 맨 끝. */}
-                      <Disclaimer className="mt-4 border-t border-[#1e2d40] pt-3" />
-                      <AiGeneratedNote text={AI_LABEL_FEEDBACK} className="mt-2" />
-                    </>
-                  )}
-                </div>
-              </div>
-              </LockedPreview>
-            )}
-
             {/* 뉴스 — [시장 | 종목] 두 갈래 (components/portfolio/NewsPanel, 운영자 요청 2026-12-04).
                 2026-10 에 TradingView Top Stories 위젯으로 바꿨다가 되돌렸다(영어 기사뿐이고 한국 종목 기사가 거의 없었다). */}
-            {rightTab === 2 && (
+            {rightTab === RT_NEWS && (
               <LockedPreview silent>
                 <NewsPanel holdTickers={holdTickers} holdingsLoading={rawHoldQ.isLoading} names={names} />
               </LockedPreview>
