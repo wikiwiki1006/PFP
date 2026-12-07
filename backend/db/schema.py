@@ -590,6 +590,9 @@ def purge_kakao_accounts() -> dict[str, int]:
 # 목적이 끝난 개인정보로 보고 지운다. 멱등이다(두 번째부터 0행). `_DDL` 과 따로 두는 이유는 현금 정리와 같다.
 # `_DDL` 의 analysis_cache 주석('지금은 AI 포트폴리오 피드백')은 일부러 고치지 않았다 — `_DDL` 글자가 바뀌면
 # 해시가 달라져 다음 기동에 DDL 전체를 표 잠금과 함께 다시 돌린다(아래 'DDL 적용'). 다음 DDL 변경 때 같이 고친다.
+# 걷어낼 조건: 운영 기동 로그에서 'AI 피드백 저장분 N행을 지웠다' 를 한 번 확인했거나, 이 코드가 운영에 처음
+# 배포된 뒤 12일(행의 최대 보관 기간 — 그 뒤에는 수집기의 만료 정리가 남은 행도 지운다)이 지났으면 이 함수와
+# `init_schema` 의 호출, `test_analyst_feedback_removed` 의 정비 검사를 같이 지운다.
 ANALYST_FEEDBACK_TYPE = "analyst_feedback"
 
 

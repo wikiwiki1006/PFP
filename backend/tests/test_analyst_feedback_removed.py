@@ -105,3 +105,34 @@ def test_purge_deletes_only_feedback_rows(monkeypatch):
 def test_purge_runs_at_startup_but_not_in_shared_test_ddl():
     assert "purge_analyst_feedback" in inspect.getsource(schema.init_schema)
     assert not re.search(r"\bDELETE\s+FROM\s+analysis_cache\b", schema._DDL, re.I)
+
+
+def _stub_startup(monkeypatch, *, purge):
+    """DDL·다른 정비는 성공으로 두고 피드백 정리만 바꾼다 — 실DB 에 닿지 않는다."""
+    monkeypatch.setattr(schema, "is_available", lambda: True)
+    monkeypatch.setattr(schema, "_apply_ddl_outcome", lambda: schema._OK)
+    monkeypatch.setattr(schema, "drop_redundant_indexes", lambda: [])
+    monkeypatch.setattr(schema, "purge_kakao_accounts", lambda: {})
+    monkeypatch.setattr(schema, "purge_cash_records", lambda cur: {})
+    monkeypatch.setattr(schema, "get_conn", lambda: _Conn([], 0))
+    monkeypatch.setattr(schema, "purge_analyst_feedback", purge)
+
+
+def test_startup_logs_deleted_row_count(monkeypatch, caplog):
+    _stub_startup(monkeypatch, purge=lambda: 3)
+    with caplog.at_level("WARNING", logger=schema.logger.name):
+        assert schema.init_schema() is True
+    assert any("AI 피드백 저장분 3행" in r.getMessage() for r in caplog.records), caplog.text
+
+
+def test_startup_purge_failure_is_logged_but_schema_result_kept(monkeypatch, caplog):
+    """정리 실패는 신호를 남긴다(§2.3) — 다만 스키마 적용 결과(True)는 바꾸지 않고 다음 기동에 다시 한다."""
+    def boom():
+        raise RuntimeError("db down")
+
+    _stub_startup(monkeypatch, purge=boom)
+    with caplog.at_level("ERROR", logger=schema.logger.name):
+        assert schema.init_schema() is True
+    errs = [r for r in caplog.records if r.levelname == "ERROR" and "AI 피드백 저장분 정리 실패" in r.getMessage()]
+    assert errs, caplog.text
+    assert "db down" in errs[0].getMessage()

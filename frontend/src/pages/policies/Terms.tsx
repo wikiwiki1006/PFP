@@ -95,7 +95,7 @@ const sections: PolicySection[] = [
     body: (
       <ul>
         <li>
-          <strong>이 서비스는 생성형 AI 를 활용해 운영됩니다.</strong> 전날 브리핑, 시장 시나리오 분석,
+          <strong>이 서비스는 생성형 AI 를 활용해 운영됩니다.</strong> 전날 브리핑, AI 애널리스트 피드백, 시장 시나리오 분석,
           AI 포트폴리오 최적화, 종목·산업 리서치 리포트는 생성형 AI(Anthropic Claude, Perplexity)가 작성하거나 작성에 참여합니다.
         </li>
         <li>AI 가 만든 결과물에는 <strong>‘AI 생성물’</strong>이라는 사실을 표시합니다.</li>
