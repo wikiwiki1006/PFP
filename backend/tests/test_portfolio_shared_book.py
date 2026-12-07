@@ -333,6 +333,165 @@ def test_concurrent_requests_build_once(api, monkeypatch):
     assert state["builds"] == 1
 
 
+def _run_threads(fns):
+    out, errs = [], []
+
+    def call(fn):
+        try:
+            out.append(fn())
+        except Exception as e:      # pragma: no cover — 실패면 호출자의 assert 가 보여 준다
+            errs.append(e)
+    ts = [threading.Thread(target=call, args=(f,)) for f in fns]
+    for t in ts:
+        t.start()
+    return ts, out, errs
+
+
+def test_concurrent_requests_after_a_price_change_rebuild_once(api, monkeypatch):
+    """장부가 캐시에 있고 실시간가가 바뀐 뒤 동시에 물으면 — 셋 다 새 가격 지문을 재고 기다리다가, 먼저 만든
+    하나의 장부(같은 가격 지문)를 나눠 받는다. 새 장부는 한 번만."""
+    prt, state = api
+    live = {"AAPL": 120.0}
+
+    def inject(df, market=None, extended_out=None):
+        df = df.copy()
+        df.loc[df.index[-1], "AAPL"] = live["AAPL"]
+        return df
+    monkeypatch.setattr(prt, "_inject_live", inject)
+    prt.get_metrics({"uid": "u1"}, "US")
+    assert state["builds"] == 1
+    live["AAPL"] = 130.0
+    gate = threading.Event()
+    real = prt._ledger_frame
+
+    def slow_frame(*a, **k):
+        gate.wait(2)
+        return real(*a, **k)
+    monkeypatch.setattr(prt, "_ledger_frame", slow_frame)
+    ts, out, errs = _run_threads([
+        lambda: prt.get_metrics({"uid": "u1"}, "US"),
+        lambda: prt.get_equity_curve({"uid": "u1"}, "US"),
+        lambda: prt.get_period_returns("1w", {"uid": "u1"}, "US")])
+    time.sleep(0.2)
+    gate.set()
+    for t in ts:
+        t.join(5)
+    assert not errs and len(out) == 3
+    assert state["builds"] == 2                              # 처음 하나 + 새 가격으로 하나
+    curve = next(o for o in out if "points" in o)
+    assert curve["points"][-1]["return_pct"] == pytest.approx(30.0)
+
+
+def test_a_waiter_with_a_newer_ledger_rejects_a_slow_old_ledger_build(api, monkeypatch):
+    """옛 원장으로 늦게 끝난 빌드가 (기다리던 요청보다 뒤 순번으로) 들어와도, 새 원장을 읽은 요청은 그것을
+    받지 않고 새로 만든다 — 순번보다 원장 지문이 먼저다."""
+    prt, state = api
+    entered, gate = threading.Event(), threading.Event()
+    real = prt._ledger_frame
+    calls = {"n": 0}
+
+    def slow_frame(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:                                  # 옛 원장 빌드만 붙잡는다
+            entered.set()
+            gate.wait(2)
+        return real(*a, **k)
+    monkeypatch.setattr(prt, "_ledger_frame", slow_frame)
+    ts_old, out_old, errs_old = _run_threads([lambda: prt.get_equity_curve({"uid": "u1"}, "US")])
+    assert entered.wait(2)
+    h, log = state["ledger"][("u1", "US")]
+    state["ledger"][("u1", "US")] = (h, log + [_t(2, "2026-11-04", "AAPL", "SOLD", 5, 105.0)])
+    ts_new, out_new, errs_new = _run_threads([lambda: prt.get_equity_curve({"uid": "u1"}, "US")])
+    time.sleep(0.2)
+    gate.set()
+    for t in ts_old + ts_new:
+        t.join(5)
+    assert not errs_old and not errs_new
+    assert state["builds"] == 2
+    assert len(out_new[0]["trades"]) == len(out_old[0]["trades"]) + 1
+    # 캐시에 남은 것도 새 원장의 장부다
+    assert len(prt._book_cache[("u1", "US")].sb.trades) == 2
+
+
+def test_permanent_traded_fallback_keeps_the_normal_life(api, monkeypatch):
+    """출처가 살아도 안 바뀌는 대체(이력 없음 · 분할 반영 어긋남 · 겹치는 날 없음)는 보통 수명 — 60초로
+    두면 그 사용자는 폴링마다 같은 값을 다시 만든다. 일시 실패('unavailable')만 60초다."""
+    prt, state = api
+    clock = {"t": 1_800_000_000.0}
+    monkeypatch.setattr(time, "time", lambda: clock["t"])
+    monkeypatch.setattr(prt, "unadjusted_closes",
+                        lambda tickers: {t: pd.Series(dtype=float) for t in tickers})   # 'empty'
+    m = prt.get_metrics({"uid": "u1"}, "US")
+    assert m["price_basis"] == "adjusted" and m["adjusted_tickers"] == ["AAPL"]
+    clock["t"] += prt._BOOK_DEGRADED_MAX_AGE + 30
+    assert prt.get_metrics({"uid": "u1"}, "US") == m
+    assert state["builds"] == 1
+    assert prt._book_cache[("u1", "US")].max_age == prt._BOOK_MAX_AGE
+
+
+def test_cache_bytes_are_capped(api, monkeypatch):
+    """개수만이 아니라 어림 바이트로도 자른다 (5년·10종목 장부 ≈ 4.5MB 실측) — 합이 맞는지도."""
+    prt, state = api
+    monkeypatch.setattr(prt, "_book_entry_bytes", lambda sb: 100)
+    monkeypatch.setattr(prt, "_BOOK_MAX_BYTES", 250)
+    for u in ("a", "b", "c"):
+        state["ledger"][(u, "US")] = state["ledger"][("u1", "US")]
+        prt.get_equity_curve({"uid": u}, "US")
+    assert set(prt._book_cache) == {("b", "US"), ("c", "US")}
+    assert prt._book_bytes == 200
+    prt._book_forget("b", "US")
+    assert prt._book_bytes == 100
+    prt._book_clear()
+    assert prt._book_bytes == 0
+
+
+def test_one_oversized_book_is_still_kept(api, monkeypatch):
+    prt, state = api
+    monkeypatch.setattr(prt, "_book_entry_bytes", lambda sb: 10_000)
+    monkeypatch.setattr(prt, "_BOOK_MAX_BYTES", 250)
+    prt.get_equity_curve({"uid": "u1"}, "US")
+    prt.get_equity_curve({"uid": "u1"}, "US")
+    assert set(prt._book_cache) == {("u1", "US")} and state["builds"] == 1
+
+
+def test_entry_size_estimate_grows_with_history(api):
+    prt, state = api
+    prt.get_equity_curve({"uid": "u1"}, "US")
+    sb = prt._book_cache[("u1", "US")].sb
+    n = prt._book_entry_bytes(sb)
+    assert n > 0 and prt._book_cache[("u1", "US")].nbytes == n
+    assert n >= len(sb.book.dates) * prt._BOOK_BYTES_PER_CELL
+
+
+def test_expired_entries_are_swept_on_read_too(api, monkeypatch):
+    """넣기가 없는 조용한 인스턴스에도 묵은 장부(탈퇴자 포함)가 수명 넘어 남지 않는다 — 읽기 경로가 정리한다."""
+    prt, state = api
+    clock = {"t": 1_800_000_000.0}
+    monkeypatch.setattr(time, "time", lambda: clock["t"])
+    prt.get_equity_curve({"uid": "u1"}, "US")
+    clock["t"] += max(prt._BOOK_MAX_AGE, prt._BOOK_SWEEP_EVERY) + 1
+    assert prt._book_peek("someone", "US", "fp", time.time()) is None
+    assert not prt._book_cache and prt._book_bytes == 0
+
+
+def test_holdings_detail_survives_a_book_failure(api, monkeypatch, caplog):
+    """공유 장부가 실패해도 보유 표는 예전 가벼운 경로(분할 환산 + 종가 프레임)로 그린다 — 경고를 남긴다.
+    DB 혼잡(DBBusy → 503)은 그대로 올린다."""
+    prt, state = api
+    monkeypatch.setattr(prt, "_attach_ex_dividend", lambda rows: None)
+    good = prt.get_holdings_detail_endpoint({"uid": "u1"}, "US")
+    prt._book_clear()
+    monkeypatch.setattr(prt, "_build_shared_book", mock.Mock(side_effect=RuntimeError("raw closes down")))
+    with caplog.at_level(logging.WARNING, logger="backend.routers.portfolio"):
+        rows = prt.get_holdings_detail_endpoint({"uid": "u1"}, "US")
+    assert rows == good
+    assert any("공유 장부 실패" in r.getMessage() for r in caplog.records)
+    from backend.db import DBBusy
+    monkeypatch.setattr(prt, "_build_shared_book", mock.Mock(side_effect=DBBusy("busy")))
+    with pytest.raises(DBBusy):
+        prt.get_holdings_detail_endpoint({"uid": "u1"}, "US")
+
+
 def test_frame_from_unadjusted_ledger_equals_adjusted(api, monkeypatch):
     """장부 프레임을 분할 환산과 나란히 만들 수 있는 근거 — 환산 전 원장으로 만든 프레임(열·기간)이
     환산 뒤 원장으로 만든 것과 같다. 분할(4:1) 전 매수와 그 뒤 일부 매도, 바로잡힐 보유 캐시."""

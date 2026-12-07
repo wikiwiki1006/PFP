@@ -114,7 +114,7 @@ def test_equity_curve_marks_post_only_for_an_extended_trade(monkeypatch):
                 extended_out.update(ext_cells)
             return df
         monkeypatch.setattr(prt, "_inject_live", fake_inject)
-        prt._book_clear()        # 장부 공유 캐시(분 단위) — 실시간 대역을 바꿨으니 새로 만든다
+        prt._book_clear()        # 장부 공유 캐시(입력 지문) — 실시간 대역을 바꿨으니 새로 만든다
         return prt.get_equity_curve(_auth={"uid": "u1"}, market="US")["session"]
 
     assert run({}) == "closed"
