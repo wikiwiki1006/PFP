@@ -200,11 +200,14 @@ def test_generate_daily_report_stores_links_and_keeps_disclaimer_last(monkeypatc
     monkeypatch.setattr(dr, "_fetch_price_data", lambda h, m, now=None, trade_log=None: dict(_PRICES))
     monkeypatch.setattr(dr, "_collect_news", lambda pd_, market="US": _NEWS)
     monkeypatch.setattr(dr, "_collect_us_news", lambda t, s=None: "")
+    # 섹션 2 공용 종목 블록(2026-12-07)은 이 검사의 대상이 아니다 — 모델·웹 수집을 부르지 않게 막는다.
+    monkeypatch.setattr(dr, "_why_blocks", lambda *a, **kw: {})
     seen = {}
 
     def fake_generate(holdings, price_data, news, key, log, market="US", kr_press=None):
         seen["prompt"] = dr._build_prompt(holdings, price_data, news, market, kr_press=kr_press)
-        return ('## 2. 주요 종목별 등락 원인 분석\n* **주요 관련 뉴스:**\n'
+        # 개인 본문은 섹션 1·3 이다 (섹션 2 는 공용 블록 — 모델이 쓴 섹션 2 는 조립이 걷어낸다).
+        return ('## 3. 오늘 장 시작 전 매크로 및 섹터 헤드업\n* **주요 관련 뉴스:**\n'
                 '  - [N1] "Trump open to pardoning Jensen Huang if needed" (CNBC / 11/25 02:09 ET)\n'
                 '  - "웹에서 본 기사" ([출처](https://invented.example/x))\n')
 
@@ -223,6 +226,7 @@ def test_link_failure_still_ships_the_brief_without_markers(monkeypatch, caplog)
     monkeypatch.setattr(dr, "_fetch_price_data", lambda h, m, now=None, trade_log=None: dict(_PRICES))
     monkeypatch.setattr(dr, "_collect_news", lambda pd_, market="US": _NEWS)
     monkeypatch.setattr(dr, "_collect_us_news", lambda t, s=None: "")
+    monkeypatch.setattr(dr, "_why_blocks", lambda *a, **kw: {})      # 섹션 2 공용 블록은 대상 밖
     monkeypatch.setattr(dr, "_generate_with_claude",
                         lambda *a, **kw: '- [N1] "Trump open to pardoning Jensen Huang if needed"\n')
 
@@ -314,6 +318,7 @@ def test_generate_daily_report_links_web_sources_end_to_end(monkeypatch):
     monkeypatch.setattr(dr, "_fetch_price_data", lambda h, m, now=None, trade_log=None: dict(_PRICES))
     monkeypatch.setattr(dr, "_collect_news", lambda pd_, market="US": _NEWS)
     monkeypatch.setattr(perplexity, "_post", lambda *a, **k: _PPLX_BODY)
+    monkeypatch.setattr(dr, "_why_blocks", lambda *a, **kw: {})      # 섹션 2 공용 블록은 대상 밖
     seen = {}
 
     def fake_generate(holdings, price_data, news, key, log, market="US", kr_press=None, **kw):

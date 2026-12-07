@@ -240,6 +240,7 @@ def test_generation_pass_warns_without_changing_the_text(monkeypatch, caplog):
     monkeypatch.setattr(dr, "_collect_us_news", lambda t, s=None: "")
     body = "AAPL 비중 확대를 권장합니다. 지금 매수하세요. (국내 경제지 / 11/27)"
     monkeypatch.setattr(dr, "_generate_with_claude", lambda *a, **kw: body)
+    monkeypatch.setattr(dr, "_why_blocks", lambda *a, **kw: {})      # 섹션 2 공용 블록은 대상 밖
     with caplog.at_level(logging.INFO, logger="backend.services.daily_report"):
         report, _ = dr.generate_daily_report({"AAPL": {"q": 1, "avg": 1}}, lambda m: None, "US",
                                              trade_log=[])
