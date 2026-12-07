@@ -26,7 +26,7 @@ import { Link } from 'react-router-dom'
 import PolicyDoc, { PolicyTable, type PolicySection } from './PolicyDoc'
 import { OPERATOR, TERMS_PATH } from '@/lib/operator'
 
-export const PRIVACY_EFFECTIVE = '2026년 12월 2일'
+export const PRIVACY_EFFECTIVE = '2026년 12월 7일'
 
 const mail = <a href={`mailto:${OPERATOR.email}`}>{OPERATOR.email}</a>
 
@@ -254,7 +254,8 @@ const sections: PolicySection[] = [
           head={['기능', '보내는 정보', '받는 곳']}
           rows={[
             ['전날 브리핑', '보유 종목(코드·종목명)과 종목별 종가·하루 등락률·하루 손익·업종·그날 매매 여부, 주식 평가액 합계·하루 총손익, 관련 뉴스 제목 (보유 수량·평균단가는 보내지 않음)', 'Anthropic (문장 작성), Perplexity (하루 3% 이상 움직인 보유 종목의 이름으로 뉴스 검색 — 결과가 없으면 같은 검색을 Anthropic 이 대신함)'],
-            ['AI 애널리스트 피드백', '포트폴리오의 업종 비중, 베타, 당일 등락률, 시장 변동성 지표', 'Anthropic'],
+            ['장중 브리핑', '보유 종목(코드·종목명)과 종목별 현재가·전일 종가·오늘 등락률·오늘 손익·업종·오늘 매매 여부, 주식 평가액 합계·오늘 총손익, 관련 뉴스 제목 (보유 수량·평균단가는 보내지 않음)', 'Anthropic (문장 작성), Perplexity (장중 3% 이상 움직인 보유 종목의 이름으로 뉴스 검색 — 결과가 없으면 같은 검색을 Anthropic 이 대신함)'],
+            ['AI 애널리스트 피드백','포트폴리오의 업종 비중, 베타, 당일 등락률, 시장 변동성 지표', 'Anthropic'],
             ['시장 시나리오 분석', '입력하거나 고른 시나리오 문구, 직접 입력한 관심 종목 코드 (보유 수량·단가는 보내지 않음)', 'Anthropic, Perplexity'],
             ['AI 포트폴리오 최적화', '최적화할 종목 코드·종목명', 'Perplexity'],
             ['종목·산업 리서치 리포트', '종목 또는 산업 이름과 공개 재무·시세 자료', 'Anthropic, Perplexity'],
@@ -420,7 +421,10 @@ const sections: PolicySection[] = [
         <PolicyTable
           narrow
           head={['시행일', '내용']}
-          rows={[[PRIVACY_EFFECTIVE, '처리방침 제정']]}
+          rows={[
+            ['2026년 12월 2일', '처리방침 제정'],
+            ['2026년 12월 7일', '생성형 AI 활용 항목에 장중 브리핑 추가'],
+          ]}
         />
       </>
     ),

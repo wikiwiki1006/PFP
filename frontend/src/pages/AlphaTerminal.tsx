@@ -3478,7 +3478,7 @@ function DailyBriefPanel() {
           </div>
         )}
         {shownContent && !isActivelyGenerating && reuseNote && reuseNote.market === market && reuseNote.file === file && (
-          <div data-testid="brief-reused" className="mx-4 mt-3 px-3 py-2 rounded border border-[#1e2d40] bg-[#0a1020] text-[11px] text-[#94a3b8] leading-relaxed">
+          <div data-testid="brief-reused" className="mx-4 mt-3 px-3 py-2 rounded border border-[#1e2d40] bg-[#060b14] text-[11px] text-[#94a3b8] leading-relaxed">
             {reuseNote.text}
           </div>
         )}
@@ -3503,7 +3503,7 @@ function DailyBriefPanel() {
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 const BOT_TABS   = ['실적/배당', '시장지표']
-const RIGHT_TABS = ['전날 브리핑', 'AI 피드백', '뉴스']
+const RIGHT_TABS = ['브리핑', 'AI 피드백', '뉴스']   // '브리핑' 탭 안에 전날·장중 두 버튼 (2026-12-07)
 
 export default function AlphaTerminal() {
   const names = useTickerNames()
