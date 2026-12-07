@@ -725,18 +725,23 @@ def gather_news_block(ev: str, market: str = "US") -> str:
     뉴스를 말하는데 실제로는 시장 지표까지 잘랐다. 둘을 나누면 "어느
     에이전트에 무엇을 주는가" 가 서로 독립된 결정이 된다.
     """
-    news_data = gather_perplexity_context(ev, market)
+    from backend.services import perplexity
+    with perplexity.tracking() as log:
+        news_data = gather_perplexity_context(ev, market)
     if news_data.strip():
-        from backend.services.perplexity import window_notice
         return ("[Latest news & expert commentary — Perplexity]\n"
                 # 요청한 범위는 `gather_perplexity_context` 의 "last 48 hours" 다.
-                + window_notice("48시간") + "\n" + news_data)
+                + perplexity.window_notice("48시간") + "\n" + news_data)
     # 뉴스 블록을 조용히 빼면, 받아 본 모델은 뉴스가 없다는 사실 자체를
     # 알 수 없어 "최근 보도에 따르면" 같은 서술을 그대로 쓴다. 없다는
     # 것을 적어 두면 모델도 사용자도 그 리포트의 근거 범위를 안다.
+    # 실패와 빈 결과를 가른다 — 검색이 성공했는데 비어 있던 것은 실패가 아니다 (§2.3).
+    what = ("News collection failed for this run." if log.failed else
+            "News search returned nothing for this run." if log.calls else
+            "News collection failed or returned nothing for this run.")
     return (
         "[News unavailable]\n"
-        "  News collection failed or returned nothing for this run. "
+        f"  {what} "
         "Base the analysis on the market data above only. "
         "Do NOT cite recent news, press coverage or analyst commentary, "
         "and state plainly that current news was unavailable."
@@ -1399,7 +1404,14 @@ def run_macro_agents(
     # 딸려 간다.
     _check()
     market_ctx = gather_yfinance_market_data(market)
-    news_ctx   = gather_news_block(event, market)
+    # 검색이 (재시도 뒤에도) 실패했는지 기록한다 — 뉴스를 받는 에이전트 본문에 표시한다 (아래).
+    from backend.services import perplexity
+    with perplexity.tracking() as news_log:
+        news_ctx = gather_news_block(event, market)
+    news_unavailable = perplexity.evidence_missing(news_log)
+    if news_unavailable:
+        logger.warning("시나리오(%s): 뉴스 검색 실패 %s — 뉴스를 받는 에이전트 본문에 근거 없음을 적는다",
+                       market, news_log.failures)
     _check()
 
     phase1_ids = [i for i in selected_ids if i <= 7]
@@ -1431,7 +1443,7 @@ def run_macro_agents(
             opinion_tone_pass(text, f"시나리오 에이전트 #{ag_id}({market})")
 
     all_agents = _build_agents(event, watchlist_str, market=market)
-    return [
+    out = [
         {
             "id":      ag["id"],
             "name":    ag["label"],
@@ -1441,6 +1453,26 @@ def run_macro_agents(
         }
         for ag in all_agents if ag["id"] in selected_ids
     ]
+    if news_unavailable:
+        _mark_news_unavailable(out, {ag["id"] for ag in all_agents if ag.get("inject_perplexity")})
+    return out
+
+
+def _mark_news_unavailable(agents: list[dict], news_ids: set) -> None:
+    """뉴스를 받기로 된 에이전트의 본문 머리에 근거 없음 한 줄을 붙이고 `news_unavailable` 를 단다.
+
+    표시는 **뉴스를 받는 에이전트**(이벤트 분석·시장 반응 전망)에만 한다 — 그 둘이 뉴스 없이 쓴
+    것이고, 직접 작성과 AI PICK(scenario_picks.generate_one) 둘 다 여기를 지난다. 판정(9)·종목
+    영향(8)은 화면이 JSON 을 표로 그리므로 본문에 붙이지 않는다(파싱이 깨진다). 오류·취소된
+    에이전트는 본문이 없으니 건너뛴다.
+    """
+    from backend.services.perplexity import NO_EVIDENCE_NOTICE
+    for a in agents:
+        text = a.get("text") or ""
+        if a.get("id") not in news_ids or not a.get("ok") or text.startswith("[취소됨]"):
+            continue
+        a["text"] = f"> {NO_EVIDENCE_NOTICE}\n\n{text}"
+        a["news_unavailable"] = True
 
 
 # ── Final Verdict JSON 파싱 ───────────────────────────────────────────────────
