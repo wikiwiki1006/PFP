@@ -88,6 +88,10 @@ export interface PortfolioMetrics {
   change_stale?: string[]
   /** 미국 증시 개장 여부 — true면 today_change_*가 실시간 값이다. */
   market_open?: boolean
+  /** 보유 종목이나 그 시장 기준 지수 중 **지금 가격이 움직일 수 있는** 것이 있는가 (서버의 티커별 게이트
+   *  `price_can_move` — 미국 04:00–20:00 ET · 한국 08:30–18:00 KST 평일, CLAUDE.md §2.7). false 면 화면이
+   *  주기 조회를 5분으로 늦춘다 (`lib/pollInterval.ts`). 없으면(예시 데이터·옛 서버) 모른다 → 60초. */
+  prices_can_move?: boolean
 }
 
 /** `/api/portfolio/equity-curve` 의 한 점 — 그날의 **보유 종목 평가손익률** (포트폴리오 v2,

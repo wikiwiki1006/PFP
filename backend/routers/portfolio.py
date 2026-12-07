@@ -9,6 +9,8 @@ from __future__ import annotations
 import math
 import re as _re
 import threading
+import time as _time_mod
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import date as _date, datetime
 from decimal import Decimal
@@ -22,7 +24,7 @@ from fastapi import Depends, APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from backend.db import transaction
+from backend.db import DBBusy, transaction
 from backend.db.portfolio_repo import (
     get_holdings, delete_holding, update_holding_sector, user_write_lock,
     get_trade_log, get_ledger, add_trade, wipe_portfolio,
@@ -1767,9 +1769,20 @@ def _traded_tickers(trade_log: list) -> list:
                   - {"", "CASH"})
 
 
+def _priced_frame(holdings: dict, trade_log: list, market: str,
+                  extended_out: "dict | None" = None) -> pd.DataFrame:
+    """`_ledger_frame` 의 앞 절반 — 일봉(DB) + 실시간가·확정 종가 주입. 체결가로 바꾸기 전이다.
+    장부 캐시의 **가격 지문**이 이 프레임이다 (`_shared_book`)."""
+    return _portfolio_close_df(holdings, period=_period_covering_first_trade(trade_log), ttl=300,
+                               extra_tickers=_traded_tickers(trade_log), market=market,
+                               extended_out=extended_out)
+
+
 def _ledger_frame(holdings: dict, trade_log: list, market: str,
                   extended_out: "dict | None" = None,
-                  basis_out: "dict | None" = None) -> pd.DataFrame:
+                  basis_out: "dict | None" = None,
+                  priced: "pd.DataFrame | None" = None,
+                  reasons_out: "dict | None" = None) -> pd.DataFrame:
     """장부용 종가 프레임 — 첫 거래까지 덮는 기간, 보유·매도 종목 + 기준·비교 지수, 실시간가 주입.
     세 엔드포인트가 같은 인자로 부른다 (두 번째부터는 메모리 캐시).
 
@@ -1778,11 +1791,14 @@ def _ledger_frame(holdings: dict, trade_log: list, market: str,
     `basis_out` 에 `{price_basis, adjusted_tickers}` 를 적는다 — 응답이 그대로 싣는다:
       price_basis  'traded' 전부 체결가 · 'mixed' 일부 종목은 수정 종가(배당 반영) · 'adjusted' 전부 수정 종가
       adjusted_tickers  체결가 이력을 못 써 수정 종가로 잰 종목 (출처 실패·분할 반영 어긋남)
+    `priced` — 같은 원장으로 방금 만든 `_priced_frame` (지문을 잰 바로 그 프레임). 주면 다시 받지 않는다
+    (그때 `extended_out` 은 호출자가 이미 채웠다).
+    `reasons_out` — {수정 종가로 남은 종목: 이유} (`holdings_returns.TRADED_FALLBACK_REASONS`). 응답에는
+    싣지 않는다 — 장부 캐시가 일시 실패('unavailable')만 짧게 두려고 읽는다.
     """
-    df = _portfolio_close_df(holdings, period=_period_covering_first_trade(trade_log), ttl=300,
-                             extra_tickers=_traded_tickers(trade_log), market=market,
-                             extended_out=extended_out)
-    df, basis = _traded_basis(df, holdings, trade_log)
+    df = priced if priced is not None else _priced_frame(holdings, trade_log, market,
+                                                         extended_out=extended_out)
+    df, basis = _traded_basis(df, holdings, trade_log, reasons_out=reasons_out)
     if basis_out is not None:
         basis_out.update(basis)
     return df
@@ -1792,7 +1808,8 @@ _basis_warned: dict[str, float] = {}
 _BASIS_WARN_EVERY = 600
 
 
-def _traded_basis(df: pd.DataFrame, holdings: dict, trade_log: list) -> "tuple[pd.DataFrame, dict]":
+def _traded_basis(df: pd.DataFrame, holdings: dict, trade_log: list,
+                  reasons_out: "dict | None" = None) -> "tuple[pd.DataFrame, dict]":
     """`_ledger_frame` 의 종목 열을 체결가로 (`holdings_returns.to_traded_prices`). 못 바꾼 종목은 수정
     종가로 남기고 로그와 응답 표지로 알린다 (§2.3) — 같은 종목 묶음의 경고는 10분에 한 번."""
     from backend.services.market_data import traded_close_eligible
@@ -1809,6 +1826,8 @@ def _traded_basis(df: pd.DataFrame, holdings: dict, trade_log: list) -> "tuple[p
         logger.warning("체결가 종가 이력 조회가 예외 — 장부를 수정 종가로 잰다 (%s)", cands, exc_info=True)
         raw = {t: None for t in cands}
     df, fallback = holdings_returns.to_traded_prices(df, raw, cands)
+    if reasons_out is not None:
+        reasons_out.update(fallback or {})
     if fallback:
         basis = {"price_basis": "adjusted" if len(fallback) >= len(cands) else "mixed",
                  "adjusted_tickers": sorted(fallback)}
@@ -1831,26 +1850,57 @@ def _book(close_df: pd.DataFrame, trade_log: list, market: str):
     return holdings_returns.build_book(trade_log, close_df, market, benchmarks=benches)
 
 
-# ── 장부 공유 (2026-12-04 성능) ──────────────────────────────────────────────────
+# ── 장부 공유 (2026-12-04 성능 · 2026-12-08 입력 지문) ───────────────────────────
 #
-# 포트폴리오 화면은 /metrics · /equity-curve · /period-returns 를 **동시에** 부른다. 셋은 같은 원장·같은
-# 프레임·같은 장부를 쓴다 (위 '분석 데이터'). 예전에는 엔드포인트마다 분할 환산 → 프레임(일봉 DB 읽기 ·
-# 실시간가 · 체결가 5년치) → 장부를 따로 만들었고, 그날 첫 조회면 셋이 같은 출처 호출을 나란히 기다렸다.
+# 포트폴리오 화면은 /metrics · /equity-curve · /period-returns · /holdings-detail 을 **동시에** 부르고,
+# /metrics · /holdings-detail 은 60초마다 다시 부른다. 넷은 같은 원장·같은 프레임을 쓴다 (위 '분석 데이터').
+# 예전에는 엔드포인트마다 분할 환산 → 프레임(일봉 DB 읽기 · 실시간가 · 체결가 5년치) → 장부를 따로 만들었다.
 #
-# 이제 (사용자, 시장, 원장 내용, 분) 을 키로 장부를 **한 번만** 만들어 나눠 쓴다:
+# 장부는 (사용자, 시장) 마다 하나를 두고, **입력이 같으면** 다시 쓴다:
 #   · 사용자 전용 프로세스 메모리다 — 공용 캐시(`shared_cache`·`common_cache`)에 넣지 않는다 (§2.2·§3).
 #     키에 uid 와 시장이 있다 (§2.1).
-#   · 원장 내용(보유 캐시 + 거래 기록 전부)의 해시가 키다 — 다른 인스턴스에서 거래를 고쳐도 다음 읽기가
-#     새 해시라 옛 장부를 내지 않는다. 이 인스턴스의 쓰기는 `_book_forget` 이 바로 비운다(메모리 정리).
-#   · 분이 바뀌면 새 키다 — 실시간가 캐시(60초, `live_prices`)보다 오래 묵지 않는다.
-#   · 같은 키를 동시에 물으면 하나만 만들고 나머지는 기다린다 (사용자·시장별 락).
+#   · 원장 지문 — 보유 캐시 + 거래 기록 **전부**(id·날짜·수량·단가·유형·메모 …)의 해시. 요청마다 DB 에서
+#     읽은 원본으로 잰다 — 다른 인스턴스에서 거래를 고쳐도 다음 읽기가 새 지문이라 옛 장부를 내지 않는다.
+#     이 인스턴스의 쓰기는 `_book_forget` 이 바로 비운다(메모리 정리).
+#   · 가격 지문 — 장부에 들어가는 가격 프레임 그대로(`_priced_frame`: 일봉 DB + 실시간가·확정 종가 주입,
+#     티커별 값과 날짜 칸)의 해시 + 시간외 칸 + 세션 자르기(`_trim_to_session`)가 남기는 행 수. 시세가
+#     그대로면(장외·주말·휴장, 장중이라도 값이 안 바뀐 분) 장부를 다시 쓰고, 한 칸이라도 바뀌면 새로 만든다.
+#     예전 키는 '분' 이라 60초 폴링마다 사실상 매번 새로 만들었다 (운영 p95 5초대, 2026-12-08 점검).
+#     프레임을 다시 받는 값은 싸다 — 일봉은 메모리 캐시(300초), 실시간가는 공용 60초 캐시다. 비싼 것(분할
+#     환산 · 체결가 5년치 · 원장 재생)을 건너뛴다.
+#     **효과는 장외·주말·휴장에 있다.** 보유 종목의 실시간가가 움직이는 시간(미국 04:00–20:00 ET · 한국
+#     08:30–18:00 KST, §2.7)에는 거의 매 폴링마다 값이 바뀌어 예전처럼 다시 만든다 — 장중 비용은 예전과
+#     비슷하다(지문 재기 몫만큼 조금 더). 장중까지 줄이려면 확정 세션까지의 재생을 캐시하고 마지막 행만
+#     다시 계산하는 증분 방식이 필요하다 (아직 없음).
+#   · 수명 상한 — 지문이 같아도 `_BOOK_MAX_AGE` 를 넘기지 않는다. 지문 밖의 입력(분할 이력 12시간 캐시 ·
+#     체결가 이력)이 바뀌어도 그 안에 따라온다. 입력 일부가 **일시적으로** 실패한 장부(체결가 이력 출처
+#     실패 · 분할 이력 모름 · 빈 프레임 · 환산 뒤 프레임 재구성)는 예전처럼 `_BOOK_DEGRADED_MAX_AGE`(60초)만 —
+#     출처가 살아나면 곧 따라간다 (§2.3). 출처가 살아도 안 바뀌는 대체(분할 반영 어긋남 · 겹치는 날 없음 ·
+#     이력 없음)는 보통 수명이다 — 짧게 두면 그 사용자는 폴링마다 다시 만들 뿐 값은 같다.
+#   · 크기 상한 — 개수 `_BOOK_MAX_ENTRIES` 와 어림 바이트 `_BOOK_MAX_BYTES`. 넘으면 가장 오래 안 쓴 사용자부터
+#     버린다 (LRU). 실측(tracemalloc, 5년·10종목 장부 ≈ 4.5MB, 30종목 ≈ 12MB — 일별 종목 튜플·dict 가
+#     대부분)이라 개수만 세면 최악 수 GB 다. 만료된 것은 넣을 때와 (60초에 한 번) 읽을 때 치운다 — 조용한
+#     인스턴스에 탈퇴자 장부가 오래 남지 않게.
+#   · 같은 사용자·시장을 동시에 물으면 하나만 만들고 나머지는 기다린다 (사용자·시장별 락, 보통의 single-flight).
+#     기다린 요청은 자기가 도착한 뒤 **들어온** 장부를 받는다 — 그 빌드가 가격을 읽은 것은 도착 조금 전일 수
+#     있다(빌드 시간만큼, 몇 초). 원장은 지문으로 늘 맞춘다. 가격을 재 본 요청은 같은 가격 지문만 받는다.
 # 값은 엔드포인트가 따로 만들던 것과 같다 — 같은 함수에 같은 입력이다. 읽기 전용으로만 쓴다.
 
-_BOOK_BUCKET_SECONDS = 60
+_BOOK_MAX_AGE = 600
+_BOOK_DEGRADED_MAX_AGE = 60
 _BOOK_MAX_ENTRIES = 256
-_book_cache: dict = {}            # (uid, market, 원장 해시, 분) → _SharedBook
+# 어림 바이트 상한 (`_book_entry_bytes`). 인스턴스 메모리 2GB 중 실사용 약 600MB(2026-12-08 점검) ·
+# 프로세스 2개를 전제로 프로세스당 160MB — 5년·10종목 장부면 약 35명, 1년·5종목이면 수백 명이 남는다.
+# 폴링으로 재사용되는 것은 지금 화면을 열어 둔 사용자뿐이라 그 이상은 이득이 없다.
+_BOOK_MAX_BYTES = 160 * 1024 * 1024
+_BOOK_BYTES_PER_CELL = 320        # 장부 하루 × (프레임 열+1) 당 실측 약 260~280 바이트 → 넉넉히
+_BOOK_SWEEP_EVERY = 60            # 읽기 경로의 만료 정리 간격 (초)
+_book_cache: "OrderedDict[tuple, _BookEntry]" = OrderedDict()   # (uid, market) → _BookEntry (LRU 순)
+_book_bytes = 0                   # _book_cache 의 nbytes 합
+_book_last_sweep = 0.0
 _book_locks: dict = {}            # (uid, market) → Lock
 _book_guard = threading.Lock()
+_book_gen = 0                     # 장부를 넣을 때마다 +1 (시계가 아니라 순번 — Windows 시계는 15ms 단위다)
 
 
 @dataclass
@@ -1881,6 +1931,40 @@ class _SharedBook:
                 self._names = name_map_for(tickers, market) if tickers else {}
             return self._names
 
+    def spinoffs_applied(self) -> dict:
+        """원가 배분을 받은 스핀오프 {티커: [{date, factor}]} — 보유 표의 '스핀오프 반영' 표시
+        (`splits.LedgerView.spinoffs_applied` 와 같은 함수)."""
+        return _splits.spinoffs_applied(self.trades)
+
+
+@dataclass
+class _BookEntry:
+    ledger_fp: str
+    price_fp: "str | None"         # None = 빈 원장 (프레임을 만들지 않았다)
+    sb: _SharedBook
+    built_at: float
+    max_age: float
+    gen: int = 0                   # 넣은 순번 (`_book_gen`) — 기다린 요청이 '내가 도착한 뒤 들어온 것' 을 가린다
+    nbytes: int = 0                # 어림 크기 (`_book_entry_bytes`)
+
+
+def _book_entry_bytes(sb: "_SharedBook") -> int:
+    """장부 묶음의 어림 크기 — 프레임(numpy) + 장부의 일별 파이썬 객체(날짜 × (종목+1) 칸).
+    정확한 값이 아니라 상한을 거는 잣대다 (실측은 위 '크기 상한')."""
+    n = 0
+    df = sb.close_df
+    if df is not None:
+        try:
+            n += int(df.memory_usage(index=True, deep=False).sum())
+        except Exception:
+            n += len(df) * (len(df.columns) + 1) * 8
+    book = sb.book
+    if book is not None:
+        width = len(df.columns) if df is not None else 1
+        n += len(getattr(book, "dates", []) or []) * (width + 1) * _BOOK_BYTES_PER_CELL
+    n += 1024 * (1 + len(sb.trades or []) + len(sb.holdings or {}))   # 원장 사본 · 보유 dict
+    return n
+
 
 def _ledger_fingerprint(holdings: dict, trade_log: list) -> str:
     import hashlib
@@ -1888,6 +1972,25 @@ def _ledger_fingerprint(holdings: dict, trade_log: list) -> str:
     payload = _json.dumps([sorted((str(k), v) for k, v in (holdings or {}).items()), trade_log or []],
                           sort_keys=True, default=str, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _price_fingerprint(df: "pd.DataFrame | None", extended: dict, market: str) -> str:
+    """장부에 들어가는 가격의 지문 — `_priced_frame` 의 열·날짜·값 전부 + 시간외 칸 + 세션 자르기 결과.
+
+    세션 자르기(`portfolio_calculator._trim_to_session` — 장부가 쓰는 같은 함수)는 시계를 본다: 같은
+    프레임이라도 장이 열리면 오늘 행이 들어온다. 자르기는 앞에서부터 남기므로 남는 행 수가 결과를 정한다."""
+    import hashlib
+    from backend.services import portfolio_calculator as _pc
+    h = hashlib.sha256()
+    if df is None or df.empty:
+        h.update(b"empty")
+        return h.hexdigest()
+    # `_trim_to_session` 은 캘린더 판정이 실패하면 스스로 프레임 전체를 돌려준다(예외를 밖으로 내지 않는다)
+    # — 장부도 같은 결과를 보므로 그 행 수가 그대로 지문이다.
+    kept = len(_pc._trim_to_session(df, market))
+    h.update(repr((market, [str(c) for c in df.columns], sorted((extended or {}).items()), kept)).encode())
+    h.update(pd.util.hash_pandas_object(df, index=True).to_numpy().tobytes())
+    return h.hexdigest()
 
 
 def _book_lock(uid: str, market: str) -> threading.Lock:
@@ -1902,41 +2005,96 @@ def _book_lock(uid: str, market: str) -> threading.Lock:
         return lk
 
 
+def _book_pop_locked(key) -> None:
+    """`_book_guard` 안에서만 — 항목 하나를 빼고 바이트 합을 맞춘다."""
+    global _book_bytes
+    e = _book_cache.pop(key, None)
+    if e is not None:
+        _book_bytes -= e.nbytes
+
+
+def _book_sweep_locked(now: float) -> None:
+    """`_book_guard` 안에서만 — 수명이 지난 항목을 전부 뺀다."""
+    global _book_last_sweep
+    _book_last_sweep = now
+    for k in [k for k, e in _book_cache.items() if now - e.built_at >= e.max_age]:
+        _book_pop_locked(k)
+
+
 def _book_forget(uid: str, market: str) -> None:
     """그 사용자·시장의 장부를 버린다 (원장 쓰기 뒤)."""
     with _book_guard:
-        for k in [k for k in _book_cache if k[0] == uid and k[1] == market]:
-            _book_cache.pop(k, None)
+        _book_pop_locked((uid, market))
 
 
 def _book_clear() -> None:
     """전부 버린다 (시험용 — 테스트마다 프레임 대역이 다르다)."""
+    global _book_bytes, _book_last_sweep
     with _book_guard:
         _book_cache.clear()
+        _book_bytes = 0
+        _book_last_sweep = 0.0
+
+
+def _book_peek(uid: str, market: str, ledger_fp: str, now: float) -> "_BookEntry | None":
+    """같은 원장으로 만든, 수명 안의 장부 (없으면 None). 쓰면 LRU 앞으로. 만료 정리도 겸한다
+    (`_BOOK_SWEEP_EVERY` 에 한 번 — 넣기가 없는 조용한 인스턴스에도 묵은 장부가 남지 않게)."""
+    with _book_guard:
+        if now - _book_last_sweep >= _BOOK_SWEEP_EVERY:
+            _book_sweep_locked(now)
+        e = _book_cache.get((uid, market))
+        if e is None or e.ledger_fp != ledger_fp or now - e.built_at >= e.max_age:
+            return None
+        _book_cache.move_to_end((uid, market))
+        return e
+
+
+def _book_put(uid: str, market: str, entry: _BookEntry) -> None:
+    global _book_gen, _book_bytes
+    with _book_guard:
+        _book_gen += 1
+        entry.gen = _book_gen
+        _book_sweep_locked(_time_mod.time())
+        _book_pop_locked((uid, market))
+        _book_cache[(uid, market)] = entry
+        _book_bytes += entry.nbytes
+        # 가장 오래 안 쓴 사용자부터 — 방금 넣은 것은 (혼자 상한을 넘어도) 남긴다.
+        while len(_book_cache) > 1 and (len(_book_cache) > _BOOK_MAX_ENTRIES
+                                        or _book_bytes > _BOOK_MAX_BYTES):
+            _book_pop_locked(next(iter(_book_cache)))
 
 
 def _shared_book(uid: str, market: str, holdings: dict, trade_log: list) -> _SharedBook:
-    """(보유 캐시, 거래 기록) — DB 에서 방금 읽은 원본 — 으로 장부 묶음을 만들거나 같은 분에 만든 것을 준다."""
-    import time as _time
-    key = (uid, market, _ledger_fingerprint(holdings, trade_log), int(_time.time() // _BOOK_BUCKET_SECONDS))
+    """(보유 캐시, 거래 기록) — DB 에서 방금 읽은 원본 — 으로 장부 묶음을 만들거나, 원장과 가격이 같은
+    장부를 다시 준다 (위 '장부 공유')."""
+    t0 = _time_mod.time()
     with _book_guard:
-        hit = _book_cache.get(key)
+        gen0 = _book_gen                             # 이 요청이 도착한 시점의 순번
+    ledger_fp = _ledger_fingerprint(holdings, trade_log)
+    priced = None
+    extended: dict = {}
+    price_fp = None
+    hit = _book_peek(uid, market, ledger_fp, t0)
     if hit is not None:
-        return hit
+        if hit.price_fp is None:
+            return hit.sb                            # 빈 원장 — 가격을 보지 않는다
+        priced = _priced_frame(holdings, trade_log, market, extended_out=extended)
+        price_fp = _price_fingerprint(priced, extended, market)
+        if price_fp == hit.price_fp:
+            return hit.sb
     with _book_lock(uid, market):
-        with _book_guard:
-            hit = _book_cache.get(key)
-        if hit is not None:
-            return hit
-        sb = _build_shared_book(holdings, trade_log, market)
-        with _book_guard:
-            # 지난 분의 장부만 버린다 — 만드는 사이 분이 바뀌었으면 다른 요청이 이미 넣은 다음 분의
-            # 장부(더 새것)를 지우지 않는다.
-            for k in [k for k in _book_cache if k[3] < key[3]]:
-                _book_cache.pop(k, None)
-            if len(_book_cache) >= _BOOK_MAX_ENTRIES:
-                _book_cache.clear()
-            _book_cache[key] = sb
+        e = _book_peek(uid, market, ledger_fp, _time_mod.time())
+        if e is not None and (e.price_fp == price_fp if price_fp is not None else e.gen > gen0):
+            # 기다리는 사이 다른 요청이 만들었다(같은 원장 — `_book_peek` 이 지문으로 가렸다). 가격을 재 본
+            # 요청은 그 가격으로 만든 장부만 받는다. 재지 않은 요청(캐시가 비어 있던 첫 조회)은 자기가 도착한
+            # 뒤에 **들어온** 장부를 받는다 — 그 빌드는 도착 전에 시작했을 수 있다(보통의 single-flight:
+            # 화면이 네 엔드포인트를 동시에 부를 때 한 번만 만든다). 가격이 빌드 시간만큼 이를 수 있다.
+            return e.sb
+        sb, price_fp, max_age = _build_shared_book(holdings, trade_log, market,
+                                                   priced=priced, extended=extended if priced is not None else None)
+        _book_put(uid, market, _BookEntry(ledger_fp=ledger_fp, price_fp=price_fp, sb=sb,
+                                          built_at=_time_mod.time(), max_age=max_age,
+                                          nbytes=_book_entry_bytes(sb)))
         return sb
 
 
@@ -1948,8 +2106,11 @@ def _frame_inputs(holdings, trade_log, market: str) -> tuple:
             tuple(sorted(set(holdings or {}) | set(traded))))
 
 
-def _build_shared_book(holdings: dict, trade_log: list, market: str) -> _SharedBook:
-    """분할 환산 · 장부 프레임 · 장부. 그날 첫 조회의 느린 출처 호출 셋을 **나란히** 돌린다:
+def _build_shared_book(holdings: dict, trade_log: list, market: str,
+                       priced: "pd.DataFrame | None" = None,
+                       extended: "dict | None" = None) -> "tuple[_SharedBook, str | None, float]":
+    """분할 환산 · 장부 프레임 · 장부 → (장부 묶음, 가격 지문, 수명). 그날 첫 조회의 느린 출처 호출 셋을
+    **나란히** 돌린다:
       ① 분할 이력 (`splits.view` — 공용 캐시 12시간)
       ② 체결가 종가 5년치 (`unadjusted_closes` — 공용 캐시, 확정 세션마다 새 키)
       ③ 장부 프레임 (일봉 DB · 실시간가 주입 → ②를 읽어 체결가로)
@@ -1959,12 +2120,17 @@ def _build_shared_book(holdings: dict, trade_log: list, market: str) -> _SharedB
     열 = 보유 ∪ 거래 종목 + 지수, 기간 = 첫 거래일). 분할 환산은 수량·단가만 바꾸고 날짜·종목은 그대로이며,
     `splits.view` 가 바로잡는 보유 종목도 거래 기록에 있는 종목이다 — 환산 전 원장으로 만든 프레임이
     환산 뒤 원장으로 만든 프레임과 같다. ②는 공용 캐시를 미리 채우기만 한다(③의 `_traded_basis` 가 같은
-    키를 읽는다). 실패는 ③이 다시 받으며 원래 규칙대로 알린다 — 여기서는 경고만."""
+    키를 읽는다). 실패는 ③이 다시 받으며 원래 규칙대로 알린다 — 여기서는 경고만.
+
+    `priced`·`extended` — 호출자가 지문을 재느라 방금 만든 ③의 앞 절반(`_priced_frame`)과 그 시간외 칸.
+    주면 그 프레임으로 만든다 (지문과 장부가 같은 값을 본다). 가격 지문은 체결가로 바꾸기 **전** 프레임으로
+    잰다 — 다음 요청도 같은 단계의 프레임과 비교한다."""
     from concurrent.futures import ThreadPoolExecutor
     from backend.services.market_data import traded_close_eligible
     if not holdings and not trade_log:
         sv = _splits.view(holdings, market, trade_log=trade_log)
-        return _SharedBook(holdings=sv.holdings, trades=sv.trades, split_unavailable=sv.unavailable)
+        sb = _SharedBook(holdings=sv.holdings, trades=sv.trades, split_unavailable=sv.unavailable)
+        return sb, None, (_BOOK_DEGRADED_MAX_AGE if sv.unavailable else _BOOK_MAX_AGE)
     traded = _traded_tickers(trade_log)
     raw_cands = [t for t in sorted(set(holdings or {}) | set(traded)) if traded_close_eligible(t)]
 
@@ -1979,21 +2145,35 @@ def _build_shared_book(holdings: dict, trade_log: list, market: str) -> _SharedB
         f_split = pool.submit(_splits.view, holdings, market, trade_log=trade_log)
         if raw_cands:
             pool.submit(_warm_raw)
-        extended: dict = {}
+        if priced is None:
+            extended = {}
+            priced = _priced_frame(holdings, trade_log, market, extended_out=extended)
+        extended = dict(extended or {})
+        price_fp = _price_fingerprint(priced, extended, market)
         basis: dict = {}
-        close_df = _ledger_frame(holdings, trade_log, market, extended_out=extended, basis_out=basis)
+        reasons: dict = {}
+        close_df = _ledger_frame(holdings, trade_log, market, basis_out=basis, priced=priced,
+                                 reasons_out=reasons)
         sv = f_split.result()
     finally:
         pool.shutdown(wait=False)
-    if _frame_inputs(holdings, trade_log, market) != _frame_inputs(sv.holdings, sv.trades, market):
+    rebuilt = _frame_inputs(holdings, trade_log, market) != _frame_inputs(sv.holdings, sv.trades, market)
+    if rebuilt:
         # 위 근거가 깨지는 원장(보유 캐시 키와 거래 종목이 어긋난 옛 계정 등)은 환산 뒤 원장으로 다시
         # 만든다 — 값은 언제나 예전(환산 → 프레임) 순서와 같아야 한다. 출처는 공용 캐시라 두 번째는 싸다.
+        # 가격 지문은 환산 전 프레임의 것이라 이 장부를 다 덮지 못한다 — 수명을 짧게 둔다.
         logger.info("장부 프레임: 분할 환산 뒤 종목·기간이 달라 다시 만든다")
-        extended, basis = {}, {}
-        close_df = _ledger_frame(sv.holdings, sv.trades, market, extended_out=extended, basis_out=basis)
+        extended, basis, reasons = {}, {}, {}
+        close_df = _ledger_frame(sv.holdings, sv.trades, market, extended_out=extended, basis_out=basis,
+                                 reasons_out=reasons)
     book = _book(close_df, sv.trades, market) if not close_df.empty else None
-    return _SharedBook(holdings=sv.holdings, trades=sv.trades, split_unavailable=sv.unavailable,
-                       close_df=close_df, book=book, basis=basis, extended=extended)
+    sb = _SharedBook(holdings=sv.holdings, trades=sv.trades, split_unavailable=sv.unavailable,
+                     close_df=close_df, book=book, basis=basis, extended=extended)
+    # 일시 실패만 짧게 (위 '장부 공유' 의 수명 상한). split_mismatch·no_overlap·empty 는 출처가 살아도
+    # 그대로라 짧게 두면 폴링마다 같은 값을 다시 만들 뿐이다.
+    degraded = (rebuilt or close_df.empty or bool(sv.unavailable)
+                or any(r == "unavailable" for r in reasons.values()))
+    return sb, price_fp, (_BOOK_DEGRADED_MAX_AGE if degraded else _BOOK_MAX_AGE)
 
 
 @router.get("/metrics")
@@ -2005,8 +2185,28 @@ def get_metrics(_auth: dict = Depends(current_user), market: str = Depends(marke
     `volatility_pct` 보유 종목 일별 수익률로 잰 베타·연율 변동성 · `realized_*` 실현 손익.
     키 목록과 정의는 `portfolio_calculator.calculate_metrics`. 여기서 `price_basis`·`adjusted_tickers`
     (1W·1M·베타·변동성의 가격 단위, `_ledger_frame`)를 덧붙인다.
+
+    `prices_can_move` — 보유 종목이나 그 시장 기준 지수 중 **지금 가격이 움직일 수 있는** 것이 있는가
+    (`market_calendar.price_can_move`, 티커별 게이트 §2.7 — 미국 04:00–20:00 ET · 한국 08:30–18:00 KST
+    평일 · 24시간 자산은 늘). 화면이 이것으로 주기 조회 간격을 고른다 (false 면 5분). AI 피드백의
+    `metrics_snapshot` 도 화면의 /metrics 와 같아야 해서(그 계약의 시험이 있다) `portfolio_metrics` 가 붙인다 —
+    프롬프트는 정해진 키만 읽으므로 이 값은 프롬프트에 들어가지 않는다.
     """
     return portfolio_metrics(_auth["uid"], market)
+
+
+def _prices_can_move(holdings, market: str) -> bool:
+    """`/metrics` 의 `prices_can_move` (위 docstring). 판정이 예외면 true — 화면이 예전처럼 60초로 조회한다
+    (덜 묵는 쪽이다). 그 사실은 로그로 남긴다."""
+    try:
+        from backend.services.market_calendar import price_can_move
+        from backend.services.markets import benchmark_for
+        tickers = [t for t in (holdings or {}) if t and t != "CASH"] + [benchmark_for(market)]
+        return any(price_can_move(t) for t in tickers)
+    except Exception:
+        logger.warning("가격 변동 가능 판정 실패 — prices_can_move=true 로 낸다 (화면은 60초 조회)",
+                       exc_info=True)
+        return True
 
 
 def portfolio_metrics(uid: str, market: str) -> dict:
@@ -2016,7 +2216,7 @@ def portfolio_metrics(uid: str, market: str) -> dict:
     가격 데이터가 없으면 HTTPException(400) — 호출자가 그 뜻을 정한다.
     """
     # 분할 전 거래는 지금 단위로 (운영자 결정 2026-12-04, `splits.view`) — 보유·원장 둘 다.
-    # 장부는 /equity-curve · /period-returns 와 나눠 쓴다 (`_shared_book`).
+    # 장부는 /equity-curve · /period-returns · /holdings-detail 과 나눠 쓴다 (`_shared_book`).
     sb = _shared_book(uid, market, *get_ledger(uid, market=market))
     holdings, trade_log = sb.holdings, sb.trades
     if not holdings and not trade_log:
@@ -2025,7 +2225,7 @@ def portfolio_metrics(uid: str, market: str) -> dict:
         # 이 분기만 안 따라왔다. 빈 프레임을 넘기는 것이 요점이다 (가격 조회가 가장 비싸다).
         # `trade_log` 는 `[]` 다 — `None` 은 "호출자가 안 알려줬다" 라는 다른 뜻이다.
         metrics = calculate_metrics({}, pd.DataFrame(), live={}, market=market, trade_log=[])
-        return {**metrics, "is_empty": True}
+        return {**metrics, "is_empty": True, "prices_can_move": _prices_can_move({}, market)}
     basis = dict(sb.basis)
     close_df = sb.close_df
     if close_df.empty:
@@ -2066,6 +2266,8 @@ def portfolio_metrics(uid: str, market: str) -> dict:
     metrics.update(basis)
     # 분할 이력을 몰라 환산 없이 계산한 종목 (§2.3 — '분할 없음' 으로 위장하지 않는다)
     metrics["split_unavailable"] = list(sb.split_unavailable)
+    # 화면의 주기 조회 간격 (`get_metrics` docstring)
+    metrics["prices_can_move"] = _prices_can_move(holdings, market)
     return metrics
 
 
@@ -2185,17 +2387,30 @@ def get_period_returns(
 def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: str = Depends(market_param)):
     """보유 종목 표. 비중은 **종목만으로** 100% 다 (현금 칸 없음, 2026-12-03)."""
     uid = _auth["uid"]
-    # 보유와 거래 기록을 한 커넥션으로 읽는다 — 거래 기록은 아래 기간 계산에 늘 쓴다.
+    # 보유와 거래 기록을 한 커넥션으로 읽는다. 분할 환산(`splits.view`)과 채움용 종가 프레임은
+    # /metrics 와 **같은 장부**(`_shared_book`)에서 받는다 — 60초 폴링마다 따로 만들지 않고, 두 표의
+    # 가격 채움이 같은 프레임이다 (2026-12-08).
     holdings, _log = get_ledger(uid, market=market)
     if not holdings:
         return []
-    # 분할 뒤의 캐시는 지금 단위로 (`splits.view`). 거래 기록은 분할 이력이 있을 때만 넘긴다
-    # (`load_trade_log` — 예전과 같은 규칙).
-
-    def _load_log():
-        return _log
-    _sv = _splits.view(holdings, market, load_trade_log=_load_log)
-    holdings = _sv.holdings
+    try:
+        sb = _shared_book(uid, market, holdings, _log)
+        holdings, close_df, _spin = sb.holdings, sb.close_df, sb.spinoffs_applied()
+    except DBBusy:
+        raise
+    except Exception:
+        # 장부(체결가 5년치 · 원장 재생)가 실패해도 보유 표는 그 둘이 필요 없다 — 예전의 가벼운 경로
+        # (분할 환산 + 채움용 종가 프레임)로 따로 그린다. 같은 함수에 같은 입력이라 값은 같다. /metrics 는
+        # 같은 장부라 그쪽이 실패를 낸다 (§2.3 — 여기서는 경고를 남기고 표만 살린다).
+        logger.warning("보유 표: 공유 장부 실패 — 분할 환산 + 종가 프레임으로 따로 그린다 (uid=%s, %s)",
+                       uid, market, exc_info=True)
+        _sv = _splits.view(holdings, market, load_trade_log=lambda: _log)
+        holdings = _sv.holdings
+        close_df = _portfolio_close_df(holdings, period=_period_covering_first_trade(_log), ttl=300,
+                                       market=market)
+        _spin = _sv.spinoffs_applied()
+    if not holdings:
+        return []
     tickers = list(holdings)
     # fill=False: 실제 관측치만 담은 희소 프레임.
     # ffill 된 프레임을 쓰면 유령 행이 '마지막 종가'로 잡혀 변동률이 0%가 된다.
@@ -2215,8 +2430,10 @@ def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: st
     # 안 넘기면 그 종목이 가격 ₩0 행으로 표시되고, 표 합계가 보유 평가액과
     # 어긋난다 (실측 차이 1,500,000). 채운 행은 마지막 확정 종가를 쓰고
     # chg_pct·as_of 는 null 로 둔다 — 0.0 을 넣으면 '보합' 이 된다.
-    _period = _period_covering_first_trade(_load_log())
-    close_df = _portfolio_close_df(holdings, period=_period, ttl=300, market=market)
+    # 장부 프레임이다 (`/metrics` 의 보유 평가액 채움과 같은 프레임). 종목 열은 체결가 단위지만 채움은
+    # 마지막 관측치만 읽고, 마지막 행은 바꾸지 않는다 (`holdings_returns.to_traded_prices`) — 값은 같다.
+    if close_df is None:
+        close_df = pd.DataFrame()
 
     rows = get_holdings_detail(holdings, raw_df, live=live, fallback_df=close_df)
 
@@ -2245,7 +2462,6 @@ def get_holdings_detail_endpoint(_auth: dict = Depends(current_user), market: st
         r["extended_hours"] = bool(r.get("is_live")) and t in ext_hours
     # 스핀오프 원가 배분을 받은 보유 — 화면의 '스핀오프 반영' 표시 (`services/splits` docstring '스핀오프').
     # 없는 행에는 키를 넣지 않는다.
-    _spin = _sv.spinoffs_applied()
     for r in rows:
         if _spin.get(r.get("ticker")):
             r["spinoffs"] = _spin[r["ticker"]]

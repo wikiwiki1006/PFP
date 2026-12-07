@@ -216,6 +216,8 @@ def test_holdings_detail_sends_unrounded_avg_cost(monkeypatch):
                         lambda uid, market="US": (prt.get_holdings(uid, market), prt.get_trade_log(uid, market)))
     monkeypatch.setattr(prt, "_period_covering_first_trade", lambda log: "1y")
     monkeypatch.setattr(prt, "_portfolio_close_df", lambda *a, **k: pd.DataFrame())
+    # 보유 표는 /metrics 와 같은 장부를 쓴다 (`_shared_book`, 2026-12-08) — 장부의 체결가 이력도 대역으로
+    monkeypatch.setattr(prt, "unadjusted_closes", lambda tickers: {})
     monkeypatch.setattr(prt, "get_holdings_detail", lambda h, df, live=None, fallback_df=None: [
         {"ticker": "NVDA", "avg_cost": round(180.255, 2), "is_live": False},
         {"ticker": "CASH", "avg_cost": 1.0},

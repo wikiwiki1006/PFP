@@ -342,9 +342,10 @@ def _no_kr_etf_listing_fetch_by_default(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _fresh_shared_book():
-    """포트폴리오 장부 공유 캐시(`routers/portfolio._shared_book`, 프로세스 메모리 · 분 단위)를 테스트마다
-    비운다 — 키가 (사용자, 시장, 원장 내용, 분)이라 같은 대역 원장에 다른 가격 대역을 쓰는 뒤 테스트가
-    앞 테스트의 장부를 받는다. 라우터를 import 하지 않은 테스트는 건드리지 않는다."""
+    """포트폴리오 장부 공유 캐시(`routers/portfolio._shared_book`, 프로세스 메모리)를 테스트마다 비운다 —
+    (사용자, 시장) 마다 원장 지문 + 가격 지문이 같으면 다시 쓰므로(최대 10분), 같은 대역 원장·가격에 다른
+    대역(분할 이력·체결가 등 지문 밖 입력)을 쓰는 뒤 테스트가 앞 테스트의 장부를 받는다. 라우터를 import 하지
+    않은 테스트는 건드리지 않는다."""
     import sys
     prt = sys.modules.get("backend.routers.portfolio")
     if prt is not None:
