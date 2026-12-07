@@ -222,10 +222,50 @@ def _pool_keep_idle(minconn: int, maxconn: int) -> int:
 # Cloud Run 은 cpu=2 라 파이썬 스레드가 실제로 동시에 DB 를 기다리는 수는 그 정도에서 막힌다.
 # 상한(maxconn 80)은 그대로다 — 열어 두는 수만 바꾼다. 유휴 커넥션은 Neon pooler(PgBouncer 트랜잭션
 # 모드) 쪽 클라이언트 연결이라 서버 연결을 붙잡지 않는다. 인스턴스 5 × 8 = 40 은 pooler 한도에 비해 작다.
+# 이 수는 **워커마다**다 — 요청 하나의 펼침 폭은 그 요청을 받은 프로세스 안의 일이라 워커 수로 나누지
+# 않는다. 워커 2개(WEB_CONCURRENCY=2)면 5 × 2 × 8 = 80 (pooler 클라이언트 연결 한도 10000 에 비해 작다).
 # 기동 때는 여전히 minconn(2)만 연다 — 나머지는 쓰일 때 열리고, 반납 뒤에 남는다 (기동 지연 없음).
 # 바꾸려면 Secret/환경변수 `DB_POOL_KEEP_IDLE`. 오래 쉰 유휴 커넥션이 죽어 있으면 get_conn 이 그것만
 # 버리고 다음 것을 쓴다 (아래 '죽은 유휴 커넥션').
 _DEFAULT_KEEP_IDLE = 8
+
+# 인스턴스당 커넥션 상한의 기본값. 워커가 여럿이면 이 합계를 나눠 갖는다 (`default_pool_max`).
+_DEFAULT_POOL_MAX_PER_INSTANCE = 80
+
+
+def web_workers(env: "Optional[Any]" = None) -> int:
+    """이 컨테이너의 uvicorn 워커(프로세스) 수 — `WEB_CONCURRENCY` (Dockerfile 이 정하고 uvicorn 도
+    같은 변수로 `--workers` 를 정한다). 없거나 잘못된 값이면 1.
+
+    인스턴스 단위로 정해 둔 한도(커넥션 상한 등)를 워커 수로 나누는 데 쓴다 — 프로세스가 둘이 되면
+    프로세스마다 갖는 한도도 두 벌이 되어 인스턴스 합계가 두 배가 된다 (2026-12-08).
+    `services/fmp._workers` 가 같은 규칙을 따로 갖고 있다 (fmp 가 db 를 import 하지 않게).
+    """
+    raw = ((env if env is not None else os.environ).get("WEB_CONCURRENCY") or "").strip()
+    if not raw:
+        return 1
+    try:
+        n = int(raw)
+    except ValueError:
+        logger.warning("WEB_CONCURRENCY=%r 는 정수가 아니다 — 워커 1개로 보고 한도를 나누지 않는다", raw)
+        return 1
+    return max(1, n)
+
+
+def default_pool_max(env: "Optional[Any]" = None) -> int:
+    """이 프로세스의 커넥션 상한. `DB_POOL_MAX` 는 **인스턴스 합계**(기본 80)이고 워커 수로 나눈다.
+
+    워커 1개일 때는 예전과 같다(80). 워커 2개면 40씩 — 인스턴스 합계는 그대로 80 이다.
+    내림으로 나누므로 합계가 늘지 않는다. 하한 4 (요청 하나가 커넥션을 여럿 펼치는 경로가 있다).
+    """
+    e = env if env is not None else os.environ
+    raw = (e.get("DB_POOL_MAX") or "").strip()
+    try:
+        total = int(raw) if raw else _DEFAULT_POOL_MAX_PER_INSTANCE
+    except ValueError:
+        logger.warning("DB_POOL_MAX=%r 는 정수가 아니다 — 기본 %d 을 쓴다", raw, _DEFAULT_POOL_MAX_PER_INSTANCE)
+        total = _DEFAULT_POOL_MAX_PER_INSTANCE
+    return max(4, total // web_workers(e))
 
 
 def init_pool(minconn: int = 2, maxconn: Optional[int] = None) -> bool:
@@ -249,10 +289,15 @@ def init_pool(minconn: int = 2, maxconn: Optional[int] = None) -> bool:
     조회 스레드·수집기)이 얼마나 되는지 잰 적이 없어서, 줄였을 때 고갈이 나는지
     모른다. 줄이려면 `pg_stat_activity` 로 인스턴스당 동시 커넥션을 먼저 잰다 —
     그 전까지 80 은 "근거 있는 값" 이 아니라 "여유" 다.
+
+    **80 은 인스턴스 합계다 (2026-12-08).** 워커가 여럿이면(`WEB_CONCURRENCY`) 프로세스마다 풀이
+    따로 생기므로 나눠 갖는다 — 워커 2개면 40씩 (`default_pool_max`). Cloud Run 의 인스턴스당 동시
+    요청(40)도 두 워커가 나눠 받으니 프로세스당 요청 대비 비율은 그대로다. 한쪽 워커로 요청이 몰려도
+    요청 1건당 1커넥션까지는 있다 — 넘으면 PoolExhausted(503)로 드러난다.
     """
     global _pool
     if maxconn is None:
-        maxconn = max(4, int(os.getenv("DB_POOL_MAX", "80")))
+        maxconn = default_pool_max()
     if not _PSYCOPG2_OK:
         logger.warning("psycopg2 미설치 → 파일 폴백 모드")
         return False

@@ -44,10 +44,32 @@ logger = logging.getLogger(__name__)
 
 BASE_URL = "https://financialmodelingprep.com/stable/"
 
-# 프로세스당 한도. Starter 는 분당 300회지만 인스턴스 여럿이 키를 나눠 쓰고,
+# 인스턴스당 한도. Starter 는 분당 300회지만 인스턴스 여럿이 키를 나눠 쓰고,
 # 짧은 버스트에도 429 가 나므로 여유를 둔다. 환경변수로 조절한다.
-_PER_MINUTE = max(1, int(os.getenv("FMP_MAX_PER_MINUTE", "200")))
-_PER_SECOND = max(1, int(os.getenv("FMP_MAX_PER_SECOND", "5")))
+#
+# 환경변수 값(기본 분당 200 · 초당 5)은 **인스턴스 합계**다 (2026-12-08). 토큰 버킷은 프로세스 안에만
+# 있으므로 uvicorn 워커가 여럿이면(`WEB_CONCURRENCY`) 워커 수로 나눈다 — 안 나누면 워커 2개인
+# 인스턴스 하나가 분당 400 을 보내 계정 한도 300 을 혼자 넘을 수 있다. 내림으로 나누어 합계가 늘지
+# 않게 한다 (워커 2개: 분당 100 · 초당 2 씩, 인스턴스 합계 200 · 4). 워커 1개면 예전과 같다.
+def _workers(env: Any = None) -> int:
+    """uvicorn 워커 수 (`WEB_CONCURRENCY`, 없거나 잘못되면 1). `backend.db.web_workers` 와 같은 규칙."""
+    raw = ((env if env is not None else os.environ).get("WEB_CONCURRENCY") or "").strip()
+    try:
+        return max(1, int(raw)) if raw else 1
+    except ValueError:
+        return 1
+
+
+def _rate_limits(env: Any = None) -> "tuple[int, int]":
+    """(초당, 분당) — 이 프로세스의 몫. `FMP_MAX_PER_SECOND`·`FMP_MAX_PER_MINUTE` 는 인스턴스 합계."""
+    e = env if env is not None else os.environ
+    w = _workers(e)
+    per_minute = max(1, int(e.get("FMP_MAX_PER_MINUTE") or "200") // w)
+    per_second = max(1, int(e.get("FMP_MAX_PER_SECOND") or "5") // w)
+    return per_second, per_minute
+
+
+_PER_SECOND, _PER_MINUTE = _rate_limits()
 _TIMEOUT = float(os.getenv("FMP_TIMEOUT_SECONDS", "20"))
 _MAX_RETRIES_429 = 4
 
@@ -108,7 +130,8 @@ def enabled() -> bool:
 def log_status() -> None:
     """기동 시 한 번 — 키가 없으면 미국 시세가 yfinance 로 돈다는 사실을 남긴다."""
     if enabled():
-        logger.info("FMP 사용 (분당 %d · 초당 %d 로 조절)", _PER_MINUTE, _PER_SECOND)
+        logger.info("FMP 사용 (이 워커 분당 %d · 초당 %d 로 조절, 워커 %d개가 인스턴스 한도를 나눔)",
+                    _PER_MINUTE, _PER_SECOND, _workers())
     else:
         logger.warning("FMP_API_KEY 없음 — 미국 시세·재무도 yfinance 로 받는다 "
                        "(운영이라면 Secret Manager 의 FMP_API_KEY 를 확인하라)")
