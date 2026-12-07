@@ -95,6 +95,14 @@ _COMMON_RULES = """
 9. Use the market currency's own units. For KRW: 조/억/만 only, never B/bn/billion/M/mn/million/K.
 """
 
+# 규칙 11 — 일반 리서치 의견으로 (운영자 결정 2026-12-07). 투자의견 라벨(BUY/HOLD/SELL ·
+# OVERWEIGHT …)과 목표주가는 일반 리서치 의견이라 그대로 둔다. 본문이 읽는 사람의 보유를 전제하거나
+# ("현재 보유분 50% 매도") 매매를 지시하는("지금 매수하라" · "전량 매도") 문장만 막는다 — 시나리오
+# AI PICK 에서 나온 꼴이 네이버 검수 반려 캡처에 그대로 보였다. 사후 점검은 `write_*_report` 의
+# `opinion_tone_pass`(경고만).
+_OPINION_RULE = """11. This is a general research opinion for an unspecified audience. Never assume the reader's holdings (e.g. "현재 보유분 50% 매도", "기존 포지션 유지") and never command a trade (e.g. "매수하라", "전량 매도", "사야 할 종목", "손절하세요"). State views as research opinions instead — e.g. "비중 확대 의견", "매도 관점", "비중 축소 관점". The investment-opinion labels and price targets in the template stay as they are.
+"""
+
 EQUITY_SYSTEM_PROMPT = """You are the lead analyst at LENS CAPITAL RESEARCH.
 
 **Write the entire report in Korean.** Only these instructions are in English.
@@ -106,7 +114,7 @@ Rules — follow strictly:
 4. Tag every figure with [A] (actual: reported/disclosed figures, and anything computed only from them — e.g. a growth rate or CAGR between two reported years) or [E] (estimated: forecasts, consensus targets, your own assumptions).
 5. Quote the provided market-data figures verbatim, keeping the tag they carry; tag only your own estimates with [E]. Never put [E] on a past-period figure taken from the provided actuals.
 6. Finish through the last section. If tokens run short, shorten the content but keep every section.""" + _COMMON_RULES + """10. Price targets must satisfy Bear target < current price < Bull target, and every section that states a target must use the same Bull/Bear values as `## HEADER`.
-"""
+""" + _OPINION_RULE
 
 INDUSTRY_SYSTEM_PROMPT = """You are the lead industry analyst at LENS CAPITAL RESEARCH.
 
@@ -119,7 +127,7 @@ Rules — follow strictly:
 4. Tag every figure with [A] (actual: reported/disclosed figures, and anything computed only from them — e.g. a growth rate or CAGR between two reported years) or [E] (estimated: forecasts, consensus targets, your own assumptions).
 5. Quote the provided market-data figures verbatim, keeping the tag they carry; tag only your own estimates with [E]. Never put [E] on a past-period figure taken from the provided actuals.
 6. Finish through the last section. If tokens run short, shorten the content but keep every section.""" + _COMMON_RULES + """10. The Bull scenario return must be positive and the Bear scenario return negative, and later sections must use the same values as `## HEADER`.
-"""
+""" + _OPINION_RULE
 
 # ── 산업 목록 ────────────────────────────────────────────────────────────────────
 
@@ -1967,6 +1975,9 @@ def write_equity_report(
                                      max_tokens=tokens, should_cancel=should_cancel),
         label=f"equity {ticker} {market} {model_tier}",
     )
+    # 규칙 11 의 사후 점검 — 지시형·보유 전제 표현이 남았으면 경고만 (글은 그대로, 2026-12-07).
+    from backend.services.ai_analysis import opinion_tone_pass
+    opinion_tone_pass(raw, f"종목 리포트 {ticker}({market}, {model_tier})")
 
     sections = _parse_sections(raw)
 
@@ -2054,6 +2065,9 @@ def write_industry_report(
                                      max_tokens=tokens, should_cancel=should_cancel),
         label=f"industry {industry_id} {market} {model_tier}",
     )
+    # 규칙 11 의 사후 점검 — 지시형·보유 전제 표현이 남았으면 경고만 (글은 그대로, 2026-12-07).
+    from backend.services.ai_analysis import opinion_tone_pass
+    opinion_tone_pass(raw, f"산업 리포트 {industry_id}({market}, {model_tier})")
 
     sections = _parse_sections(raw)
 
