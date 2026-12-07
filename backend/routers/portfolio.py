@@ -1843,11 +1843,21 @@ def _traded_basis(df: pd.DataFrame, holdings: dict, trade_log: list,
     return df, basis
 
 
-def _book(close_df: pd.DataFrame, trade_log: list, market: str):
+def _book_benchmarks(market: str) -> list:
     from backend.services.markets import benchmark_for, period_benchmarks_for
-    benches = list(dict.fromkeys([benchmark_for(market)]
-                                 + [b["symbol"] for b in period_benchmarks_for(market)]))
-    return holdings_returns.build_book(trade_log, close_df, market, benchmarks=benches)
+    return list(dict.fromkeys([benchmark_for(market)]
+                              + [b["symbol"] for b in period_benchmarks_for(market)]))
+
+
+def _book(close_df: pd.DataFrame, trade_log: list, market: str):
+    return holdings_returns.build_book(trade_log, close_df, market, benchmarks=_book_benchmarks(market))
+
+
+def _book_resumed(close_df: pd.DataFrame, trade_log: list, market: str, prefix=None):
+    """`_book` 과 같은 장부 + 이 입력의 체크포인트 (`holdings_returns.resume_book`). `prefix` 는 **같은
+    사용자·같은 시장** 항목의 것만 넘긴다 (`_shared_book`). 맞지 않으면 resume_book 이 처음부터 재생한다."""
+    return holdings_returns.resume_book(prefix, trade_log, close_df, market,
+                                        benchmarks=_book_benchmarks(market))
 
 
 # ── 장부 공유 (2026-12-04 성능 · 2026-12-08 입력 지문) ───────────────────────────
@@ -1869,9 +1879,18 @@ def _book(close_df: pd.DataFrame, trade_log: list, market: str):
 #     프레임을 다시 받는 값은 싸다 — 일봉은 메모리 캐시(300초), 실시간가는 공용 60초 캐시다. 비싼 것(분할
 #     환산 · 체결가 5년치 · 원장 재생)을 건너뛴다.
 #     **효과는 장외·주말·휴장에 있다.** 보유 종목의 실시간가가 움직이는 시간(미국 04:00–20:00 ET · 한국
-#     08:30–18:00 KST, §2.7)에는 거의 매 폴링마다 값이 바뀌어 예전처럼 다시 만든다 — 장중 비용은 예전과
-#     비슷하다(지문 재기 몫만큼 조금 더). 장중까지 줄이려면 확정 세션까지의 재생을 캐시하고 마지막 행만
-#     다시 계산하는 증분 방식이 필요하다 (아직 없음).
+#     08:30–18:00 KST, §2.7)에는 거의 매 폴링마다 값이 바뀌어 프레임은 다시 만든다 — 장부(원장 재생)는
+#     처음부터가 아니라 **증분 재생**한다 (아래).
+#   · 증분 재생 (2026-12-08) — 항목은 장부와 함께 체크포인트(`holdings_returns.BookPrefix`, 마지막 세션 행
+#     바로 앞 행까지 재생한 상태)를 들고 있다. 같은 원장 지문·다른 가격 지문이면(장중 틱 · 장 열림·확정 경계)
+#     프레임을 새로 만들고 `holdings_returns.resume_book` 으로 그 뒤 행만 재생한다. 체크포인트가 맞는지는
+#     resume_book 이 **루프 입력 앞부분의 내용 지문**(분할 환산 뒤 일정 · 체결가 변환·스핀오프 ÷f 뒤 가격 ·
+#     세션 인덱스)으로 다시 잰다 — 과거 거래·과거 가격(배당·분할 교체 · 체결가 이력)·분할·스핀오프가 바뀌면
+#     처음부터 재생한다. 원장 지문이 다르면(다른 인스턴스의 쓰기 포함) 체크포인트를 아예 넘기지 않고,
+#     `_book_forget` 은 항목째(체크포인트 포함) 버린다. 체크포인트는 그 (사용자, 시장) 항목 안에만 있다.
+#     체크포인트의 수명은 장부 재사용 수명과 따로다(`_BOOK_PREFIX_MAX_AGE`) — 내용 지문으로 다시 재므로 오래돼도
+#     틀린 값을 내지 않는다. 60초짜리 일시 실패 장부는 폴링(60초)마다 만료돼 매 틱 처음부터 재생했다(리뷰 재현).
+#     그래도 항목이 남는 기한은 보통 장부 수명을 넘지 않는다 (아래 '수명 상한' 의 정리 주기 그대로).
 #   · 수명 상한 — 지문이 같아도 `_BOOK_MAX_AGE` 를 넘기지 않는다. 지문 밖의 입력(분할 이력 12시간 캐시 ·
 #     체결가 이력)이 바뀌어도 그 안에 따라온다. 입력 일부가 **일시적으로** 실패한 장부(체결가 이력 출처
 #     실패 · 분할 이력 모름 · 빈 프레임 · 환산 뒤 프레임 재구성)는 예전처럼 `_BOOK_DEGRADED_MAX_AGE`(60초)만 —
@@ -1888,12 +1907,16 @@ def _book(close_df: pd.DataFrame, trade_log: list, market: str):
 
 _BOOK_MAX_AGE = 600
 _BOOK_DEGRADED_MAX_AGE = 60
+# 체크포인트를 든 항목을 남기는 기한 — 장부 재사용 수명(`max_age`)이 더 짧아도 이만큼은 체크포인트를 이어 쓴다.
+# 보통 장부 수명과 같게 둔다: 탈퇴자 장부가 메모리에 남는 최대 기한이 그대로다.
+_BOOK_PREFIX_MAX_AGE = _BOOK_MAX_AGE
 _BOOK_MAX_ENTRIES = 256
 # 어림 바이트 상한 (`_book_entry_bytes`). 인스턴스 메모리 2GB 중 실사용 약 600MB(2026-12-08 점검) ·
 # 프로세스 2개를 전제로 프로세스당 160MB — 5년·10종목 장부면 약 35명, 1년·5종목이면 수백 명이 남는다.
 # 폴링으로 재사용되는 것은 지금 화면을 열어 둔 사용자뿐이라 그 이상은 이득이 없다.
 _BOOK_MAX_BYTES = 160 * 1024 * 1024
 _BOOK_BYTES_PER_CELL = 320        # 장부 하루 × (프레임 열+1) 당 실측 약 260~280 바이트 → 넉넉히
+_BOOK_PREFIX_BYTES_PER_DAY = 72   # 체크포인트의 튜플 칸 (배열 9개 × 8바이트) — 안의 객체는 장부와 같이 쓴다
 _BOOK_SWEEP_EVERY = 60            # 읽기 경로의 만료 정리 간격 (초)
 _book_cache: "OrderedDict[tuple, _BookEntry]" = OrderedDict()   # (uid, market) → _BookEntry (LRU 순)
 _book_bytes = 0                   # _book_cache 의 nbytes 합
@@ -1946,11 +1969,14 @@ class _BookEntry:
     max_age: float
     gen: int = 0                   # 넣은 순번 (`_book_gen`) — 기다린 요청이 '내가 도착한 뒤 들어온 것' 을 가린다
     nbytes: int = 0                # 어림 크기 (`_book_entry_bytes`)
+    prefix: object = None          # 증분 재생 체크포인트 (`holdings_returns.BookPrefix`) — 이 사용자·시장 것만
 
 
 def _book_entry_bytes(sb: "_SharedBook") -> int:
     """장부 묶음의 어림 크기 — 프레임(numpy) + 장부의 일별 파이썬 객체(날짜 × (종목+1) 칸).
-    정확한 값이 아니라 상한을 거는 잣대다 (실측은 위 '크기 상한')."""
+    정확한 값이 아니라 상한을 거는 잣대다 (실측은 위 '크기 상한'). 항목의 증분 재생 체크포인트는 일별 값·
+    표식을 장부와 **같은 객체**로 가리키고 튜플 칸(하루 9개 × 8바이트)만 더 쓴다 — 그만큼(`_BOOK_PREFIX_BYTES_PER_DAY`)
+    을 날짜 수에 곱해 더한다."""
     n = 0
     df = sb.close_df
     if df is not None:
@@ -1961,7 +1987,8 @@ def _book_entry_bytes(sb: "_SharedBook") -> int:
     book = sb.book
     if book is not None:
         width = len(df.columns) if df is not None else 1
-        n += len(getattr(book, "dates", []) or []) * (width + 1) * _BOOK_BYTES_PER_CELL
+        days = len(getattr(book, "dates", []) or [])
+        n += days * ((width + 1) * _BOOK_BYTES_PER_CELL + _BOOK_PREFIX_BYTES_PER_DAY)
     n += 1024 * (1 + len(sb.trades or []) + len(sb.holdings or {}))   # 원장 사본 · 보유 dict
     return n
 
@@ -2013,11 +2040,17 @@ def _book_pop_locked(key) -> None:
         _book_bytes -= e.nbytes
 
 
+def _book_entry_alive(e: _BookEntry, now: float) -> bool:
+    """항목을 남길지 — 장부 재사용 수명(`max_age`) 또는, 체크포인트가 있으면 `_BOOK_PREFIX_MAX_AGE` 중 긴 쪽."""
+    keep = max(e.max_age, _BOOK_PREFIX_MAX_AGE) if e.prefix is not None else e.max_age
+    return now - e.built_at < keep
+
+
 def _book_sweep_locked(now: float) -> None:
-    """`_book_guard` 안에서만 — 수명이 지난 항목을 전부 뺀다."""
+    """`_book_guard` 안에서만 — 남길 기한(`_book_entry_alive`)이 지난 항목을 전부 뺀다."""
     global _book_last_sweep
     _book_last_sweep = now
-    for k in [k for k, e in _book_cache.items() if now - e.built_at >= e.max_age]:
+    for k in [k for k, e in _book_cache.items() if not _book_entry_alive(e, now)]:
         _book_pop_locked(k)
 
 
@@ -2047,6 +2080,16 @@ def _book_peek(uid: str, market: str, ledger_fp: str, now: float) -> "_BookEntry
             return None
         _book_cache.move_to_end((uid, market))
         return e
+
+
+def _book_checkpoint(uid: str, market: str, ledger_fp: str, now: float):
+    """같은 원장으로 만든 항목의 증분 재생 체크포인트 — 장부 재사용 수명이 지났어도 남길 기한 안이면 준다
+    (위 '증분 재생'). 맞는지는 `holdings_returns.resume_book` 이 내용 지문으로 다시 잰다."""
+    with _book_guard:
+        e = _book_cache.get((uid, market))
+        if e is None or e.ledger_fp != ledger_fp or not _book_entry_alive(e, now):
+            return None
+        return e.prefix
 
 
 def _book_put(uid: str, market: str, entry: _BookEntry) -> None:
@@ -2090,11 +2133,15 @@ def _shared_book(uid: str, market: str, holdings: dict, trade_log: list) -> _Sha
             # 뒤에 **들어온** 장부를 받는다 — 그 빌드는 도착 전에 시작했을 수 있다(보통의 single-flight:
             # 화면이 네 엔드포인트를 동시에 부를 때 한 번만 만든다). 가격이 빌드 시간만큼 이를 수 있다.
             return e.sb
-        sb, price_fp, max_age = _build_shared_book(holdings, trade_log, market,
-                                                   priced=priced, extended=extended if priced is not None else None)
+        # 같은 원장(지문)·같은 사용자·같은 시장 항목의 체크포인트만 넘긴다 — 맞는지는 resume_book 이 다시 잰다.
+        # 장부 재사용 수명이 지난 항목(60초짜리 일시 실패 장부)의 것도 준다 (`_book_checkpoint`).
+        prefix = _book_checkpoint(uid, market, ledger_fp, _time_mod.time())
+        sb, price_fp, max_age, new_prefix = _build_shared_book(
+            holdings, trade_log, market, priced=priced,
+            extended=extended if priced is not None else None, prefix=prefix)
         _book_put(uid, market, _BookEntry(ledger_fp=ledger_fp, price_fp=price_fp, sb=sb,
                                           built_at=_time_mod.time(), max_age=max_age,
-                                          nbytes=_book_entry_bytes(sb)))
+                                          nbytes=_book_entry_bytes(sb), prefix=new_prefix))
         return sb
 
 
@@ -2108,8 +2155,9 @@ def _frame_inputs(holdings, trade_log, market: str) -> tuple:
 
 def _build_shared_book(holdings: dict, trade_log: list, market: str,
                        priced: "pd.DataFrame | None" = None,
-                       extended: "dict | None" = None) -> "tuple[_SharedBook, str | None, float]":
-    """분할 환산 · 장부 프레임 · 장부 → (장부 묶음, 가격 지문, 수명). 그날 첫 조회의 느린 출처 호출 셋을
+                       extended: "dict | None" = None,
+                       prefix=None) -> "tuple[_SharedBook, str | None, float, object]":
+    """분할 환산 · 장부 프레임 · 장부 → (장부 묶음, 가격 지문, 수명, 체크포인트). 그날 첫 조회의 느린 출처 호출 셋을
     **나란히** 돌린다:
       ① 분할 이력 (`splits.view` — 공용 캐시 12시간)
       ② 체결가 종가 5년치 (`unadjusted_closes` — 공용 캐시, 확정 세션마다 새 키)
@@ -2124,13 +2172,16 @@ def _build_shared_book(holdings: dict, trade_log: list, market: str,
 
     `priced`·`extended` — 호출자가 지문을 재느라 방금 만든 ③의 앞 절반(`_priced_frame`)과 그 시간외 칸.
     주면 그 프레임으로 만든다 (지문과 장부가 같은 값을 본다). 가격 지문은 체결가로 바꾸기 **전** 프레임으로
-    잰다 — 다음 요청도 같은 단계의 프레임과 비교한다."""
+    잰다 — 다음 요청도 같은 단계의 프레임과 비교한다.
+
+    `prefix` — 같은 사용자·시장 항목의 증분 재생 체크포인트 (위 '증분 재생'). 장부는 그것으로 이어 가거나
+    (입력 앞부분이 같을 때) 처음부터 재생하고, 어느 쪽이든 이 입력의 새 체크포인트를 돌려준다."""
     from concurrent.futures import ThreadPoolExecutor
     from backend.services.market_data import traded_close_eligible
     if not holdings and not trade_log:
         sv = _splits.view(holdings, market, trade_log=trade_log)
         sb = _SharedBook(holdings=sv.holdings, trades=sv.trades, split_unavailable=sv.unavailable)
-        return sb, None, (_BOOK_DEGRADED_MAX_AGE if sv.unavailable else _BOOK_MAX_AGE)
+        return sb, None, (_BOOK_DEGRADED_MAX_AGE if sv.unavailable else _BOOK_MAX_AGE), None
     traded = _traded_tickers(trade_log)
     raw_cands = [t for t in sorted(set(holdings or {}) | set(traded)) if traded_close_eligible(t)]
 
@@ -2166,14 +2217,17 @@ def _build_shared_book(holdings: dict, trade_log: list, market: str,
         extended, basis, reasons = {}, {}, {}
         close_df = _ledger_frame(sv.holdings, sv.trades, market, extended_out=extended, basis_out=basis,
                                  reasons_out=reasons)
-    book = _book(close_df, sv.trades, market) if not close_df.empty else None
+    book, new_prefix = None, None
+    if not close_df.empty:
+        res = _book_resumed(close_df, sv.trades, market, prefix)
+        book, new_prefix = res.book, res.prefix
     sb = _SharedBook(holdings=sv.holdings, trades=sv.trades, split_unavailable=sv.unavailable,
                      close_df=close_df, book=book, basis=basis, extended=extended)
     # 일시 실패만 짧게 (위 '장부 공유' 의 수명 상한). split_mismatch·no_overlap·empty 는 출처가 살아도
     # 그대로라 짧게 두면 폴링마다 같은 값을 다시 만들 뿐이다.
     degraded = (rebuilt or close_df.empty or bool(sv.unavailable)
                 or any(r == "unavailable" for r in reasons.values()))
-    return sb, price_fp, (_BOOK_DEGRADED_MAX_AGE if degraded else _BOOK_MAX_AGE)
+    return sb, price_fp, (_BOOK_DEGRADED_MAX_AGE if degraded else _BOOK_MAX_AGE), new_prefix
 
 
 @router.get("/metrics")
