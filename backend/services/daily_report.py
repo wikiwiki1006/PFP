@@ -1351,6 +1351,65 @@ def link_cited_news(report: str, catalog: list[tuple[str, str, dict]]) -> str:
     return out
 
 
+# ── 브리핑 프롬프트의 규칙 문장 — 개인 브리핑(`_build_prompt`)과 공용 종목 블록(`_build_why_prompt`)이
+# 같은 문장을 쓴다. 두 곳에 따로 적으면 한쪽만 고쳐지는 사본이 된다.
+
+def _rule_news_time(news_zone: str) -> str:
+    return (f"뉴스 시각은 위 목록의 표기를 시간대({news_zone})까지 그대로 옮기고, 시각을 모르면 날짜만, "
+            "날짜도 모르면 적지 마라.\n")
+
+
+def _rule_dates(date_str: str) -> str:
+    # 날짜: 미국 11-27 세션 브리핑이 웹 수집 블록의 '11월 30일 나스닥 +2.31% 반등' 을 옮겼다
+    # (QA 2026-11-30). 수집은 오늘 하므로 그 뒤 날짜의 등락이 섞여 들어온다.
+    return (f"이 브리핑의 모든 시장 등락(지수·종목의 %·포인트·종가)은 기준 세션 {date_str} 의 것이다. "
+            f"웹 수집 블록에 {date_str} 아닌 날짜의 지수·종목 등락이 있어도 인용하지 말고, 본문에 다른 날짜의 "
+            "시장 등락을 쓰지 마라. 위 자료에 없는 날짜를 만들어 적지 마라.\n")
+
+
+def _rule_sources() -> str:
+    # 출처: 한국 브리핑이 '연합뉴스 계열' · '국내 경제지' 를 출처로 적었다 (QA 2026-11-30).
+    return ("주요 관련 뉴스의 출처는 위 목록에 적힌 매체명을 그대로 옮긴다. 웹 수집 블록에서 인용하면 그 "
+            "블록에 적힌 매체명만 쓰고, 매체명이 없으면 '웹 수집(매체 미상)' 이라고 적어라. "
+            f"{'·'.join(repr(x) for x in _VAGUE_SOURCES)} 처럼 뭉뚱그린 출처를 지어내지 마라.\n")
+
+
+# 링크: 시스템이 번호 표식을 수집한 기사 주소로 바꾼다 (`link_cited_news`). 모델은 주소를 모른다.
+_RULE_MARKERS = (
+    "위 목록의 기사를 인용할 때는 그 기사 앞의 번호 표식(예: [N3])을 따옴표 제목 바로 앞에 그대로 "
+    "붙이고, 제목은 목록의 원문 그대로(번역·요약 없이) 옮겨라. 웹 수집 블록에서 인용하면 그 내용에 "
+    "달린 출처 번호(예: [W2], 블록 끝 '출처 목록' 참고)를 같은 자리에 붙인다. 번호가 없는 기사에는 "
+    "번호를 지어 붙이지 마라. 번호 표식은 따옴표 제목 바로 앞에만 쓰고 본문 문장 안에는 쓰지 "
+    "마라. URL·마크다운 링크는 쓰지 마라 — 링크는 시스템이 번호로 붙인다. 그 종목의 [N] 기사가 "
+    "있으면 '주요 관련 뉴스' 에 그 기사를 먼저 싣고 웹 수집 블록 기사는 그 뒤에 둬라.\n"
+)
+
+# 한국: 네이버 종목 헤드라인([N])은 시각이 확인된 국내 기사이고 주소가 있다. 웹 수집은
+# 영문 요약이다 — 라이브(2026-11-30)에서 모델이 [N] 12건을 두고 웹 요약만 인용했다.
+_RULE_KR_NAVER = (
+    "한국 종목의 '관련 뉴스' 목록([N])은 게시 시각이 확인된 국내 기사다. 섹션 2(Why It Moved)의 "
+    "핵심 원인과 주요 관련 뉴스는 이 목록을 첫 근거로 삼고, 그 종목에 [N] 기사가 있으면 주요 "
+    "관련 뉴스에 반드시 1개 이상 [N] 번호와 원문 제목으로 싣는다. 웹 수집 블록은 [N] 에 없는 "
+    "맥락(수급·정책)을 보탤 때만 쓴다.\n"
+)
+
+# 한국 시장 관점 — 개인 브리핑의 문체 줄과 공용 종목 블록이 같이 쓴다.
+_KR_VIEW = (
+    "**한국 투자자 관점**으로 쓴다. 코스피·코스닥 수급, 원/달러 환율, 외국인·기관 매매,\n"
+    "국내 업황과 정책을 축으로 해석하고, 해외 이슈는 국내 시장에 전이되는 경로로만 다뤄라.\n"
+    "근거는 국내 경제지(한국경제·매일경제·연합인포맥스·이데일리·조선비즈 등)를 우선한다.\n"
+    "금액은 원화(조/억)로 쓰고 달러로 환산하지 마라."
+)
+
+
+def _section2_format(stock_slot: str, news_zone: str) -> str:
+    """섹션 2(Why It Moved)의 종목 블록 형식 — 개인 프롬프트(옛 형식)와 공용 블록 프롬프트가 같이 쓴다."""
+    return (f"### 🚀 [{stock_slot}] ([+X.XX%]) — [핵심 이유 한 줄 요약]\n"
+            "* **핵심 원인:** [구체적 원인 2문장]\n"
+            "* **주요 관련 뉴스:**\n"
+            f"  - [N번호] \"[헤드라인]\" (출처 / MM/DD HH:MM {news_zone})\n")
+
+
 def _build_prompt(holdings: dict, price_data: dict, news: dict,
                   market: str = "US", *, kr_press: str | None = None,
                   web_ctx: str = "", names: dict | None = None) -> str:
@@ -1514,30 +1573,11 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
         "뉴스로 쓰지 말고 섹션 3에서만 다뤄라. "
         "웹 수집 블록에 마감보다 늦게 나온 사건(장 마감 후 공시·다음 날 보도 등)이 "
         "있어도 섹션 2의 원인으로 쓰지 말고 섹션 3에서만 다뤄라.\n"
-        f"뉴스 시각은 위 목록의 표기를 시간대({news_zone})까지 그대로 옮기고, 시각을 모르면 날짜만, 날짜도 모르면 적지 마라.\n"
-        # 날짜: 미국 11-27 세션 브리핑이 웹 수집 블록의 '11월 30일 나스닥 +2.31% 반등' 을 옮겼다
-        # (QA 2026-11-30). 수집은 오늘 하므로 그 뒤 날짜의 등락이 섞여 들어온다.
-        f"이 브리핑의 모든 시장 등락(지수·종목의 %·포인트·종가)은 기준 세션 {date_str} 의 것이다. "
-        f"웹 수집 블록에 {date_str} 아닌 날짜의 지수·종목 등락이 있어도 인용하지 말고, 본문에 다른 날짜의 "
-        "시장 등락을 쓰지 마라. 위 자료에 없는 날짜를 만들어 적지 마라.\n"
-        # 출처: 한국 브리핑이 '연합뉴스 계열' · '국내 경제지' 를 출처로 적었다 (QA 2026-11-30).
-        "주요 관련 뉴스의 출처는 위 목록에 적힌 매체명을 그대로 옮긴다. 웹 수집 블록에서 인용하면 그 "
-        "블록에 적힌 매체명만 쓰고, 매체명이 없으면 '웹 수집(매체 미상)' 이라고 적어라. "
-        f"{'·'.join(repr(x) for x in _VAGUE_SOURCES)} 처럼 뭉뚱그린 출처를 지어내지 마라.\n"
-        # 링크: 시스템이 번호 표식을 수집한 기사 주소로 바꾼다 (`link_cited_news`). 모델은 주소를 모른다.
-        "위 목록의 기사를 인용할 때는 그 기사 앞의 번호 표식(예: [N3])을 따옴표 제목 바로 앞에 그대로 "
-        "붙이고, 제목은 목록의 원문 그대로(번역·요약 없이) 옮겨라. 웹 수집 블록에서 인용하면 그 내용에 "
-        "달린 출처 번호(예: [W2], 블록 끝 '출처 목록' 참고)를 같은 자리에 붙인다. 번호가 없는 기사에는 "
-        "번호를 지어 붙이지 마라. 번호 표식은 따옴표 제목 바로 앞에만 쓰고 본문 문장 안에는 쓰지 "
-        "마라. URL·마크다운 링크는 쓰지 마라 — 링크는 시스템이 번호로 붙인다. 그 종목의 [N] 기사가 "
-        "있으면 '주요 관련 뉴스' 에 그 기사를 먼저 싣고 웹 수집 블록 기사는 그 뒤에 둬라.\n"
-        + (
-            # 한국: 네이버 종목 헤드라인([N])은 시각이 확인된 국내 기사이고 주소가 있다. 웹 수집은
-            # 영문 요약이다 — 라이브(2026-11-30)에서 모델이 [N] 12건을 두고 웹 요약만 인용했다.
-            "한국 종목의 '관련 뉴스' 목록([N])은 게시 시각이 확인된 국내 기사다. 섹션 2(Why It Moved)의 "
-            "핵심 원인과 주요 관련 뉴스는 이 목록을 첫 근거로 삼고, 그 종목에 [N] 기사가 있으면 주요 "
-            "관련 뉴스에 반드시 1개 이상 [N] 번호와 원문 제목으로 싣는다. 웹 수집 블록은 [N] 에 없는 "
-            "맥락(수급·정책)을 보탤 때만 쓴다.\n" if is_kr else "")
+        + _rule_news_time(news_zone)
+        + _rule_dates(date_str)
+        + _rule_sources()
+        + _RULE_MARKERS
+        + (_RULE_KR_NAVER if is_kr else "")
         + REVIEW_TONE_RULE
     )
     # 출력 형식에서 종목을 가리키는 자리. 한국은 종목명 — 코드로 쓴 소제목
@@ -1553,10 +1593,7 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
     style_line = (
         "아래 제공된 데이터로만 작성하라. 검색하거나 기억에 의존하지 마라.\n"
         "아래 형식을 엄격히 따른 데일리 브리프를 한국어로 작성하라.\n"
-        "**한국 투자자 관점**으로 쓴다. 코스피·코스닥 수급, 원/달러 환율, 외국인·기관 매매,\n"
-        "국내 업황과 정책을 축으로 해석하고, 해외 이슈는 국내 시장에 전이되는 경로로만 다뤄라.\n"
-        "근거는 국내 경제지(한국경제·매일경제·연합인포맥스·이데일리·조선비즈 등)를 우선한다.\n"
-        "금액은 원화(조/억)로 쓰고 달러로 환산하지 마라."
+        + _KR_VIEW
         if is_kr else
         "아래 제공된 데이터로만 작성하라. 검색하거나 기억에 의존하지 마라.\n"
         "아래 형식을 엄격히 따른 월가 인텔리전스 스타일 데일리 브리프를 한국어로 작성하라."
@@ -1567,6 +1604,25 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
     # (`_BENCHMARKS["KR"]` 은 KOSPI·KOSDAQ·원/달러). 값 없이 물으면 모델이 채울
     # 곳은 기억뿐이고, 그렇게 채워지는 것도 한국 변동성이 아니라 미국 VIX 다.
     # 목록을 시장별로 다시 적으면 `_BENCHMARKS` 와 어긋나는 사본이 하나 더 생긴다.
+
+    # 섹션 2(Why It Moved). `price_data["__why"]`(생성 경로 `_generate_daily_report` 가 싣는다)가 있으면
+    # 섹션 2 는 모든 사용자가 같이 쓰는 종목 블록으로 시스템이 채운다 (운영자 요청 2026-12-07) — 모델은
+    # 그 자리 표식(WHY_SLOT)만 남기고 섹션 1·3 을 쓴다. 섹션 2 에 실릴 종목 목록은 받는다 (섹션 1 이
+    # 그 목록과 어긋나지 않게). 없으면 옛 형식 — 모델이 섹션 2 까지 쓴다 (운영 경로는 쓰지 않는다).
+    why = price_data.get("__why")
+    if why is None:
+        why_rule = ("절대 변동 3% 이상 종목은 반드시 섹션 2에 포함하고, 원인 분석은 뉴스 + 금융공학적 "
+                    "시각으로 작성하라.\n")
+        section2 = ("## 2. 주요 종목별 등락 원인 분석 (Why It Moved)\n"
+                    "[변동성 종목 각각에 대해 아래 블록 반복. 상승은 🚀, 하락은 📉 이모지 사용.]\n\n"
+                    + _section2_format(stock_slot, news_zone) + "\n---\n\n")
+    else:
+        listed = ", ".join(f"{_lbl(t)}({price_data[t]['chg_pct']:+.2f}%)" for t in why
+                           if t in price_data) or "없음"
+        why_rule = (f"섹션 2(Why It Moved)는 시스템이 종목별 원인 분석으로 채운다 — 직접 쓰지 말고, 출력 형식의 "
+                    f"{WHY_SLOT} 줄을 글자 그대로 그 자리에 둬라. 섹션 2에 실리는 종목: {listed}. "
+                    "섹션 1·3에서 이 종목들의 등락 원인을 다시 풀어 쓰지 마라.\n")
+        section2 = f"{WHY_SLOT}\n\n"
 
     return f"""아래는 {date_str} 기준 포트폴리오 데이터와 관련 뉴스입니다.
 
@@ -1583,8 +1639,7 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
 === 지시사항 ===
 {style_line}
 {name_rule}미사여구 없이 핵심만. 섹션 순서·제목·구분선(---)을 정확히 유지할 것.
-절대 변동 3% 이상 종목은 반드시 섹션 2에 포함하고, 원인 분석은 뉴스 + 금융공학적 시각으로 작성하라.
-{session_rule}
+{why_rule}{session_rule}
 === 출력 형식 ===
 # 📊 ALPHA TERMINAL DAILY BRIEF ({date_str} 정산({tz_label}))
 
@@ -1595,17 +1650,7 @@ def _build_prompt(holdings: dict, price_data: dict, news: dict,
 
 ---
 
-## 2. 주요 종목별 등락 원인 분석 (Why It Moved)
-[변동성 종목 각각에 대해 아래 블록 반복. 상승은 🚀, 하락은 📉 이모지 사용.]
-
-### 🚀 [{stock_slot}] ([+X.XX%]) — [핵심 이유 한 줄 요약]
-* **핵심 원인:** [구체적 원인 2문장]
-* **주요 관련 뉴스:**
-  - [N번호] "[헤드라인]" (출처 / MM/DD HH:MM {news_zone})
-
----
-
-## 3. 오늘 장 시작 전 매크로 및 섹터 헤드업 (Today's Watch Items)
+{section2}## 3. 오늘 장 시작 전 매크로 및 섹터 헤드업 (Today's Watch Items)
 * **[매크로 변수]:** [위 '매크로 지표' 가 보유 종목에 미칠 영향 1문장. 거기 없는 지표는 끌어오지 말 것]
 * **[모니터링 리스크]:** [오늘 실적 발표 또는 경제지표가 있는 종목 경고 1문장]
 * **[검토해 볼 만한 점]:** [현재 모멘텀·수급에서 살펴볼 거리 1문장 — 매매 지시가 아니라 점검할 점으로]
@@ -1681,6 +1726,480 @@ def _web_catalog(registry: list[dict] | None) -> list[tuple[str, str, dict]]:
     return [(r["id"], "", r) for r in (registry or [])]
 
 
+# ── 섹션 2 — 모든 사용자가 같이 쓰는 종목 블록 (운영자 요청 2026-12-07) ──────────────────────
+#
+# "데일리 브리핑도 하루 단위로 종목별로 모든 사용자에게 똑같이 … 두 사용자가 겹치는 종목이 포함되면
+# 해당 종목에 대한 분석과 뉴스 링크는 최초 사용자 때 만들어진 것을 저장해서 다른 사용자에게도 사용해서
+# 똑같이 보여 주도록". 범위는 섹션 2(Why It Moved)의 종목 블록뿐이다 — 섹션 1·3 은 지금처럼 사용자마다
+# 모델이 쓴다 (통합 범위 정정 2026-12-07).
+#
+#   · 키 = (그 종목 **자기 시장**, 그 시장의 확정 세션 = 그 종목 등락의 기준일 `as_of`, 티커).
+#     미국 종목은 16:00 ET(조기 폐장 13:00) 확정 세션, 한국 종목은 16:00 KST 확정 세션 — 사용자
+#     화면 시장·접속 시각과 무관하다. 다음 세션이 확정되면 `as_of` 가 바뀌어 새 블록이다.
+#   · 블록에는 개인 정보가 없다. 블록을 만드는 모델 호출은 **따로** 하고 그 프롬프트에는 종가·등락률·
+#     섹터·뉴스만 싣는다 (`_build_why_prompt` — 보유 수량·평가액·손익·매입가·매매는 넘기지 않는다).
+#   · 처음 그 종목을 다룬 사용자의 브리핑 때 만들어 `common_cache` 에 두고(`shared_cache`, 인스턴스
+#     사이 lease), 같은 키의 다른 사용자는 글자 그대로 쓴다 — 같은 분석, 같은 링크.
+#   · 인용 링크(`link_cited_news`)와 어조 검사(`review_tone_pass`)는 블록을 만들 때 적용하고, 저장된
+#     블록에 그대로 남는다. 개인 부분은 개인 부분의 링크 목록으로 따로 링크한다 — 한 번에 링크하면
+#     개인 목록에 없는 블록의 링크가 글자로 풀린다.
+#   · 실패(모델 예외·형식 어긋남·등락 없음)는 저장하지 않는다 — 짧은 실패 표식(neg)만. 그 종목은 그
+#     사용자의 섹션 2 에 '분석을 만들지 못했다' 로 나가고, 그 브리핑은 재사용 대상이 아니다
+#     (`__why_failed` → routers/reports 의 complete=false).
+
+# 개인 프롬프트의 섹션 2 자리 — 모델이 이 줄을 남기고, 조립(`_assemble_brief`)이 블록으로 바꾼다.
+WHY_SLOT = "[[섹션 2 자리]]"
+
+# 섹션 2 에 싣는 종목 (코드가 정한다 — 예전에는 모델이 '변동성 종목' 을 골랐다):
+#   |전일 대비| ≥ 3% 인 보유 종목 **전부**, 그런 종목이 3개보다 적으면 |등락|이 큰 순으로 3개까지 채운다.
+#   등락을 못 구한 종목(`__missing`)은 넣지 않는다 (섹션 1 에 '데이터 없음' 으로 나간다).
+#   순서: |등락| 큰 순, 같으면 티커 순.
+_WHY_MOVE_PCT = 3.0
+_WHY_MIN_ITEMS = 3
+
+_WHY_PREFIX = "brief_why"          # shared_cache.SHARED_PREFIXES 에 등록돼 있다 (만료 행 정리)
+_WHY_FORMAT = "v1"                 # 블록 형식·규칙을 크게 바꾸면 올린다 (같은 세션의 옛 블록을 버린다)
+# 블록은 그 세션 동안만 새로 읽힌다 — 지난 브리핑은 reports 본문에 통째로 저장돼 다시 열 때 이 캐시를
+# 보지 않는다. 주말·연휴를 건너 같은 세션을 다시 보는 경우만 덮으면 된다.
+_WHY_TTL = 4 * 86400
+_WHY_NEG_TTL = 120                 # 실패 표식 — 사용자 수만큼 모델을 다시 부르지 않게 짧게만
+_WHY_WAIT = 180.0                  # 다른 인스턴스가 만드는 블록을 기다리는 상한 (모델 호출은 30~60초)
+_WHY_BATCH = 6                     # 모델 한 번에 싣는 종목 수 — 길어지면 출력이 잘린다
+_WHY_GATHER_SEC = 0.15             # 같은 브리핑의 키들이 한 번의 모델 호출로 모이기를 기다리는 시간
+_WHY_FAILED_NOTE = "원인 분석을 만들지 못했습니다 — 잠시 뒤 브리핑을 다시 만들면 새로 작성합니다."
+
+# 블록 구분 줄 — `=== 블록: 005930.KS ===`.
+_WHY_DELIM_RE = re.compile(r"^[ \t]*=+[ \t]*블록[ \t]*[:：][ \t]*(?P<t>[^\s=]+)[ \t]*=+[ \t]*$", re.M)
+
+
+def why_it_moved_tickers(price_data: dict) -> list[str]:
+    """섹션 2 에 실을 종목 — 위 규칙 (`_WHY_MOVE_PCT`·`_WHY_MIN_ITEMS`). 결정적이다."""
+    rows = [(t, float(r["chg_pct"])) for t, r in price_data.items()
+            if not t.startswith("__") and isinstance(r, dict) and r.get("chg_pct") is not None]
+    rows.sort(key=lambda x: (-abs(x[1]), x[0]))
+    big = [t for t, c in rows if abs(c) >= _WHY_MOVE_PCT]
+    if len(big) >= _WHY_MIN_ITEMS:
+        return big
+    return [t for t, _ in rows[:_WHY_MIN_ITEMS]]
+
+
+def _stock_market(ticker: str) -> str:
+    """종목 자기 시장 — 세션·시간대와 같은 판정(`market_calendar.uses_kr_session_calendar`)."""
+    from backend.services.market_calendar import uses_kr_session_calendar
+    return "KR" if uses_kr_session_calendar(ticker) else "US"
+
+
+def why_block_key(ticker: str, session: date) -> str:
+    """공용 블록 키 — `brief_why:v1:{종목 시장}:{세션}:{티커}`. 개인 정보는 들어가지 않는다 (§2.2)."""
+    t = str(ticker).upper().strip()
+    return f"{_WHY_PREFIX}:{_WHY_FORMAT}:{_stock_market(t)}:{session.isoformat()}:{t}"
+
+
+def _why_session(ticker: str, row: dict, price_data: dict, market: str) -> date | None:
+    """블록 키의 세션 — 그 종목 등락의 기준일(`as_of`, 자기 시장 확정 세션). 없으면 브리핑 세션을
+    쓰되 브리핑 시장과 종목 시장이 같을 때만 (다른 시장의 세션 날짜를 빌리지 않는다)."""
+    s = _iso_date(row.get("as_of"))
+    if s is not None:
+        return s
+    if _stock_market(ticker) == market:
+        return _iso_date(price_data.get("__session"))
+    return None
+
+
+def _public_row(row: dict) -> dict:
+    """블록 프롬프트에 넘기는 칸 — 모두에게 같은 것만 (종가·등락·섹터·기준일)."""
+    return {k: row.get(k) for k in ("close", "prev", "chg_pct", "sector", "as_of")}
+
+
+def _before_close(news: dict, tickers) -> dict:
+    """블록에는 그 세션 마감 전 기사만 — 마감 뒤 기사는 그 세션 등락의 원인이 아니다."""
+    return {t: [n for n in (news or {}).get(t) or [] if not n.get("_after_close")] for t in tickers}
+
+
+def _movers_query(market: str, movers: list[str], names: dict, date_str: str) -> str:
+    """급등락 종목 원인 웹 수집 질의."""
+    if market == "KR":
+        # 종목 코드(005930.KS)로 물으면 국내 기사가 잘 안 걸린다. 회사명을 쓴다.
+        subjects = ", ".join(names.get(t, t) for t in movers)
+        return (
+            f"{date_str} 한국 증시에서 다음 종목의 주가 급등락 원인: "
+            f"{subjects}. 한국 경제지 기사를 근거로 종목별 핵심 헤드라인과 원인을 "
+            f"2~3줄로 요약. 국내 수급·업황·공시 중심으로."
+        )
+    return (
+        f"다음 주식들의 {date_str} 주가 급등락 원인: "
+        f"{', '.join(movers)}. 각 종목 핵심 뉴스 헤드라인과 원인 2~3줄 요약."
+    )
+
+
+def _build_why_prompt(rows: dict, news: dict, market: str, session: date, *,
+                      kr_press: str | None = None, web_ctx: str = "",
+                      names: dict | None = None) -> str:
+    """공용 종목 블록 프롬프트. `rows` 는 {티커: `_public_row`} — 한 시장·한 세션의 종목들.
+
+    **개인 정보를 싣지 않는다.** 이 프롬프트로 만든 글은 그 종목을 가진 모든 사용자에게 그대로 간다.
+    규칙 문장(뉴스 시각·날짜·출처·인용 번호·한국 [N] 우선·어조)은 개인 프롬프트와 같은 함수를 쓴다.
+    """
+    from backend.services.report_writer import _fmt_price
+    is_kr = market == "KR"
+    cur = "KRW" if is_kr else "USD"
+
+    def _lbl(t: str) -> str:
+        n = (names or {}).get(t)
+        return f"{n}({t})" if n and n != t else t
+
+    order = sorted(rows, key=lambda t: rows[t]["chg_pct"])        # `_news_catalog` 와 같은 순서
+    lines = []
+    for t in order:
+        r = rows[t]
+        close = _fmt_price(r["close"], cur) if r.get("close") is not None else "정보 없음"
+        lines.append(f"  {_lbl(t)}: 종가 {close}  전일대비 {r['chg_pct']:+.2f}%  "
+                     f"섹터 {r.get('sector') or '정보 없음'}")
+
+    sub = _before_close(news, order)
+    nid_of = {id(n): nid for nid, _t, n in _news_catalog(sub, rows)}
+    news_text = ""
+    for t in order:
+        if sub.get(t):
+            news_text += f"\n[{_lbl(t)} 관련 뉴스]\n"
+            for n in sub[t]:
+                news_text += f"  - [{nid_of[id(n)]}] \"{n['title']}\" ({n['publisher']}, {n['time']})\n"
+
+    date_str = session_label(session)
+    close_label = _session_close_label("MACRO", session, market)
+    news_zone = "KST" if is_kr else "ET"
+    stock_slot = "종목명" if is_kr else "Ticker"
+    rules = (
+        f"'관련 뉴스' 목록은 기준 세션({date_str}) 마감({close_label}) 전에 나온 기사다. 웹 수집 블록에 "
+        "마감보다 늦게 나온 사건(장 마감 후 공시·다음 날 보도 등)이 있어도 그 세션 등락의 원인으로 쓰지 마라.\n"
+        + _rule_news_time(news_zone)
+        + _rule_dates(date_str)
+        + _rule_sources()
+        + _RULE_MARKERS
+        + (_RULE_KR_NAVER if is_kr else "")
+        + REVIEW_TONE_RULE
+    )
+    privacy = ("이 글은 이 종목을 가진 여러 사용자의 브리핑에 글자 그대로 실리는 공용 종목 분석이다. 특정 "
+               "사용자의 보유 수량·평가액·손익·매입가·매매는 자료에 없으니 지어내지 말고, '보유'·'포트폴리오'·"
+               "'비중'·'계좌' 같은 개인 관점의 말을 쓰지 마라. 종목 자체의 등락과 그 원인만 쓴다.\n")
+    style = ("아래 제공된 데이터로만 작성하라. 검색하거나 기억에 의존하지 마라.\n"
+             "아래 형식을 엄격히 따라 종목별 전일 등락 원인 분석을 한국어로 작성하라.\n"
+             + (_KR_VIEW + "\n" if is_kr else ""))
+    name_rule = ("종목은 위 목록의 종목명(괄호 앞 이름)으로 쓴다. 소제목·요약·본문에 "
+                 "숫자 종목 코드만 적지 마라.\n" if is_kr else "")
+    first = order[0] if order else "티커"
+    return f"""아래는 {date_str} {'한국' if is_kr else '미국'} 정규장 마감({close_label}) 기준 종목별 등락과 관련 뉴스입니다.
+
+=== 종목 등락 ===
+{chr(10).join(lines)}
+
+=== 관련 뉴스 ===
+{_news_section(news_text, kr_press, web_ctx, market)}
+
+=== 지시사항 ===
+{style}{name_rule}{privacy}미사여구 없이 핵심만. 원인 분석은 뉴스 + 금융공학적 시각으로 작성하라.
+{rules}
+=== 출력 형식 ===
+위 '종목 등락' 의 종목마다 아래 블록을 그 순서대로 하나씩, 빠짐없이 쓴다. 각 블록의 첫 줄은 구분 줄
+`=== 블록: 티커 ===` 이다 — 티커는 목록 괄호 안의 코드를 그대로 쓴다. 구분 줄 밖의 머리말·맺음말·
+구분선(---)은 쓰지 마라. 상승은 🚀, 하락은 📉 이모지를 쓴다.
+
+=== 블록: {first} ===
+{_section2_format(stock_slot, news_zone)}"""
+
+
+def _why_system(market: str) -> str:
+    return (("당신은 한국 증권사 리서치센터의 종목 애널리스트입니다. 코스피·코스닥 수급, 원/달러 환율, "
+             "외국인·기관 매매, 국내 업황과 정책을 축으로 해석합니다. 금액은 원화(조/억)로 씁니다. "
+             if market == "KR" else
+             "당신은 월가 리서치의 종목 애널리스트입니다. ")
+            + "지정된 구분 줄과 마크다운 형식을 정확히 따르고, 미사여구 없이 핵심 수치와 원인만 기술하세요. "
+              "종목 블록마다 5~8줄로 간결하게 작성하세요.")
+
+
+def _call_brief_model(api_key: str, prompt: str, *, system: str | None = None,
+                      max_tokens: int = 4000, tools: list | None = None) -> str:
+    """공용 블록 생성의 모델 호출 (시험 이음매). 본문 글자만 돌려준다.
+
+    출력이 길이 한도로 잘렸으면 마지막 블록은 잘렸을 수 있다 — 그 블록을 버린다(저장하지 않는다)."""
+    from anthropic import Anthropic
+    client = Anthropic(api_key=api_key)
+    kw: dict = {"model": BRIEF_MODEL, "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": prompt}]}
+    if system:
+        kw["system"] = system
+    if tools:
+        kw["tools"] = tools
+    resp = client.messages.create(**kw)
+    text = "\n".join(b.text for b in resp.content if getattr(b, "text", None))
+    if getattr(resp, "stop_reason", None) == "max_tokens":
+        marks = list(_WHY_DELIM_RE.finditer(text))
+        logger.warning("브리핑 모델 출력이 길이 한도(%d)에서 잘렸다 — 마지막 블록을 버린다", max_tokens)
+        text = text[:marks[-1].start()] if marks else text
+    return text
+
+
+def _split_why_blocks(text: str, tickers: list[str]) -> dict[str, str]:
+    """모델 출력을 구분 줄로 잘라 {티커: 블록}. 형식이 어긋난 블록·모르는 티커는 버린다(경고)."""
+    want = {t.upper(): t for t in tickers}
+    marks = list(_WHY_DELIM_RE.finditer(text or ""))
+    out: dict[str, str] = {}
+    for i, m in enumerate(marks):
+        t = want.get(m.group("t").strip("`*[]()").upper())
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        body = text[m.end():end].strip()
+        body = re.sub(r"(?:\n[ \t]*-{3,}[ \t]*)+\Z", "", body).strip()
+        body = re.sub(r"\A(?:-{3,}[ \t]*\n)+", "", body).strip()
+        if t is None or t in out:
+            logger.warning("종목 블록: 요청하지 않았거나 겹친 구분 줄을 버린다 (%r)", m.group("t"))
+            continue
+        if not body.startswith("### "):
+            logger.warning("종목 블록(%s): 소제목(###)으로 시작하지 않아 버린다", t)
+            continue
+        out[t] = body
+    lost = [t for t in tickers if t not in out]
+    if lost:
+        logger.warning("종목 블록: 모델 출력에 없는 종목 %s — 저장하지 않는다", lost)
+    return out
+
+
+def _generate_why_blocks(market: str, session: date, rows: dict, news: dict,
+                         api_key: str, log: Callable[[str], None]) -> dict[str, str]:
+    """한 시장·한 세션 종목들의 공용 블록을 **모델 한 번**으로 만든다. {티커: 완성 마크다운}.
+
+    웹 수집도 이 종목들만으로 따로 한다 — 사용자의 다른 보유 종목 목록이 공용 프롬프트에 섞이지 않게.
+    웹 출처 번호표는 여기서 따로 연다 (이 함수는 shared_cache 의 일꾼 스레드에서 돌 수 있고, 거기에는
+    브리핑의 컨텍스트 변수가 없다). 모델 예외는 올린다 — 호출자가 실패로 기록한다(저장 안 함).
+    """
+    tickers = sorted(rows, key=lambda t: rows[t]["chg_pct"])
+    names: dict = {}
+    if market == "KR":
+        try:
+            from backend.services.markets import name_map_for
+            names = name_map_for(tickers, "KR")
+        except Exception:
+            logger.warning("종목 블록: 한국 종목명 조회 실패 — 코드로 쓴다", exc_info=True)
+    token = _WEB_SOURCES.set([])
+    try:
+        if market == "KR":
+            press = _collect_korean_news(tickers, names, session)
+        else:
+            press = _collect_us_news(tickers, session)
+        if not press:
+            logger.warning("종목 블록(%s %s): 웹 뉴스 수집 결과 없음 — 프롬프트에 없다고 적는다",
+                           market, session)
+        movers = [t for t in tickers if abs(rows[t]["chg_pct"]) >= _WHY_MOVE_PCT]
+        web_ctx = ""
+        if movers:
+            log(f"Perplexity 웹서치: {', '.join(movers)} 최신 뉴스 수집 중...")
+            query = _movers_query(market, movers, names, session_label(session))
+            web_ctx = _perplexity_search(query, market)
+            if not web_ctx:
+                log("Perplexity 결과 없음 — Claude 웹서치로 대체 중...")
+                try:
+                    web_ctx = _call_brief_model(
+                        api_key, query, max_tokens=3000,
+                        tools=[{"type": "web_search_20250305", "name": "web_search"}])
+                except Exception:
+                    logger.warning("종목 블록: 웹서치 대체 실패 — 원인 수집 없이 진행", exc_info=True)
+        prompt = _build_why_prompt(rows, news, market, session, kr_press=press, web_ctx=web_ctx,
+                                   names=names)
+        text = _call_brief_model(api_key, prompt, system=_why_system(market),
+                                 max_tokens=min(4000, 400 + 450 * len(tickers)))
+        blocks = _split_why_blocks(text, tickers)
+        catalog = _news_catalog(_before_close(news, tickers), rows) + _web_catalog(_WEB_SOURCES.get())
+        out: dict[str, str] = {}
+        for t, md in blocks.items():
+            md = review_tone_pass(md, f"전날 브리핑 종목 블록({t})")
+            vague = _vague_sources(md)
+            if vague:
+                logger.warning("종목 블록(%s): 뭉뚱그린 출처가 남았다 — %s", t, vague)
+            try:
+                md = link_cited_news(md, catalog)
+            except Exception:
+                logger.warning("종목 블록(%s): 뉴스 링크 연결 실패 — 링크 없이 둔다", t, exc_info=True)
+                md = _NEWS_MARKER_ANY_RE.sub("", md)
+            out[t] = md
+        return out
+    finally:
+        _WEB_SOURCES.reset(token)
+
+
+class _WhyGen:
+    """shared_cache 가 키마다 부르는 fetch 를 **모델 호출 몇 번**으로 모은다.
+
+    `get_or_fetch_many` 는 이 브리핑이 잡은(lease) 키마다 fetch 를 거의 동시에 부른다. 처음 온 호출이
+    잠깐(`_WHY_GATHER_SEC`) 기다려 그사이 들어온 키를 모아 한 번에 만들고(시장·세션별, `_WHY_BATCH` 씩),
+    늦게 온 키는 다음 차례로 만든다. 남(다른 인스턴스·다른 브리핑)이 잡은 키는 fetch 가 불리지 않으므로
+    여기서 만들지 않는다 — 그 사람이 만든 것을 shared_cache 가 기다려 준다.
+    """
+
+    def __init__(self, plan: dict, rows: dict, news: dict, api_key: str, log: Callable[[str], None]):
+        import threading
+        self._plan, self._rows, self._news = plan, rows, news
+        self._api_key, self._log = api_key, log
+        self._cv = threading.Condition()
+        self._pending: set[str] = set()
+        self._results: dict[str, dict | None] = {}
+        self._running = False
+        self.generated: list[str] = []
+
+    def get(self, key: str):
+        import time
+        with self._cv:
+            if key in self._results:
+                return self._results[key]
+            self._pending.add(key)
+            if self._running:
+                while key not in self._results:
+                    self._cv.wait()
+                return self._results[key]
+            self._running = True
+        time.sleep(_WHY_GATHER_SEC)
+        while True:
+            with self._cv:
+                round_keys = sorted(self._pending - set(self._results))
+                self._pending.clear()
+                if not round_keys:
+                    self._running = False
+                    self._cv.notify_all()
+                    break
+            try:
+                got = self._make(round_keys)
+            except Exception:
+                logger.warning("종목 블록 생성이 예외로 끝났다 — 저장하지 않는다", exc_info=True)
+                got = {}
+            with self._cv:
+                for k in round_keys:
+                    self._results[k] = got.get(k)
+                self._cv.notify_all()
+        return self._results.get(key)
+
+    def _make(self, keys: list[str]) -> dict[str, dict | None]:
+        from datetime import datetime as _dt
+        groups: dict[tuple[str, date], list[str]] = {}
+        for k in keys:
+            mkt, sess, t = self._plan[k]
+            groups.setdefault((mkt, sess), []).append(t)
+        out: dict[str, dict | None] = {}
+        for (mkt, sess), tickers in sorted(groups.items()):
+            tickers.sort(key=lambda t: (-abs(self._rows[t]["chg_pct"]), t))
+            for i in range(0, len(tickers), _WHY_BATCH):
+                chunk = tickers[i:i + _WHY_BATCH]
+                self._log(f"종목 원인 분석 작성: {', '.join(chunk)}")
+                try:
+                    got = _generate_why_blocks(mkt, sess, {t: self._rows[t] for t in chunk},
+                                               self._news, self._api_key, self._log)
+                except Exception:
+                    logger.warning("종목 블록(%s %s %s) 생성 실패 — 저장하지 않는다", mkt, sess, chunk,
+                                   exc_info=True)
+                    got = {}
+                now = _dt.now(timezone.utc).isoformat(timespec="seconds")
+                for t in chunk:
+                    md = got.get(t)
+                    out[why_block_key(t, sess)] = (
+                        {"md": md, "ticker": t, "market": mkt, "session": sess.isoformat(),
+                         "chg_pct": self._rows[t]["chg_pct"], "created_at": now} if md else None)
+                    if md:
+                        self.generated.append(t)
+        return out
+
+
+def _decode_why(d):
+    """저장된 블록 — 모양이 어긋나면 None (없는 것으로 보고 다시 만든다)."""
+    if isinstance(d, dict) and isinstance(d.get("md"), str) and d["md"].strip():
+        return d
+    return None
+
+
+def _why_blocks(price_data: dict, tickers: list[str], news: dict, api_key: str,
+                log: Callable[[str], None], market: str) -> dict[str, str | None]:
+    """섹션 2 종목들의 공용 블록 {티커: 마크다운 | None(만들지 못함)}.
+
+    메모리 → DB(common_cache) → 없는 것만 모아 모델 (`_WhyGen`). 다른 인스턴스가 만드는 중인 키는
+    그 결과를 기다린다 (`shared_cache.get_or_fetch_many` — 키는 정렬해 잠근다).
+    """
+    from backend.services import shared_cache
+    plan: dict[str, tuple[str, date, str]] = {}
+    for t in tickers:
+        sess = _why_session(t, price_data[t], price_data, market)
+        if sess is None:
+            logger.warning("종목 블록(%s): 기준 세션을 몰라 공용 블록을 쓰지 않는다", t)
+            continue
+        plan[why_block_key(t, sess)] = (_stock_market(t), sess, t)
+    if not plan:
+        return {t: None for t in tickers}
+    rows = {t: _public_row(price_data[t]) for _m, _s, t in plan.values()}
+    gen = _WhyGen(plan, rows, news, api_key, log)
+    got = shared_cache.get_or_fetch_many(
+        {k: (lambda k=k: gen.get(k)) for k in sorted(plan)},
+        ttl=_WHY_TTL, neg_ttl=_WHY_NEG_TTL, decode=_decode_why, wait_seconds=_WHY_WAIT,
+        label=lambda k: f"전날 브리핑 종목 블록 {k}", max_workers=min(16, len(plan)))
+    out: dict[str, str | None] = {}
+    for k, (_m, _s, t) in plan.items():
+        v = got.get(k)
+        md = v.get("md") if isinstance(v, dict) else None
+        if md and v.get("chg_pct") is not None \
+                and abs(float(v["chg_pct"]) - float(price_data[t]["chg_pct"])) > 0.05:
+            # 같은 세션인데 등락이 다르다 — 출처가 종가를 고쳤다(배당·분할 조정). 블록은 처음 만든 값이다.
+            logger.warning("종목 블록(%s): 저장된 등락 %+.2f%% 가 지금 %+.2f%% 와 다르다 — 저장된 블록을 쓴다",
+                           t, v["chg_pct"], price_data[t]["chg_pct"])
+        out[t] = md
+    made = len(gen.generated)
+    log(f"종목 원인 분석: 공용 {sum(1 for v in out.values() if v) - made}개 재사용 · {made}개 새로 작성"
+        + (f" · {sum(1 for t in tickers if not out.get(t))}개 실패" if any(not out.get(t) for t in tickers) else ""))
+    return {t: out.get(t) for t in tickers}
+
+
+def _why_section(tickers: list[str], blocks: dict, price_data: dict) -> str:
+    """섹션 2 본문 — 공용 블록을 순서대로. 못 만든 종목은 그렇다고 적는다(0% 나 빈칸으로 숨기지 않는다)."""
+    names: dict = {}
+    kr = [t for t in tickers if _stock_market(t) == "KR" and not blocks.get(t)]
+    if kr:
+        try:
+            from backend.services.markets import name_map_for
+            names = name_map_for(kr, "KR")
+        except Exception:
+            logger.warning("섹션 2: 한국 종목명 조회 실패 — 코드로 쓴다", exc_info=True)
+    parts = ["## 2. 주요 종목별 등락 원인 분석 (Why It Moved)"]
+    for t in tickers:
+        md = blocks.get(t)
+        if md:
+            parts.append(md.strip())
+            continue
+        chg = float(price_data[t]["chg_pct"])
+        emoji = "🚀" if chg > 0 else "📉" if chg < 0 else "➖"
+        parts.append(f"### {emoji} {names.get(t) or t} ({chg:+.2f}%)\n* {_WHY_FAILED_NOTE}")
+    return "\n\n".join(parts) + "\n\n---\n"
+
+
+_SEC2_HEAD_RE = re.compile(r"^##[ \t]*2\.", re.M)
+_SEC3_HEAD_RE = re.compile(r"^##[ \t]*3\.", re.M)
+
+
+def _assemble_brief(body: str, section2: str) -> str:
+    """개인 본문(섹션 1·3)에 공용 섹션 2 를 끼운다 — 자리 표식(`WHY_SLOT`), 없으면 섹션 3 앞, 그것도
+    없으면 끝. 모델이 지시를 어기고 섹션 2 를 직접 썼으면 걷어낸다 (공용 블록과 다른 분석이 같이 나간다)."""
+    m2 = _SEC2_HEAD_RE.search(body)
+    if m2:
+        m3 = _SEC3_HEAD_RE.search(body, m2.end())
+        ends = [i for i in (body.find(WHY_SLOT, m2.end()), m3.start() if m3 else -1) if i >= 0]
+        end = min(ends) if ends else len(body)
+        logger.warning("전날 브리핑: 모델이 섹션 2 를 직접 썼다 — 걷어내고 공용 블록을 넣는다")
+        body = body[:m2.start()].rstrip() + "\n\n" + body[end:].lstrip("\n")
+    sec2 = section2.strip()
+    if WHY_SLOT in body:
+        head, _, tail = body.partition(WHY_SLOT)
+        tail = tail.replace(WHY_SLOT, "")
+        return head.rstrip() + "\n\n" + sec2 + "\n\n" + tail.lstrip("\n")
+    m3 = _SEC3_HEAD_RE.search(body)
+    if m3:
+        logger.warning("전날 브리핑: 섹션 2 자리 표식이 없다 — 섹션 3 앞에 넣는다")
+        return body[:m3.start()].rstrip() + "\n\n" + sec2 + "\n\n" + body[m3.start():]
+    logger.warning("전날 브리핑: 섹션 2 자리 표식도 섹션 3 도 없다 — 끝에 붙인다")
+    return body.rstrip() + "\n\n" + sec2 + "\n"
+
+
 def generate_daily_report(
     holdings: dict,
     log: Callable[[str], None] | None = None,
@@ -1748,6 +2267,18 @@ def _generate_daily_report(holdings, log, market, on_progress, trade_log) -> tup
     _progress(30, "뉴스 수집 중")
     _log("2/3  뉴스 헤드라인 수집 중...")
     news = _collect_news(price_data, market)
+
+    # 섹션 2 — 모든 사용자가 같이 쓰는 종목 블록. 실을 종목은 코드가 정하고(`why_it_moved_tickers`),
+    # 이미 누가 만든 블록은 그대로, 없는 것만 따로 모델에 묻는다 (개인 정보 없는 호출).
+    why = why_it_moved_tickers(price_data)
+    price_data["__why"] = why          # 개인 프롬프트가 섹션 2 를 쓰지 않고 자리만 남긴다 (`_build_prompt`)
+    _progress(40, "종목별 등락 원인 분석 중")
+    why_blocks = _why_blocks(price_data, why, news, anthropic_key, _log, market)
+    failed = [t for t in why if not why_blocks.get(t)]
+    if failed:
+        # 그 종목은 섹션 2 에 '만들지 못했다' 로 나간다. 이 브리핑은 재사용하지 않는다 (routers/reports).
+        price_data["__why_failed"] = failed
+        logger.warning("전날 브리핑(%s): 종목 원인 분석을 만들지 못한 종목 %s", market, failed)
     # 한국 종목은 yfinance 뉴스가 사실상 비어 있어 국내 매체로 따로 채운다.
     #
     # **받은 것을 프롬프트까지 넘긴다.** 이 수집은 345f240(2026-09-11) 에서
@@ -1775,8 +2306,9 @@ def _generate_daily_report(holdings, log, market, on_progress, trade_log) -> tup
             # 이 브리프가 국내 매체 없이 나간다는 결과를 남긴다.
             logger.warning("한국 브리프: 국내 매체 수집 결과 없음 — 프롬프트에 없다고 적는다")
 
-    _progress(55, "AI 브리프 작성 중")
+    _progress(60, "AI 브리프 작성 중")
     _log("3/3  AI 브리프 생성 중 (약 30~60초)...")
+    # 개인 부분(섹션 1·3) — 사용자마다 모델이 쓴다. 링크·어조 검사는 이 부분만 (공용 블록은 만들 때 끝났다).
     report = _generate_with_claude(holdings, price_data, news, anthropic_key, _log, market,
                                    kr_press=kr_press)
     # 표현 규칙의 사후 점검 — 고정 권유 표현은 바꾸고 남은 것은 경고 (막지 않는다).
@@ -1794,6 +2326,9 @@ def _generate_daily_report(holdings, log, market, on_progress, trade_log) -> tup
         # 지우고, 링크 없이 나갔다는 것을 남긴다 (§2.3).
         logger.warning("전날 브리핑(%s): 뉴스 링크 연결 실패 — 링크 없이 낸다", market, exc_info=True)
         report = _NEWS_MARKER_ANY_RE.sub("", report)
+    # 개인 본문을 링크한 **뒤에** 공용 섹션 2 를 끼운다 — 앞에서 끼우면 개인 링크 목록에 없는 블록의
+    # 링크가 '수집하지 않은 링크' 로 풀린다.
+    report = _assemble_brief(report, _why_section(why, why_blocks, price_data))
     _progress(100, "완료")
     # 고지는 본문에 직접 붙인다. 화면에만 붙이면 내려받은 브리프에는 빠진다.
     from backend.services.disclaimer import append_disclaimer, AI_LABEL_BRIEF
@@ -1816,21 +2351,11 @@ def _generate_with_claude(holdings, price_data, news, api_key, log,
         except Exception:
             logger.warning("브리핑 종목명 조회 실패 — 소제목이 종목 코드로 나갈 수 있다", exc_info=True)
     web_ctx = ""
-    if big_movers:
+    # 섹션 2 를 공용 블록이 채우면(`__why`) 급등락 원인 수집은 블록을 만들 때 한다
+    # (`_generate_why_blocks`) — 여기서 또 하면 사용자마다 같은 수집 비용이 든다.
+    if big_movers and price_data.get("__why") is None:
         log(f"Perplexity 웹서치: {', '.join(big_movers)} 최신 뉴스 수집 중...")
-        if market == "KR":
-            # 종목 코드(005930.KS)로 물으면 국내 기사가 잘 안 걸린다. 회사명을 쓴다.
-            subjects = ", ".join(names.get(t, t) for t in big_movers)
-            query = (
-                f"{price_data.get('__date', '전일')} 한국 증시에서 다음 종목의 주가 급등락 원인: "
-                f"{subjects}. 한국 경제지 기사를 근거로 종목별 핵심 헤드라인과 원인을 "
-                f"2~3줄로 요약. 국내 수급·업황·공시 중심으로."
-            )
-        else:
-            query = (
-                f"다음 주식들의 {price_data.get('__date', '전일')} 주가 급등락 원인: "
-                f"{', '.join(big_movers)}. 각 종목 핵심 뉴스 헤드라인과 원인 2~3줄 요약."
-            )
+        query = _movers_query(market, big_movers, names, price_data.get('__date', '전일'))
         web_ctx = _perplexity_search(query, market)
 
         if not web_ctx:
