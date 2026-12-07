@@ -219,6 +219,47 @@ class JobStore:
                 return None
             return {k: v for k, v in j.items() if k not in ("_ts", "_owner")}
 
+    def find_pending(self, owner: str, match: dict, fresh_sec: int) -> Optional[str]:
+        """`owner` 의 진행 중 잡 가운데 `match` 필드가 모두 같고 `fresh_sec` 안에 갱신된 것의 id.
+
+        같은 작업을 두 번 시작하지 않게 한다 (전날 브리핑 — 운영자 요청 2026-12-07). 잡 데이터는 갱신
+        때마다 통째로 바뀌므로 `match` 필드는 매 갱신에 실어야 한다. 오래 갱신이 없는 잡(인스턴스가
+        죽어 버려진 것)은 붙지 않게 `fresh_sec` 로 거른다. 실제 uid 만 받는다 — 무주공산·비로그인 잡을
+        남과 공유하면 안 된다. 조회가 실패하면 None (새로 시작) 과 경고.
+        """
+        if not owner or owner is ANONYMOUS or not isinstance(owner, str):
+            return None
+        db = _db()
+        if db is None:
+            return self._mem_find_pending(owner, match, fresh_sec)
+        get_conn, _ = db
+        try:
+            with get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """SELECT id FROM jobs
+                           WHERE kind = %s AND user_id = %s AND status = 'pending'
+                             AND cancelled = FALSE AND result @> %s::jsonb
+                             AND updated_at > NOW() - make_interval(secs => %s)
+                           ORDER BY created_at DESC LIMIT 1""",
+                        (self.kind, owner, json.dumps(match), fresh_sec),
+                    )
+                    r = cur.fetchone()
+            return r[0] if r else None
+        except Exception as e:
+            logger.warning(f"진행 중 잡 조회 실패 — 새로 시작한다: {e}")
+            return None
+
+    def _mem_find_pending(self, owner: str, match: dict, fresh_sec: int) -> Optional[str]:
+        now = time.time()
+        with self._lock:
+            hits = [(j["_ts"], jid) for jid, j in self._jobs.items()
+                    if j.get("_owner") == owner and j.get("status") == "pending"
+                    and not (self._events.get(jid) and self._events[jid].is_set())
+                    and now - j["_ts"] <= fresh_sec
+                    and all(j.get(k) == v for k, v in match.items())]
+        return max(hits)[1] if hits else None
+
     # ── 원자적 갱신 ─────────────────────────────────────────────────────────
 
     def update_if(self, job_id: str, expect_status: str, data: dict) -> bool:

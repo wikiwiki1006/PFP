@@ -199,6 +199,43 @@ def list_reports(
         return []
 
 
+def find_daily_brief(user_id: str, market: str, session_date: str, holdings_sig: str) -> Optional[dict]:
+    """같은 사용자·시장·기준 세션·보유 지문으로 이미 만든 **완전한** 전날 브리핑 (운영자 요청 2026-12-07).
+
+    있으면 `{filename, content, metadata, created_at}`, 없으면 None. 등락을 못 구한 종목이 있던
+    브리핑(`metadata.complete = false`)은 다시 쓰지 않는다 — 일시적인 시세 실패가 하루 내내 굳지 않게.
+    지문이 없는 옛 브리핑(2026-12-07 전)은 맞출 수 없으니 재사용하지 않는다.
+
+    조회가 실패하면 None (새로 만든다) — 그 대가는 중복 생성 한 번이라 경고만 남긴다.
+    """
+    if not is_available():
+        return None
+    user_id = require_uid(user_id)
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT filename, content, metadata, created_at FROM reports
+                       WHERE user_id=%s AND market=%s AND report_type='daily_brief'
+                         AND metadata->>'session_date'=%s AND metadata->>'holdings_sig'=%s
+                         AND metadata->>'complete'='true'
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (user_id, market, session_date, holdings_sig),
+                )
+                r = cur.fetchone()
+        if not r or not r[1]:
+            return None
+        return {
+            "filename":   r[0],
+            "content":    r[1],
+            "metadata":   as_dict(r[2], what="reports.metadata") or {},
+            "created_at": r[3].isoformat() if r[3] else None,
+        }
+    except Exception as e:
+        logger.warning(f"DB find_daily_brief 실패 — 기존 브리핑 재사용을 건너뛴다: {e}")
+        return None
+
+
 def get_report_content(filename: str, user_id: str) -> Optional[str]:
     """DB에서 레포트 내용 조회 — **반드시 소유자 검사를 거친다**.
 

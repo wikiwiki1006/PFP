@@ -179,6 +179,36 @@ def _brief_session(market: str, now: datetime | None) -> date:
     return last_completed_session(now.astimezone(ET) if now is not None else None)
 
 
+def brief_session_date(market: str, now: datetime | None = None) -> date:
+    """지금 브리핑을 만들면 다룰 세션 (`_brief_session` 의 공개 이름). 실패는 그대로 올린다."""
+    return _brief_session(market, now)
+
+
+# 브리핑 재사용 지문의 형식 — 브리핑 본문 규칙을 크게 바꿔 같은 날 옛 브리핑을 다시 쓰면 안 될 때 올린다.
+_BRIEF_REUSE_FORMAT = "v1"
+
+
+def brief_fingerprint(trade_log: list, market: str, session: date) -> str:
+    """같은 세션 브리핑을 다시 만들 필요가 있는지 가르는 지문 (운영자 요청 2026-12-07).
+
+    브리핑은 **그 세션 마감까지의 거래**로 정해지는 보유를 서술한다 (`_session_holdings`). 그래서
+    세션 날짜 이하의 원장 행(날짜·종목·유형·수량·가격)만 넣는다 — 세션 뒤(오늘)의 매매는 그 세션
+    브리핑을 바꾸지 않으므로 지문도 그대로고, 세션 안쪽 거래를 고치거나 더하면 지문이 바뀌어 새로 만든다.
+    """
+    import hashlib
+    import json
+    from backend.services.cash_ledger import effective_trade_log
+    cut = session.isoformat()
+    rows = sorted(
+        (str(r.get("date", ""))[:10], str(r.get("ticker", "")).upper(), str(r.get("type", "")).upper(),
+         repr(float(r.get("q") or 0)), repr(float(r.get("price") or 0)))
+        for r in effective_trade_log(trade_log, market)
+        if str(r.get("date", ""))[:10] <= cut
+    )
+    blob = json.dumps([_BRIEF_REUSE_FORMAT, market, cut, rows], ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
+
+
 def _trim_to_session(frame, ref: date):
     """기준 세션 **뒤의** 행을 버린다 (아래 `_fetch_price_data` 의 주석 참고)."""
     import pandas as pd

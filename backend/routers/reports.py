@@ -24,11 +24,12 @@ from backend.services.job_store import JobCancelled, JobStore
 from backend.db.portfolio_repo import get_holdings, get_trade_log
 from backend.db.reports_repo import (
     save_report, list_reports, get_report_content,
-    find_fresh_shared_report, SHARED_TTL_HOURS,
+    find_fresh_shared_report, find_daily_brief, SHARED_TTL_HOURS,
 )
 from backend.services.report_writer import (industries_for, industry_meta, report_data_version,
                                             write_equity_report, write_industry_report)
-from backend.services.daily_report import generate_daily_report, session_label
+from backend.services.daily_report import (brief_fingerprint, brief_session_date,
+                                           generate_daily_report, session_label)
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
@@ -280,6 +281,28 @@ _BRIEF_FAILED = ("브리핑을 만드는 중 서버 오류가 났습니다. 잠�
                  "계속되면 관리자에게 알려 주세요.")
 
 
+# 같은 사용자·시장의 진행 중 브리핑에 붙는 시간 — 이만큼 갱신이 없으면 버려진 잡으로 본다.
+_BRIEF_PENDING_FRESH_SEC = 600
+_BRIEF_REUSED_NOTE = "같은 세션·같은 보유로 이미 만든 브리핑이 있어 새로 만들지 않고 그것을 보여 드립니다."
+
+
+def _brief_start_locked(uid: str, market: str, decide):
+    """`decide()` 를 사용자·시장별 트랜잭션 락 안에서 돌린다 — 동시에 두 번 눌러도 잡은 하나다.
+
+    락은 `pg_advisory_xact_lock` 이다 (§2.2 — Neon pooler 에서는 세션 락이 요청에 붙지 않는다).
+    블록 안의 잡 저장·조회는 같은 트랜잭션으로 가고, 블록이 끝나면 커밋된다. 락을 못 잡으면
+    DBBusy 가 그대로 올라가 503 이다 (닫힌 쪽). DB 가 없으면(메모리 잡) 락 없이 돈다 — 그때는
+    인스턴스 하나라 메모리 잡 조회로 충분하다.
+    """
+    from backend.db import is_available, transaction
+    if not is_available():
+        return decide()
+    with transaction() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"brief_start:{uid}:{market}",))
+        return decide()
+
+
 @router.post("/daily-brief/start")
 def daily_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depends(market_param)):
     """전날 브리핑 백그라운드 잡 시작. 즉시 {job_id} — 상태는 GET /job/{job_id}.
@@ -292,6 +315,13 @@ def daily_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depe
 
     진행 중 잡에는 `pct`(0~100)·`stage`(단계 문구)가 실린다. 화면이 경과 시간으로
     진행률을 흉내 내지 않게 하려는 것이다 — 종목 수에 따라 걸리는 시간이 다르다.
+
+    **같은 브리핑을 두 번 만들지 않는다** (운영자 요청 2026-12-07). 누를 때마다 모델을 다시 불러
+    같은 날 같은 브리핑이 이력에 두 개씩 쌓였다.
+      · 같은 사용자·시장의 브리핑이 이미 만들어지는 중이면 그 잡 번호를 돌려준다 (새 잡 없음).
+      · 같은 기준 세션 · 같은 보유 지문(`brief_fingerprint` — 세션 마감까지의 거래)으로 만든 완전한
+        브리핑이 있으면 그 본문을 담은 '완료' 잡을 돌려준다 (`result.reused = true`, 모델 호출 없음).
+        세션이 넘어갔거나 그 세션까지의 거래가 바뀌었으면 새로 만든다.
     """
     uid = _auth["uid"]
     holdings = get_holdings(uid, market=market)
@@ -302,13 +332,47 @@ def daily_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depe
         return {"job_id": None, "is_empty": True,
                 "detail": "보유 종목이 없어 브리핑할 내용이 없습니다. 종목을 추가한 뒤 다시 시도해 주세요."}
 
-    job_id = str(uuid.uuid4())
-    _job_set(job_id, {"status": "pending", "pct": 0, "stage": "준비 중"}, owner=uid)
+    trade_log = get_trade_log(uid, market=market)
+    # 재사용 열쇠 — 캘린더(한국은 시세에서 만든다)는 느릴 수 있어 락 **밖에서** 구한다 (§2.2).
+    # 못 구하면 재사용만 건너뛴다: 생성 경로가 같은 캘린더를 다시 묻고, 실패하면 사유를 보인다.
+    reuse_key: dict | None = None
+    try:
+        ref = brief_session_date(market)
+        reuse_key = {"session_date": ref.isoformat(),
+                     "holdings_sig": brief_fingerprint(trade_log, market, ref)}
+    except Exception as e:
+        logger.warning("전날 브리핑 재사용 확인을 건너뛴다 (%s): %s", market, e)
+
+    tag = {"brief_market": market}     # 진행 중 잡을 찾는 표식 — 갱신마다 싣는다 (find_pending)
+
+    def _decide() -> tuple[str, str]:
+        pending = _store.find_pending(uid, tag, _BRIEF_PENDING_FRESH_SEC)
+        if pending:
+            return "joined", pending
+        jid = str(uuid.uuid4())
+        row = find_daily_brief(uid, market, **reuse_key) if reuse_key else None
+        if row is not None:
+            meta = row.get("metadata") or {}
+            _job_set(jid, {"status": "done", "result": {
+                "report": row["content"], "file_path": row["filename"],
+                "logs": [_BRIEF_REUSED_NOTE],
+                "title": report_title({"type": "daily_brief", "metadata": meta}, market),
+                "market": market, "session": meta.get("session"), "saved": True,
+                "reused": True, "created_at": row.get("created_at"),
+            }}, owner=uid)
+            return "reused", jid
+        _job_set(jid, {"status": "pending", "pct": 0, "stage": "준비 중", **tag}, owner=uid)
+        return "new", jid
+
+    how, job_id = _brief_start_locked(uid, market, _decide)
+    if how != "new":
+        logger.info("전날 브리핑 %s (%s) — 새로 만들지 않음 job=%s", how, market, job_id[:8])
+        return {"job_id": job_id, "reused": how == "reused", "joined": how == "joined"}
     should_cancel = _store.cancel_token(job_id)
 
     def _progress(pct: int, stage: str) -> None:
         # pending 일 때만 바꾼다 — 취소된 잡을 진행 중으로 되살리지 않는다.
-        _store.update_if(job_id, "pending", {"status": "pending", "pct": pct, "stage": stage})
+        _store.update_if(job_id, "pending", {"status": "pending", "pct": pct, "stage": stage, **tag})
 
     def _run() -> None:
         logs: list[str] = []
@@ -317,7 +381,7 @@ def daily_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depe
             # 세션 뒤에 산 종목·판 뒤 수량이 전날 손익에 들어갔다, QA 2026-11-30).
             # 분할 전 거래는 지금 단위로 (운영자 결정 2026-12-04, `splits.view`) — 시세와 같은 단위.
             from backend.services import splits as _splits
-            _sv = _splits.view(holdings, market, trade_log=get_trade_log(uid, market=market))
+            _sv = _splits.view(holdings, market, trade_log=trade_log)
             report, _price_data = generate_daily_report(_sv.holdings, logs.append, market,
                                                         on_progress=_progress,
                                                         trade_log=_sv.trades)
@@ -331,6 +395,17 @@ def daily_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depe
             filename = f"daily_brief_{market}_{date_str}.md"
             session = (_price_data or {}).get("__date")
             meta = {"user_id": uid, "session": session}
+            # 재사용 열쇠는 **실제로 다룬 세션**으로 다시 잰다 (시작과 생성 사이에 세션이 넘어갈 수 있다).
+            # 등락을 못 구한 종목이 있으면 complete=false — 그 브리핑은 다시 쓰지 않는다.
+            try:
+                s_iso = (_price_data or {}).get("__session")
+                if s_iso:
+                    meta.update(session_date=s_iso,
+                                holdings_sig=brief_fingerprint(trade_log, market, date.fromisoformat(s_iso)),
+                                complete=not (_price_data or {}).get("__missing"))
+            except Exception as e:
+                logger.warning("전날 브리핑 재사용 열쇠를 기록하지 못했다 (%s) — 이 브리핑은 재사용되지 않는다: %s",
+                               market, e)
             saved = save_report(filename, report, report_type="daily_brief",
                                 metadata=meta, user_id=uid, market=market) is not None
             if not saved:

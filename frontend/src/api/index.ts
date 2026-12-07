@@ -313,8 +313,10 @@ export const getAnalystFeedback = async (metrics?: {
 // 전날 브리핑은 잡이다 — 시작하면 job_id 를 받고 getReportJob 으로 폴링한다.
 // 한 요청으로 만들던 예전 방식은 운영 경로(Firebase Hosting → Cloud Run)의 60초
 // 제한에 걸렸다 (backend/routers/reports.py `daily_brief_start`).
-/** 보유 주식이 없으면 잡을 만들지 않고 `{job_id: null, is_empty: true, detail}` (200). */
-export const startDailyBrief = async (): Promise<{ job_id: string | null; is_empty?: boolean; detail?: string }> =>
+/** 보유 주식이 없으면 잡을 만들지 않고 `{job_id: null, is_empty: true, detail}` (200).
+ *  같은 브리핑을 두 번 만들지 않는다 (2026-12-07): 만드는 중이면 그 잡(`joined`), 같은 세션·같은 보유로
+ *  만든 것이 있으면 그 본문을 담은 완료 잡(`reused`, 결과에도 `reused`)을 돌려준다. 화면은 똑같이 폴링한다. */
+export const startDailyBrief = async (): Promise<{ job_id: string | null; is_empty?: boolean; detail?: string; reused?: boolean; joined?: boolean }> =>
   (await api.post('/api/reports/daily-brief/start')).data
 
 /** `title` — 서버가 붙이는 사람이 읽는 제목 (없으면 파일명에서 만든다, lib/reportHistory.ts). */

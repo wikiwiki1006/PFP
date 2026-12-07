@@ -2843,6 +2843,16 @@ const SK_CONTENT  = 'pfp_brief_content'
 const SK_METRICS_MORE = 'pfp_metrics_more'
 const SK_FILE     = 'pfp_brief_file'
 const SK_LOGS     = 'pfp_brief_logs'
+
+/** 재사용 안내 문장. 작성 시각을 모르면 시각 없이. */
+function reusedBriefText(createdAt?: string | null): string {
+  const d = createdAt ? new Date(createdAt) : null
+  const when = d && !Number.isNaN(d.getTime())
+    ? d.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) + '에 '
+    : ''
+  return `같은 세션·같은 보유로 ${when}만든 브리핑이 있어 새로 만들지 않고 그것을 보여 드립니다. ` +
+         '그 세션까지의 거래가 바뀌거나 다음 세션이 마감되면 새로 만듭니다.'
+}
 const SK_PENDING  = 'pfp_brief_pending'
 const SK_START    = 'pfp_brief_start'
 const SK_JOB      = 'pfp_brief_job'
@@ -2893,6 +2903,10 @@ function DailyBriefPanel() {
   // 기록이 아니라 지금 상태의 안내라, 새로고침 뒤 '오류' 로 복원되면 안 된다.
   const [emptyNote,   setEmptyNote]   = useState<{ market: string; text: string } | null>(null)
   const shownEmptyNote = emptyNote && emptyNote.market === market ? emptyNote.text : null
+  // 같은 세션·같은 보유의 브리핑이 이미 있어 서버가 새로 만들지 않고 그것을 돌려줬다는 안내
+  // (`result.reused`, 운영자 요청 2026-12-07). 그 파일을 보고 있을 때만 보인다 — 기록에서 다른
+  // 브리핑을 열면 사라진다. PDF 에 들어가지 않게 본문 캡처 영역(contentRef) 밖에 그린다.
+  const [reuseNote,   setReuseNote]   = useState<{ market: string; file: string | null; text: string } | null>(null)
 
   // 과거 브리프는 개인 이력이다. 로그인 전에는 목록을 비운다 — 가입 확인과 함께 미리 받되
   // (AuthContext `prefetch`) 값은 로그인이 확인된 뒤에만 쓴다 (`histData`).
@@ -2940,6 +2954,7 @@ function DailyBriefPanel() {
       setLogs([])
       setFailNote(null)
       setEmptyNote(null)
+      setReuseNote(null)
       setWasPending(false)
       setProgress(0)
       setElapsedMs(0)
@@ -3037,9 +3052,10 @@ function DailyBriefPanel() {
     const d = jobQ.data
     if (!d) return
     if (d.status === 'done' && d.result) {
-      const r = d.result as { report?: string; logs?: string[]; file_path?: string }
+      const r = d.result as { report?: string; logs?: string[]; file_path?: string; reused?: boolean; created_at?: string | null }
       if (typeof r.report === 'string' && r.report) {
         finishBrief(r.report, r.logs?.length ? r.logs : ['완료'], r.file_path ?? null)
+        if (r.reused) setReuseNote({ market, file: r.file_path ?? null, text: reusedBriefText(r.created_at) })
       } else {
         // 완료라는데 본문이 없다 — 성공으로 보이게 두지 않는다 (§1.3).
         failBrief('오류: 브리핑 결과를 받지 못했습니다. 다시 생성해 주세요.')
@@ -3374,6 +3390,11 @@ function DailyBriefPanel() {
             )}
             </>
             )}
+          </div>
+        )}
+        {shownContent && !isActivelyGenerating && reuseNote && reuseNote.market === market && reuseNote.file === file && (
+          <div data-testid="brief-reused" className="mx-4 mt-3 px-3 py-2 rounded border border-[#1e2d40] bg-[#0a1020] text-[11px] text-[#94a3b8] leading-relaxed">
+            {reuseNote.text}
           </div>
         )}
         {shownContent && !isActivelyGenerating && (
@@ -4012,7 +4033,7 @@ export default function AlphaTerminal() {
               </LockedPreview>
             )}
 
-            {/* 뉴스 — [시장·매크로 | 종목] 두 갈래 (components/portfolio/NewsPanel, 운영자 요청 2026-12-04).
+            {/* 뉴스 — [시장 | 종목] 두 갈래 (components/portfolio/NewsPanel, 운영자 요청 2026-12-04).
                 2026-10 에 TradingView Top Stories 위젯으로 바꿨다가 되돌렸다(영어 기사뿐이고 한국 종목 기사가 거의 없었다). */}
             {rightTab === 2 && (
               <LockedPreview silent>
