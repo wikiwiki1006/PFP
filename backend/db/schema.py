@@ -24,7 +24,10 @@ backend/db/schema.py
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import time
 
 from backend.db import get_conn, is_available
 
@@ -575,6 +578,130 @@ def purge_kakao_accounts() -> dict[str, int]:
     return out
 
 
+# ── DDL 적용: 이미 적용됐으면 잠그지 않는다, 적용할 때는 잠금 대기에 상한 (2026-12-08) ──────────
+#
+# `_DDL` 의 ALTER TABLE 은 `ADD COLUMN IF NOT EXISTS` 여도 **열이 있는지 보기 전에** 그 표의
+# ACCESS EXCLUSIVE 를 요청한다. 긴 트랜잭션(수집기의 일봉 저장, 오래 걸리는 조회)이 그 표를 쥐고
+# 있으면 ALTER 는 기다리고, PostgreSQL 은 **뒤에 온 모든 조회를 그 ALTER 뒤에 줄 세운다** —
+# 스케일아웃·배포 때 새 인스턴스 하나가 기동하는 것만으로 서비스 전체가 멈출 수 있었다.
+#
+# 그래서 두 가지:
+#   1) `_DDL` 원문의 SHA-256 을 `site_settings.schema_ddl_hash` 에 남긴다. 기동 때 저장된 해시가
+#      지금 코드의 해시와 같으면 DDL 을 아예 돌리지 않는다 — 해시 확인은 잠금을 다투지 않는 SELECT
+#      하나다. 해시 기록은 DDL 과 **같은 트랜잭션**이라, DDL 이 실패하면 해시도 남지 않는다.
+#      해시가 없는 DB(이 코드가 처음 배포되는 운영 DB 포함)는 한 번 DDL 을 돌려 해시를 남긴다.
+#   2) 실제로 돌릴 때는 `SET LOCAL lock_timeout` 을 건다. 잠금을 못 얻으면 그 트랜잭션은 통째로
+#      롤백되고(반쪽 적용 없음), 짧게 쉬고 다시 시도한다. 끝내 못 얻으면 logger.error 와 False —
+#      `init_schema` 의 계약 그대로다. 기동은 멈추지 않는다(main.on_startup 이 로그만 남긴다).
+#      줄을 서는 조회가 기다리는 시간도 한 번에 lock_timeout 까지로 묶인다.
+#
+# 인스턴스 여럿이 동시에 기동하면 `pg_advisory_xact_lock(hashtext('init_schema'))` 로 한 줄로
+# 세운다(이 대기에도 lock_timeout 이 걸린다). 락을 얻은 뒤 해시를 **다시** 본다 — 앞 인스턴스가
+# 막 적용했으면 뒤 인스턴스는 표 잠금을 하나도 잡지 않고 끝난다.
+#
+# 해시는 원문 그대로라 `_DDL` 의 주석만 고쳐도 다음 기동에 DDL 이 한 번 더 돈다 — 멱등이고 잠금
+# 대기에 상한이 있으므로 그대로 둔다(주석을 걷어내는 파서가 문자열 안의 '--' 를 잘못 읽는 쪽이 더 위험).
+# 해시를 믿는다는 것은 "누가 DB 를 손으로 고치지 않았다" 를 믿는다는 뜻이다 — 손으로 열·인덱스를
+# 지웠다면 `DELETE FROM site_settings WHERE key = 'schema_ddl_hash'` 뒤 재기동하면 다시 맞춘다.
+# 현금·카카오 정리와 중복 인덱스 정리는 해시와 무관하게 매 기동 돈다 — 앞 둘은 행 잠금뿐이라 조회를
+# 줄 세우지 않고, 배포 중 옛 리비전이 쓴 행까지 치우려면 매번 돌아야 한다. 인덱스 정리는 이미 없으면
+# 아무것도 잠그지 않고 자기 lock_timeout 이 있다.
+SCHEMA_HASH_KEY = "schema_ddl_hash"
+_SCHEMA_LOCK_KEY = "init_schema"
+_DDL_LOCK_TIMEOUT = "3s"
+# 시도 사이 대기(초). 길이 + 1 번 시도한다 — 최악이어도 기동이 15초 남짓 늦어질 뿐이다.
+_DDL_RETRY_WAITS: tuple[float, ...] = (1.0, 3.0)
+# 다시 해 볼 만한 실패: 잠금 대기 초과 · 교착(다른 창의 conftest 가 같은 DDL 을 잠금 순서 없이 돌린다).
+_RETRYABLE_PGCODES = {"55P03": "잠금 대기 초과", "40P01": "교착"}
+
+
+def ddl_hash() -> str:
+    """지금 코드의 `_DDL` 해시 (SHA-256 hex)."""
+    return hashlib.sha256(_DDL.encode("utf-8")).hexdigest()
+
+
+def _stored_ddl_hash(cur) -> str | None:
+    """DB 에 기록된 DDL 해시. 표나 행이 없으면 None. 조회 실패는 예외 그대로."""
+    cur.execute("SELECT to_regclass('public.site_settings') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return None
+    # jsonb 문자열을 텍스트로 꺼낸다 (`#>> '{}'`) — 드라이버의 jsonb 해석에 기대지 않는다.
+    cur.execute("SELECT value #>> '{}' FROM site_settings WHERE key = %s", (SCHEMA_HASH_KEY,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def _apply_ddl_once(target: str) -> bool:
+    """한 트랜잭션: 잠금 상한 → 기동 직렬화 락 → 해시 재확인 → DDL → 해시 기록.
+
+    DDL 을 실제로 돌렸으면 True, 그사이 다른 인스턴스가 적용해 건너뛰었으면 False.
+    실패는 예외 그대로 — 트랜잭션은 get_conn 이 롤백한다.
+    """
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SET LOCAL lock_timeout = '{_DDL_LOCK_TIMEOUT}'")
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (_SCHEMA_LOCK_KEY,))
+            if _stored_ddl_hash(cur) == target:
+                return False
+            cur.execute(_DDL)
+            cur.execute(
+                "INSERT INTO site_settings (key, value, updated_by, updated_at) "
+                "VALUES (%s, %s::jsonb, %s, NOW()) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "
+                "updated_by = EXCLUDED.updated_by, updated_at = NOW()",
+                (SCHEMA_HASH_KEY, json.dumps(target), "init_schema"),
+            )
+    return True
+
+
+def apply_ddl() -> bool:
+    """`_DDL` 을 맞춘다. 이미 같은 DDL 이 적용돼 있으면 잠금 없이 True. 실패는 logger.error + False."""
+    target = ddl_hash()
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                # site_settings 는 이 DDL 이 ALTER 하지 않지만, 혹시라도 줄을 서지 않게 상한을 건다.
+                cur.execute(f"SET LOCAL lock_timeout = '{_DDL_LOCK_TIMEOUT}'")
+                stored = _stored_ddl_hash(cur)
+    except Exception as e:
+        # 모르면 '다르다' 로 친다 — 아래 DDL 경로가 실패하면 거기서 False 가 난다.
+        logger.warning(f"스키마 해시 확인 실패 — DDL 을 적용해 본다: {e}")
+        stored = None
+    if stored == target:
+        # 문구 앞머리를 적용 때와 같게 둔다 — 배포 확인(CLAUDE.md §6)이 이 문장을 찾는다.
+        logger.info("DB 스키마 초기화 완료 — 같은 DDL 이 이미 적용돼 있어 생략 (해시 %s)", target[:12])
+        return True
+
+    waits = list(_DDL_RETRY_WAITS)
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            ran = _apply_ddl_once(target)
+        except Exception as e:
+            reason = _RETRYABLE_PGCODES.get(getattr(e, "pgcode", None) or "")
+            if reason is None:
+                logger.error(f"스키마 초기화 오류: {e}")
+                return False
+            if not waits:
+                logger.error(
+                    f"스키마 적용 포기 — {attempts}번 시도 모두 {reason} (lock_timeout "
+                    f"{_DDL_LOCK_TIMEOUT}). 긴 트랜잭션이 표를 쥐고 있다. 다음 기동·재연결 때 다시 "
+                    f"시도한다: {e}"
+                )
+                return False
+            wait = waits.pop(0)
+            logger.warning(f"스키마 적용 {attempts}번째 시도 {reason} — {wait:.0f}초 뒤 다시: {e}")
+            time.sleep(wait)
+            continue
+        if ran:
+            logger.info("DB 스키마 초기화 완료 (해시 %s → %s)",
+                        (stored or "없음")[:12], target[:12])
+        else:
+            logger.info("DB 스키마 초기화 완료 — 다른 인스턴스가 방금 적용했다 (해시 %s)", target[:12])
+        return True
+
+
 def init_schema() -> bool:
     """DDL 실행 (멱등) + 현금 기록 정리 (멱등). 기동할 때마다 돌아도 안전하다.
 
@@ -588,17 +715,16 @@ def init_schema() -> bool:
     멈춘다. 대신 호출자가 실패를 **볼 수 있게** 한다. 현금 정리는 DDL 과 다른
     트랜잭션이다 — 정리가 실패해도 스키마는 적용된 채로 남고 False 를 준다. 그동안
     남은 현금 행은 읽기(`portfolio_repo`)가 거르므로 화면·계산에 나오지 않는다.
+
+    DDL 은 `apply_ddl` 로 돈다 — 같은 DDL 이 이미 적용돼 있으면 표 잠금 없이 건너뛰고, 적용할 때는
+    잠금 대기에 상한(lock_timeout)과 재시도가 있다. 끝내 잠금을 못 얻으면 False 다.
     """
     if not is_available():
         logger.error("DB 미연결 — 스키마를 적용하지 못했다")
         return False
-    try:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(_DDL)
-        logger.info("DB 스키마 초기화 완료")
-    except Exception as e:
-        logger.error(f"스키마 초기화 오류: {e}")
+    # 이미 같은 DDL 이 적용돼 있으면 표 잠금을 하나도 잡지 않는다. 적용할 때는 잠금 대기에 상한이 있다
+    # (위 `apply_ddl` 설명). 실패는 apply_ddl 이 이미 logger.error 로 남겼다.
+    if not apply_ddl():
         return False
     # 중복 인덱스 정리도 스키마 적용 여부와 무관하다 — 잠금을 못 잡으면 다음 기동에 다시 한다.
     try:
