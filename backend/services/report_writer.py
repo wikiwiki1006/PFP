@@ -1948,7 +1948,7 @@ def write_equity_report(
     # 2) Perplexity 뉴스 — 실패(재시도 뒤에도)였는지 빈 결과였는지를 기록으로 가른다.
     _check()
     from backend.services import perplexity as _pplx
-    with _pplx.tracking() as news_log:
+    with _pplx.tracking(should_cancel=should_cancel) as news_log:
         news_text = gather_equity_perplexity(ticker, company_name, market)
     news_unavailable = _pplx.evidence_missing(news_log)
 
@@ -2053,7 +2053,7 @@ def write_industry_report(
     # 2) Perplexity 뉴스 — write_equity_report 와 같다.
     _check()
     from backend.services import perplexity as _pplx
-    with _pplx.tracking() as news_log:
+    with _pplx.tracking(should_cancel=should_cancel) as news_log:
         news_text = gather_industry_perplexity(meta, market)
     news_unavailable = _pplx.evidence_missing(news_log)
 

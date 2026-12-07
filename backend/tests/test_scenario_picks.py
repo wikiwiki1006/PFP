@@ -80,9 +80,9 @@ class Fake:
         return self.sets.get(market)
 
     # 에이전트
-    def run_agents(self, *, event, tickers, model_key, mode, should_cancel, market):
+    def run_agents(self, *, event, tickers, model_key, mode, should_cancel, market, require_news=False):
         self.calls.append({"event": event, "tickers": tickers, "model": model_key, "mode": mode,
-                           "market": market})
+                           "market": market, "require_news": require_news})
         self.clock += self.agent_seconds
         if self.agent_result == "cancel" or should_cancel():
             raise JobCancelled()
@@ -437,3 +437,30 @@ def test_preset_refresh_survives_pregen_error(internal_client, monkeypatch):
     monkeypatch.setattr(P, "pregenerate", boom)
     r = internal_client.post("/api/internal/refresh-scenario-presets", headers=H)
     assert r.status_code == 200 and r.json()["pregen"] == {"status": "error"}
+
+
+# ── 뉴스 근거 (2026-12-08) ───────────────────────────────────────────────────
+
+def test_requires_news_until_the_last_chance(fake):
+    """공용 결과라 뉴스 근거 없이 만들지 않는다 — 마지막 기회(FAIL_LIMIT 번째)에만 근거 없이 만든다."""
+    sid = P.set_id(fake.sets["US"])
+    fake.rows[P.fail_key("US", sid, 1, "full")] = {"count": P.FAIL_LIMIT - 1}
+    _run(fake, markets=("US",), max_items=2, workers=1)
+    by_event = {c["event"]: c["require_news"] for c in fake.calls}
+    assert by_event["US 시나리오 문장 a0"] is True, "처음에는 뉴스를 요구한다"
+    assert by_event["US 시나리오 문장 a1"] is False, "마지막 기회에는 근거 없이라도 만든다(표시와 함께)"
+
+
+def test_news_failure_is_counted_and_not_stored(fake, monkeypatch):
+    from backend.services.ai_analysis import NewsUnavailable
+
+    def no_news(**kw):
+        fake.calls.append(kw)
+        raise NewsUnavailable("뉴스 검색 실패")
+
+    monkeypatch.setattr(P, "_run_agents", no_news)
+    out = _run(fake, markets=("US",), max_items=1)
+    assert out["failed"] == 1 and out["generated"] == 0
+    assert _key(fake, "US", 0, "full") not in fake.rows
+    sid = P.set_id(fake.sets["US"])
+    assert fake.rows[P.fail_key("US", sid, 0, "full")]["count"] == 1

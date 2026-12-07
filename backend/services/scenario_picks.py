@@ -25,6 +25,10 @@ services/scenario_picks.py
     만든다. 같은 항목이 `FAIL_LIMIT` 번 실패하면 그 세트에서는 그만 만든다(비용) — 화면은 '준비하지
     못했어요' 로 그 사실을 그대로 보인다.
   · 같은 항목을 두 인스턴스가 동시에 만들지 않는다 — common_cache 의 lease 행 (shared_cache 와 같은 방식).
+  · **뉴스 근거 없이 만들지 않는다** (2026-12-08). 공용 결과라 3주 동안 모두가 같은 것을 본다. 뉴스 검색이
+    (재시도 뒤에도) 실패하면 에이전트를 부르기 **전에** 멈추고(모델 비용 0) 실패로 센다 — 다음 호출이 다시
+    시도한다. 마지막 기회(`FAIL_LIMIT` 번째)에는 근거 없이라도 만들고, 결과 머리에 그 사실을 적는다
+    (`news_unavailable` · `news_notice`) — '준비하지 못했어요' 보다 표시된 결과가 낫다.
 """
 from __future__ import annotations
 
@@ -303,14 +307,22 @@ def _run_agents(**kw) -> list[dict]:
 
 
 def generate_one(market: str, preset: dict, mode: str,
-                 should_cancel: Optional[Callable[[], bool]] = None) -> dict:
-    """한 건 만들기. 저장할 값(dict) 또는 예외 — PickGenerationError(쓸 수 없는 결과) · JobCancelled(한도)."""
-    from backend.services.ai_analysis import parse_ticker_impacts, parse_verdict_cards
+                 should_cancel: Optional[Callable[[], bool]] = None,
+                 require_news: bool = True) -> dict:
+    """한 건 만들기. 저장할 값(dict) 또는 예외 — PickGenerationError(쓸 수 없는 결과) · JobCancelled(한도).
+
+    `require_news` 면 뉴스 검색이 실패했을 때 에이전트를 부르기 전에 PickGenerationError (모듈 docstring).
+    """
+    from backend.services.ai_analysis import (NewsUnavailable, parse_ticker_impacts,
+                                              parse_verdict_cards, scenario_news_fields)
     cfg = PICK_MODES[mode]
     tickers = list(REPRESENTATIVE_TICKERS[market])
     event = str(preset["prompt"])
-    agents = _run_agents(event=event, tickers=tickers, model_key=cfg["model"], mode=cfg["mode"],
-                         should_cancel=should_cancel, market=market)
+    try:
+        agents = _run_agents(event=event, tickers=tickers, model_key=cfg["model"], mode=cfg["mode"],
+                             should_cancel=should_cancel, market=market, require_news=require_news)
+    except NewsUnavailable as e:
+        raise PickGenerationError(f"뉴스 검색 실패 — 근거 없이 만들지 않는다 ({e})") from e
     bad = [a for a in agents if not a.get("ok")]
     if bad:
         raise PickGenerationError(
@@ -327,7 +339,8 @@ def generate_one(market: str, preset: dict, mode: str,
         raise PickGenerationError("종목별 영향을 읽지 못했다")
     return {
         "result": {"event": event, "agents": agents,
-                   "verdict_cards": verdict_cards, "ticker_impacts": ticker_impacts},
+                   "verdict_cards": verdict_cards, "ticker_impacts": ticker_impacts,
+                   **scenario_news_fields(agents)},
         "tickers": tickers,
         "model": cfg["model"],
         "analysis_mode": cfg["mode"],
@@ -353,6 +366,7 @@ def pregenerate(markets: list[str], *, deadline: float,
     summary: dict[str, Any] = {"status": "ok", "generated": 0, "failed": 0, "interrupted": 0,
                                "busy": 0, "remaining": 0, "markets": {}}
     todo: list[tuple[str, str, int, str, dict]] = []
+    prior_fails: dict[str, int] = {}     # 리포트 키 → 지금까지 실패 횟수 (마지막 기회만 근거 없이 만든다)
     for mk in markets:
         chosen = _served(mk, fresh=True, now=now)
         if chosen is None:
@@ -369,6 +383,9 @@ def pregenerate(markets: list[str], *, deadline: float,
             summary["status"] = "db_unavailable"
             continue
         missing = [it for it in items if report_key(mk, it[1], it[2], it[3]) not in present]
+        for it in missing:
+            prior_fails[report_key(mk, it[1], it[2], it[3])] = _fail_count(
+                present.get(fail_key(mk, it[1], it[2], it[3])))
         given_up = [it for it in missing
                     if _fail_count(present.get(fail_key(mk, it[1], it[2], it[3]))) >= FAIL_LIMIT]
         summary["markets"][mk] = {"status": "ok", "set_id": set_id(chosen),
@@ -437,8 +454,11 @@ def pregenerate(markets: list[str], *, deadline: float,
                             done_keys.add(key)
                     continue
                 t1 = time.monotonic()
+                # 마지막 기회(이번이 FAIL_LIMIT 번째)에는 뉴스 근거 없이라도 만들고 표시한다.
+                require_news = prior_fails.get(key, 0) < FAIL_LIMIT - 1
                 try:
-                    value = generate_one(mk, preset, mode, should_cancel=should_stop)
+                    value = generate_one(mk, preset, mode, should_cancel=should_stop,
+                                         require_news=require_news)
                 except JobCancelled:
                     logger.warning("[%s] AI PICK #%d %s: 시간 한도에서 끊겼다 — 저장하지 않고 다음 호출에 넘긴다",
                                    mk, idx, mode)

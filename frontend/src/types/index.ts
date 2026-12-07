@@ -679,6 +679,10 @@ export interface MacroAnalysisResult {
     horizon?: string
     [key: string]: unknown
   }>
+  /** 뉴스 검색이 (재시도 뒤에도) 실패해 뉴스 근거 없이 만들었다 — 옛 저장본에는 없다. */
+  news_unavailable?: boolean
+  /** 그때 사용자에게 보일 한 줄 (서버 문장 — perplexity.NO_EVIDENCE_NOTICE). */
+  news_notice?: string | null
 }
 
 export interface AnalystFeedback {
