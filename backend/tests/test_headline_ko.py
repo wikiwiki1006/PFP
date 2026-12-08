@@ -232,6 +232,29 @@ def test_request_path_returns_original_now_and_fills_in_background(model, fake_d
     assert len(calls) == 1
 
 
+def test_pending_counts_titles_in_flight_then_clears(model, fake_db, monkeypatch):
+    """화면이 다시 받을지 정하는 `translation_pending` — 옮기는 중인 제목만 센다 (운영 2026-12-09:
+    첫 조회는 1.5초만 기다려 원문이 왔고, 번역은 3~12초 뒤 끝났다)."""
+    import threading
+    gate = threading.Event()
+    calls, state = model
+    state["reply"] = lambda titles: (gate.wait(5), "\n".join(f"{i}. [번역] {t}" for i, t in enumerate(titles, 1)))[1]
+    a, b = _uniq("Nvidia supplier"), _uniq("Tesla deliveries")
+    monkeypatch.setattr(news_feed, "_macro_sources", lambda m: [("src", 5)])
+    monkeypatch.setattr(news_feed, "_many", lambda f, l, w: {news_feed.macro_key("US", "src", 5): _macro_items([a, b])})
+    import functools
+    monkeypatch.setattr(headline_ko, "apply_to_items", functools.partial(headline_ko.apply_to_items, wait=0.05))
+    out = news_feed.get_market_news("US")
+    assert out["translated"] == 0 and out["translation_pending"] == 2
+    gate.set()
+    deadline = time.monotonic() + 5
+    while headline_ko.pending([a, b], "US") and time.monotonic() < deadline:
+        time.sleep(0.02)
+    out = news_feed.get_market_news("US")
+    assert out["translated"] == 2 and out["translation_pending"] == 0
+    assert headline_ko.pending([a, b], "KR") == 0
+
+
 def _macro_items(titles):
     return [{"ticker": "MACRO", "topic": None, "headline": h, "url": f"https://ex.com/{i}",
              "source": "Reuters", "datetime": int(time.time()) - 60} for i, h in enumerate(titles)]

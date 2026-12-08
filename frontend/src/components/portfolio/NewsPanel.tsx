@@ -22,7 +22,7 @@ import { getMacroNews, getStockNews } from '@/api'
 import {
   NEWS_KINDS, NEWS_KIND_STORAGE_KEY, defaultNewsKind, isNewsKind, filterStockNews, validTickerFilter,
   stockEmptyMessage, stockFailNote, macroFailNote, newsTimeLabel, splitDemoNews, newsRowKey,
-  hasTranslatedTitles, originalTitleTip,
+  hasTranslatedTitles, originalTitleTip, translationRetryMs,
   type NewsKind,
 } from '@/lib/newsFeed'
 import { AI_LABEL_TITLE } from '@/components/Disclaimer'
@@ -65,11 +65,13 @@ export default function NewsPanel({ holdTickers, holdingsLoading, names }: Props
   const demo = useMemo(() => splitDemoNews(demoNews()), [market])   // eslint-disable-line react-hooks/exhaustive-deps
 
   const macroQ = useDemoQuery(['news-macro'], getMacroNews, demo.macro,
-    { enabled: kind === 'macro', staleTime: 300_000 })
+    { enabled: kind === 'macro', staleTime: 300_000,
+      refetchInterval: (query) => translationRetryMs(query.state.data, query.state.dataUpdateCount) })
   // 서버가 보유를 직접 읽는다. 키의 holdTickers 는 보유가 바뀌면 다시 받으라는 표시일 뿐이다.
   const stocksQ = useDemoQuery(['news-stocks', holdTickers, PER_TICKER],
     () => getStockNews(PER_TICKER), demo.stocks,
-    { enabled: kind === 'stocks' && hasHoldings, staleTime: 300_000 })
+    { enabled: kind === 'stocks' && hasHoldings, staleTime: 300_000,
+      refetchInterval: (query) => translationRetryMs(query.state.data, query.state.dataUpdateCount) })
 
   const label = (t: string) => displayTicker(t, names)
   const now = Math.floor(Date.now() / 1000)

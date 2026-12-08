@@ -250,7 +250,8 @@ def _executor() -> ThreadPoolExecutor:
     global _pool
     with _lock:
         if _pool is None:
-            _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="title-ko")
+            # 4개 — 종목 뉴스 첫 조회(30여 건)가 2개일 때 12초 걸렸다 (운영 2026-12-09). 화면은 pending 으로 다시 받는다.
+            _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="title-ko")
         return _pool
 
 
@@ -324,6 +325,17 @@ def apply_to_items(items: list[dict], market: str, *, field: str = "headline",
         else:
             it["title_original"] = None
     return n
+
+
+def pending(titles: list[str], market: str) -> int:
+    """이 프로세스에서 지금 옮기는 중인 제목 수 — 응답의 `translation_pending`.
+
+    화면은 이 값이 0 보다 크면 몇 초 뒤 다시 받는다 (첫 조회는 1.5초만 기다려 대개 원문이다).
+    실패·거부는 진행 표식에서 빠지므로 끝없이 다시 받지 않는다."""
+    if market != "US":
+        return 0
+    with _lock:
+        return sum(1 for t in set(titles) if needs_translation(t) and key_of(market, t) in _inflight)
 
 
 def reset_state() -> None:

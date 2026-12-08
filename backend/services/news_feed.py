@@ -368,29 +368,31 @@ def _many(fetches: "dict[str, Callable[[], Optional[list]]]", labels: dict, work
                                           max_workers=workers)
 
 
-def _translate_titles(items: list[dict], market: str) -> int:
+def _translate_titles(items: list[dict], market: str) -> tuple[int, int]:
     """미국 기사 제목을 한국어로 (`headline_ko`, 운영자 요청 2026-12-09). 한국은 손대지 않는다.
 
     옮긴 항목은 `headline` 이 한국어, `title_original` 이 원문이다 — 못 옮긴 항목은 `title_original: None`.
     번역은 캐시에 있는 것만 바로 쓰고 없는 것은 배경에서 옮긴다 (응답은 최대 1.5초만 기다린다).
     번역이 실패해도 목록은 원문으로 나간다 — 뉴스 탭을 번역 때문에 비우지 않는다."""
     if market != "US":
-        return 0
+        return 0, 0
     try:
         from backend.services import headline_ko
-        return headline_ko.apply_to_items(items, market)
+        n = headline_ko.apply_to_items(items, market)
+        left = [str(it.get("headline") or "") for it in items if not it.get("title_original")]
+        return n, headline_ko.pending(left, market)
     except Exception:
         logger.warning("뉴스 제목 번역을 붙이지 못했다 — 원문으로 보낸다", exc_info=True)
         for it in items:
             it.setdefault("title_original", None)
-        return 0
+        return 0, 0
 
 
 def get_market_news(market: str = "US", *, now: Optional[float] = None) -> dict:
     """시장·매크로 기사.
 
     {market, items:[{ticker:'MACRO', topic, headline, url, source, datetime, title_original?}],
-     failed_sources:[id], sources:int, translated:int}.
+     failed_sources:[id], sources:int, translated:int, translation_pending:int}.
     최신순·중복 제거·최근 `MARKET_WINDOW_DAYS` 일·`MARKET_NEWS_MAX` 건.
     미국은 제목이 한국어 번역일 수 있다 (`_translate_titles`).
     출처가 **전부** 실패했는지는 호출자(라우터)가 `failed_sources` 로 판단한다.
@@ -410,9 +412,10 @@ def get_market_news(market: str = "US", *, now: Optional[float] = None) -> dict:
         items.extend(i for i in v if i["datetime"] >= since)
     items.sort(key=lambda x: x["datetime"], reverse=True)
     out = [dict(i) for i in dedupe(items)[:MARKET_NEWS_MAX]]   # 캐시 값을 고치지 않게 사본
-    translated = _translate_titles(out, market)
+    translated, pending = _translate_titles(out, market)
     return {"market": market, "items": out,
-            "failed_sources": failed, "sources": len(srcs), "translated": translated}
+            "failed_sources": failed, "sources": len(srcs), "translated": translated,
+            "translation_pending": pending}
 
 
 def normalize_tickers(raw: list[str]) -> list[str]:
@@ -433,7 +436,7 @@ def get_stock_news(tickers: list[str], market: str = "US", per_ticker: int = STO
     {market, per_ticker, window_days,
      items:[{ticker, tickers:[...], headline, url, source, datetime}],   # 최신순, 종목 사이 중복은 한 건
      tickers:[{ticker, status:'ok'|'empty'|'failed', count}],             # 요청 순서
-     failed:[ticker], omitted:[ticker], translated:int}
+     failed:[ticker], omitted:[ticker], translated:int, translation_pending:int}
     미국은 항목마다 `title_original`(번역했으면 원문, 아니면 None)이 붙는다 (`_translate_titles`).
 
     같은 기사가 두 종목에 걸리면(삼성전자·SK하이닉스 함께 다룬 기사) 한 건으로 합치고 `tickers` 에
@@ -481,7 +484,7 @@ def get_stock_news(tickers: list[str], market: str = "US", per_ticker: int = STO
                "count": counts[t]} for t in use]
     if failed:
         logger.warning("종목 뉴스: %d/%d 종목을 받지 못했다 (%s)", len(failed), len(use), ",".join(failed[:8]))
-    translated = _translate_titles(merged, market)
+    translated, pending = _translate_titles(merged, market)
     return {"market": market, "per_ticker": n, "window_days": STOCK_WINDOW_DAYS,
             "items": merged, "tickers": status, "failed": failed, "omitted": omitted,
-            "translated": translated}
+            "translated": translated, "translation_pending": pending}

@@ -10,7 +10,7 @@ import test, { describe } from 'node:test'
 import {
   NEWS_KINDS, defaultNewsKind, isNewsKind, filterStockNews, validTickerFilter,
   stockEmptyMessage, stockFailNote, macroFailNote, newsTimeLabel, splitDemoNews, newsRowKey,
-  hasTranslatedTitles, originalTitleTip,
+  hasTranslatedTitles, originalTitleTip, translationRetryMs, TRANSLATION_RETRY_MS, TRANSLATION_RETRY_MAX,
 } from '../../src/lib/newsFeed.ts'
 import { resolveExtensionlessTs } from '../lib/resolveTs.mjs'
 
@@ -128,6 +128,13 @@ describe('뉴스 줄 key (점검 2026-12-04 — 비로그인 예시에서 React 
 })
 
 describe('미국 제목 번역 표지 (2026-12-09 — services/headline_ko)', () => {
+  test('서버가 옮기는 중이면 잠시 뒤 다시 받고, 끝났거나 횟수를 넘으면 멈춘다', () => {
+    assert.equal(translationRetryMs({ translation_pending: 3 }, 1), TRANSLATION_RETRY_MS)
+    assert.equal(translationRetryMs({ translation_pending: 0 }, 1), false)
+    assert.equal(translationRetryMs({}, 1), false)                         // 한국 응답 — 필드 없음
+    assert.equal(translationRetryMs(undefined, 0), false)
+    assert.equal(translationRetryMs({ translation_pending: 3 }, TRANSLATION_RETRY_MAX), false)
+  })
   test('옮긴 제목이 하나라도 있으면 표지, 없거나 원문과 같으면 없음', () => {
     assert.equal(hasTranslatedTitles([{ headline: '애플 실적', title_original: 'Apple earnings' }]), true)
     assert.equal(hasTranslatedTitles([{ headline: 'Apple', title_original: null }]), false)

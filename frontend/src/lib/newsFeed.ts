@@ -26,6 +26,7 @@ export interface MacroNewsResponse {
   failed_sources: string[]
   sources: number
   translated?: number          // 제목을 한국어로 옮긴 건수 (미국)
+  translation_pending?: number // 서버가 지금 옮기는 중인 제목 수 — 0 보다 크면 화면이 잠시 뒤 다시 받는다
 }
 
 export interface StockNewsItem {
@@ -55,10 +56,21 @@ export interface StockNewsResponse {
   failed: string[]
   omitted: string[]
   translated?: number
+  translation_pending?: number
 }
 
 /** 보이는 목록에 AI 가 옮긴 제목이 하나라도 있는가 — 있으면 '제목 번역: AI' 표지를 단다
  *  (서버 services/headline_ko, 2026-12-09). 원문과 같은 '번역' 은 번역으로 치지 않는다. */
+/** 서버가 제목을 옮기는 중이면(`translation_pending` > 0) 잠시 뒤 다시 받는다 — 첫 조회는 서버가 1.5초만 기다려
+ *  대개 원문이 온다(운영 2026-12-09: 종목 뉴스 31건 번역에 3~12초). 무한히 두드리지 않게 횟수를 묶는다. */
+export const TRANSLATION_RETRY_MS = 4000
+export const TRANSLATION_RETRY_MAX = 5
+export function translationRetryMs(
+  data: { translation_pending?: number } | undefined, updates: number,
+): number | false {
+  return data && (data.translation_pending ?? 0) > 0 && updates < TRANSLATION_RETRY_MAX ? TRANSLATION_RETRY_MS : false
+}
+
 export function hasTranslatedTitles(
   items: { headline?: string | null; title_original?: string | null }[] | undefined | null,
 ): boolean {
