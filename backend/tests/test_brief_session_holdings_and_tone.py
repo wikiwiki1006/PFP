@@ -23,7 +23,6 @@ import zoneinfo
 import pandas as pd
 import pytest
 
-from backend.services import ai_analysis
 from backend.services import cash_ledger as cl
 from backend.services import daily_report as dr
 from backend.services import market_calendar as mc
@@ -172,13 +171,6 @@ def test_prompt_carries_the_review_tone_rule_and_slot(monkeypatch):
     assert "나쁜 예:" in p and "좋은 예:" in p and "검토해 볼 만합니다" in p
     assert "[검토해 볼 만한 점]" in p
     assert "기회 포착" not in p
-
-
-@pytest.mark.parametrize("sectors", [True, False])
-def test_feedback_prompt_carries_the_review_tone_rule(sectors):
-    p = ai_analysis._analyst_feedback_prompt(20.0, 1.1, 0.5, "기술 +1.2%", sectors, "KR")
-    assert dr.REVIEW_TONE_RULE in p
-    assert "매매 방향성" not in p
 
 
 def test_web_collectors_ask_for_the_session_and_exact_outlets(monkeypatch):

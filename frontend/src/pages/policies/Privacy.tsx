@@ -4,15 +4,16 @@
  * 근거: 개인정보 보호법 제30조①, 시행령 제31조①, 표준 개인정보 보호지침 제18~22조.
  *
  * **본문은 실제 코드 동작과 같아야 한다.** 아래가 바뀌면 이 파일도 고친다:
- *   · 저장 항목    backend/db/schema.py(users·holdings·trade_log·reports·analysis_cache·
+ *   · 저장 항목    backend/db/schema.py(users·holdings·trade_log·reports·
  *                  deep_analysis_usage·jobs·anon_rate_limit) · routers/auth.py(공급자별 프로필 항목)
  *   · 보관 기간    services/job_store._JOB_TTL_HOURS(24h) · db/rate_limit_repo._PURGE_OLDER_THAN_HOURS(24h)
- *                  · db/usage_repo.WINDOW_HOURS(탈퇴자 이용 기록 24h) · routers/macro.py save_analysis(ttl 12일)
+ *                  · db/usage_repo.WINDOW_HOURS(탈퇴자 이용 기록 24h)
+ *                  (AI 피드백 저장분 analysis_cache 는 2026-12-08 기능 삭제와 함께 schema.purge_analyst_feedback 가 지웠다)
  *                  · Cloud Logging _Default 버킷(30일)
  *   · 정리 주기    db/scheduler._update_daily_prices (Cloud Scheduler 20분) · routers/internal(고아 계정 행)
  *   · 탈퇴 삭제    routers/auth.delete_me → db/users_repo.delete_user (실패 시 503 + purge_orphan_user_rows)
  *   · IP 기록      services/anon_quota(비로그인 시세 경로) · routers/optimizer(비로그인 AI 최적화)
- *   · AI 전송      services/daily_report · ai_analysis(피드백·시나리오) · portfolio_optimizer(AI 뷰)
+ *   · AI 전송      services/daily_report · ai_analysis(시나리오) · portfolio_optimizer(AI 뷰)
  *                  · report_writer
  *   · 국외 처리    firebase.json(Cloud Run asia-southeast1) · Neon aws-ap-southeast-1 · Firebase Auth(미국)
  *   · 브라우저 저장소 lib/firebase · authHint · AuthContext · market · ThemeContext · TourContext ·
@@ -26,7 +27,7 @@ import { Link } from 'react-router-dom'
 import PolicyDoc, { PolicyTable, type PolicySection } from './PolicyDoc'
 import { OPERATOR, TERMS_PATH } from '@/lib/operator'
 
-export const PRIVACY_EFFECTIVE = '2026년 12월 7일'
+export const PRIVACY_EFFECTIVE = '2026년 12월 8일'
 
 const mail = <a href={`mailto:${OPERATOR.email}`}>{OPERATOR.email}</a>
 
@@ -40,7 +41,7 @@ const sections: PolicySection[] = [
         <ul>
           <li><strong>회원 관리</strong>: 가입·로그인, 본인 식별, 중복 가입 방지, 비밀번호 재설정 메일 발송, 탈퇴 처리</li>
           <li><strong>포트폴리오 기능</strong>: 보유 종목·거래 기록 저장, 수익률·위험 지표 계산</li>
-          <li><strong>AI 기능</strong>: 전날 브리핑, AI 애널리스트 피드백, 시장 시나리오 분석, AI 포트폴리오 최적화, 종목·산업 리서치 리포트 생성</li>
+          <li><strong>AI 기능</strong>: 전날 브리핑, 시장 시나리오 분석, AI 포트폴리오 최적화, 종목·산업 리서치 리포트 생성</li>
           <li><strong>이용 한도 관리</strong>: AI 기능 이용 횟수 확인, 로그인하지 않은 이용자의 AI 최적화·시세 조회 남용 방지</li>
           <li><strong>서비스 운영</strong>: 장애 대응, 보안 점검, 문의·고충 처리</li>
         </ul>
@@ -67,7 +68,7 @@ const sections: PolicySection[] = [
             ['구글 가입', 'Google 계정 고유 ID, 이메일, 이메일 인증 여부, 이름(기본 닉네임), 프로필 사진 주소'],
             ['네이버 가입', '네이버 회원 식별값, 이메일, 이름(제공된 경우 기본 닉네임) 또는 별명, 프로필 사진 주소'],
             ['계정 공통', '가입 방법, 가입 시각, 마지막 로그인 시각, 처음 열 시장 설정, 동의한 이용약관 버전과 동의 시각, 만 14세 이상 확인 시각'],
-            ['서비스 이용 정보', '보유 종목·수량·평균단가·업종, 거래 기록(날짜·종목·수량·가격·메모), 만든 브리핑·시나리오 리포트, AI 애널리스트 피드백 결과, AI 기능 이용 기록(기능 종류·시각), 진행 중인 분석 작업의 상태와 결과'],
+            ['서비스 이용 정보', '보유 종목·수량·평균단가·업종, 거래 기록(날짜·종목·수량·가격·메모), 만든 브리핑·시나리오 리포트, AI 기능 이용 기록(기능 종류·시각), 진행 중인 분석 작업의 상태와 결과'],
           ]}
         />
         <p className="policy-note">프로필 사진 주소는 화면 오른쪽 위 계정 메뉴의 아바타로만 씁니다. 사진은 브라우저가 그 사업자의 이미지 서버에서 직접 불러옵니다(13절).</p>
@@ -112,7 +113,6 @@ const sections: PolicySection[] = [
           rows={[
             ['회원 정보, 보유 종목·거래 기록, 만든 리포트', <strong>회원 탈퇴 시까지</strong>],
             ['AI 기능 이용 기록 (기능 종류·시각)', <><strong>회원 탈퇴 시까지</strong>. 다만 탈퇴 전 24시간 안의 기록은 탈퇴 후 다시 가입해 이용 한도를 다시 쓰는 부정 이용을 막기 위해 <strong>탈퇴 후 최대 24시간</strong> 보관한 뒤 삭제</>],
-            ['AI 애널리스트 피드백 결과', <><strong>생성 후 최대 12일</strong> (만료되면 삭제, 탈퇴하면 즉시 삭제)</>],
             ['분석 작업의 상태와 결과', <><strong>생성 후 24시간</strong> (지나면 정리 작업에서 삭제, 탈퇴하면 즉시 삭제)</>],
             ['로그인하지 않은 이용자의 IP 주소 (AI 최적화·시세 조회 횟수 제한)', <strong>24시간</strong>],
             ['서버 접속 기록 (Google Cloud Logging)', <strong>30일</strong>],
@@ -132,7 +132,7 @@ const sections: PolicySection[] = [
         <ul>
           <li>
             <strong>탈퇴하면 즉시 삭제합니다.</strong> 먼저 로그인 계정(Google Firebase)을 지우고, 이어서 데이터베이스의
-            회원 정보·보유 종목·거래 기록·리포트·AI 피드백·분석 작업 기록을 한 번에 지웁니다.
+            회원 정보·보유 종목·거래 기록·리포트·분석 작업 기록을 한 번에 지웁니다.
           </li>
           <li>
             <strong>AI 기능 이용 기록(기능 종류·시각)</strong>은 탈퇴 후 다시 가입해 하루 이용 한도를 다시 쓰는 부정 이용을 막기 위해,
@@ -150,7 +150,7 @@ const sections: PolicySection[] = [
             분석 작업 기록(브리핑·리포트·시나리오·최적화를 만드는 동안의 상태와 결과)은 탈퇴하지 않아도
             <strong> 생성 후 24시간</strong>이 지나면 정리 작업에서 지웁니다.
           </li>
-          <li>보유 기간이 끝난 정보(AI 피드백, 분석 작업, IP 기록, 탈퇴한 회원의 AI 기능 이용 기록)는 20분 간격으로 도는 정리 작업이 지웁니다.</li>
+          <li>보유 기간이 끝난 정보(분석 작업, IP 기록, 탈퇴한 회원의 AI 기능 이용 기록)는 20분 간격으로 도는 정리 작업이 지웁니다.</li>
           <li>
             전자 파일은 복구할 수 없도록 데이터베이스에서 삭제합니다. 데이터베이스 업체가 장애 복구용으로 남기는 이력은
             그 업체가 정한 보관 기간이 지나면 자동으로 사라집니다. 종이 문서로는 개인정보를 보관하지 않습니다.
@@ -180,7 +180,7 @@ const sections: PolicySection[] = [
           rows={[
             ['Google LLC', 'Firebase Authentication(로그인·계정 인증, 비밀번호 보관, 비밀번호 재설정 메일 발송), Firebase Hosting(웹 페이지 전송), Google Cloud Run·Cloud Logging(서버 운영, 접속 기록 보관)'],
             ['Databricks, Inc. (Neon, LLC 의 모회사)', 'Neon 데이터베이스 보관·운영'],
-            ['Anthropic, PBC', 'AI 브리핑·애널리스트 피드백·시장 시나리오 분석·리서치 리포트의 문장 생성'],
+            ['Anthropic, PBC', 'AI 브리핑·시장 시나리오 분석·리서치 리포트의 문장 생성'],
             ['Perplexity AI, Inc.', '뉴스·웹 검색, AI 포트폴리오 최적화의 종목별 전망 생성'],
           ]}
         />
@@ -234,7 +234,7 @@ const sections: PolicySection[] = [
           </li>
           <li>
             AI 사업자(Anthropic·Perplexity)로의 전송은 <strong>AI 기능을 실행할 때만</strong> 일어납니다.
-            AI 기능(전날 브리핑, AI 피드백, 시장 시나리오, AI 최적화, 리서치 리포트)을 쓰지 않으면 전송되지 않으며,
+            AI 기능(전날·장중 브리핑, 시장 시나리오, AI 최적화, 리서치 리포트)을 쓰지 않으면 전송되지 않으며,
             다른 기능은 그대로 이용할 수 있습니다.
           </li>
         </ul>
@@ -255,7 +255,6 @@ const sections: PolicySection[] = [
           rows={[
             ['전날 브리핑', '보유 종목(코드·종목명)과 종목별 종가·하루 등락률·하루 손익·업종·그날 매매 여부, 주식 평가액 합계·하루 총손익, 관련 뉴스 제목 (보유 수량·평균단가는 보내지 않음)', 'Anthropic (문장 작성), Perplexity (하루 3% 이상 움직인 보유 종목의 이름으로 뉴스 검색 — 결과가 없으면 같은 검색을 Anthropic 이 대신함)'],
             ['장중 브리핑', '보유 종목(코드·종목명)과 종목별 현재가·전일 종가·오늘 등락률·오늘 손익·업종·오늘 매매 여부, 주식 평가액 합계·오늘 총손익, 관련 뉴스 제목 (보유 수량·평균단가는 보내지 않음)', 'Anthropic (문장 작성), Perplexity (장중 3% 이상 움직인 보유 종목의 이름으로 뉴스 검색 — 결과가 없으면 같은 검색을 Anthropic 이 대신함)'],
-            ['AI 애널리스트 피드백','포트폴리오의 업종 비중, 베타, 당일 등락률, 시장 변동성 지표', 'Anthropic'],
             ['시장 시나리오 분석', '입력하거나 고른 시나리오 문구, 직접 입력한 관심 종목 코드 (보유 수량·단가는 보내지 않음)', 'Anthropic, Perplexity'],
             ['AI 포트폴리오 최적화', '최적화할 종목 코드·종목명', 'Perplexity'],
             ['종목·산업 리서치 리포트', '종목 또는 산업 이름과 공개 재무·시세 자료', 'Anthropic, Perplexity'],
@@ -268,7 +267,7 @@ const sections: PolicySection[] = [
             Perplexity 도 API 고객 콘텐츠를 생성형 AI 모델 학습에 쓰지 않는다고 밝히고 있습니다. 운영자도 이용자의 정보를 AI 학습에 쓰지 않습니다.
           </li>
           <li>
-            <strong>서비스 안의 저장</strong>: 만든 브리핑·시나리오 리포트는 탈퇴할 때까지, AI 피드백은 최대 12일 보관합니다(4절).
+            <strong>서비스 안의 저장</strong>: 만든 브리핑·시나리오 리포트는 탈퇴할 때까지 보관합니다(4절).
           </li>
           <li>
             AI 결과물은 사실과 다르거나 부정확할 수 있습니다. 부적절한 답변을 발견하면 {mail} 로 알려 주세요.
@@ -416,7 +415,8 @@ const sections: PolicySection[] = [
       <>
         <p>
           이 처리방침은 <strong>{PRIVACY_EFFECTIVE}</strong>부터 시행합니다. 내용을 바꾸면 시행 7일 전(이용자에게 불리하거나 중요한 변경은
-          30일 전)부터 이 페이지와 서비스 화면에 알리고, 바뀌기 전과 후를 비교해 보여 드립니다.
+          30일 전)부터 이 페이지와 서비스 화면에 알리고, 바뀌기 전과 후를 비교해 보여 드립니다. 다만 기능을 없애거나 처리하는
+          항목을 줄이는 등 개인정보 처리가 줄어들기만 하는 변경은 알리는 날부터 바로 시행합니다.
         </p>
         <PolicyTable
           narrow
@@ -424,6 +424,7 @@ const sections: PolicySection[] = [
           rows={[
             ['2026년 12월 2일', '처리방침 제정'],
             ['2026년 12월 7일', '생성형 AI 활용 항목에 장중 브리핑 추가'],
+            ['2026년 12월 8일', 'AI 애널리스트 피드백 기능 종료 — 처리 목적·항목·보유 기간·AI 전송 항목에서 삭제, 저장돼 있던 피드백 결과 파기 · 처리가 줄어들기만 하는 변경은 바로 시행한다는 단서 추가'],
           ]}
         />
       </>

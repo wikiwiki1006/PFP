@@ -320,7 +320,7 @@
 /* ── 가로로 눕힌 휴대폰 (폭 768 이상 · 키 500 이하 · 터치) ──────────────────
    폭만 보면 데스크탑이라 위 블록이 걸리지 않는다. 포트폴리오 화면(AlphaTerminal)은 이 화면에서
    휴대폰 흐름 배치를 쓰므로(useShortWideTouch) 구역 순서도 휴대폰과 같게 맞춘다 — 순서를 빼면
-   '브리핑·피드백·뉴스' 카드가 본문 맨 아래로 밀린다. 기준은 components/timing/compactLayout.ts 의
+   '브리핑·뉴스' 카드가 본문 맨 아래로 밀린다. 기준은 components/timing/compactLayout.ts 의
    SHORT_WIDE_QUERY 와 같다. 마우스 화면은 해당하지 않는다. */
 @media (min-width: 768px) and (max-height: 500px) and (pointer: coarse) {
   main .mobile-flatten { display: contents; }

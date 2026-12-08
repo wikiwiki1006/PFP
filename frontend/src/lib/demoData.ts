@@ -196,27 +196,6 @@ export const DEMO_EARNINGS: EarningsEvent[] = [
 
 
 
-export const DEMO_ANALYST_FEEDBACK = {
-  feedback: [
-    '## 포트폴리오 진단',
-    '',
-    '기술주 비중이 50%를 넘어 섹터 집중도가 높습니다. AAPL·NVDA·MSFT 세 종목의',
-    '상관계수가 0.7 이상으로 형성돼 있어, 금리 충격이 왔을 때 분산 효과를 기대하기',
-    '어려운 구조입니다.',
-    '',
-    '### 주요 관찰',
-    '',
-    '- **베타 1.14** — 시장 대비 변동성이 14% 큽니다. 현재 VIX 16.8 구간에서는 부담이 크지 않으나, 20을 넘어서면 낙폭이 확대될 수 있습니다.',
-    '- **NVDA 미실현 수익률 42.9%** — 비중이 12.1%로 관리 범위 안에 있습니다. 수익이 큰 종목이라 변동이 커질 때 비중이 빠르게 흔들릴 수 있습니다.',
-    '',
-    '### 제안',
-    '',
-    '방어 섹터(헬스케어·필수소비재) 편입으로 기술주 편중을 완화하면, 기대수익을 크게',
-    '희생하지 않으면서 최대낙폭을 줄일 수 있습니다.',
-  ].join('\n'),
-  metrics_snapshot: DEMO_METRICS,
-}
-
 export const DEMO_NEWS: NewsItem[] = [
   { ticker: 'NVDA',  headline: '엔비디아, 차세대 데이터센터 GPU 공급 계약 확대 — 하이퍼스케일러 수요 지속',
     url: '#', datetime: 1_755_000_000 },
@@ -371,29 +350,3 @@ export const demoPeriodReturns = (interval: PeriodInterval): PeriodReturns => {
 export const demoEarnings    = (): EarningsEvent[]    => getMarket() === 'KR' ? DEMO_EARNINGS_KR : DEMO_EARNINGS
 export const demoNews        = (): NewsItem[]         => getMarket() === 'KR' ? DEMO_NEWS_KR : DEMO_NEWS
 
-// AI 피드백 예시도 시장별이다. 미국판(AAPL·NVDA·MSFT · VIX 16.8)만 있어서 한국
-// 미리보기에 미국 종목과 미국 지수가 나갔다. 숫자는 위 한국 예시 표와 맞춘다 —
-// 반도체 비중 0.331 + 0.230, 베타 0.92, SK하이닉스 수익률 637.76% · 비중 0.230,
-// 변동성(VKOSPI) 19.4.
-const DEMO_ANALYST_FEEDBACK_KR = {
-  ...DEMO_ANALYST_FEEDBACK,
-  feedback: [
-    '## 포트폴리오 진단',
-    '',
-    '반도체 두 종목(삼성전자·SK하이닉스) 비중이 56.1%로 업종 집중도가 높습니다. 두 종목이',
-    '같은 메모리 업황을 따라 움직여, 업황이 꺾이면 함께 흔들리는 구조입니다.',
-    '',
-    '### 주요 관찰',
-    '',
-    '- **베타 0.92** — 코스피보다 조금 덜 움직입니다. 현재 VKOSPI 19.4 구간에서는 부담이 크지 않으나, 20을 넘어서면 낙폭이 확대될 수 있습니다.',
-    '- **SK하이닉스 미실현 수익률 637.8%** — 비중이 23.0%까지 커졌습니다. 수익이 큰 종목이라 업황이 꺾일 때 평가액이 크게 흔들릴 수 있습니다.',
-    '',
-    '### 제안',
-    '',
-    '필수소비재·금융처럼 반도체와 상관이 낮은 업종을 편입하면, 기대수익을 크게',
-    '희생하지 않으면서 최대낙폭을 줄일 수 있습니다.',
-  ].join('\n'),
-  metrics_snapshot: DEMO_METRICS_KR,
-}
-export const demoAnalystFeedback = () =>
-  getMarket() === 'KR' ? DEMO_ANALYST_FEEDBACK_KR : DEMO_ANALYST_FEEDBACK

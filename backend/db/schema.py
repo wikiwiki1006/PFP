@@ -583,6 +583,27 @@ def purge_kakao_accounts() -> dict[str, int]:
     return out
 
 
+# ── AI 피드백 저장분 정리 (운영자 결정 2026-12-08) ─────────────────────────────────────────
+# 포트폴리오 AI 피드백(`/api/macro/analyst-feedback/auto`)을 없앴다 — 사용자 보유(섹터 비중·베타·당일 등락)를
+# 넣고 AI 가 검토 의견을 쓰는 기능이라 투자자문업(자본시장법 제6조) 위험이 있다. 그 결과는 사용자별로
+# `analysis_cache`(analysis_type='analyst_feedback')에 최대 12일 남아 있었고, 이제 읽는 곳이 없으므로
+# 목적이 끝난 개인정보로 보고 지운다. 멱등이다(두 번째부터 0행). `_DDL` 과 따로 두는 이유는 현금 정리와 같다.
+# `_DDL` 의 analysis_cache 주석('지금은 AI 포트폴리오 피드백')은 일부러 고치지 않았다 — `_DDL` 글자가 바뀌면
+# 해시가 달라져 다음 기동에 DDL 전체를 표 잠금과 함께 다시 돌린다(아래 'DDL 적용'). 다음 DDL 변경 때 같이 고친다.
+# 걷어낼 조건: 운영 기동 로그에서 'AI 피드백 저장분 N행을 지웠다' 를 한 번 확인했거나, 이 코드가 운영에 처음
+# 배포된 뒤 12일(행의 최대 보관 기간 — 그 뒤에는 수집기의 만료 정리가 남은 행도 지운다)이 지났으면 이 함수와
+# `init_schema` 의 호출, `test_analyst_feedback_removed` 의 정비 검사를 같이 지운다.
+ANALYST_FEEDBACK_TYPE = "analyst_feedback"
+
+
+def purge_analyst_feedback() -> int:
+    """저장된 AI 피드백 행을 지운다. 지운 행 수. 실패는 예외 — 호출자(init_schema)가 로그로 남긴다."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM analysis_cache WHERE analysis_type = %s", (ANALYST_FEEDBACK_TYPE,))
+            return int(cur.rowcount or 0)
+
+
 # ── DDL 적용: 이미 적용됐으면 잠그지 않는다, 적용할 때는 잠금 대기에 상한 (2026-12-08) ──────────
 #
 # `_DDL` 의 ALTER TABLE 은 `ADD COLUMN IF NOT EXISTS` 여도 **열이 있는지 보기 전에** 그 표의
@@ -945,6 +966,13 @@ def init_schema() -> bool:
             log("카카오 가입 계정 정리 (운영자 결정 2026-12-04 — 카카오 로그인 삭제): %s", kakao)
     except Exception as e:
         logger.error(f"카카오 가입 계정 정리 실패 — 다음 기동에 다시 시도한다: {e}")
+    # AI 피드백 저장분 정리도 스키마 적용 여부와 무관하다 — 실패하면 다음 기동에 다시 돈다.
+    try:
+        n = purge_analyst_feedback()
+        if n:
+            logger.warning("AI 피드백 저장분 %d행을 지웠다 (운영자 결정 2026-12-08 — 기능 삭제)", n)
+    except Exception as e:
+        logger.error(f"AI 피드백 저장분 정리 실패 — 다음 기동에 다시 시도한다: {e}")
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:

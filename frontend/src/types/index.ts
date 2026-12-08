@@ -44,7 +44,7 @@ export interface PortfolioMetrics {
    *  비율 필드는 분모가 없어 null 이다. */
   is_empty?: boolean
   /** 그 시장의 내재 변동성 지수(미국 VIX · 한국 VKOSPI). 포트폴리오 v2 부터 화면 칸은
-   *  `volatility_pct`(보유 종목 변동성)이고 이 값은 AI 피드백 입력이 쓴다.
+   *  `volatility_pct`(보유 종목 변동성)이다.
    *  null = 읽지 못함. 20 같은 기본값으로 메우면 '변동성 정상'이라는 실측 판단이 되어 버린다. */
   vix: number | null
   /** 보유 종목 변동성 — 보유 종목 일별 수익률의 연율 표준편차(%). 이력이 짧으면 null. */
@@ -687,16 +687,6 @@ export interface MacroAnalysisResult {
   news_unavailable?: boolean
   /** 그때 사용자에게 보일 한 줄 (서버 문장 — perplexity.NO_EVIDENCE_NOTICE). */
   news_notice?: string | null
-}
-
-export interface AnalystFeedback {
-  feedback: string
-  metrics_snapshot: Partial<PortfolioMetrics>
-  /** 저장본이면 true — 한 장에 한 번 만들고 다음 장 전까지 재사용한다 (routers/macro.py). */
-  from_cache?: boolean
-  /** 만든 시각 (ISO) · 기준 장 날짜 (YYYY-MM-DD) */
-  generated_at?: string
-  session?: string
 }
 
 // Reports Types

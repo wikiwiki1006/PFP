@@ -1,7 +1,7 @@
 /**
  * components/portfolio/BriefEdgeTab.tsx
  * ─────────────────────────────────────
- * 휴대폰 포트폴리오 화면 — 오른쪽 가장자리에 붙은 '브리핑·뉴스' 탭. 누르면 전날 브리핑·AI 피드백·뉴스
+ * 휴대폰 포트폴리오 화면 — 오른쪽 가장자리에 붙은 '브리핑·뉴스' 탭. 누르면 브리핑·뉴스
  * 패널이 오른쪽에서 밀려 들어온다(마지막으로 본 탭으로). 위아래로 끌어 자리를 옮기고, 그 자리는 기억한다.
  *
  * 운영자 요청 2026-12-04: 본문 중간(보유 종목 다음)의 카드는 스크롤해야 보여 눈에 띄지 않았다.
@@ -193,7 +193,7 @@ export default function BriefEdgeTab({ onOpen, hidden, shortWide }: Props) {
       type="button"
       data-tour="brief-mobile"
       data-testid="brief-edge-tab"
-      aria-label="전날 브리핑 · AI 피드백 · 뉴스 열기 (위아래로 끌거나 화살표 키로 자리 이동)"
+      aria-label="브리핑 · 뉴스 열기 (위아래로 끌거나 화살표 키로 자리 이동)"
       aria-hidden={isHidden || undefined}
       tabIndex={isHidden ? -1 : 0}
       onPointerDown={onPointerDown}
