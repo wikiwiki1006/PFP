@@ -986,6 +986,15 @@ def _code_index(rows: "list[dict]") -> "dict[str, dict]":
     return idx
 
 
+def cached_name_dict() -> "dict[str, str]":
+    """시총 상위 티커 → 종목명 사전 — **받아 둔 캐시만** (메모리 → DB, 네트워크 없음). 없으면 빈 사전.
+
+    직접 시나리오 글의 사후 점검(`ai_analysis.check_direct_scope`)이 종목명 언급을 찾는 데 쓴다.
+    예외는 올린다 — 호출자가 경고를 남기고 건너뛴다.
+    """
+    return dict(_common(_NAME_KEY) or _stale(_NAME_KEY) or {})
+
+
 def cached_name(ticker: str) -> str:
     """한국 종목명 — **받아 둔 캐시만** 본다 (메모리 → DB `common_cache`, 네트워크 없음). 모르면 ''.
 

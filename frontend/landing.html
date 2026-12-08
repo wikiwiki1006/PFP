@@ -211,14 +211,13 @@
             <article class="panel is-active">
               <p class="kicker"><b>05</b> 시장 시나리오</p>
               <h2 id="s1">금리가 동결되면,<br />유가가 급등하면?</h2>
-              <p class="desc">매주 월요일에는 그 주의 주요 사건으로 시나리오 8개를 미리 준비해 둬요.</p>
+              <p class="desc">가정한 사건이 시장·금리·환율과 산업에 어떤 경로로 영향을 줄 수 있는지 AI가 설명해요. 매주 월요일에는 그 주의 주요 사건으로 시나리오 8개를 미리 준비해 둬요.</p>
               <ol class="agents" data-agents>
                 <li>이벤트 분석</li><li>역사적 유사 사례</li><li>시장 반응 전망</li>
-                <li>섹터 영향 분석</li><li>현재 vs 과거 비교</li><li>투자 전략</li>
-                <li>리스크 관리</li><li>종목별 영향</li><li>최종 판정</li>
+                <li>섹터 영향 분석</li><li>현재 vs 과거 비교</li><li>리스크 요인</li>
               </ol>
               <p class="panel__link"><a class="link-arrow" href="/macro">시장 시나리오 분석 열기</a></p>
-              <figure class="shot shot--phone"><img src="/landing/m-scenario-agents.webp" alt="시장 시나리오 결과 — 9개 분석 항목" width="390" height="844" loading="lazy" /></figure>
+              <figure class="shot shot--phone"><img src="/landing/m-scenario-direct.webp" alt="시장 시나리오 결과 — 분석 항목 목록" width="390" height="844" loading="lazy" /></figure>
             </article>
 
             <article class="panel" aria-labelledby="s2">
@@ -226,21 +225,11 @@
               <h2 id="s2">비슷한 일이<br />예전에도 있었을까요?</h2>
               <p class="desc">지금 사건과 닮은 과거 사례 2~3개를 찾아 유사도 점수를 매기고, 그때 지수·금리·유가가 어떻게 움직였고 회복까지 얼마나 걸렸는지 정리해요. 지금과 그때 무엇이 다른지도 따로 짚어요.</p>
               <ul class="points">
-                <li><b>시장 반응 전망</b> 4주·1~3개월·3~12개월로 나눠 봐요.</li>
-                <li><b>섹터 영향</b> 수혜·피해 업종 3개씩과 대표 종목, 회복 기간을 표로 정리해요.</li>
+                <li><b>시장 반응 전망</b> 4주·1~3개월·3~12개월로 나눠 주식·금리·환율에 작용할 요인을 정리해요.</li>
+                <li><b>섹터 영향</b> 우호적이거나 부담을 받을 수 있는 산업과 그 경로를 설명해요.</li>
+                <li><b>리스크 요인</b> 전제가 달라질 수 있는 상황과 확인할 지표를 짚어요. 종목 추천이나 매매 조언은 하지 않아요.</li>
               </ul>
               <figure class="shot shot--laptop"><img src="/landing/d-scenario-history.webp" alt="역사적 유사 사례 분석 화면" width="1440" height="900" loading="lazy" /></figure>
-            </article>
-
-            <article class="panel" aria-labelledby="s3">
-              <p class="kicker"><b>05</b> 시장 시나리오 · 내 종목에 미치는 영향</p>
-              <h2 id="s3">결론은 확률과 함께,<br />내 종목 기준으로</h2>
-              <p class="desc">낙관·기본·비관 시나리오에 확률을 붙이고, 손절 기준과 꼬리 위험 대비책까지 적어요. 넣은 종목마다 긍정·중립·부정 영향과 이유를 표로 보여 줘요.</p>
-              <ul class="points">
-                <li><b>내 보유 종목 불러오기</b> 분석할 종목을 포트폴리오에서 한 번에 채워요.</li>
-                <li><b>기간별 전략</b> 1개월·3개월·12개월 관점과 자산 배분 비율을 제안해요.</li>
-              </ul>
-              <figure class="shot shot--laptop"><img src="/landing/d-scenario-final.webp" alt="최종 판정 시나리오 카드" width="1440" height="900" loading="lazy" /></figure>
             </article>
           </div>
           <div class="scene__device" aria-hidden="true">
@@ -249,16 +238,15 @@
                 <div class="device__island"></div>
                 <div class="device__screen">
                   <div class="device__status"><span>9:41</span><i></i></div>
-                  <img data-shot="0" data-form="phone" class="is-on" src="/landing/m-scenario-agents.webp" alt="" width="390" height="844" loading="lazy" />
+                  <img data-shot="0" data-form="phone" class="is-on" src="/landing/m-scenario-direct.webp" alt="" width="390" height="844" loading="lazy" />
                   <img data-shot="1" data-form="laptop" src="/landing/d-scenario-history.webp" alt="" width="1440" height="900" loading="lazy" />
-                  <img data-shot="2" data-form="laptop" src="/landing/d-scenario-final.webp" alt="" width="1440" height="900" loading="lazy" />
                 </div>
               </div>
               <div class="device__base"></div>
             </div>
           </div>
         </div>
-        <ol class="scene__dots" aria-hidden="true"><li></li><li></li><li></li></ol>
+        <ol class="scene__dots" aria-hidden="true"><li></li><li></li></ol>
       </section>
 
       <!-- ═══ 장면 4: 트레이딩 신호 ═══════════════════════════════════════════ -->
@@ -327,7 +315,7 @@
               <p class="desc">방식마다 실현 수익률·변동성·샤프·소르티노·칼마·최대낙폭·베타·일간 CVaR를 같은 기간으로 계산해 표로 비교하고, 효율적 투자선 위에 네 방식을 찍어 보여 줘요.</p>
               <ul class="points">
                 <li><b>현실적인 기준</b> 무위험이자율은 각 나라 국채 3년 금리, 종목당 비중은 최대 70%.</li>
-                <li><b>내 종목 그대로</b> 보유 종목을 불러와 지금 구성으로 바로 계산해요.</li>
+                <li><b>종목만 넣으면</b> 분석할 종목을 검색해 넣고 바로 계산해요.</li>
               </ul>
               <figure class="shot shot--laptop"><img src="/landing/d-optimizer-frontier.webp" alt="효율적 투자선과 상관관계 히트맵" width="1440" height="900" loading="lazy" /></figure>
             </article>

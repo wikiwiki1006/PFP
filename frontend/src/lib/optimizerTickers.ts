@@ -208,11 +208,7 @@ export function removeChip(chips: readonly TickerChip[], id: number): TickerChip
   return chips.filter(c => c.id !== id)
 }
 
-/** 이미 확정된 티커 목록으로 칩을 만든다 (포트폴리오에서 불러오기). */
-export function chipsFromTickers(tickers: readonly string[], firstId: number): TickerChip[] {
-  const uniq = Array.from(new Set(tickers.map(t => t.trim().toUpperCase()).filter(Boolean)))
-  return uniq.map((t, i) => ({ id: firstId + i, input: t, ticker: t, status: 'ok' as const, message: null }))
-}
+// (보유 종목 → 칩 `chipsFromTickers` 는 '포트폴리오에서 불러오기' 와 함께 2026-12-08 에 지웠다.)
 
 /** 요청 본문에 들어갈 티커 — 확정 칩만, 입력 순서, 중복 없이. */
 export function confirmedTickers(chips: readonly TickerChip[]): string[] {

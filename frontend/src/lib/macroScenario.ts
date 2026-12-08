@@ -2,16 +2,17 @@
  * lib/macroScenario.ts
  * ────────────────────
  * 매크로 시나리오·AI 리서치 화면의 **시장별 내용** — 프리셋 이벤트, 매크로 링크,
- * 분석 대상 종목 입력 해석.
+ * 직접 시나리오 결과의 형식 판정.
  *
  * 2026-11-22 첫 사용자 점검(ISSUES Q-26 · Q-15): 한국 화면이 미국 전용 내용을
  * 그대로 보였다 — 프리셋에 "Fed 긴축 충격" "부채 한도 위기", 렌즈 '매크로 링크' 에
- * Fed·FRED·BLS·FedWatch, 종목 입력 예시는 코드 `005930.KS`. 두 시장은 완전히
- * 분리한다 (CLAUDE.md §2.1).
+ * Fed·FRED·BLS·FedWatch. 두 시장은 완전히 분리한다 (CLAUDE.md §2.1).
+ *
+ * 직접 시나리오의 '분석 대상 종목' 입력(파서·자동완성 조각·보유 종목 불러오기)은 2026-12-08 에
+ * 지웠다 — 직접 시나리오는 산업·요인 설명만 하고 종목 판정이 없다 (운영자 결정, 투자자문업 위험 제거).
  *
  * React·`@/` 별칭을 import 하지 않는다 (e2e/unit/macroScenario.test.mjs 가 진짜 소스를 부른다).
  */
-import { tickerByExactName } from './suggestions'
 
 // ── 프리셋 이벤트 ─────────────────────────────────────────────────────────────
 
@@ -242,124 +243,30 @@ export function macroLinks(market: string): readonly MacroLinkGroup[] {
   return market === 'KR' ? KR_MACRO_LINKS : US_MACRO_LINKS
 }
 
-// ── 분석 대상 종목 입력 ───────────────────────────────────────────────────────
-
-export interface ParsedTickers {
-  /** 서버로 보낼 티커 (중복 없음, 입력 순서) */
-  tickers: string[]
-  /** 이름 사전에서 찾지 못해 **입력한 그대로** 보내는 조각 (한국만) */
-  unresolved: string[]
-}
-
-/** 한국 입력 한 조각 → 티커. 정확한 이름 · 6자리 코드 · 접미사 붙은 코드만 받는다. */
-function resolveKr(token: string, names: Readonly<Record<string, string>>): string | null {
-  const byName = tickerByExactName(token, names)
-  if (byName) return byName
-  const q = token.trim().toUpperCase()
-  if (Object.prototype.hasOwnProperty.call(names, q)) return q
-  if (/^\d{6}$/.test(q)) {
-    return Object.keys(names).find(t => t.startsWith(`${q}.`)) ?? null
-  }
-  return null
-}
-
-/**
- * 분석 대상 입력칸 → 티커 목록.
- *
- * 미국: 예전 규칙 그대로 — 쉼표·공백·줄바꿈으로 나누고 대문자.
- *
- * 한국: 예시가 이름이다(`삼성전자, SK하이닉스`). 서버는 받은 문자열을 그대로 티커로
- * 쓰므로(routers/macro.py) 이름을 여기서 코드로 바꾼다. 쉼표·줄바꿈으로 먼저 나누고,
- * 조각 전체가 이름이 아니면 공백으로 한 번 더 나눈다 ("삼성전자 SK하이닉스").
- * 부분 일치로 고르지 않는다 — 목록을 보여 주지 않는 칸에서 "삼성" 을 아무 삼성
- * 계열사로 바꾸면 사용자는 무엇이 분석됐는지 모른다. 못 찾은 조각은 버리지 않고
- * 그대로 보내며 `unresolved` 로 알려 화면이 표시한다 (조용히 빠지면 왜 결과에
- * 없는지 알 수 없다).
- */
-export function parseScenarioTickers(
-  raw: string,
-  market: string,
-  names: Readonly<Record<string, string>>,
-): ParsedTickers {
-  const tickers: string[] = []
-  const unresolved: string[] = []
-  const add = (t: string) => { if (!tickers.includes(t)) tickers.push(t) }
-
-  if (market !== 'KR') {
-    for (const t of raw.split(/[,\s]+/)) {
-      const u = t.trim().toUpperCase()
-      if (u) add(u)
-    }
-    return { tickers, unresolved }
-  }
-
-  for (const part of raw.split(/[,，、\n]+/)) {
-    const p = part.trim()
-    if (!p) continue
-    const whole = resolveKr(p, names)
-    if (whole) { add(whole); continue }
-    for (const tok of p.split(/\s+/)) {
-      if (!tok) continue
-      const t = resolveKr(tok, names)
-      if (t) { add(t); continue }
-      const u = tok.toUpperCase()
-      add(u)
-      if (!unresolved.includes(tok)) unresolved.push(tok)
-    }
-  }
-  return { tickers, unresolved }
-}
-
-// ── 입력칸의 '지금 치는 조각' ─────────────────────────────────────────────────
+// ── 직접 시나리오 결과의 형식 ─────────────────────────────────────────────────
 //
-// 분석 대상 칸은 쉼표 목록 한 줄이다 (`삼성전자, SK하이닉스`). 자동완성은 **마지막 쉼표 뒤**
-// 조각만 찾고, 고르면 그 조각만 바꾼다 — 앞에 적어 둔 종목은 건드리지 않는다.
+// 직접 시나리오는 2026-12-08 부터 **산업·요인 설명만** 한다 (backend routers/macro.py — 이벤트 분석 ·
+// 역사적 유사 사례 · 시장 반응 전망 · 섹터 영향 · 현재와 과거 비교 · 리스크 요인). 서버는 지금 형식에
+// `scenario_kind: 'direct'` 를 달고, 옛 저장본은 읽을 때 종목 판정·비중 항목을 걷어 내 `legacy_trimmed`
+// 를 단다. 화면이 sessionStorage 에 들고 있던 옛 결과(배포 전에 연 탭)는 둘 다 없다 — 그대로 그리면
+// 걷어 낸 투자 전략·종목별 영향·최종 판정이 다시 보이므로 되살리지 않는다.
 
-// 구분자는 `parseScenarioTickers` 와 같다 — 미국은 공백도 구분자, 한국은 아니다
-// ('KODEX 200' 처럼 이름에 공백이 있다).
-function isSep(ch: string, market: string): boolean {
-  return market === 'KR' ? /[,，、\n]/.test(ch) : /[,\s]/.test(ch)
-}
+/** 서버 `routers/macro.DIRECT_KIND` 와 같은 값. */
+export const DIRECT_SCENARIO_KIND = 'direct'
 
-/** 마지막 구분자 뒤의 조각 (앞뒤 공백 제외). */
-export function currentToken(raw: string, market: string): string {
-  let cut = -1
-  for (let i = raw.length - 1; i >= 0; i--) {
-    if (isSep(raw[i], market)) { cut = i; break }
-  }
-  return raw.slice(cut + 1).trim()
-}
+/** 옛 형식 기록을 열었을 때 결과 위에 보이는 한 줄. */
+export const LEGACY_TRIMMED_NOTICE =
+  '예전 형식으로 만든 기록이라 지금 제공하지 않는 항목(투자 전략·리스크 관리·섹터 영향·종목별 영향·최종 판정)과 '
+  + '종목·비중 언급이 들어간 항목은 표시하지 않습니다.'
 
-/** 마지막 조각을 `label` 로 바꾸고 다음 입력을 위해 `, ` 를 붙인다. */
-export function replaceCurrentToken(raw: string, label: string, market: string): string {
-  let cut = -1
-  for (let i = raw.length - 1; i >= 0; i--) {
-    if (isSep(raw[i], market)) { cut = i; break }
-  }
-  const kept = cut < 0 ? '' : raw.slice(0, cut + 1).replace(/[\s,，、]*$/, '')
-  return `${kept ? `${kept}, ` : ''}${label}, `
-}
+/** 잡이 끝났는데 결과가 옛 형식일 때(배포 직전 옛 서버에서 시작한 잡) — 그리지 않고 다시 실행을 권한다. */
+export const STALE_RESULT_NOTICE =
+  '예전 형식으로 끝난 분석이라 표시하지 않습니다. 다시 실행해 주세요.'
 
-/**
- * 보유 종목 → 입력칸 글자. 한국은 이름(입력 예시와 같다), 미국은 티커. 이름을 모르면 티커.
- * `CASH` 는 종목이 아니다. 함께 돌려주는 `names` 는 그 이름을 다시 티커로 풀 때 쓴다
- * (종목명 사전에 아직 없는 이름도 정확히 되돌아가게).
- */
-export function holdingsToInput(
-  holdings: Readonly<Record<string, { name?: string } | undefined>>,
-  market: string,
-  names: Readonly<Record<string, string>>,
-): { text: string; names: Record<string, string>; count: number } {
-  const out: string[] = []
-  const extra: Record<string, string> = {}
-  for (const t of Object.keys(holdings)) {
-    if (t === 'CASH') continue
-    if (market === 'KR') {
-      const n = (holdings[t]?.name || names[t] || '').trim()
-      if (n && n !== t) { out.push(n); extra[t] = n } else out.push(t)
-    } else {
-      out.push(t.toUpperCase())
-    }
-  }
-  return { text: out.join(', '), names: extra, count: out.length }
+/** 직접 시나리오 결과로 그려도 되는가 — 지금 형식이거나 서버가 옛 형식을 걸러 낸 것만. */
+export function isShowableDirectResult(r: unknown): boolean {
+  if (!r || typeof r !== 'object') return false
+  const o = r as { scenario_kind?: unknown; legacy_trimmed?: unknown; agents?: unknown }
+  if (!Array.isArray(o.agents)) return false
+  return o.scenario_kind === DIRECT_SCENARIO_KIND || o.legacy_trimmed === true
 }

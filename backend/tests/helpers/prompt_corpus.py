@@ -229,6 +229,12 @@ def _agent_prompts() -> list[Prompt]:
                 f"ai_analysis._build_agents#{agent['id']}({agent['label']})",
                 market, agent["prompt"],
             ))
+        # 직접 시나리오(산업·요인 설명만, 2026-12-08) — AI PICK 과 프롬프트가 따로다.
+        for agent in ai_analysis._build_direct_agents("관세 인상", market=market):
+            out.append(Prompt(
+                f"ai_analysis._build_direct_agents#{agent['id']}({agent['label']})",
+                market, agent["prompt"],
+            ))
     return out
 
 

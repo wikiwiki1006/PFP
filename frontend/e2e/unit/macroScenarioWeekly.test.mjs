@@ -1,6 +1,6 @@
 /**
- * 시장 시나리오 — 매주 만든 프리셋 해석 · 분석 대상 칸의 '지금 치는 조각' · 보유 종목 불러오기
- * (`lib/macroScenario.ts`, 운영자 요청 2026-12-01).
+ * 시장 시나리오 — 매주 만든 프리셋 해석 (`lib/macroScenario.ts`, 운영자 요청 2026-12-01).
+ * (분석 대상 칸·보유 종목 불러오기는 2026-12-08 에 직접 시나리오의 종목 입력과 함께 지웠다.)
  */
 import assert from 'node:assert/strict'
 import test, { before, describe } from 'node:test'
@@ -49,49 +49,5 @@ describe('주간 프리셋 해석', () => {
     const r = M.resolvePresets(gen('US'), 'KR')
     assert.equal(r.source, 'default')
     assert.deepEqual(r.presets, M.scenarioPresets('KR'))
-  })
-})
-
-describe('분석 대상 칸의 마지막 조각', () => {
-  test('한국: 쉼표 뒤만, 공백은 이름의 일부', () => {
-    assert.equal(M.currentToken('삼성전자, SK하', 'KR'), 'SK하')
-    assert.equal(M.currentToken('KODEX 2', 'KR'), 'KODEX 2')
-    assert.equal(M.currentToken('삼성전자, ', 'KR'), '')
-  })
-  test('미국: 공백도 구분자', () => {
-    assert.equal(M.currentToken('AAPL ms', 'US'), 'ms')
-    assert.equal(M.currentToken('aapl,nv', 'US'), 'nv')
-  })
-  test('고르면 마지막 조각만 바꾸고 쉼표를 붙인다', () => {
-    assert.equal(M.replaceCurrentToken('삼성전자, SK하', 'SK하이닉스', 'KR'), '삼성전자, SK하이닉스, ')
-    assert.equal(M.replaceCurrentToken('삼성', '삼성전자', 'KR'), '삼성전자, ')
-    assert.equal(M.replaceCurrentToken('AAPL ms', 'MSFT', 'US'), 'AAPL, MSFT, ')
-    assert.equal(M.replaceCurrentToken(' ms', 'MSFT', 'US'), 'MSFT, ')
-  })
-  test('고른 결과는 파서가 그대로 티커로 푼다', () => {
-    const names = { '005930.KS': '삼성전자', '000660.KS': 'SK하이닉스' }
-    const raw = M.replaceCurrentToken('삼성전자, SK하', 'SK하이닉스', 'KR')
-    assert.deepEqual(M.parseScenarioTickers(raw, 'KR', names), { tickers: ['005930.KS', '000660.KS'], unresolved: [] })
-    assert.deepEqual(M.parseScenarioTickers(M.replaceCurrentToken('AAPL ms', 'MSFT', 'US'), 'US', {}),
-      { tickers: ['AAPL', 'MSFT'], unresolved: [] })
-  })
-})
-
-describe('보유 종목 불러오기', () => {
-  test('한국은 이름, 현금 제외, 사전에 없는 이름도 되돌아간다', () => {
-    const h = { '005930.KS': { name: '삼성전자' }, '373220.KS': { name: 'LG에너지솔루션' }, CASH: {} }
-    const r = M.holdingsToInput(h, 'KR', { '005930.KS': '삼성전자' })
-    assert.equal(r.text, '삼성전자, LG에너지솔루션')
-    assert.equal(r.count, 2)
-    const parsed = M.parseScenarioTickers(r.text, 'KR', { '005930.KS': '삼성전자', ...r.names })
-    assert.deepEqual(parsed, { tickers: ['005930.KS', '373220.KS'], unresolved: [] })
-  })
-  test('미국은 티커', () => {
-    const r = M.holdingsToInput({ AAPL: { name: 'Apple' }, nvda: {}, CASH: {} }, 'US', {})
-    assert.equal(r.text, 'AAPL, NVDA')
-    assert.equal(r.count, 2)
-  })
-  test('보유가 없으면 0개', () => {
-    assert.equal(M.holdingsToInput({ CASH: {} }, 'KR', {}).count, 0)
   })
 })

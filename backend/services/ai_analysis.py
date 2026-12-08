@@ -32,10 +32,27 @@ ANTHROPIC_API_KEY  = os.getenv("ANTHROPIC_API_KEY", "")
 CONTEXT_CHAR_LIMIT   = 3200   # 20% 절감
 PHASE2_CONTEXT_LIMIT = 8000   # 20% 절감
 
+# AI PICK(services/scenario_picks — 매주 공용 리포트)의 항목. **바꾸지 않는다** —
+# tests/test_scenario_direct_objective.py 가 프롬프트·항목을 해시로 고정한다.
 ANALYSIS_MODES = {
     "fast":     [1, 6, 9],
     "standard": [1, 3, 6, 8, 9],
     "full":     [1, 2, 3, 4, 5, 6, 7, 8, 9],
+}
+
+# 시나리오 에이전트 구성 두 갈래 (운영자 결정 2026-12-08 — 투자자문업 위험 제거).
+#   VARIANT_PICK   AI PICK. 모든 사용자에게 같은 공용 리포트. 위 ANALYSIS_MODES · `_build_agents`.
+#   VARIANT_DIRECT 직접 시나리오(이용자가 사건 문장을 써서 실행). **산업·요인 설명만** —
+#                  투자 전략(6)·종목별 영향(8)·최종 판정(9)이 없고, 종목 입력을 받지 않으며,
+#                  리스크는 헤지·매매 조언 없는 '위험 요인 설명'(7)이다. `_build_direct_agents`.
+VARIANT_PICK = "pick"
+VARIANT_DIRECT = "direct"
+
+# 직접 시나리오의 항목. 전부 id ≤ 7 이라 Phase 1(병렬)에서 끝난다.
+DIRECT_ANALYSIS_MODES = {
+    "fast":     [1, 3, 4],
+    "standard": [1, 2, 3, 4, 7],
+    "full":     [1, 2, 3, 4, 5, 7],
 }
 
 MODEL_OPTIONS = {
@@ -53,7 +70,7 @@ _AGENT_MODEL_TIER: dict[int, str] = {
     4: "haiku",   # 섹터 영향 분석 — 분류 작업
     5: "haiku",   # 현재 vs 과거 비교 — 단순 비교
     6: "sonnet",  # 투자 전략 — 핵심 전략 판단
-    7: "sonnet",  # 리스크 관리 — 시나리오 분석
+    7: "sonnet",  # 리스크 관리(AI PICK) · 리스크 요인(직접 시나리오) — 시나리오 분석
     8: "sonnet",  # 종목별 영향 — 입력 종목의 펀더멘털 영향
     9: "sonnet",  # 최종 판정 — 종합 결론
 }
@@ -678,16 +695,24 @@ def _call_perplexity(prompt: str, max_tokens: int = 1200, market: str = "US") ->
                              label="macro-news")
 
 
-def gather_perplexity_context(ev: str, market: str = "US") -> str:
+def gather_perplexity_context(ev: str, market: str = "US", variant: str = VARIANT_PICK) -> str:
     """Perplexity로 이벤트 관련 최신 뉴스·전문가 코멘트만 수집.
     시장 수치는 yfinance에서 별도로 가져오므로 여기서는 서사·뉴스만 요청한다.
 
     검색 방향도 시장을 따른다. 그러지 않으면 로이터·골드만 같은 미국 매체
     기사만 모이고, 모델은 그 재료로 답을 쓴다 — 프롬프트에 "한국 관점으로
     쓰라"고 해도 근거가 미국뿐이면 한국 이야기가 나올 수 없다.
+
+    `variant` — AI PICK(기본)은 아래 프롬프트 그대로 (회사명·셀사이드 의견까지 모은다 — 종목별 영향을
+    쓰는 공용 리포트다). 직접 시나리오는 `_direct_news_prompt` — 산업·국가·자산군 단위로만 묻고
+    회사·증권사 의견·목표가를 요청하지 않는다 (종목을 들지 말라는 에이전트에게 종목 재료를 주지 않는다).
     """
     from backend.services.markets import normalize
     is_kr = normalize(market) == "KR"
+    if variant == VARIANT_DIRECT:
+        return _call_perplexity(_direct_news_prompt(ev, is_kr), max_tokens=1200, market=market)
+    if variant != VARIANT_PICK:
+        raise ValueError(f"알 수 없는 시나리오 갈래: {variant!r}")
 
     # 영어로 수집 — 이 텍스트는 그대로 Claude 입력이 되며, 같은 내용도
     # 한국어는 영어의 약 3배 토큰을 쓴다 (실측 2,308 → 791).
@@ -717,18 +742,92 @@ Do NOT quote index levels or rates — narrative and commentary only.
     return _call_perplexity(prompt, max_tokens=1200, market=market)
 
 
-def gather_news_block(ev: str, market: str = "US") -> str:
+def _direct_news_prompt(ev: str, is_kr: bool) -> str:
+    """직접 시나리오의 뉴스 검색 프롬프트 — 산업·국가·자산군·금리·환율 단위. 회사·증권사 의견을 묻지 않는다."""
+    focus = (
+        """
+[Focus: SOUTH KOREA]
+- Prioritise Korean market impact: KOSPI/KOSDAQ, KRW/USD, exports, foreign investor flows
+- Use Korean press (Korea Economic Daily, Maeil Business) for reported facts
+- Mention US/global items only where they transmit into the Korean market"""
+        if is_kr else
+        """
+[Focus: UNITED STATES]
+- Prioritise US market impact: indices, rates, the dollar, US industries"""
+    )
+    return f"""Today: {_today()}
+Event to analyze: {ev}
+
+Collect the following **in English**, concise bullet points.
+Do NOT quote index levels or rates — narrative and reported facts only.
+Report at the level of countries, industries, asset classes, rates and currencies.
+Do NOT name individual firms or tickers. Do NOT include analyst ratings, price targets,
+or buy/sell/hold/overweight/underweight calls.
+{focus}
+
+[Latest news on this event, last 48 hours]
+- 3-5 major press items (title, source, date, one-sentence summary each)
+- Industries, countries and asset classes directly affected, and through which channel"""
+
+
+# 직접 시나리오 뉴스에서 뺄 줄 — 증권사 투자의견·목표가 (검색 프롬프트가 묻지 않아도 실려 올 수 있다).
+# 줄 단위로 뺀다: 사실 보도(수출·환율·운임)는 남기고, 종목 판정 재료만 에이전트에 가지 않게 한다.
+_ANALYST_CALL_RE = re.compile(
+    r"\bprice[- ]targets?\b|\btarget[- ]prices?\b"
+    r"|\b(?:overweight|underweight|outperform\w*|underperform\w*|equal[- ]weight|market[- ]perform|sector[- ]perform)\b"
+    r"|\b(?:to|at|rated|reiterat\w*|maintain\w*|initiat\w*(?:\s+coverage)?(?:\s+with|\s+at)?)\s+(?:a\s+)?(?:strong\s+)?(?:buy|sell|hold)\b"
+    r"|\b(?:buy|sell|hold)\s+(?:ratings?|recommendations?|calls?)\b"
+    r"|\btop\s+picks?\b",
+    re.IGNORECASE,
+)
+_ANALYST_CALL_RE_CS = re.compile(
+    r"\b(?:TP|PT)\b"
+    r"|목표\s*주?가|투자\s*의견|(?:매수|매도|중립|보유)\s*(?:의견|추천|등급)|최선호|추천\s*종목"
+    r"|비중\s*(?:확대|축소)|(?:탑|Top)\s*픽"
+)
+
+
+def _strip_analyst_calls(news: str) -> tuple[str, int]:
+    """뉴스 본문에서 증권사 의견·목표가 줄을 뺀다 → (남은 본문, 뺀 줄 수)."""
+    kept, dropped = [], 0
+    for line in (news or "").splitlines():
+        if _ANALYST_CALL_RE.search(line) or _ANALYST_CALL_RE_CS.search(line):
+            dropped += 1
+        else:
+            kept.append(line)
+    return "\n".join(kept), dropped
+
+
+def gather_news_block(ev: str, market: str = "US", variant: str = VARIANT_PICK) -> str:
     """뉴스 블록만. 못 받았으면 **못 받았다고 적은 블록**을 돌려준다(빈 문자열 아님).
 
     시장 지표와 분리해 둔다. 예전에는 `gather_context` 가 둘을 한 문자열로
     합쳤고, `inject_perplexity` 플래그가 그 합친 것을 통째로 막았다 — 이름은
     뉴스를 말하는데 실제로는 시장 지표까지 잘랐다. 둘을 나누면 "어느
     에이전트에 무엇을 주는가" 가 서로 독립된 결정이 된다.
+
+    `variant=VARIANT_DIRECT` — 직접 시나리오용 검색(`_direct_news_prompt`)을 하고, 그래도 실려 온
+    증권사 의견·목표가 줄은 빼고 몇 줄 뺐는지 로그로 남긴다. AI PICK(기본)은 예전과 바이트 단위로 같다.
     """
     from backend.services import perplexity
+    direct = variant == VARIANT_DIRECT
+    if not direct and variant != VARIANT_PICK:
+        raise ValueError(f"알 수 없는 시나리오 갈래: {variant!r}")
+    stripped_all = False
     with perplexity.tracking() as log:
-        news_data = gather_perplexity_context(ev, market)
+        if direct:
+            news_data = gather_perplexity_context(ev, market, variant=VARIANT_DIRECT)
+        else:
+            news_data = gather_perplexity_context(ev, market)
+    if direct and news_data.strip():
+        news_data, dropped = _strip_analyst_calls(news_data)
+        if dropped:
+            logger.info("직접 시나리오 뉴스(%s): 증권사 의견·목표가 %d줄을 뺐다", market, dropped)
+        stripped_all = dropped > 0 and not news_data.strip()
     if news_data.strip():
+        if direct:
+            return ("[Latest news — Perplexity]\n"
+                    + perplexity.window_notice("48시간") + "\n" + news_data)
         return ("[Latest news & expert commentary — Perplexity]\n"
                 # 요청한 범위는 `gather_perplexity_context` 의 "last 48 hours" 다.
                 + perplexity.window_notice("48시간") + "\n" + news_data)
@@ -737,6 +836,8 @@ def gather_news_block(ev: str, market: str = "US") -> str:
     # 것을 적어 두면 모델도 사용자도 그 리포트의 근거 범위를 안다.
     # 실패와 빈 결과를 가른다 — 검색이 성공했는데 비어 있던 것은 실패가 아니다 (§2.3).
     what = ("News collection failed for this run." if log.failed else
+            "News search returned only analyst ratings or price targets, which this analysis does not use."
+            if stripped_all else
             "News search returned nothing for this run." if log.calls else
             "News collection failed or returned nothing for this run.")
     return (
@@ -1177,6 +1278,296 @@ reason: 한국어 1문장.
     ]
 
 
+# ── 직접 시나리오: 산업·요인 설명만 (운영자 결정 2026-12-08) ─────────────────────────
+#
+# 자본시장법 제6조의 투자자문업은 대가 요건이 없고, '특정' 은 개별 사정을 반영했는가로 본다
+# (대법원 2018도4413). 직접 시나리오는 이용자가 쓴 사건 문장으로 AI 가 글을 쓰는 경로라, 종목 판정·
+# 비중·매매 관점·확신도가 들어가면 그 이용자를 위한 투자판단 조언으로 읽힌다. 그래서 이 갈래는
+# 항목을 **사건·시장·산업·요인의 설명**으로만 꾸리고(`DIRECT_ANALYSIS_MODES`), 프롬프트에서
+# 종목 추천·비중·매수/매도·확신도·예상 수익률의 지시와 출력 필드를 뺐다. AI PICK(`_build_agents`)은
+# 그대로 둔다 — 한 줄도 공유하지 않게 따로 적었다 (AI PICK 프롬프트가 바이트 단위로 같아야 한다).
+
+def direct_scope_rule() -> str:
+    """직접 시나리오 에이전트 공통 범위 규칙. 시장과 무관하게 같은 문장이다 (예시 종목을 들지 않는다)."""
+    return (
+        "**범위 규칙 — 산업·요인 설명만 쓴다.** 이 분석은 모든 이용자에게 같은 형식으로 제공되는 "
+        "일반 정보이며 투자 권유나 투자 판단 조언이 아니다. 읽는 사람의 보유 종목·계좌·투자 성향은 "
+        "주어지지 않았고, 전제하지도 않는다.\n"
+        "- 개별 종목·ETF 의 이름이나 티커를 들지 않는다. 시장·지수·산업·자산군·금리·환율 단위로 설명한다.\n"
+        "- 사거나 팔거나 들고 있으라는 말, 비중을 늘리거나 줄이라는 의견을 쓰지 않는다 (관점·의견 꼴도 쓰지 않는다).\n"
+        "- 포트폴리오 비중·자산배분 비율·목표가·예상 수익률·확신도 점수를 제시하지 않는다.\n"
+        "- 헤지 방법이나 대응 전략을 제안하지 않는다. 위험은 '무엇이 어떤 경로로 작동할 수 있는가' 로만 설명한다."
+    )
+
+
+def _direct_stance(market: str) -> str:
+    from backend.services.markets import get_market
+    is_kr = get_market(market).code == "KR"
+    head = (
+        "**분석 대상 시장: 한국 주식시장.** 지수는 KOSPI/KOSDAQ 기준으로 말하고, 금액은 원화로 씁니다. "
+        "환율·수출·외국인 수급처럼 한국 시장에 실제로 작동하는 경로를 우선 다루세요."
+        if is_kr else
+        "**분석 대상 시장: 미국 주식시장.** 지수는 S&P500/NASDAQ 기준으로, 금액은 달러로 씁니다."
+    )
+    return head + "\n\n" + direct_scope_rule()
+
+
+def _build_direct_agents(
+    ev: str,
+    prev_results: list[str] | None = None,
+    context_limit: int = CONTEXT_CHAR_LIMIT,
+    market: str = "US",
+) -> list[dict]:
+    """직접 시나리오 에이전트 — 이벤트 분석 · 역사적 유사 사례 · 시장 반응 전망 · 섹터(산업) 영향 ·
+    현재와 과거 비교 · 리스크 요인. 종목 목록을 받지 않는다 (인자에 없다)."""
+    prev = "\n\n---\n\n".join([r for r in (prev_results or []) if r])[-context_limit:]
+    ev = f"[가상 시나리오] {ev}"
+    from backend.services.markets import get_market
+    is_kr = get_market(market).code == "KR"
+    idx_main = "KOSPI" if is_kr else "S&P500"
+    vol_label = _vol_label(market)
+    idx_list = (f"KOSPI·KOSDAQ·{vol_label}·원/달러 환율·국고채 금리" if is_kr
+                else f"S&P500·NASDAQ·{vol_label}·미 국채 금리")
+    fx_rate = "원/달러 환율·국고채 금리" if is_kr else "달러 가치·미 국채 금리"
+    stance = _direct_stance(market)
+    return [
+        {
+            "id": 1, "label": "이벤트 분석", "max_tokens": 1200, "inject_perplexity": True,
+            "prompt": f"""{stance}\n\n당신은 거시경제 분석 전문가입니다. 오늘 날짜: {_today()}
+
+분석할 이벤트: {ev}
+
+위에 제공된 시장 지표와 뉴스 데이터를 바탕으로 아래 형식으로 한국어 분석을 작성하세요.
+전문 용어는 반드시 괄호 안에 용어 설명을 추가하세요.
+
+## 🔍 이벤트 성격
+어떤 종류의 충격인지 한 줄로 설명 (예: 중앙은행 정책 변화, 지정학적 위기, 원자재 공급 충격 등)
+
+## 📊 현재 시장 상황
+제공된 시장 지표({idx_list} 등)의 현재 레벨 정리
+
+## 🌐 영향을 받는 나라/지역
+어느 나라와 산업이 가장 먼저 영향을 받는지
+
+## ⚠️ 핵심 변수 (3~5개)
+이 이벤트에서 가장 중요하게 봐야 할 경제 변수들을 번호로 나열
+
+## 🚨 긴급도
+높음 / 보통 / 낮음 — 이유를 한 문장으로
+
+## 🔗 시장 전달 경로
+이 이벤트가 어떤 경로로 주가/금리/환율에 영향을 미치는지 2~3문장으로""",
+        },
+        {
+            "id": 2, "label": "역사적 유사 사례", "max_tokens": 1150, "inject_perplexity": False,
+            "prompt": f"""{stance}\n\n당신은 금융 역사 전문가입니다. 오늘: {_today()}
+이벤트: {ev}
+앞선 분석: {prev}
+
+비슷한 역사적 사례 2~3개를 찾아 한국어로 설명하세요.
+일반 투자자가 읽기 쉽게, 전문 용어는 풀어서 쓰세요.
+
+각 사례마다 아래 형식:
+
+### [사례 이름] (연도)
+**유사도:** 높음 / 보통 / 낮음 — 왜 비슷한지 한 줄
+
+**당시 상황:** 1~2문장으로 쉽게 설명
+
+**당시 시장 흐름:**
+- 주식시장({idx_main}): 당시 어떤 흐름을 보였고 안정되기까지 어떤 과정을 거쳤는지
+- 유가/금리/환율: 어떻게 변했는지
+
+**당시 확인된 점:** 한 줄 (시장이 어떤 경로로 반응했는지)
+
+---
+
+## 정리: 가장 비슷한 사례
+1~2문장으로, 지금 상황과 어떤 점에서 비교할 수 있는지""",
+        },
+        {
+            "id": 3, "label": "시장 반응 전망", "max_tokens": 1500, "inject_perplexity": True,
+            "prompt": f"""{stance}\n\n당신은 거시경제 리서치 전문가입니다. 오늘: {_today()}
+이벤트: {ev}
+앞선 분석: {prev}
+
+제공된 시장 지표와 뉴스 데이터를 참고해, 이 시나리오가 발생할 경우 시장·자산군·금리·환율이 어떤 경로로
+영향을 받을 수 있는지 한국어로 설명하세요. 수익률 숫자를 예측하지 말고, 방향과 작동 경로를 설명하세요.
+
+## 📈 현재 시장 출발점
+제공된 데이터 기준 {idx_list} 현황 정리
+
+## ⏱️ 단기 작동 요인 (이벤트 후 4주)
+- 주식시장 전반에 작용할 수 있는 요인
+- 안전자산(채권·금 등) 수요와 {fx_rate}에 작용할 수 있는 요인
+- 시장 변동성({vol_label})을 움직일 수 있는 요인
+
+## 📅 중기 전개 (1~3개월)
+상황이 안정되는 조건과 악화되는 조건을 나눠 설명
+
+## 🔭 장기 구조적 영향 (3~12개월)
+이 이벤트가 거시경제 구조(성장·물가·금리·교역)에 미칠 수 있는 중장기 함의
+
+## 🧭 요인별 정리
+| 요인 | 작용 방향 (상승 압력 / 하락 압력 / 불확실) | 작동 경로 |
+|------|------|------|
+| 주식시장 | ... | ... |
+| 금리 | ... | ... |
+| 환율 | ... | ... |
+| 원자재 | ... | ... |""",
+        },
+        {
+            "id": 4, "label": "섹터 영향 분석", "max_tokens": 1150, "inject_perplexity": False,
+            "prompt": f"""{stance}\n\n당신은 산업 분석가입니다. 오늘: {_today()}
+이벤트: {ev}
+앞선 분석: {prev}
+
+한국어로 작성하세요. 어려운 용어는 쉽게 풀어서 쓰세요. 산업 단위로만 쓰고 개별 기업은 들지 마세요.
+
+## 우호적인 영향을 받을 수 있는 산업 (3개)
+
+| 산업 | 영향 경로 | 일시적/구조적 |
+|------|----------|--------------|
+| (산업명) | (한 줄) | (구분) |
+
+## 부담을 받을 수 있는 산업 (3개)
+
+| 산업 | 영향 경로 | 부담이 줄어드는 조건 |
+|------|----------|--------------------|
+| (산업명) | (한 줄) | (한 줄) |
+
+## 흔한 오해
+이런 이벤트에서 영향의 크기나 경로를 잘못 읽기 쉬운 점 한 가지를 쉽게 설명""",
+        },
+        {
+            "id": 5, "label": "현재 vs 과거 비교", "max_tokens": 950, "inject_perplexity": False,
+            "prompt": f"""{stance}\n\n당신은 거시경제 분석가입니다. 오늘: {_today()}
+이벤트: {ev}
+앞선 분석: {prev}
+
+한국어로 작성하세요. 쉬운 말로 비교해주세요.
+
+## 과거 사례와 지금의 공통점 (2~3가지)
+각각 한 문장씩, 왜 비슷한지
+
+## 결정적으로 다른 점 3가지
+
+### 1. 금리 환경
+과거에는 어땠고, 지금은 어떻게 다른지
+
+### 2. 글로벌 공급망
+세계화가 약해지고 각국이 자국 중심으로 바뀐 점이 어떻게 영향을 주는지
+
+### 3. AI·반도체
+AI와 반도체가 새로운 변수로 등장한 점이 어떻게 다른지
+
+## 정리
+과거 흐름을 그대로 적용할 수 없는 이유를 1~2문장으로""",
+        },
+        {
+            "id": 7, "label": "리스크 요인", "max_tokens": 1150, "inject_perplexity": False,
+            "prompt": f"""{stance}\n\n당신은 거시경제 리스크 분석가입니다. 오늘: {_today()}
+이벤트: {ev}
+앞선 분석: {prev}
+
+한국어로 작성하세요. 위험 요인이 무엇이고 어떤 경로로 작동하는지만 설명하세요 (대응 방법은 쓰지 않습니다).
+
+## 이 분석의 전제가 달라질 수 있는 상황 (2~3가지)
+위 분석과 다르게 전개될 수 있는 구체적인 조건을 하나씩 설명
+
+## 세 가지 전개
+
+| 전개 | 조건 | 시장·금리·환율에 나타날 수 있는 모습 |
+|------|------|------------------------------------|
+| 완화 | 어떤 조건이 갖춰지면 | (설명) |
+| 기본 | 현재 흐름 지속 시 | (설명) |
+| 악화 | 악재가 겹치면 | (설명) |
+
+## 확인할 지표
+어떤 경제 지표·발표·정책 결정이 위 전개를 가르는지 3~4개, 각각 왜 중요한지 한 줄
+
+## 꼬리 위험 (드물지만 영향이 큰 위험)
+가능성은 낮지만 {idx_main}·금리·환율에 큰 충격을 줄 수 있는 경우 1~2가지와 그 작동 경로""",
+        },
+    ]
+
+
+# 직접 시나리오 결과에 남으면 안 되는 표현 — 생성 뒤 경고만 남긴다 (`opinion_tone_pass` 와 같은 원칙:
+# 자동 치환은 역사 서술까지 바꾼다). 지시형·보유 전제 검사(`check_opinion_tone`)에 더해 본다.
+# 정확한 구만 찾던 첫 판은 종목명·티커와 어미·띄어쓰기가 다른 비중 의견을 놓쳤다 (반박 리뷰 2026-12-08) —
+# 그래서 ① 비중·매매 의견·확신도·목표가 꼴을 정규식으로, ② 영문 대문자 티커 꼴(지수·지표 약어는 허용 목록),
+# ③ 한국 종목명(시총 상위 사전, 캐시만) · 자주 나오는 미국 대형주 이름을 본다.
+_DIRECT_OFF_SCOPE_RE = re.compile(
+    r"비중\s*(?:확대|축소)"
+    r"|비중을?\s*(?:늘|줄|높이|낮추|키우|확대|축소)"
+    r"|(?:매수|매도)\s*(?:관점|의견|추천|권고|기회|시점|타이밍|전략)"
+    r"|모델\s*포트폴리오|자산\s*배분\s*(?:예시|비율)|자산배분\s*(?:예시|비율)"
+    r"|확신도|목표\s*주?가|(?:예상|기대)\s*수익률"
+    r"|(?:수혜|관련|추천|유망|최선호|테마)주"
+    r"|손절|익절"
+    r"|\d{6}\.K[SQ]"
+)
+# 대문자 2~5자 — 앞뒤가 영숫자가 아니어야 한다 (KOSPI200·VKOSPI 처럼 붙은 것은 보지 않는다).
+_TICKER_LIKE_RE = re.compile(r"(?<![A-Za-z0-9&.])[A-Z]{2,5}(?![A-Za-z0-9&])")
+# 티커 꼴이지만 종목이 아닌 약어 — 지수·지표·기관·통화·산업·기술 용어.
+_NOT_TICKERS = frozenset("""
+KOSPI KRX NYSE CBOE CME VIX ETF ETFS ETN ETNS REIT REITS SPX NDX DJIA MSCI FTSE
+GDP GNP CPI PPI PCE PMI ISM NFP ADP JOLTS YOY QOQ MOM
+FOMC FED FRB ECB BOJ BOK BOE PBOC RBA SNB IMF OECD OPEC WTO IEA EIA BIS FSB SEC CFTC FDIC OCC
+MPC CBDC IRA CHIPS NATO ASEAN APEC RCEP FTA USMCA NAFTA CPTPP TPP UN WHO EU UK US USA UAE GCC
+WTI LNG LPG USD KRW JPY CNY CNH EUR GBP CHF AUD CAD DXY FX
+AI AGI LLM GPU CPU NPU HBM DRAM NAND SSD OLED LCD EV EVS HEV PHEV BEV ICE ESS SMR LFP NCM
+IT SW HW PC AR VR XR IOT ADAS
+EM DM QE QT IPO CEO CFO CDS MBS ABS CLO HY IG OIS SOFR TIPS UST KTB JGB BEI ROE EPS PER PBR PSR
+EBIT CAPEX OPEX ESG BTC ETH ADR OTC PF SOC LTV DSR DTI NPL RRP TGA SLR LCR
+KDI BLS BEA FRED ECOS CBO OMB CNBC CNN WSJ FT NYT BBC AP KBS MBC SBS YTN
+""".split())
+# 자주 나오는 미국 대형주 — 한글 표기와 영문 이름. 애플은 '애플리케이션' 을 피한다.
+_US_COMPANY_RE = re.compile(
+    r"애플(?!리)|엔비디아|마이크로소프트|테슬라|아마존|알파벳|구글|넷플릭스|브로드컴|인텔|마이크론|퀄컴"
+    r"|엑슨모빌|셰브론|JP모건|골드만삭스|보잉|록히드|버크셔|월마트|코스트코|일라이\s*릴리|화이자"
+    r"|\b(?:Apple|Nvidia|NVIDIA|Microsoft|Tesla|Amazon|Alphabet|Google|Netflix|Broadcom|Intel|Micron"
+    r"|Qualcomm|Exxon|Chevron|JPMorgan|Goldman|Boeing|Lockheed|Berkshire|Walmart|Costco|Pfizer)\b"
+)
+# 두 글자 이름은 일반어와 겹친다 ('대상' '동서' '한일') — 알려진 몇 개만 본다.
+_KR_SHORT_NAMES_OK = frozenset({"기아", "한화", "효성", "농심"})
+
+
+def _kr_stock_names() -> list[str]:
+    """한국 종목명 (시총 상위 사전, 캐시만 — 네트워크 없음). 못 읽거나 비었으면 경고 후 빈 목록 (검사만 건너뛴다)."""
+    try:
+        from backend.services import korea_universe
+        raw = korea_universe.cached_name_dict()
+    except Exception as e:
+        logger.warning("직접 시나리오 사후 점검: 한국 종목명 사전을 읽지 못해 종목명 검사를 건너뛴다 — %s", e)
+        return []
+    names = {str(n).strip() for n in (raw or {}).values()}
+    names = sorted((n for n in names if len(n) >= 3 or n in _KR_SHORT_NAMES_OK), key=len, reverse=True)
+    if not names:
+        logger.warning("직접 시나리오 사후 점검: 한국 종목명 사전이 비어 종목명 검사를 건너뛴다")
+    return names
+
+
+def check_direct_scope(text: str, kr_names: "list[str] | None" = None) -> list[str]:
+    """직접 시나리오 글에 남은 종목·티커·비중·매매 의견·확신도 표현 (중복 없이, 나온 순서).
+
+    `kr_names` 를 주지 않으면 `_kr_stock_names()` 로 읽는다 — 여러 글을 볼 때는 한 번 읽어 넘긴다.
+    """
+    t = text or ""
+    if kr_names is None:
+        kr_names = _kr_stock_names()
+    hits: list[tuple[int, str]] = []
+    hits += [(m.start(), m.group(0)) for m in _DIRECT_OFF_SCOPE_RE.finditer(t)]
+    hits += [(m.start(), m.group(0)) for m in _TICKER_LIKE_RE.finditer(t)
+             if m.group(0) not in _NOT_TICKERS]
+    hits += [(m.start(), m.group(0)) for m in _US_COMPANY_RE.finditer(t)]
+    for name in kr_names:
+        i = t.find(name)
+        if i >= 0:
+            hits.append((i, name))
+    return list(dict.fromkeys(h for _i, h in sorted(hits)))
+
+
 def _company_names(tickers) -> dict[str, str]:
     """티커 → 회사명. 실패하면 빈 사전(이름 없이 진행).
 
@@ -1268,6 +1659,18 @@ def _resolve_model(ag_id: int, user_model_key: str) -> str:
     return MODEL_OPTIONS[tier]
 
 
+def _agents_for(variant: str, ev: str, watchlist_str: str, prev_results: list[str] | None,
+                context_limit: int, market: str) -> list[dict]:
+    """갈래별 에이전트 목록. 모르는 갈래는 오류다 — 조용히 AI PICK 구성(종목 판정 포함)으로 떨어지지 않게."""
+    if variant == VARIANT_PICK:
+        return _build_agents(ev, watchlist_str, prev_results=prev_results,
+                             context_limit=context_limit, market=market)
+    if variant == VARIANT_DIRECT:
+        return _build_direct_agents(ev, prev_results=prev_results,
+                                    context_limit=context_limit, market=market)
+    raise ValueError(f"알 수 없는 시나리오 갈래: {variant!r}")
+
+
 def _run_parallel_agents(
     selected_ids: list[int],
     ev: str,
@@ -1277,13 +1680,14 @@ def _run_parallel_agents(
     news_ctx: str,
     should_cancel: Optional[Callable[[], bool]] = None,
     market: str = "US",
+    variant: str = VARIANT_PICK,
 ) -> dict[int, tuple[str, float]]:
     """Phase 1: 선택된 에이전트를 컨텍스트 없이 병렬 실행.
 
     취소되면 아직 시작하지 않은 에이전트는 건너뛰고, 진행 중인 것은
     스트리밍 도중 스스로 멈춘다.
     """
-    all_agents = _build_agents(ev, watchlist_str, prev_results=[], market=market)
+    all_agents = _agents_for(variant, ev, watchlist_str, [], CONTEXT_CHAR_LIMIT, market)
     agent_map = {a["id"]: a for a in all_agents if a["id"] in selected_ids}
 
     results: dict[int, tuple[str, float]] = {}
@@ -1330,10 +1734,10 @@ def _run_contextual_agents(
     news_ctx: str,
     should_cancel: Optional[Callable[[], bool]] = None,
     market: str = "US",
+    variant: str = VARIANT_PICK,
 ) -> dict[int, tuple[str, float]]:
     """Phase 2: Phase 1 결과를 컨텍스트로 받아 순차 실행 (agents 8, 9)."""
-    all_agents = _build_agents(ev, watchlist_str, prev_results=context_texts,
-                               context_limit=PHASE2_CONTEXT_LIMIT, market=market)
+    all_agents = _agents_for(variant, ev, watchlist_str, context_texts, PHASE2_CONTEXT_LIMIT, market)
     agent_map = {a["id"]: a for a in all_agents if a["id"] in selected_ids}
 
     results: dict[int, tuple[str, float]] = {}
@@ -1374,8 +1778,12 @@ def run_macro_agents(
     should_cancel: Optional[Callable[[], bool]] = None,
     market: str = "US",
     require_news: bool = False,
+    variant: str = VARIANT_PICK,
 ) -> list[dict]:
     """
+    `variant` — VARIANT_PICK(기본, AI PICK 의 9-에이전트 구성) · VARIANT_DIRECT(직접 시나리오:
+    산업·요인 설명만, `tickers` 를 쓰지 않는다). 위 `DIRECT_ANALYSIS_MODES` 주석 참고.
+
     기본 분석(model_key=haiku): Claude Haiku (전체 에이전트)
     심층 분석(model_key=sonnet): 에이전트 티어에 따라 Haiku/Sonnet 자동 분기 (_AGENT_MODEL_TIER)
     Phase 1 (id ≤ 7): 병렬 독립 분석
@@ -1397,8 +1805,17 @@ def run_macro_agents(
     """
     effective_model_key = model_key  # haiku → 전체 Haiku; sonnet → _AGENT_MODEL_TIER 분기
 
-    selected_ids = ANALYSIS_MODES.get(mode, ANALYSIS_MODES["fast"])
-    watchlist_str = _format_watchlist(tickers, market)
+    if variant == VARIANT_DIRECT:
+        # 종목 판정이 없는 갈래 — 종목 목록은 프롬프트 어디에도 싣지 않는다 (회사명 조회도 하지 않는다).
+        if tickers:
+            logger.warning("직접 시나리오(%s): 종목 %d개가 넘어왔지만 쓰지 않는다", market, len(tickers))
+        selected_ids = DIRECT_ANALYSIS_MODES.get(mode, DIRECT_ANALYSIS_MODES["fast"])
+        watchlist_str = ""
+    elif variant == VARIANT_PICK:
+        selected_ids = ANALYSIS_MODES.get(mode, ANALYSIS_MODES["fast"])
+        watchlist_str = _format_watchlist(tickers, market)
+    else:
+        raise ValueError(f"알 수 없는 시나리오 갈래: {variant!r}")
 
     def _check() -> None:
         if should_cancel is not None and should_cancel():
@@ -1413,9 +1830,12 @@ def run_macro_agents(
     # 검색이 (재시도 뒤에도) 실패했는지 기록한다 — 뉴스를 받는 에이전트에 표시한다 (아래).
     from backend.services import perplexity
     with perplexity.tracking(should_cancel=should_cancel) as news_log:
-        news_ctx = gather_news_block(event, market)
+        if variant == VARIANT_DIRECT:
+            news_ctx = gather_news_block(event, market, variant=VARIANT_DIRECT)
+        else:
+            news_ctx = gather_news_block(event, market)
     _check()
-    all_agents = _build_agents(event, watchlist_str, market=market)
+    all_agents = _agents_for(variant, event, watchlist_str, None, CONTEXT_CHAR_LIMIT, market)
     news_ids = {ag["id"] for ag in all_agents
                 if ag.get("inject_perplexity") and ag["id"] in selected_ids}
     news_unavailable = bool(news_ids) and perplexity.evidence_missing(news_log)
@@ -1432,7 +1852,7 @@ def run_macro_agents(
     if phase1_ids:
         all_results.update(
             _run_parallel_agents(phase1_ids, event, watchlist_str, effective_model_key,
-                                 market_ctx, news_ctx, should_cancel, market)
+                                 market_ctx, news_ctx, should_cancel, market, variant)
         )
     _check()
 
@@ -1443,15 +1863,21 @@ def run_macro_agents(
         ]
         all_results.update(
             _run_contextual_agents(phase2_ids, event, watchlist_str, effective_model_key,
-                                   p1_texts, market_ctx, news_ctx, should_cancel, market)
+                                   p1_texts, market_ctx, news_ctx, should_cancel, market, variant)
         )
     _check()
 
     # 표현 규칙의 사후 점검 (운영자 결정 2026-12-07) — 지시형·보유 전제 표현이 남았으면 경고만.
     # 직접 작성과 AI PICK(scenario_picks.generate_one) 둘 다 여기를 지난다.
+    kr_names = _kr_stock_names() if variant == VARIANT_DIRECT else []
     for ag_id, (text, _secs) in all_results.items():
         if text and not text.startswith("[오류"):
             opinion_tone_pass(text, f"시나리오 에이전트 #{ag_id}({market})")
+            if variant == VARIANT_DIRECT:
+                off = check_direct_scope(text, kr_names)
+                if off:
+                    logger.warning("직접 시나리오 에이전트 #%d(%s): 범위 밖 표현이 남았다 — %d건 %s",
+                                   ag_id, market, len(off), off[:8])
 
     out = [
         {

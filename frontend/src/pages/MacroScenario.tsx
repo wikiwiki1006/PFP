@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, type KeyboardEvent, type ReactNode } from 'react'
+import { useState, useEffect, useRef, type ReactNode } from 'react'
 import { useQuery, useMutation } from '@tanstack/react-query'
 import { Play, ChevronDown, ChevronRight, Download, History, X, Square, Lock, PenLine } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
@@ -6,9 +6,8 @@ import { MARKDOWN_PLUGINS } from '@/lib/markdown'
 import { REPORT_MD_COMPONENTS } from '@/lib/MarkdownTable'
 import LoadingSpinner, { ErrorMessage } from '@/components/LoadingSpinner'
 import InfoTip from '@/components/InfoTip'
-import SuggestionList from '@/components/SuggestionList'
 import { FinancialTips } from '@/components/FinancialTips'
-import { api, getMacroModes, startMacroAnalysis, getMacroJob, cancelMacroJob, getMacroReportHistory, getMacroReportFile, getHoldings, searchTickers } from '@/api'
+import { api, getMacroModes, startMacroAnalysis, getMacroJob, cancelMacroJob, getMacroReportHistory, getMacroReportFile } from '@/api'
 import { useFeatures } from '@/lib/useFeatures'
 import type { MacroAnalysisResult, MacroAgent } from '@/types'
 import { cn } from '@/lib/utils'
@@ -20,11 +19,10 @@ import { stringDetail } from '@/components/serverError'
 import { DISCLAIMER_TEXT, AI_LABEL_SCENARIO, AiGeneratedNote } from '@/components/Disclaimer'
 import { MARKETS, type Market } from '@/lib/market'
 import {
-  parseScenarioTickers, resolvePicks, currentToken, replaceCurrentToken, holdingsToInput,
-  PICK_MODES, pickStatusLabel, readyCount,
+  resolvePicks, PICK_MODES, pickStatusLabel, readyCount,
+  isShowableDirectResult, LEGACY_TRIMMED_NOTICE, STALE_RESULT_NOTICE,
   type PicksResponse, type PickMode,
 } from '@/lib/macroScenario'
-import { moveHighlight, pickOnEnter, selectionLabel, type Suggestion } from '@/lib/suggestions'
 import { MACRO_MODE_LABELS, macroModeLabel, prettyReportName, pdfFileName, localDateStamp } from '@/lib/reportHistory'
 import { cancelOutcome, cancelErrorOutcome, cancelNote, type CancelOutcome } from '@/lib/jobCancel'
 
@@ -36,23 +34,19 @@ const SK_EVENT     = 'macro_event'
 const SK_MODEL     = 'macro_model'
 const SK_MODE      = 'macro_mode'
 const SK_JOB_ID    = 'macro_job_id'
-const SK_TICKERS   = 'macro_tickers'
+// 옛 '분석 대상 종목' 칸의 저장 키 — 칸을 없앴으므로(2026-12-08) 남은 값을 지우기만 한다.
+const SK_TICKERS_OLD = 'macro_tickers'
 
-// 모드별 예상 소요 시간 (ms)
+// 모드별 예상 소요 시간 (ms). 직접 시나리오의 항목은 전부 동시에 돈다 (종합 단계가 없다).
 const MODE_MAX_MS: Record<string, number> = {
-  fast: 30_000, standard: 65_000, full: 130_000,
+  fast: 30_000, standard: 50_000, full: 60_000,
 }
 
 // 경과 시간별 진행 단계 메시지
-function stageLabel(elapsedMs: number, mode: string): string {
-  if (mode === 'fast') {
-    return elapsedMs < 8_000  ? '이벤트 데이터 수집 중...'
-         : elapsedMs < 20_000 ? '에이전트 분석 중...'
-         : '최종 판정 생성 중...'
-  }
+function stageLabel(elapsedMs: number, _mode: string): string {
   return elapsedMs < 10_000 ? '이벤트·시장 데이터 수집 중...'
-       : elapsedMs < 40_000 ? '에이전트 병렬 분석 중...'
-       : '결과 종합 및 최종 판정 생성 중...'
+       : elapsedMs < 35_000 ? '항목별 분석 중...'
+       : '결과 정리 중...'
 }
 
 // ── 상수 ──────────────────────────────────────────────────────────────────────
@@ -61,10 +55,11 @@ function stageLabel(elapsedMs: number, mode: string): string {
 const MODE_LABELS = MACRO_MODE_LABELS
 
 // 설명에도 모드 코드('fast +')를 쓰지 않는다 — 버튼 이름과 같은 한글로 (ISSUES Q-26).
+// 직접 시나리오의 항목 (backend ai_analysis.DIRECT_ANALYSIS_MODES — 산업·요인 설명만, 2026-12-08).
 const MODE_DESCRIPTIONS: Record<string, string> = {
-  fast:     '이벤트분석·투자전략·최종판정',
-  standard: '빠름 + 시장반응·종목별 영향',
-  full:     '표준 + 과거 유사사례 분석·리스크 분석',
+  fast:     '이벤트분석·시장반응·섹터영향',
+  standard: '빠름 + 과거 유사사례·리스크 요인',
+  full:     '표준 + 현재와 과거 비교',
 }
 
 // 프리셋은 시장마다 다르다. 매주 월요일 00:00 KST 에 서버가 그 주 사건으로 8개씩 만들고
@@ -103,7 +98,7 @@ const readPickIdx = (): number | null => {
 }
 const readPickMode = (): PickMode => (marketSession.get(SK_PICK_MODE) === 'deep' ? 'deep' : 'full')
 
-// Agent 8 은 JSON 원문 대신 ImpactTable 표로 렌더링
+// Agent 8 은 JSON 원문 대신 ImpactTable 표로 렌더링 — AI PICK 리포트에만 있다 (직접 시나리오에는 8·9 가 없다).
 const IMPACT_AGENT_ID  = 8
 const VERDICT_AGENT_ID = 9
 
@@ -182,26 +177,16 @@ function ProgressBar({ progress, elapsedMs, mode }: { progress: number; elapsedM
 
 // ── AgentCard ─────────────────────────────────────────────────────────────────
 
-// 옛 기록(키 `portfolio_actions`)의 종목 영향 에이전트 원문은 보유 종목별 매수·매도
-// 지시 JSON 이다. 지금 화면은 그 표(ImpactTable 의 옛 모습)를 없앴으므로, 원문을 그대로
-// 마크다운으로 흘리면 날것의 JSON 이 — 그리고 없앤 매매 지시가 — 그대로 보인다.
-const LEGACY_IMPACT_NOTICE =
-  '이 기록은 예전 형식(보유 종목별 대응 표)으로 만들어져 이 항목을 표시하지 않습니다. ' +
-  '같은 이벤트를 다시 분석하면 지금 형식(입력 종목별 이벤트 영향)으로 볼 수 있습니다.'
-
-function isLegacyScenario(result: unknown): boolean {
-  return !!result && typeof result === 'object' && 'portfolio_actions' in (result as object)
-}
+// 옛 직접 시나리오 기록(보유 종목별 대응 표 `portfolio_actions` 포함)은 서버가 읽을 때 종목 판정 항목을
+// 걷어 낸다 (routers/macro._direct_view, 2026-12-08). 그래서 여기서 옛 형식을 따로 가리지 않는다.
 
 function AgentCard({
-  agent, index, tickerImpacts, verdictCards, legacyImpact,
+  agent, index, tickerImpacts, verdictCards,
 }: {
   agent: MacroAgent
   index: number
   tickerImpacts?: Array<Record<string, unknown>>
   verdictCards?: import('@/types').VerdictCard[]
-  /** 옛 형식 기록이면 true — 종목 영향 에이전트 원문을 그리지 않는다. */
-  legacyImpact?: boolean
 }) {
   const [expanded, setExpanded] = useState(false)
   const isImpactAgent  = Number(agent.id) === IMPACT_AGENT_ID
@@ -236,8 +221,6 @@ function AgentCard({
             <VerdictCardsDisplay cards={verdictCards} />
           ) : isImpactAgent && tickerImpacts && tickerImpacts.length > 0 ? (
             <ImpactTable impacts={tickerImpacts} />
-          ) : isImpactAgent && legacyImpact ? (
-            <div className="text-xs text-[#94a3b8] leading-relaxed">{LEGACY_IMPACT_NOTICE}</div>
           ) : (
             <div className="macro-md">
               <ReactMarkdown remarkPlugins={MARKDOWN_PLUGINS} components={REPORT_MD_COMPONENTS}>{agent.text}</ReactMarkdown>
@@ -446,8 +429,6 @@ function buildPdfHtml(
       ? verdictCardsHtml(result.verdict_cards)
       : isImpact && result.ticker_impacts?.length
       ? impactTableHtml(result.ticker_impacts)
-      : isImpact && isLegacyScenario(result)
-      ? `<p class="p">${LEGACY_IMPACT_NOTICE}</p>`
       : mdToHtml(agent.text ?? '')
     return `<div class="agent-card">
       <div class="agent-header">
@@ -504,6 +485,9 @@ function buildPdfHtml(
     ${result.news_unavailable && result.news_notice
       ? `<div style="border:1px solid #f59e0b;background:#fffbeb;color:#92400e;border-radius:6px;padding:10px 14px;margin-bottom:16px;font-size:12px">${result.news_notice.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div>`
       : ''}
+    ${result.legacy_trimmed
+      ? `<div style="border:1px solid #e5e7eb;background:#f9fafb;color:#4b5563;border-radius:6px;padding:10px 14px;margin-bottom:16px;font-size:12px">${LEGACY_TRIMMED_NOTICE}</div>`
+      : ''}
     <div class="sec-title">에이전트 분석 (${result.agents?.length ?? 0}개)</div>
     ${agentSections}
     <div class="footer">${DISCLAIMER_TEXT}<br/><br/>${AI_LABEL_SCENARIO}</div>
@@ -558,6 +542,14 @@ function ScenarioResultView({
         </div>
       )}
 
+      {/* 옛 형식 직접 시나리오 기록 — 서버가 종목 판정·비중 항목을 걷어 냈다. 왜 항목이 적은지 알린다. */}
+      {result.legacy_trimmed && (
+        <div data-testid="scenario-legacy-trimmed" role="note"
+          className="border border-[#1e2d40] rounded-lg px-3 py-2 text-xs text-[#94a3b8] leading-relaxed">
+          {LEGACY_TRIMMED_NOTICE}
+        </div>
+      )}
+
       {result.agents && result.agents.length > 0 && (
         <div>
           <div className="text-[10px] text-[#4a5568] font-bold tracking-wider mb-2">
@@ -569,9 +561,8 @@ function ScenarioResultView({
                 key={agent.id ?? i}
                 agent={agent}
                 index={i}
-                tickerImpacts={result.ticker_impacts}
-                verdictCards={result.verdict_cards}
-                legacyImpact={isLegacyScenario(result)}
+                tickerImpacts={result.ticker_impacts ?? undefined}
+                verdictCards={result.verdict_cards ?? undefined}
               />
             ))}
           </div>
@@ -591,7 +582,8 @@ const AI_PICK_HELP =
   '‘전체’는 모든 분석 항목을, ‘심층 분석’은 같은 항목을 더 자세히 다룹니다. ' +
   '종목별 영향은 시장 대표 종목 기준입니다. 실제로 일어난 일이 아니라 가정한 상황입니다.'
 const CUSTOM_HELP =
-  '아직 일어나지 않은 상황을 직접 적으면, 그 상황이 시장과 입력한 종목에 어떤 영향을 줄지 분석합니다. ' +
+  '아직 일어나지 않은 상황을 직접 적으면, 그 상황이 시장·금리·환율과 산업에 어떤 경로로 영향을 줄 수 있는지 설명합니다. ' +
+  '개별 종목에 대한 판단이나 투자 비중은 다루지 않습니다. ' +
   '분석 모드는 다룰 항목의 범위이고, 분석 등급은 같은 항목을 얼마나 자세히 볼지입니다.'
 
 // ── 메인 페이지 ───────────────────────────────────────────────────────────────
@@ -609,9 +601,8 @@ export default function MacroScenario() {
   const pageNames = useTickerNames()
   // sessionStorage 에서 이전 상태 복원
   const [event,    setEvent]    = useState(() => marketSession.get(SK_EVENT)    || '')
-  // 분석 대상 종목 — 쉼표로 구분해 직접 적는다. 비워 두면 종목별 영향
-  // 섹션 없이 거시 분석만 나온다 (서버가 '지정된 종목 없음' 으로 받는다).
-  const [tickersRaw, setTickersRaw] = useState(() => marketSession.get(SK_TICKERS) || '')
+  // 옛 '분석 대상 종목' 칸이 남긴 값 — 칸이 없어졌으므로 지운다 (시장마다, §2.1).
+  useEffect(() => { marketSession.remove(SK_TICKERS_OLD) }, [pageMarket])
   // 기본은 '기본 분석'(haiku). 심층 분석은 토큰을 훨씬 많이 쓰므로 사용자가
   // 필요할 때 직접 고르게 한다.
   const [model,    setModel]    = useState(() => marketSession.get(SK_MODEL)    || 'haiku')
@@ -620,7 +611,10 @@ export default function MacroScenario() {
   const [result, setResult] = useState<MacroAnalysisResult | null>(() => {
     try {
       const s = marketSession.get(SK_RESULT)
-      return s ? JSON.parse(s) : null
+      const r = s ? JSON.parse(s) : null
+      // 배포 전에 연 탭의 옛 결과(투자 전략·종목별 영향·최종 판정 포함)는 되살리지 않는다.
+      if (r && !isShowableDirectResult(r)) { marketSession.remove(SK_RESULT); return null }
+      return r
     } catch { return null }
   })
 
@@ -638,6 +632,8 @@ export default function MacroScenario() {
   const [showHist, setShowHist] = useState(false)
   // 중단 결과 (lib/jobCancel.ts) — 조용히 처음 화면으로 돌아가면 멈췄는지 알 수 없다.
   const [cancelState, setCancelState] = useState<CancelOutcome | null>(null)
+  // 끝난 잡의 결과가 옛 형식(종목 판정 포함)이라 그리지 않았다 — 배포 직전 옛 서버에서 시작한 잡.
+  const [staleResult, setStaleResult] = useState(false)
 
   const modesQ    = useQuery({ queryKey: ['macro-modes', pageMarket], queryFn: getMacroModes })
   // AI PICK — 이번 주 프리셋 8개 + 미리 만든 리포트의 준비 상태. 못 받으면(오류·로딩 중) 기본 8개를
@@ -653,8 +649,7 @@ export default function MacroScenario() {
       return d?.reports?.some(r => r.full === 'pending' || r.deep === 'pending') ? 5 * 60_000 : false
     },
   })
-  // 분석 대상은 아래 `tickersRaw` 에 적은 종목이다. '포트폴리오에서 불러오기' 로 보유 종목을
-  // 채울 수 있다 (운영자 결정 2026-11-30 — 보유 종목을 입력으로 쓰는 분석 허용).
+  // 직접 시나리오에는 종목 입력이 없다 (2026-12-08 — 산업·요인 설명만). 보유 종목도 읽지 않는다.
   const histQ     = useQuery({
     queryKey: ['macro-report-history', pageMarket],
     queryFn:  getMacroReportHistory,
@@ -671,23 +666,6 @@ export default function MacroScenario() {
     },
   })
 
-  // 입력 → 티커 목록 (lib/macroScenario.ts). 미국은 쉼표·공백·줄바꿈 구분 그대로.
-  // 한국은 예시가 이름(`삼성전자, SK하이닉스`)이라 이름·6자리 코드를 여기서 티커로
-  // 바꾼다 — 서버는 받은 문자열을 그대로 티커로 쓴다. 못 찾은 이름은 그대로 보내고
-  // 입력칸 아래에 알린다 (ISSUES Q-15·Q-26: 예시가 코드 `005930.KS` 였다).
-  // 목록에서 고르거나 보유 종목에서 불러온 이름 → 티커. 종목명 사전(pageNames)에 아직 없는
-  // 이름도 고른 그대로 티커로 풀리게 사전에 덧붙인다. 시장마다 따로 (§2.1).
-  const [extraNames, setExtraNames] = useState<Record<string, string>>({})
-  useEffect(() => { setExtraNames({}) }, [pageMarket])
-  const parseNames = useMemo(
-    () => (Object.keys(extraNames).length ? { ...pageNames, ...extraNames } : pageNames),
-    [pageNames, extraNames],
-  )
-  const parsedTickers = useMemo(
-    () => parseScenarioTickers(tickersRaw, pageMarket, parseNames),
-    [tickersRaw, pageMarket, parseNames],
-  )
-  const tickerList = parsedTickers.tickers
   const pickView = resolvePicks(picksQ.data, pageMarket)
   const presets = pickView.presets
   const pickReady = readyCount(pickView.statuses)
@@ -730,91 +708,6 @@ export default function MacroScenario() {
     customRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
-  // ── 분석 대상 칸의 자동완성 ──
-  // 칸은 쉼표 목록 한 줄이고, 목록은 **마지막 조각**만 찾는다 (lib/macroScenario.currentToken).
-  // 요청·판정은 다른 종목 칸과 같다 — `/api/portfolio/ticker-search`(시장별), 위아래·Enter 는
-  // lib/suggestions.ts, 그리기는 SuggestionList (useTickerSearch 는 칸 하나에 종목 하나라
-  // 목록 칸에는 그대로 못 쓴다).
-  const tickerInputRef = useRef<HTMLInputElement>(null)
-  const [sugItems, setSugItems] = useState<Suggestion[]>([])
-  const [sugOpen, setSugOpen] = useState(false)
-  const [sugHi, setSugHi] = useState(-1)
-  const sugTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const sugSeq = useRef(0)
-  useEffect(() => () => { if (sugTimer.current) clearTimeout(sugTimer.current) }, [])
-  useEffect(() => {
-    sugSeq.current++
-    setSugItems([]); setSugOpen(false); setSugHi(-1)
-  }, [pageMarket])
-
-  // ── 포트폴리오에서 불러오기 (최적화 화면과 같은 동작) ──
-  // 로그인하지 않았으면 로그인 창을 띄운다. 보유가 없으면 적어 둔 종목을 지우지 않고 알린다.
-  const [loadingPortfolio, setLoadingPortfolio] = useState(false)
-  const [portfolioNote, setPortfolioNote] = useState<{ kind: 'info' | 'error'; text: string } | null>(null)
-
-  const onTickersChange = (v: string) => {
-    setTickersRaw(v)
-    setPortfolioNote(null)
-    setSugOpen(true); setSugHi(-1)
-    if (sugTimer.current) clearTimeout(sugTimer.current)
-    const my = ++sugSeq.current
-    const q = currentToken(v, pageMarket)
-    if (!q) { setSugItems([]); return }
-    sugTimer.current = setTimeout(() => {
-      searchTickers(q)
-        .then(r => { if (my === sugSeq.current) setSugItems(r) })
-        .catch(() => { if (my === sugSeq.current) setSugItems([]) })
-    }, 250)
-  }
-  const pickSuggestion = (s: Suggestion) => {
-    sugSeq.current++
-    if (sugTimer.current) clearTimeout(sugTimer.current)
-    const label = selectionLabel(pageMarket, s.ticker, s.name)
-    if (label !== s.ticker) setExtraNames(m => ({ ...m, [s.ticker]: label }))
-    setTickersRaw(raw => replaceCurrentToken(raw, label, pageMarket))
-    setSugItems([]); setSugOpen(false); setSugHi(-1)
-    tickerInputRef.current?.focus()
-  }
-  const onTickersKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    // 한글 조합 중의 키는 IME 몫이다.
-    if (e.nativeEvent.isComposing) return
-    const listOpen = sugOpen && sugItems.length > 0
-    if (listOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
-      e.preventDefault()
-      setSugHi(i => moveHighlight(i, e.key === 'ArrowDown' ? 1 : -1, sugItems.length))
-    } else if (listOpen && e.key === 'Escape') {
-      setSugOpen(false); setSugHi(-1)
-    } else if (listOpen && e.key === 'Enter') {
-      const pick = pickOnEnter(currentToken(tickersRaw, pageMarket), sugItems, sugHi)
-      if (pick) { e.preventDefault(); pickSuggestion(pick) }
-    }
-  }
-
-  const loadFromPortfolio = () => {
-    if (!requireLogin()) return
-    void (async () => {
-      setLoadingPortfolio(true)
-      setPortfolioNote(null)
-      try {
-        const holdings = await getHoldings()
-        const r = holdingsToInput(holdings, pageMarket, pageNames)
-        if (r.count > 0) {
-          setExtraNames(m => ({ ...m, ...r.names }))
-          setTickersRaw(r.text)
-          setSugItems([]); setSugOpen(false)
-          setPortfolioNote({ kind: 'info', text: `보유 종목 ${r.count}개를 불러왔습니다.` })
-        } else {
-          setPortfolioNote({ kind: 'info', text: '불러올 보유 종목이 없습니다.' })
-        }
-      } catch (e) {
-        // 실패를 삼키면 '보유 없음' 과 구별되지 않는다 (§2.3).
-        setPortfolioNote({ kind: 'error', text: stringDetail(e) || '보유 종목을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.' })
-      } finally {
-        setLoadingPortfolio(false)
-      }
-    })()
-  }
-
   // POST가 응답 오기 전에 사용자가 중단을 눌렀는지 추적
   const wantCancelRef = useRef(false)
 
@@ -824,10 +717,7 @@ export default function MacroScenario() {
       event,
       model,
       mode,
-      // 보유 종목을 보내지 않는다. 예전에는 holdings 를 통째로 실어
-      // 수량·평균단가까지 서버 프롬프트로 갔다 — 재산상황이 담긴
-      // 개별 자문이 되는 경로였다. 지금은 입력한 티커만 보낸다.
-      tickers: tickerList,
+      // 종목을 보내지 않는다 (2026-12-08). 직접 시나리오는 산업·요인 설명만 하고 종목 판정이 없다.
     }),
     onSuccess: ({ job_id }) => {
       if (wantCancelRef.current) {
@@ -905,6 +795,15 @@ export default function MacroScenario() {
     if (!pollQ.data) return
     if (pollQ.data.status === 'done' && pollQ.data.result) {
       const r = pollQ.data.result as MacroAnalysisResult
+      // sessionStorage 복원과 같은 검사 — 옛 형식 결과는 그리지도 저장하지도 않는다.
+      if (!isShowableDirectResult(r)) {
+        marketSession.remove(SK_PENDING)
+        marketSession.remove(SK_JOB_ID)
+        setProgress(0)
+        setJobId(null)
+        setStaleResult(true)
+        return
+      }
       marketSession.set(SK_RESULT, JSON.stringify(r))
       marketSession.remove(SK_PENDING)
       marketSession.remove(SK_JOB_ID)
@@ -964,7 +863,6 @@ export default function MacroScenario() {
   // 분석 시작 핸들러
   const startAnalysis = () => {
     marketSession.set(SK_EVENT,    event)
-    marketSession.set(SK_TICKERS,  tickersRaw)
     marketSession.set(SK_MODEL,    model)
     marketSession.set(SK_MODE,     mode)
     marketSession.set(SK_START,   String(Date.now()))
@@ -973,6 +871,7 @@ export default function MacroScenario() {
     marketSession.remove(SK_JOB_ID)
     wantCancelRef.current = false
     setCancelState(null)
+    setStaleResult(false)
     setResult(null)
     setJobId(null)
     setProgress(0)
@@ -1274,66 +1173,8 @@ export default function MacroScenario() {
             isRunning && 'opacity-50 cursor-not-allowed',
           )}
         />
-        {/* 분석 대상 종목 — 직접 입력(자동완성) 또는 '포트폴리오에서 불러오기'. */}
-        <div>
-          <div className="flex items-center justify-between gap-2 mb-1.5">
-            <div className="text-[10px] text-[#4a5568] font-bold tracking-wider">
-              분석 대상 종목 <span className="font-normal text-[#374151]">(선택 · 쉼표로 구분)</span>
-            </div>
-            <button onClick={loadFromPortfolio} disabled={loadingPortfolio || isRunning}
-              data-testid="load-portfolio"
-              title={isAuthed ? '내 보유 종목을 불러옵니다' : '로그인 후 사용 가능합니다'}
-              className="text-[11px] text-[#10b981] hover:text-[#34d399] flex flex-nowrap items-center gap-1 whitespace-nowrap disabled:opacity-50 min-h-[40px] -my-2 px-2 -mr-2 md:min-h-0 md:my-0 md:px-0 md:mr-0">
-              {loadingPortfolio
-                ? <LoadingSpinner size="sm" />
-                : isAuthed ? <Download className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
-              포트폴리오에서 불러오기
-              {!isAuthed && <span className="text-[10px] text-[#4a5568]">· 로그인 필요</span>}
-            </button>
-          </div>
-          <input
-            ref={tickerInputRef}
-            value={tickersRaw}
-            onChange={e => onTickersChange(e.target.value)}
-            onKeyDown={onTickersKeyDown}
-            onFocus={() => setSugOpen(true)}
-            // 목록 클릭(mouseup)이 먼저 처리되도록 닫기를 조금 늦춘다 (SuggestionList 주석).
-            onBlur={() => setTimeout(() => { setSugOpen(false); setSugHi(-1) }, 150)}
-            readOnly={isRunning}
-            autoComplete="off"
-            autoCorrect="off"
-            spellCheck={false}
-            autoCapitalize={pageMarket === 'US' ? 'characters' : 'off'}
-            data-testid="scenario-tickers"
-            placeholder={pageMarket === 'KR' ? '예: 삼성전자, SK하이닉스' : '예: AAPL, MSFT, NVDA'}
-            className={cn(
-              'w-full bg-[#0b0f1a] border border-[#1e2d40] rounded px-3 py-2 text-sm text-[#e2e8f0] focus:outline-none focus:border-[#10b981] placeholder-[#374151]',
-              isRunning && 'opacity-50 cursor-not-allowed',
-            )}
-          />
-          <SuggestionList
-            anchorRef={tickerInputRef}
-            open={sugOpen && !isRunning}
-            items={sugItems}
-            highlighted={sugHi}
-            onPick={pickSuggestion}
-          />
-          {portfolioNote && (
-            <div data-testid="portfolio-note"
-              className={cn('text-[10px] mt-1', portfolioNote.kind === 'error' ? 'text-[#ef4444]' : 'text-[#94a3b8]')}>
-              {portfolioNote.text}
-            </div>
-          )}
-          {parsedTickers.unresolved.length > 0 && (
-            <div data-testid="unresolved-tickers" className="text-[10px] text-[#fbbf24] mt-1">
-              {Object.keys(pageNames).length === 0
-                ? '종목 이름 목록을 불러오는 중입니다…'
-                : `종목을 찾지 못했습니다: ${parsedTickers.unresolved.join(', ')} — 정확한 종목명이나 6자리 코드를 입력하세요. 찾지 못한 이름은 입력한 그대로 분석에 보냅니다.`}
-            </div>
-          )}
-          <div className="text-[10px] text-[#374151] mt-1">
-            입력한 종목에 이 이벤트가 어떤 영향을 주는지 분석합니다. 입력한 종목만 분석에 보냅니다.
-          </div>
+        <div data-testid="custom-scope-note" className="text-[10px] text-[#64748b] leading-relaxed">
+          시장·금리·환율과 산업이 받을 수 있는 영향을 설명합니다. 개별 종목 판단이나 투자 비중은 다루지 않습니다.
         </div>
 
         {/* 휴대폰: 모드 3칸 한 줄 + 고른 모드의 설명은 그 아래 한 줄, 등급 2칸 한 줄,
@@ -1411,6 +1252,9 @@ export default function MacroScenario() {
             다시 해도 안 되는 상황을 설명하지 못한다 — AI 리서치 화면과 같은 규칙이다.
             잡 실행 중 실패(pollQ 의 error)는 서버가 내부 예외 문자열(str(exc))을 싣으므로
             그대로 보여 주지 않고 기존 문구를 쓴다. */}
+        {staleResult && !isRunning && !displayResult && (
+          <ErrorMessage message={STALE_RESULT_NOTICE} retry={startAnalysis} />
+        )}
         {(startMut.isError || pollQ.data?.status === 'error') && (
           <ErrorMessage
             message={(startMut.isError && stringDetail(startMut.error)) || '분석 실패. 다시 시도해주세요.'}
