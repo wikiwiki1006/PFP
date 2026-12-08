@@ -46,6 +46,7 @@ backend/
     daily_report.py    전날 브리핑 (섹션 1 코드 지표 · 섹션 2 종목 공용 뉴스 요약)   intraday_report.py  장중 브리핑
     brief_digest.py    브리핑 섹션 3 — 시장 공용 '빅 이벤트'·'화제' (개인 데이터 없음)
     perplexity.py      뉴스 검색          disclaimer.py  법정 고지
+    headline_ko.py     미국 기사 제목 한국어 번역 (Haiku 5.5, 제목 단위 공용 캐시 news_title_ko:v1:US, 요청은 1.5초만 기다리고 원문으로)
     job_store.py       잡 상태 (DB, 소유자 검사, 취소)   auth.py  토큰 검증 · 기능 게이트
   db/
     schema.py          DDL 전부. 기동 시 자동 적용(멱등). init_schema() 는 True/False 를 준다
@@ -106,8 +107,8 @@ GET `/…/job/{id}` 폴링 → DELETE 로 취소. Firebase Hosting→Cloud Run �
 - **개인 데이터에는 모델을 쓰지 않고, 개인 화면에는 평가·권유를 쓰지 않는다** (운영자 결정 2026-12-08 — 투자자문업 위험 제거, 2026-11-30 결정을 대체).
   개인 보유·거래로 만드는 화면은 시스템이 계산한 **지표만** 보여 준다. AI 가 쓰는 해석·이벤트는 시장·종목 단위 키의 **공용 콘텐츠**(모든 이용자에게 같음)로만 만든다.
   - AI 피드백은 삭제했다(저장분은 `schema.purge_analyst_feedback` 가 기동 때 지운다). 최적화의 '포트폴리오에서 불러오기'도 없앴다. 종목 상세의 '내 포트폴리오 내 위치'(관측값만)는 유지.
-  - 브리핑: 섹션 1 은 코드 문장(`daily_report.snapshot_section`), 섹션 2 는 종목별 공용 뉴스 요약(`brief_why:v2`·`brief_intra_news`), 섹션 3 은 시장 공용 빅 이벤트·화제(`brief_digest`, `brief_events`·`brief_hot`).
-    표현은 `OBJECTIVE_TONE_RULE` + `check_objective_tone` — 위반하면 한 번 다시 만들고, 그래도 남으면 그 문장·줄을 빼고 경고한다.
+  - 브리핑(2026-12-09 운영자 요청으로 축약): 섹션 1 은 코드 문장 — 손익·기준 지수 대비·최고 상승/최대 하락·기여 상하위만(`daily_report.snapshot_section`), 섹션 2 는 뉴스가 있는 **모든** 보유 종목의 공용 '왜 움직였나' 요약(`brief_why:v3`·`brief_intra_news:v2`), 섹션 3 은 시장 공용 빅 이벤트·화제 **최대 3개**(`brief_digest`, `brief_events:v2`·`brief_hot:v2`). 섹션 안내 문구는 없앴다(고지·AI 표기는 유지).
+    표현은 `OBJECTIVE_TONE_RULE` + `check_objective_tone` — 위반하면 한 번 다시 만들고, 그래도 남으면 그 문장·줄을 빼고 경고한다. 섹션 2 는 `NEWS_CAUSE_TONE_RULE`(`news_cause=True`) — 보도에 기댄 등락 배경은 쓰고, 보도가 없으면 원인을 지어내지 않는다.
   - 직접 시나리오는 산업·요인 설명만(종목 입력·종목 판정·전략·최종 판정 없음, 사후 점검 `check_direct_scope`). **AI PICK(주간 공용)은 그대로** — 프롬프트 해시 테스트가 고정한다.
   - 화면 라벨은 지표 서술: 퀀트·공포 라벨에 매수/매도/주의/위험 없음, 모멘텀 스캔은 조건을 충족한 종목만(빈자리를 채우지 않음), 최적화 AI 뷰는 '모델 입력 가정·반영 비율'. 회귀 검사는 `test_neutral_wording.py`·`e2e/unit/landingScope.test.mjs`.
   - 유료화하면 AI PICK·리포트·스캔은 유사투자자문업 신고 대상이고, 이용자 입력에 답하는 기능(직접 시나리오)을 유료로 주면 투자자문업 등록 영역이다 — 유료화 전에 다시 검토한다.

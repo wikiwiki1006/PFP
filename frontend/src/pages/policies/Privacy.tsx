@@ -27,7 +27,7 @@ import { Link } from 'react-router-dom'
 import PolicyDoc, { PolicyTable, type PolicySection } from './PolicyDoc'
 import { OPERATOR, TERMS_PATH } from '@/lib/operator'
 
-export const PRIVACY_EFFECTIVE = '2026년 12월 8일'
+export const PRIVACY_EFFECTIVE = '2026년 12월 9일'
 
 const mail = <a href={`mailto:${OPERATOR.email}`}>{OPERATOR.email}</a>
 
@@ -234,7 +234,7 @@ const sections: PolicySection[] = [
           </li>
           <li>
             AI 사업자(Anthropic·Perplexity)로의 전송은 <strong>AI 기능을 실행할 때만</strong> 일어납니다.
-            AI 기능(전날·장중 브리핑, 시장 시나리오, AI 최적화, 리서치 리포트)을 쓰지 않으면 전송되지 않으며,
+            AI 기능(전날·장중 브리핑, 시장 시나리오, AI 최적화, 리서치 리포트)을 쓰지 않으면 이용자에 관한 정보는 전송되지 않으며,
             다른 기능은 그대로 이용할 수 있습니다.
           </li>
         </ul>
@@ -262,6 +262,10 @@ const sections: PolicySection[] = [
         />
         <ul>
           <li><strong>이름·이메일·회원 ID 같은 식별 정보는 AI 사업자에게 보내지 않습니다.</strong></li>
+          <li>
+            <strong>미국 뉴스 제목 번역</strong>: 뉴스 목록과 브리핑의 미국 기사 제목은 공개된 기사 제목만 Anthropic 에 보내 한국어로 번역합니다.
+            누가 보는지에 관한 정보는 보내지 않고, 같은 제목은 한 번만 번역해 모든 이용자에게 같이 보여 줍니다. 번역한 제목에는 ‘제목 번역: AI’ 를 표시하고 원문도 함께 보여 줍니다.
+          </li>
           <li>
             <strong>학습 이용</strong>: Anthropic 은 상업용 API 로 받은 입력·출력을 기본적으로 모델 학습에 쓰지 않는다고 밝히고 있고,
             Perplexity 도 API 고객 콘텐츠를 생성형 AI 모델 학습에 쓰지 않는다고 밝히고 있습니다. 운영자도 이용자의 정보를 AI 학습에 쓰지 않습니다.
@@ -425,6 +429,7 @@ const sections: PolicySection[] = [
             ['2026년 12월 2일', '처리방침 제정'],
             ['2026년 12월 7일', '생성형 AI 활용 항목에 장중 브리핑 추가'],
             ['2026년 12월 8일', 'AI 애널리스트 피드백 기능 종료 — 처리 목적·항목·보유 기간·AI 전송 항목에서 삭제, 저장돼 있던 피드백 결과 파기 · 처리가 줄어들기만 하는 변경은 바로 시행한다는 단서 추가 · 전날·장중 브리핑이 AI 사업자에 보내는 정보 축소 (포트폴리오 수치·손익을 보내지 않음)'],
+            ['2026년 12월 9일', '외부 데이터 제공자 이름 정정(국내 시세·재무는 금융위원회 공공데이터포털·금융감독원 Open DART) · 브리핑이 AI 사업자에 보내는 항목에 종목의 공개 시장 등락률(장중은 방향) 명시 · 미국 뉴스 제목 AI 번역 안내 추가 (이용자 정보는 보내지 않음)'],
           ]}
         />
       </>
