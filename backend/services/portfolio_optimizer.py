@@ -522,7 +522,8 @@ def _gather_fundamentals(tickers: list[str]) -> dict:
                 return t, {}
         try:
             info = yf.Ticker(t).info or {}
-            # 한국 종목: P/E·추정PER·PBR 은 네이버, 야후 forwardPE·pegRatio 는 버린다.
+            # 한국 종목: 재무(ROE·마진·성장)·P/E·PBR 은 공시(Open DART) + 공공데이터포털 시가총액,
+            # 야후 forwardPE·pegRatio 는 버린다 (services/kr_valuation). 베타·애널리스트는 야후 그대로.
             from backend.services.kr_valuation import apply_kr_valuation
             return t, _fundamentals_from_info(apply_kr_valuation(t, info))
         except Exception as e:

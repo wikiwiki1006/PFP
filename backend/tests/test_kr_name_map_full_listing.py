@@ -44,7 +44,7 @@ def sources(monkeypatch):
 
     def fake_fetch_top():
         state["top_fetches"] += 1
-        raise RuntimeError("네이버 시총 페이지 막힘 (검사)")
+        raise RuntimeError("시총 순위 출처 막힘 (검사)")
 
     monkeypatch.setattr(ku, "_common", fake_common)
     monkeypatch.setattr(ku, "_stale", lambda key, max_age=3600.0: None)
@@ -89,7 +89,7 @@ def test_with_nothing_cached_a_failed_top_fetch_is_not_retried_per_request(sourc
     assert sources["top_fetches"] == 1, (
         f"the market-cap page was fetched {sources['top_fetches']} times for two requests -- "
         "a blocked source gets hammered once per request. (실패한 수집을 요청마다 되풀이했다.)")
-    assert "네이버 종목명 수집 실패" in caplog.text
+    assert "한국 종목명(시총 상위) 수집 실패" in caplog.text
 
 
 def test_ticker_names_endpoint_full_dictionary_has_small_caps(sources):

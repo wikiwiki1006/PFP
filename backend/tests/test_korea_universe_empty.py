@@ -1,7 +1,8 @@
 """
 한국 유니버스가 비는 것이 **드러나야** 한다 — 그리고 빈 것을 캐시에 굳히면 안 된다.
 
-네이버가 시총 페이지를 옮겨(HTML → JSON API) 수집이 0종이 됐다. 화면의 한국
+예전 출처(네이버)가 시총 페이지를 옮겨(HTML → JSON API) 수집이 0종이 됐다. 2026-12-08 부터 출처는
+공공데이터포털 주식시세(`datagokr.stock_table`)지만, 같은 원칙을 같은 검사로 고정한다. 화면의 한국
 매매 신호에 후보가 하나도 없었는데, **오류가 아니라 빈 목록으로** 나타나서
 아무도 몰랐다. 로그는 있었다 — `.KS 목표 200 중 0종목만 수집` 이 기동마다
 찍혔다. 신호가 없던 게 아니라 **읽히지 않았다.**
@@ -15,12 +16,12 @@
 100행이면 100줄인데, 사람이 읽는 것은 마지막 요약이다. 그 줄이 사라지면
 "드러나는 0" 이 "소음에 묻힌 0" 이 된다.
 
-**② 부분 실패의 문턱.** 네이버 결과가 목표의 80% 에 못 미치면 느린 yfinance
+**② 부분 실패의 문턱.** 시총 순위 결과가 목표의 80% 에 못 미치면 느린 yfinance
 폴백으로 간다. KOSPI 만 오고 KOSDAQ 이 0 이면 200종 — 문턱(280) 아래라
 폴백으로 가야 한다. 통과시키면 **반쪽 유니버스가 7일 굳는다.**
 
 **③ 좁은 사전이 넓은 사전을 지우지 않는 것.** 시총 상위 350종의 이름으로
-전체(2,600종 이상)를 덮어쓰면 나머지는 화면에 코드만 남는다. 이 자리는 네이버가
+전체(2,600종 이상)를 덮어쓰면 나머지는 화면에 코드만 남는다. 이 자리는 예전 출처가
 막혀 있는 동안 **한 번도 돌지 않아서** 그 버그가 안 보였다.
 """
 from __future__ import annotations
@@ -33,55 +34,27 @@ import pytest
 from backend.services import korea_universe as ku
 
 
-class _FakeResponse:
-    def __init__(self, payload):
-        self._payload = payload
-
-    def raise_for_status(self):
-        pass
-
-    def json(self):
-        return self._payload
-
-
-def _session_returning(pages: dict[str, list[list[dict]]]):
-    """보드별 페이지 목록을 순서대로 돌려주는 가짜 세션.
-
-    페이지를 다 쓰면 빈 목록을 준다 — 실제 API 도 마지막 페이지 뒤로는 그렇다.
-    """
-    calls = {"KOSPI": 0, "KOSDAQ": 0}
-
-    class _Sess:
-        headers: dict = {}
-
-        def get(self, url, params=None, timeout=None):
-            board = "KOSDAQ" if "KOSDAQ" in url else "KOSPI"
-            i = calls[board]
-            calls[board] += 1
-            seq = pages.get(board, [])
-            return _FakeResponse({"stocks": seq[i] if i < len(seq) else []})
-
-    return _Sess
-
-
-def _rows(prefix: str, n: int, *, shape_ok: bool = True) -> list[dict]:
-    """보통주 코드로 보이는 행 n 개. `shape_ok=False` 면 응답 형태가 바뀐 것.
+def _rows(suffix: str, prefix: str, n: int, *, shape_ok: bool = True) -> dict[str, dict]:
+    """주식시세 표(`datagokr.stock_table` 의 rows)에 보통주 n 개. `shape_ok=False` 면 응답 형태가 바뀐 것.
 
     코드를 `0` 으로 끝나게 만든다 — `_is_common_stock` 이 우선주를 그 자리로
     거른다. 아무 숫자나 쓰면 10 분의 1만 통과해서, 이 테스트가 "목표만큼
     수집" 을 재려는데 실제로는 필터를 재게 된다.
     """
-    out = []
+    out = {}
     for i in range(n):
-        code = f"{prefix}{i:03d}0"
-        out.append({"itemCode": code, "stockName": f"종목{i}"} if shape_ok
-                   else {"symbol": code, "name": f"종목{i}"})     # 키 이름이 바뀌었다
+        t = f"{prefix}{i:03d}0{suffix}"
+        out[t] = ({"name": f"종목{i}", "mcap": float(10_000 - i), "close": 1.0, "shares": 1.0} if shape_ok
+                  else {"name": f"종목{i}", "marketCap": 1.0})       # 시총 칸 이름이 바뀌었다
     return out
 
 
-def _fetch_with(pages, caplog):
-    with mock.patch("requests.Session", _session_returning(pages)), \
-         caplog.at_level(logging.WARNING):
+def _fetch_with(boards, caplog):
+    rows: dict = {}
+    for suffix, part in boards.items():
+        rows.update(part)
+    table = {"basDt": "20261127", "rows": rows}
+    with mock.patch("backend.services.datagokr.stock_table", lambda **k: table),          mock.patch.object(ku, "etf_listing", lambda fetch=True: []),          mock.patch.object(ku, "_common", lambda key, remember_empty=False: None),          caplog.at_level(logging.WARNING):
         return ku.fetch_top_by_marketcap()
 
 
@@ -95,8 +68,8 @@ def test_a_changed_response_shape_yields_nothing_and_says_so(caplog):
     "드러나는 0" 이 "소음에 묻힌 0" 이 된다.
     """
     universe, names = _fetch_with(
-        {"KOSPI": [_rows("00", 100, shape_ok=False)],
-         "KOSDAQ": [_rows("01", 100, shape_ok=False)]}, caplog)
+        {".KS": _rows(".KS", "00", 100, shape_ok=False),
+         ".KQ": _rows(".KQ", "01", 100, shape_ok=False)}, caplog)
 
     assert universe == [] and names == {}
 
@@ -118,8 +91,8 @@ def test_a_normal_response_collects_and_stays_quiet(caplog):
     이 리포에서 실제로 그렇게 됐다.
     """
     universe, names = _fetch_with(
-        {"KOSPI": [_rows("00", 100), _rows("02", 100)],
-         "KOSDAQ": [_rows("01", 100), _rows("03", 100)]}, caplog)
+        {".KS": {**_rows(".KS", "00", 100), **_rows(".KS", "02", 100)},
+         ".KQ": {**_rows(".KQ", "01", 100), **_rows(".KQ", "03", 100)}}, caplog)
 
     assert len(universe) == ku.KOSPI_TOP + ku.KOSDAQ_TOP, len(universe)
     assert len(names) == len(universe), "이름이 티커 수와 다르다"
@@ -134,8 +107,8 @@ def test_one_board_failing_is_reported_separately(caplog):
     합쳐서 "좀 모자람" 으로 뭉뚱그리면 어느 시장이 죽었는지 알 수 없다.
     """
     universe, _ = _fetch_with(
-        {"KOSPI": [_rows("00", 100), _rows("02", 100)],
-         "KOSDAQ": [_rows("01", 100, shape_ok=False)]}, caplog)
+        {".KS": {**_rows(".KS", "00", 100), **_rows(".KS", "02", 100)},
+         ".KQ": _rows(".KQ", "01", 100, shape_ok=False)}, caplog)
 
     assert len(universe) == ku.KOSPI_TOP, len(universe)
     assert any(".KQ" in r.getMessage() and "0종목" in r.getMessage()
@@ -193,7 +166,7 @@ def test_a_full_universe_is_cached(cache):
     with mock.patch.object(ku, "fetch_top_by_marketcap", return_value=(full, {})):
         out = ku.rebuild_scan_universe()
 
-    assert out.get("ok") is True and out.get("source") == "naver", out
+    assert out.get("ok") is True and out.get("source") == "datagokr", out
     assert cache.get(ku._SCAN_KEY) == full
 
 

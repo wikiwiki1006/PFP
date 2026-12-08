@@ -4,12 +4,12 @@
 1. 같은 날 삼성전자 배당수익률이 리포트 10.28% · 종목 상세 3.14% 였다. 리포트가 야후
    `info.dividendYield`(특별배당 ×4 연환산)를 읽어 '배당수익률 10.28% 제공', '10% 넘는
    배당수익률' 을 핵심 지표로 썼다. 이제 종목 상세와 같은 출처(12개월 실지급 ÷ 현재가 →
-   네이버)이고, 둘이 크게 어긋나면 싣지 않는다.
+   공시 — Open DART 직전 사업보고서, 2026-12-08 까지는 네이버)이고, 둘이 크게 어긋나면 싣지 않는다.
 2. 실적 표의 실제 수치로 계산한 CAGR 이 '[E]' 로 나갔다 (MSFT 23.2% [E], 삼성 76.1% [E] —
    2구간을 ^(1/3) 으로 계산해 숫자도 틀렸다). 이제 파이썬이 계산해 [A] 로 싣는다.
 3. 매크로 시나리오가 USD/KRW −0.47% 를 '원화 약세' 와 '소폭 강세' 로 함께 적었다.
 
-바깥 네트워크는 부르지 않는다 — 야후·네이버 응답은 대역이다.
+바깥 네트워크는 부르지 않는다 — 야후 응답과 공시 밸류에이션(`kr_valuation.fetch_kr_valuation`)은 대역이다.
 """
 from __future__ import annotations
 
@@ -23,14 +23,13 @@ from backend.services import market_data as md
 from backend.services import report_writer as rw
 
 
-def _naver_payload(dy="3.45%"):
-    return {"itemCode": "005930", "totalInfos": [
-        {"code": "per", "value": "5.92배", "valueDesc": "2026.09."},
-        {"code": "eps", "value": "31,809원"},
-        {"code": "cnsPer", "value": "4.14배"},
-        {"code": "pbr", "value": "1.93배"},
-        {"code": "dividendYieldRatio", "value": dy},
-    ]}
+def _naver_payload(dy=3.45, is_stock=True):
+    """공시 밸류에이션 대역 (fetch_kr_valuation 의 모양). 이름은 옛 출처(네이버) 때 그대로 둔다."""
+    return {"trailingPE": 5.92 if is_stock else None, "forwardPE": None,
+            "priceToBook": 1.93 if is_stock else None, "trailingEps": 31809.0 if is_stock else None,
+            "bookValue": 92903.0 if is_stock else None, "forwardEps": None,
+            "dividendYieldPct": dy, "asOf": "2026.09." if is_stock else None, "isStock": is_stock,
+            "epsBasis": "TTM" if is_stock else None, "price": None, "priceAsOf": "20261127"}
 
 
 # 2026-11-30 운영 리포트의 market_data 모양 (005930.KS) — 야후 dividendYield 10.28.
@@ -55,15 +54,10 @@ class _YT:
 def env(monkeypatch):
     state = {"naver": _naver_payload(), "yt": _YT(_YAHOO, _DIVS)}
 
-    def fake_naver(url):
+    def fake_valuation(sym, live_price=None):
         r = state["naver"]
-        if isinstance(r, Exception):
-            raise r
-        return r
-    with md._cache_lock:
-        for k in [k for k in md._cache if k.startswith("naver_valuation:")]:
-            md._cache.pop(k, None)
-    monkeypatch.setattr(kv, "_http_get_json", fake_naver)
+        return None if isinstance(r, Exception) else dict(r)      # 실패는 None (fetch_kr_valuation 계약)
+    monkeypatch.setattr(kv, "fetch_kr_valuation", fake_valuation)
     monkeypatch.setattr("backend.db.market_cache.get_common", lambda k: None)
     monkeypatch.setattr("backend.db.market_cache.save_common", lambda *a, **kw: None)
     monkeypatch.setattr("backend.services.korea_universe.lookup", lambda t: {"name": "삼성전자"})
@@ -73,9 +67,6 @@ def env(monkeypatch):
     monkeypatch.setattr("backend.services.market_calendar.now_kst",
                         lambda: _dt.datetime(2026, 11, 30, 14, 37))
     yield state
-    with md._cache_lock:
-        for k in [k for k in md._cache if k.startswith("naver_valuation:")]:
-            md._cache.pop(k, None)
 
 
 def _dy_line(text: str) -> str:
@@ -95,11 +86,11 @@ def test_kr_report_falls_back_to_naver_when_no_payment_history(env):
     env["yt"] = _YT(_YAHOO, dividends=None)
     _, text, raw = rw.gather_equity_yfinance("005930.KS", "KR")
     assert raw["dividendYield"] == 3.45
-    assert _dy_line(text) == "배당수익률 (네이버 금융, 직전 결산 배당 기준): 3.45% [A]"
+    assert _dy_line(text) == "배당수익률 (금융감독원 전자공시(Open DART), 직전 사업보고서 배당 기준): 3.45% [A]"
 
 
 def test_kr_report_drops_yield_when_sources_disagree_wildly(env, caplog):
-    env["naver"] = _naver_payload(dy="9.80%")          # 12개월 실지급 3.14% 와 3배 차이
+    env["naver"] = _naver_payload(dy=9.80)             # 12개월 실지급 3.14% 와 3배 차이
     with caplog.at_level(logging.WARNING, logger=kv.logger.name):
         _, text, raw = rw.gather_equity_yfinance("005930.KS", "KR")
     assert raw["dividendYield"] is None
@@ -118,10 +109,8 @@ def test_kr_report_never_falls_back_to_yahoo(env):
 
 def test_apply_kr_valuation_drops_yahoo_dividend_yield(env):
     out = kv.apply_kr_valuation("005930.KS", _YAHOO)
-    assert out["dividendYield"] == 3.45 and out["naverDividendYield"] == 3.45
+    assert out["dividendYield"] == 3.45 and out["krDividendYield"] == 3.45
     env["naver"] = ConnectionError("blocked")
-    with md._cache_lock:
-        md._cache.pop(kv._cache_key("005930"), None)
     assert kv.apply_kr_valuation("005930.KS", _YAHOO)["dividendYield"] is None
 
 
@@ -141,16 +130,16 @@ def test_reconcile(ttm, nav, want):
     assert kv.reconcile_kr_dividend_yield("005930.KS", ttm, nav) == want
 
 
-@pytest.mark.parametrize("no_hist, naver_ok, nav, want", [
+@pytest.mark.parametrize("no_hist, disclosed_ok, nav, want", [
     (True, True, None, 0.0),       # 이력 조회 성공·지급 없음 + 네이버 N/A = 무배당 확인
     (True, True, 0.0, 0.0),
     (True, True, 1.2, 1.2),        # 야후가 배당주의 이력을 비워 주는 일이 있다 — 네이버를 믿는다
     (True, False, None, None),     # 네이버 실패 — 빈 이력 하나만으로는 0 이 아니다
     (False, True, None, None),     # 이력 조회 실패 — 모름
 ])
-def test_reconcile_no_payment_history(no_hist, naver_ok, nav, want):
+def test_reconcile_no_payment_history(no_hist, disclosed_ok, nav, want):
     assert kv.reconcile_kr_dividend_yield("207940.KS", None, nav, no_payment_history=no_hist,
-                                          naver_ok=naver_ok) == want
+                                          disclosed_ok=disclosed_ok) == want
 
 
 def test_us_report_dividend_line_is_unchanged(monkeypatch):
@@ -193,11 +182,8 @@ def test_cagr_skips_sign_changes_and_short_history():
 
 
 def test_cagr_line_is_in_the_equity_data_block(env):
-    fin = pd.DataFrame(
-        {pd.Timestamp(f"{y}-12-31"): [d["total_revenue"], None, d["operating_income"], d["net_income"]]
-         for y, d in _SAMSUNG_ANNUAL.items()},
-        index=["Total Revenue", "Gross Profit", "Operating Income", "Net Income"])
-    env["yt"] = _YT(_YAHOO, _DIVS, financials=fin)
+    # 한국 3개년 실적은 공시(사업보고서, kr_valuation `annual_data`)에서 온다 — 2026-12-08 부터 야후 financials 를 읽지 않는다.
+    env["naver"] = {**_naver_payload(), "annual_data": {y: dict(d) for y, d in _SAMSUNG_ANNUAL.items()}}
     _, text, _raw = rw.gather_equity_yfinance("005930.KS", "KR")
     assert "순이익 +74.9%" in text and "[A]" in text.split("연평균 성장률")[1], text
 
@@ -290,11 +276,11 @@ def test_dividend_frequency(dates, want):
 
 def test_never_paid_stock_is_a_known_zero(env):
     """삼성바이오로직스·LG에너지솔루션 실측: 배당 이력 [] · 네이버 N/A · 야후 0.0."""
-    env["naver"] = _naver_payload(dy="N/A")
+    env["naver"] = _naver_payload(dy=None)
     env["yt"] = _YT({**_YAHOO, "dividendYield": 0.0}, dividends=pd.Series([], dtype=float))
     _, text, raw = rw.gather_equity_yfinance("005930.KS", "KR")
     assert raw["dividendYield"] == 0.0
-    assert _dy_line(text) == "배당수익률 (무배당 — 배당 지급 이력 없음 · 네이버 배당수익률 N/A): 0.00% [A]"
+    assert _dy_line(text) == "배당수익률 (무배당 — 배당 지급 이력 없음 · 전자공시 배당 없음): 0.00% [A]"
 
 
 class _BoomDivs(_YT):
@@ -309,7 +295,7 @@ class _BoomDivs(_YT):
 
 
 def test_failed_history_fetch_is_still_unknown(env):
-    env["naver"] = _naver_payload(dy="N/A")
+    env["naver"] = _naver_payload(dy=None)
     env["yt"] = _BoomDivs(_YAHOO)
     _, text, raw = rw.gather_equity_yfinance("005930.KS", "KR")
     assert raw["dividendYield"] is None and _dy_line(text).startswith("배당수익률: 확인 불가")
@@ -323,18 +309,16 @@ def test_empty_history_with_naver_down_is_unknown(env):
 
 
 def test_optimizer_input_is_zero_for_a_confirmed_non_payer(env):
-    env["naver"] = {"itemCode": "207940", "totalInfos": [
-        {"code": "per", "value": "60.1배"}, {"code": "eps", "value": "20,000원"},
-        {"code": "dividendYieldRatio", "value": "N/A"}]}
+    env["naver"] = _naver_payload(dy=None)
     assert kv.apply_kr_valuation("207940.KS", {"dividendYield": 0.0})["dividendYield"] == 0.0
-    # 야후가 값을 안 줬으면(모름) 네이버 N/A 하나로는 0 이 아니다
+    # 야후가 값을 안 줬으면(모름) 공시 배당 모름 하나로는 0 이 아니다
     assert kv.apply_kr_valuation("207940.KS", {})["dividendYield"] is None
     # 야후 양수는 여전히 버린다
     assert kv.apply_kr_valuation("207940.KS", {"dividendYield": 10.05})["dividendYield"] is None
 
 
 def test_etf_is_not_called_a_non_payer(env):
-    env["naver"] = {"itemCode": "069500", "stockEndType": "etf", "totalInfos": []}
+    env["naver"] = _naver_payload(dy=None, is_stock=False)
     assert kv.apply_kr_valuation("069500.KS", {"dividendYield": 0.0})["dividendYield"] is None
 
 

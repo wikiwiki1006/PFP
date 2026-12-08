@@ -696,10 +696,10 @@ def pair_sectors(tickers: list[str], market: str, *, max_fetch: int = 0) -> dict
 
     출처는 두 공용 캐시의 합이다 (사용자 데이터 아님 — sector_lookup 의 주석):
       · `sector_lookup.sector_map` 의 시장별 일괄 표 (GICS 표기). 미국은 S&P500 구성표 한 번으로
-        채워지고, 한국은 네이버 업종으로 한 번에 채운다(수집기가 부를 때 — `max_fetch` > 0). 둘 다에 없는 종목은 단건 조회를 `max_fetch` 개씩.
+        채워지고, 한국은 Open DART 업종(KSIC)으로 수집기가 부를 때 조금씩 채운다(`max_fetch` > 0). 둘 다에 없는 종목은 단건 조회를 `max_fetch` 개씩.
       · `/pairs-auto` 의 단건 캐시 `sector_info::{티커}` (야후·FMP 원문 표기). 미국은 화면의 배지와 같은
         값이라 겹치면 이쪽을 쓴다 (야후·FMP·위키피디아 GICS 는 `sector_key` 로 같은 체계로 접힌다).
-        **한국은 일괄 표(네이버 업종)가 이긴다** — 단건(야후) 값은 표에 없는 종목만 채운다. 두 체계를 섞으면
+        **한국은 일괄 표(Open DART 업종)가 이긴다** — 단건(야후) 값은 표에 없는 종목만 채운다. 두 체계를 섞으면
         같은 업종이 다른 섹터가 됐다 (검토 2026-11-30: 네이버로는 SK하이닉스·SK스퀘어 모두 Technology 인데
         7일 남은 야후 'Financial Services' 가 SK스퀘어를 덮었다). 배포 전에 쌓인 야후 값도 이 규칙으로 못 이긴다.
     요청 경로는 `max_fetch=0`(캐시만) — 후보 200개를 그 자리에서 조회하면 60초 안에 끝나지 않는다.

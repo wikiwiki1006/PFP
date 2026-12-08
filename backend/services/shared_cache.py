@@ -2,7 +2,7 @@
 services/shared_cache.py
 ────────────────────────
 **모든 사용자에게 같은 데이터**(종목 재무·최근 일봉·5년 종가·뉴스·실적·거시지표 …)를
-외부 API(FMP·yfinance·FRED·ECOS·네이버)에서 키마다 **한 번만** 받아 DB 에 두고,
+외부 API(FMP·yfinance·FRED·ECOS·Open DART·공공데이터포털·네이버 뉴스)에서 키마다 **한 번만** 받아 DB 에 두고,
 그 뒤의 요청은 — 어느 사용자든, 어느 Cloud Run 인스턴스든 — DB 를 읽게 한다.
 
 예전에는 이 데이터 대부분이 프로세스 메모리(market_data._cache)에만 있었다.
@@ -208,6 +208,9 @@ SHARED_PREFIXES = ["ticker_recent_bars", "ticker_long_hist", "ticker_raw_year", 
                    "volume_refresh", "kr_etf_listing",
                    # korea_universe.search_rank (스캔 유니버스가 비었을 때 검색 정렬용 시총 순위 — 한 행)
                    "kr_cap_rank",
+                   # 한국 공식 출처 (2026-12-08): services/datagokr 주식시세·상장목록 · services/opendart 고유번호·
+                   # 한도 표식 · sector_lookup 의 Open DART 섹터 표 · kr_valuation 의 공시 재무 (종목마다 한 행)
+                   "kr_official",
                    # services/portfolio_optimizer._us_treasury_3y (최적화 무위험이자율)
                    "us_treasury",
                    # services/close_on (거래 입력의 그날 종가 — 티커·날짜마다 한 행)
@@ -244,7 +247,7 @@ OTHER_CACHE_PREFIXES = [
     "fmp_fundamentals",    # routers/ticker 재무 — get_common
     "opt_fundamentals",    # services/portfolio_optimizer — get_common
     "opt_market_cap",      # services/portfolio_optimizer — get_common
-    "naver_valuation",     # services/kr_valuation — get_common
+    "naver_valuation",     # 옛 services/kr_valuation (네이버, 2026-12-08 까지) — 남은 행을 치운다
     "ai_view",             # db/ai_view_cache — `expires_at > NOW()` 로만 읽는다
     "scenario_presets",    # services/scenario_presets — get_common_entries (주간 프리셋, 70일)
     "scenario_pick_report",  # services/scenario_picks — get_common · `expires_at > NOW()` (AI PICK 리포트, 21일)

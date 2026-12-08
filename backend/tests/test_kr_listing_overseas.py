@@ -10,7 +10,8 @@ exists:false, 검색은 이름 사전으로 삼성전자를 찾는데). 그 결�
   · 매수(`_resolve_ticker` → `ticker_exists`)는 "한국 상장 종목에서 찾을 수 없습니다"
 
 고친 것:
-  ① KIND 가 실패하면 네이버 시총 순위 **전 페이지**로 상장목록을 만든다 (`fetch_listed_from_naver`).
+  ① 상장목록은 공공데이터포털 KRX상장종목정보(`fetch_listed_from_datagokr`, 2026-12-08 — 그 전엔 KIND 가
+     막히면 네이버 시총 전 페이지)로 만들고, 그게 실패하면 KIND 로 받는다.
   ② 상장목록에 없으면 `lookup` 이 이름 사전(시총 상위)을 본다.
   ③ 둘 다 없으면(목록 자체가 없음) 404 가 아니라 503 — 확인을 못 한 것이다 (§2.3).
 
@@ -26,68 +27,70 @@ from backend.services import korea_universe as ku
 from backend.services import live_quotes as lq
 
 
-# ── ① KIND 가 막히면 네이버 전 페이지 ─────────────────────────────────────────
+# ── ① 공공데이터포털 KRX상장종목정보 (모든 쪽) ────────────────────────────────
 
-class _Resp:
-    def __init__(self, payload):
-        self._p = payload
-
-    def raise_for_status(self):
-        pass
-
-    def json(self):
-        return self._p
+def _items(code, name, mrkt="KOSPI"):
+    # KRX상장종목정보는 단축코드에 'A' 를 붙여 줄 수 있다 — 떼어 내야 한다.
+    return {"basDt": "20261127", "srtnCd": f"A{code}", "isinCd": f"KR7{code}003", "mrktCtg": mrkt,
+            "itmsNm": name, "crno": "1301110006246", "corpNm": f"{name}(주)"}
 
 
-def _naver_pages(boards: dict[str, list[dict]], page_size=100, fail_page=None):
-    """보드별 전체 행을 page/pageSize 로 잘라 주는 가짜 requests.get."""
+ROWS = ([_items("005930", "삼성전자"), _items("000660", "SK하이닉스"), _items("950130", "엑세스바이오", "KOSDAQ"),
+         _items("278990", "코넥스종목", "KONEX")]
+        + [_items(f"9{i:05d}", f"코스피{i}") for i in range(230)])
+
+
+def _portal(rows, page_rows=100, fail_page=None):
+    """basDt·pageNo 로 잘라 주는 가짜 datagokr._http_get. 20261127(금) 만 자료가 있다."""
+    import json
     calls = []
 
-    def get(url, params=None, headers=None, timeout=None):
-        board = "KOSDAQ" if "KOSDAQ" in url else "KOSPI"
-        page = int(params["page"])
-        calls.append((board, page))
-        if fail_page == (board, page):
-            raise RuntimeError("네이버 503")
-        rows = boards.get(board, [])
-        chunk = rows[(page - 1) * page_size: page * page_size]
-        return _Resp({"stocks": chunk, "totalCount": len(rows), "page": page})
-
+    def get(url, params):
+        calls.append((params.get("basDt"), int(params.get("pageNo", 1)), int(params.get("numOfRows", 10))))
+        if fail_page is not None and int(params.get("pageNo", 1)) == fail_page and int(params["numOfRows"]) > 1:
+            from backend.services import datagokr
+            raise datagokr.DataGoKrError("HTTP 503", code="503")
+        have = rows if params.get("basDt") == "20261127" else []
+        n, p = int(params["numOfRows"]), int(params["pageNo"])
+        chunk = have[(p - 1) * n: p * n]
+        return json.dumps({"response": {"header": {"resultCode": "00", "resultMsg": "NORMAL SERVICE."},
+                                        "body": {"numOfRows": n, "pageNo": p, "totalCount": len(have),
+                                                 "items": {"item": chunk} if chunk else ""}}})
     get.calls = calls
     return get
 
 
-def _row(code, name, end="stock"):
-    return {"itemCode": code, "stockName": name, "stockEndType": end}
+@pytest.fixture
+def portal(monkeypatch):
+    from datetime import datetime
+
+    from backend.services import datagokr
+    from backend.services import market_calendar as mcal
+    monkeypatch.setenv("DATA_GO_KR_API_KEY", "a" * 64)
+    monkeypatch.setattr(datagokr, "PAGE_ROWS", 100)
+    # 2026-11-30 (월) 10:00 — 자료가 있는 최근일은 11-27 (금)
+    monkeypatch.setattr(mcal, "now_kst", lambda: datetime(2026, 11, 30, 10, 0, tzinfo=mcal.KST))
+    return datagokr
 
 
-KOSPI = ([_row("005930", "삼성전자"), _row("000660", "SK하이닉스"), _row("069500", "KODEX 200", "etf")]
-         + [_row(f"9{i:05d}", f"코스피{i}") for i in range(230)])
-KOSDAQ = [_row("950130", "엑세스바이오"), _row("247540", "에코프로비엠")] + \
-         [_row(f"8{i:05d}", f"코스닥{i}") for i in range(150)]
-
-
-def test_naver_listing_reads_every_page_and_drops_etfs(monkeypatch):
-    import requests
-    get = _naver_pages({"KOSPI": KOSPI, "KOSDAQ": KOSDAQ})
-    monkeypatch.setattr(requests, "get", get)
-    rows = ku.fetch_listed_from_naver()
+def test_official_listing_reads_every_page_and_keeps_kospi_kosdaq(monkeypatch, portal):
+    get = _portal(ROWS)
+    monkeypatch.setattr(portal, "_http_get", get)
+    rows = ku.fetch_listed_from_datagokr()
     by = {r["ticker"]: r["name"] for r in rows}
     assert by["005930.KS"] == "삼성전자" and by["000660.KS"] == "SK하이닉스"
     # 시총 상위 150 밖의 코스닥 — 예전 운영에서는 이름 사전에도 없었다
     assert by["950130.KQ"] == "엑세스바이오"
-    assert "069500.KS" not in by, "ETF 는 KIND 상장법인 목록과 같게 뺀다"
-    assert len(rows) == len(KOSPI) - 1 + len(KOSDAQ)
-    assert sorted({p for b, p in get.calls if b == "KOSPI"}) == [1, 2, 3]   # 233행 → 3페이지
+    assert not any(t.startswith("278990") for t in by), "코넥스는 목록 밖이다"
+    assert len(rows) == len(ROWS) - 1
+    assert sorted(p for b, p, n in get.calls if n > 1) == [1, 2, 3]       # 234행 → 3쪽
 
 
-def test_a_missing_page_is_an_error_not_a_half_list(monkeypatch):
+def test_a_missing_page_is_an_error_not_a_half_list(monkeypatch, portal):
     """반쪽 목록을 30일 저장하면 빠진 종목이 그동안 '없는 종목' 이 된다."""
-    import requests
-    monkeypatch.setattr(requests, "get",
-                        _naver_pages({"KOSPI": KOSPI, "KOSDAQ": KOSDAQ}, fail_page=("KOSPI", 2)))
+    monkeypatch.setattr(portal, "_http_get", _portal(ROWS, fail_page=2))
     with pytest.raises(Exception):
-        ku.fetch_listed_from_naver()
+        ku.fetch_listed_from_datagokr()
 
 
 @pytest.fixture
@@ -104,16 +107,24 @@ def empty_cache(monkeypatch):
     ku.clear_memory_cache()
 
 
-def test_kind_403_falls_back_to_naver_and_stores_it(monkeypatch, empty_cache):
-    def kind():
-        raise RuntimeError("403 Forbidden")
-    monkeypatch.setattr(ku, "fetch_listed_from_krx", kind)
-    monkeypatch.setattr(ku, "fetch_listed_from_naver",
-                        lambda: [{"ticker": "950130.KQ", "name": "엑세스바이오", "board": "KOSDAQ", "sector": ""}])
+def test_official_listing_is_stored_without_asking_kind(monkeypatch, empty_cache):
+    monkeypatch.setattr(ku, "fetch_listed_from_krx",
+                        lambda: (_ for _ in ()).throw(AssertionError("공공데이터포털이 됐는데 KIND 를 불렀다")))
+    monkeypatch.setattr(ku, "fetch_listed_from_datagokr",
+                        lambda: [{"ticker": "950130.KQ", "name": "엑세스바이오", "board": "코스닥", "sector": ""}])
     rows = ku.get_listed_all()
     assert [r["ticker"] for r in rows] == ["950130.KQ"]
     assert empty_cache.get("kr_listed_all") == rows, "받은 목록을 저장해야 다음 요청이 원천을 다시 부르지 않는다"
     assert ku.lookup("950130") == {"ticker": "950130.KQ", "name": "엑세스바이오", "is_etf": False}
+
+
+def test_official_failure_falls_back_to_kind(monkeypatch, empty_cache):
+    def portal_down():
+        raise RuntimeError("DATA_GO_KR_API_KEY 없음")
+    monkeypatch.setattr(ku, "fetch_listed_from_datagokr", portal_down)
+    monkeypatch.setattr(ku, "fetch_listed_from_krx",
+                        lambda: [{"ticker": "005930.KS", "name": "삼성전자", "board": "유가", "sector": ""}])
+    assert [r["ticker"] for r in ku.get_listed_all()] == ["005930.KS"]
 
 
 def test_both_sources_down_gives_an_empty_list_and_is_not_retried_every_call(monkeypatch, empty_cache):
@@ -123,7 +134,7 @@ def test_both_sources_down_gives_an_empty_list_and_is_not_retried_every_call(mon
         calls.append(1)
         raise RuntimeError("down")
     monkeypatch.setattr(ku, "fetch_listed_from_krx", boom)
-    monkeypatch.setattr(ku, "fetch_listed_from_naver", boom)
+    monkeypatch.setattr(ku, "fetch_listed_from_datagokr", boom)
     assert ku.get_listed_all() == []
     assert ku.get_listed_all() == []
     assert len(calls) == 2, f"원천을 매 호출마다 다시 불렀다 ({len(calls)}번) — 30분 쉬어야 한다"
@@ -137,7 +148,7 @@ NAMES = {"005930.KS": "삼성전자", "000660.KS": "SK하이닉스", "247540.KQ"
 
 @pytest.fixture
 def dictionary_only(monkeypatch):
-    """운영의 실제 모양 — 상장목록 [] · 이름 사전은 네이버 시총 상위."""
+    """운영의 실제 모양 — 상장목록 [] · 이름 사전은 시총 상위."""
     state = {"listed": [], "names": dict(NAMES)}
     monkeypatch.setattr(ku, "get_listed_all", lambda refresh=False: state["listed"])
     monkeypatch.setattr(ku, "name_map", lambda: dict(state["names"]))

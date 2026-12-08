@@ -93,7 +93,7 @@ def env(monkeypatch):
     tomorrow = (now_kst().date() + timedelta(days=1)).isoformat()
     monkeypatch.setattr(tr, "_exchange_today", lambda sym: tomorrow)
     monkeypatch.setattr(md, "last_session_for", lambda t: None)
-    monkeypatch.setattr("backend.services.kr_valuation.fetch_naver_valuation", lambda sym: None)
+    monkeypatch.setattr("backend.services.kr_valuation.fetch_kr_valuation", lambda sym, live_price=None: None)
 
     today = now_kst().date()
     raw = _raw_frame(today - timedelta(days=5 * 366 + 30), today, ex_last=True, dividend=20_000.0)

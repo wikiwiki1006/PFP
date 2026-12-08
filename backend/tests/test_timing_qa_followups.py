@@ -31,8 +31,8 @@ from backend.services import market_data as md
 from backend.services import price_source
 from backend.services.trading_signals import sma_macd_rsi_scan
 
-# conftest 가 테스트마다 네이버 ETF 목록 받기를 막는다 — 파싱을 재는 시험은 원래 함수를 여기서 잡아 둔다.
-_REAL_ETF_FETCH = ku.fetch_etf_etn_from_naver
+# conftest 가 테스트마다 ETF 목록 받기(공공데이터포털)를 막는다 — 파싱을 재는 시험은 원래 함수를 여기서 잡아 둔다.
+_REAL_ETF_FETCH = ku.fetch_etf_etn_listing
 
 # 2026-11-30 (월) 10:00 KST — 한국 마지막 확정 세션은 11-27 (금). 오늘도 캘린더에 있다 (§2.5).
 NOW_KST = datetime(2026, 11, 30, 10, 0, tzinfo=mcal.KST)
@@ -314,32 +314,33 @@ def test_scan_universe_stays_etf_free(monkeypatch):
 
 
 def test_etf_listing_parse(monkeypatch):
-    import requests
+    import json
 
-    class _R:
-        def __init__(self, payload, exc=None):
-            self.payload, self.exc = payload, exc
+    from backend.services import datagokr
 
-        def raise_for_status(self):
-            if self.exc:
-                raise self.exc
+    monkeypatch.setenv("DATA_GO_KR_API_KEY", "k" * 64)
 
-        def json(self):
-            return self.payload
+    def body(items):
+        return json.dumps({"response": {"header": {"resultCode": "00", "resultMsg": "NORMAL SERVICE."},
+                                        "body": {"numOfRows": 1000, "pageNo": 1, "totalCount": len(items),
+                                                 "items": {"item": items} if items else ""}}})
 
-    def fake_get(url, params=None, headers=None, timeout=None):
-        if "etfItemList" in url:
-            return _R({"result": {"etfItemList": [{"itemcode": "069500", "itemname": "KODEX 200"},
-                                                  {"itemcode": "", "itemname": "빈 코드"}]}})
-        return _R(None, exc=requests.HTTPError("503"))
+    etf_items = [{"basDt": "20261127", "srtnCd": "069500", "itmsNm": "KODEX 200", "mrktTotAmt": "9000"},
+                 {"basDt": "20261127", "srtnCd": "", "itmsNm": "빈 코드", "mrktTotAmt": "1"}]
 
-    monkeypatch.setattr(requests, "get", fake_get)
+    def fake_get(url, params):
+        if "getETFPriceInfo" in url:
+            return body(etf_items)
+        raise datagokr.DataGoKrError("HTTP 503", code="503")
+
+    monkeypatch.setattr(datagokr, "_http_get", fake_get)
     out = _REAL_ETF_FETCH()
     assert out == {"rows": [{"ticker": "069500.KS", "name": "KODEX 200", "kind": "etf"}], "etn_ok": False}
 
-    monkeypatch.setattr(requests, "get", lambda *a, **k: _R({"result": {"etfItemList": []}}))
+    # 최근 평일 어디에도 ETF 가 없으면(빈 목록) 성공으로 저장하지 않는다
+    monkeypatch.setattr(datagokr, "_http_get", lambda url, params: body([]))
     with pytest.raises(RuntimeError):
-        _REAL_ETF_FETCH()               # 빈 목록을 성공으로 저장하지 않는다
+        _REAL_ETF_FETCH()
 
 
 def test_unresolvable_input_says_not_found_not_wrong_market(monkeypatch):

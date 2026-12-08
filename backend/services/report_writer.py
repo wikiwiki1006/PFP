@@ -73,7 +73,11 @@ def _as_of(market: str) -> str:
 # 보인다 (QA 2026-11-30: 배당수익률 10.28% 로 만든 한국 리포트가 배포 뒤에도 재사용될 뻔했다).
 # 데이터·규칙을 바꾸면 그 종류의 버전을 올린다. 저장본 metadata 에 `data_version` 이 없으면 1.
 #   equity_research 2 — 한국 배당수익률 출처(실지급 12개월 → 네이버), 실적 CAGR [A], NaN 금액
-REPORT_DATA_VERSION: dict[str, int] = {"equity_research": 2, "industry_research": 1}
+#   equity_research 3 — 한국 P/E·PBR·배당을 공시(Open DART)로, 한국 Forward P/E 없음 (2026-12-08)
+#   equity_research 4 — 한국 재무제표(매출·이익·마진·성장·3개년)도 공시(Open DART), 시가총액은 공공데이터포털,
+#                       P/E = 시가총액 ÷ TTM 지배주주 순이익 · 출처 줄 (2026-12-08)
+#   (industry_research 는 올리지 않았다 — 커버리지 표의 한국 P/E 출처만 바뀌고 저장본은 72시간 안에 낡는다)
+REPORT_DATA_VERSION: dict[str, int] = {"equity_research": 4, "industry_research": 1}
 
 
 def report_data_version(report_type: str) -> int:
@@ -956,16 +960,16 @@ def fmp_fundamentals(ticker: str, *, annual: bool = False, analysts: bool = True
     }
 
 
-def _kr_dividend_yield(ticker: str, t, price, naver_pct,
-                       naver_ok: bool = False) -> "tuple[Optional[float], Optional[str]]":
+def _kr_dividend_yield(ticker: str, t, price, disclosed_pct,
+                       disclosed_ok: bool = False) -> "tuple[Optional[float], Optional[str]]":
     """한국 종목 리포트의 배당수익률(%)과 그 기준 — 종목 상세와 같은 출처·순서.
 
     최근 12개월 실지급 ÷ 현재가(`market_data.ttm_dividend_yield`, 종목 상세·실적/배당 탭과
-    같은 함수) → 없으면 네이버 배당수익률. 둘이 크게 어긋나면 None
+    같은 함수) → 없으면 공시 배당수익률(Open DART 직전 사업보고서). 둘이 크게 어긋나면 None
     (`kr_valuation.reconcile_kr_dividend_yield`). 야후 `info.dividendYield` 는 쓰지 않는다 —
     특별배당을 ×4 로 연환산해 삼성전자가 10.28% 로 리포트에 실렸다 (QA 2026-11-30).
 
-    배당 이력 조회가 **성공해서 비어 있고** 네이버(`naver_ok`)도 N/A 면 무배당(0%)이다 —
+    배당 이력 조회가 **성공해서 비어 있고** 공시(`disclosed_ok`)도 배당 없음이면 무배당(0%)이다 —
     HLB·삼성바이오로직스·LG에너지솔루션이 '확인 불가' 로 나갔다. 조회 실패는 여전히 모름이다.
     """
     import pandas as pd
@@ -979,7 +983,7 @@ def _kr_dividend_yield(ticker: str, t, price, naver_pct,
         try:
             divs = t.dividends
         except Exception as e:
-            logger.warning("한국 배당 이력 조회 실패 (%s) — 네이버 배당수익률로 대신한다: %s", ticker, e)
+            logger.warning("한국 배당 이력 조회 실패 (%s) — 공시 배당수익률로 대신한다: %s", ticker, e)
     if divs is not None:
         try:
             paid = pd.to_numeric(pd.Series(divs), errors="coerce").dropna()
@@ -987,16 +991,16 @@ def _kr_dividend_yield(ticker: str, t, price, naver_pct,
             if not no_history:
                 ttm = ttm_dividend_yield(divs, price, today=now_kst().date())
         except Exception as e:
-            logger.warning("한국 배당수익률 계산 실패 (%s) — 네이버 배당수익률로 대신한다: %s", ticker, e)
+            logger.warning("한국 배당수익률 계산 실패 (%s) — 공시 배당수익률로 대신한다: %s", ticker, e)
             no_history = False
-    y = reconcile_kr_dividend_yield(ticker, ttm, naver_pct,
-                                    no_payment_history=no_history, naver_ok=naver_ok)
+    y = reconcile_kr_dividend_yield(ticker, ttm, disclosed_pct,
+                                    no_payment_history=no_history, disclosed_ok=disclosed_ok)
     if y is None:
         return None, None
     if no_history and y == 0.0:
-        return y, "무배당 — 배당 지급 이력 없음 · 네이버 배당수익률 N/A"
+        return y, "무배당 — 배당 지급 이력 없음 · 전자공시 배당 없음"
     return y, ("최근 12개월 실지급 ÷ 현재가" if ttm is not None and y == ttm
-               else "네이버 금융, 직전 결산 배당 기준")
+               else "금융감독원 전자공시(Open DART), 직전 사업보고서 배당 기준")
 
 
 def _annual_cagr_lines(annual_data: dict) -> list[str]:
@@ -1071,9 +1075,12 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
         if src == "yfinance":
             t = yf.Ticker(ticker)
             info = t.info
-            # 한국 종목: P/E·추정PER·PBR 은 네이버, 야후 forwardPE·pegRatio 는 버린다.
+            # 한국 종목: 재무제표·P/E·PBR 은 공시(Open DART) + 공공데이터포털 시가총액, 야후 forwardPE·pegRatio 는
+            # 버린다 (추정치 없음). 공시를 못 받으면 야후 값이 남고 출처는 yfinance 로 적힌다.
             from backend.services.kr_valuation import apply_kr_valuation
             info = apply_kr_valuation(ticker, info)
+            if info.get("financialsSource") == "DART":
+                src = "DART"
 
         # 시세와 재무제표의 통화는 다를 수 있다(해외 상장·ADR). yfinance 가
         # 알려 주면 그 값을 쓰고, 없을 때만 시장 기본 통화로 돌아간다.
@@ -1128,12 +1135,23 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
         }
         dy_basis = None
         if ticker.upper().endswith((".KS", ".KQ")):
-            # 종목 상세와 같은 출처 (12개월 실지급 → 네이버). 야후 info.dividendYield 는
+            # 종목 상세와 같은 출처 (12개월 실지급 → 공시). 야후 info.dividendYield 는
             # apply_kr_valuation 이 이미 버렸다 — 여기서도 읽지 않는다.
             raw_dict["dividendYield"], dy_basis = _kr_dividend_yield(
-                ticker, t, raw_dict["currentPrice"], info.get("naverDividendYield"),
-                naver_ok=info.get("valuationSource") == "naver")
+                ticker, t, raw_dict["currentPrice"], info.get("krDividendYield"),
+                disclosed_ok=info.get("valuationSource") == "dart" and bool(info.get("valuationIsStock")))
             raw_dict["dividendYieldBasis"] = dy_basis
+        if src == "DART":
+            # 어느 재무제표·어느 기간인지 값과 함께 싣는다 — 연결/별도, TTM 이 실제로 TTM 인지.
+            raw_dict.update({
+                "fsDiv":           info.get("fsDiv"),
+                "financialsAsOf":  info.get("valuationAsOf"),
+                "growthQuarter":   info.get("growthQuarter"),
+                "ttmBasis":        info.get("ttmBasis"),
+                "fyYear":          info.get("fyYear"),
+                "marketCapSource": info.get("marketCapSource"),
+                "priceAsOf":       info.get("priceAsOf"),
+            })
         if src == "FMP":
             raw_dict.update({
                 "forwardEpsFiscalYear": info.get("forwardEpsFiscalYear"),
@@ -1142,10 +1160,11 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
                 "missing":              info.get("_missing") or [],
             })
 
-        # 3개년 연간 실적 — FMP 는 위에서 같이 받았다 (income-statement annual 3)
-        annual_data: dict = dict(info.get("annual_data") or {}) if src == "FMP" else {}
+        # 3개년 연간 실적 — FMP 는 위에서 같이 받았다 (income-statement annual 3),
+        # 한국 공시는 최근 사업보고서의 당기·전기·전전기 (kr_valuation._annual, 순이익은 지배주주 귀속).
+        annual_data: dict = dict(info.get("annual_data") or {}) if src in ("FMP", "DART") else {}
         try:
-            fin = t.financials if t is not None else None
+            fin = t.financials if t is not None and src != "DART" else None
             if fin is not None and not fin.empty:
                 for col in list(fin.columns)[:3]:
                     year = str(col.year) if hasattr(col, "year") else str(col)[:4]
@@ -1176,6 +1195,18 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
 
         # 텍스트 포매팅
         lines = [f"【{company_name} ({ticker}) {src} 실제 데이터】  기준: {_as_of(market)}"]
+        # 한국 공시: TTM 이 실제로 TTM 인지(직전 사업보고서가 없으면 직전 사업연도 값) 항목마다 적는다.
+        ttm_lbl = "TTM"
+        if src == "DART":
+            if raw_dict.get("ttmBasis") == "FY" and raw_dict.get("fyYear"):
+                ttm_lbl = f"FY{raw_dict['fyYear']} 사업보고서"
+            fs_name = {"CFS": "연결재무제표", "OFS": "별도재무제표"}.get(raw_dict.get("fsDiv") or "", "재무제표")
+            mc_src = {"datagokr": f"공공데이터포털 금융위원회 주식시세 (기준일 {raw_dict.get('priceAsOf') or '?'}, "
+                                  "실시간가가 있으면 보통주만 그 가격으로)",
+                      "yfinance": "yfinance (공공데이터포털 표를 받지 못함)"}.get(raw_dict.get("marketCapSource") or "", "확인 불가")
+            lines.append(f"출처: 재무 = 금융감독원 전자공시(Open DART) {fs_name}, {raw_dict.get('financialsAsOf') or '?'} "
+                         f"보고서까지 · 시가총액 = {mc_src} · 베타·52주·애널리스트 = yfinance")
+        an = " (yfinance)" if src == "DART" else ""
 
         price = raw_dict["currentPrice"]
         if price:
@@ -1186,7 +1217,8 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
             lines.append(f"시가총액: {_fmt_amount(mktcap, cur)} [A]")
 
         if raw_dict["trailingPE"]:
-            lines.append(f"Trailing P/E: {float(raw_dict['trailingPE']):.1f}x [A]")
+            pe_basis = f" (시가총액 ÷ {ttm_lbl} 지배주주 순이익)" if src == "DART" else ""
+            lines.append(f"Trailing P/E{pe_basis}: {float(raw_dict['trailingPE']):.1f}x [A]")
         if raw_dict["forwardPE"]:
             # FMP 는 연간 추정치에서 직접 계산한다 — 어느 회계연도의 EPS 인지 적는다.
             fy = raw_dict.get("forwardEpsFiscalYear")
@@ -1198,6 +1230,8 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
                 # ADR 1주가 아니다). 거래 통화로 적으면 491 TWD 가 $491 로 읽힌다.
                 eps_label = "EPS (TTM)" if fin_cur == cur else "EPS (TTM, 보통주 1주 · 재무제표 통화)"
                 lines.append(f"{eps_label}: {_fmt_price(raw_dict['trailingEps'], fin_cur)} [A]")
+            elif src == "DART":
+                lines.append(f"EPS ({ttm_lbl}, 보통주 기본주당이익): {_fmt_price(raw_dict['trailingEps'], cur)} [A]")
             else:
                 lines.append(f"EPS (TTM): {_fmt_price(raw_dict['trailingEps'], cur)} [A]")
         if raw_dict["totalRevenue"]:
@@ -1205,7 +1239,7 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
             # 적으면 TSMC 처럼 둘이 다른 종목에서 통화가 바뀐다 — 바로 아래
             # 연간 실적 블록은 이미 `fin_cur` 를 쓰고 통화까지 적어 둔다.
             # 같은 종목의 매출이 두 줄에서 다른 통화로 나가고 있었다.
-            lines.append(f"연매출 (TTM): {_fmt_amount(raw_dict['totalRevenue'], fin_cur)} [A]")
+            lines.append(f"연매출 ({ttm_lbl}): {_fmt_amount(raw_dict['totalRevenue'], fin_cur)} [A]")
         # 기간을 항목마다 적는다. 아래 연간 실적에는 연도가 붙어 있는데 이쪽에는
         # 아무 표시가 없으면, 한 블록에 나란히 있는 이상 모델은 같은 기간으로
         # 읽는다. 다르다는 표시가 없는 쪽이 같다고 읽히는 것이다.
@@ -1216,17 +1250,17 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
             g_label = f"최근 분기 YoY, {gq}" if gq else "최근 분기 YoY"
             lines.append(f"매출성장률 ({g_label}): {float(raw_dict['revenueGrowth'])*100:.1f}% [A]")
         if raw_dict["grossMargins"] is not None:
-            lines.append(f"매출총이익률 (TTM): {float(raw_dict['grossMargins'])*100:.1f}% [A]")
+            lines.append(f"매출총이익률 ({ttm_lbl}): {float(raw_dict['grossMargins'])*100:.1f}% [A]")
         if raw_dict["operatingMargins"] is not None:
-            lines.append(f"영업이익률 (TTM): {float(raw_dict['operatingMargins'])*100:.1f}% [A]")
+            lines.append(f"영업이익률 ({ttm_lbl}): {float(raw_dict['operatingMargins'])*100:.1f}% [A]")
         if raw_dict["profitMargins"] is not None:
-            lines.append(f"순이익률 (TTM): {float(raw_dict['profitMargins'])*100:.1f}% [A]")
+            lines.append(f"순이익률 ({ttm_lbl}): {float(raw_dict['profitMargins'])*100:.1f}% [A]")
         if raw_dict["beta"] is not None:
-            lines.append(f"베타: {float(raw_dict['beta']):.2f}")
+            lines.append(f"베타{an}: {float(raw_dict['beta']):.2f}")
         if raw_dict["fiftyTwoWeekHigh"]:
-            lines.append(f"52주 최고: {_fmt_price(raw_dict['fiftyTwoWeekHigh'], cur)}")
+            lines.append(f"52주 최고{an}: {_fmt_price(raw_dict['fiftyTwoWeekHigh'], cur)}")
         if raw_dict["fiftyTwoWeekLow"]:
-            lines.append(f"52주 최저: {_fmt_price(raw_dict['fiftyTwoWeekLow'], cur)}")
+            lines.append(f"52주 최저{an}: {_fmt_price(raw_dict['fiftyTwoWeekLow'], cur)}")
         if raw_dict["dividendYield"] is not None:
             # yfinance 의 `dividendYield` 는 **이미 퍼센트**다. 실측:
             #   AAPL 0.34 · MSFT 0.74 · KO 2.42 · 005930.KS 0.56
@@ -1238,8 +1272,8 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
             # profitMargins 0.27619, revenueGrowth 0.164 는 전부 분수라
             # `*100` 이 맞다. 크기로 추측하지 말고 필드마다 실측해야 한다.
             if dy_basis:
-                # 한국: 종목 상세와 같은 출처. 기준을 적는다 — 실지급 12개월과 네이버(직전
-                # 결산)는 뜻이 조금 다르다.
+                # 한국: 종목 상세와 같은 출처. 기준을 적는다 — 실지급 12개월과 공시(직전
+                # 사업보고서)는 뜻이 조금 다르다.
                 lines.append(f"배당수익률 ({dy_basis}): {float(raw_dict['dividendYield']):.2f}% [A]")
             else:
                 lines.append(f"배당수익률: {float(raw_dict['dividendYield']):.2f}%")
@@ -1256,24 +1290,26 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
         if raw_dict["fullTimeEmployees"]:
             lines.append(f"직원수: {int(raw_dict['fullTimeEmployees']):,}명")
         if raw_dict["targetMeanPrice"]:
-            lines.append(f"애널리스트 평균목표주가: {_fmt_price(raw_dict['targetMeanPrice'], cur)} [E]")
+            lines.append(f"애널리스트 평균목표주가{an}: {_fmt_price(raw_dict['targetMeanPrice'], cur)} [E]")
         if raw_dict["targetHighPrice"]:
-            lines.append(f"애널리스트 최고목표주가: {_fmt_price(raw_dict['targetHighPrice'], cur)} [E]")
+            lines.append(f"애널리스트 최고목표주가{an}: {_fmt_price(raw_dict['targetHighPrice'], cur)} [E]")
         if raw_dict["targetLowPrice"]:
-            lines.append(f"애널리스트 최저목표주가: {_fmt_price(raw_dict['targetLowPrice'], cur)} [E]")
+            lines.append(f"애널리스트 최저목표주가{an}: {_fmt_price(raw_dict['targetLowPrice'], cur)} [E]")
         if raw_dict.get("gradeCounts"):
             # FMP 의 투자의견 **건수**다. 애널리스트 수로 적으면 AAPL 이 '112명' 이
             # 된다(yfinance 기준 40명 안팎). 세는 대상이 다르니 이름도 다르게 적는다.
             dist = " · ".join(f"{k} {v}" for k, v in raw_dict["gradeCounts"].items())
             lines.append(f"투자의견 분포 (FMP 집계 {raw_dict['numberOfAnalystOpinions']}건): {dist}")
         elif raw_dict["numberOfAnalystOpinions"]:
-            lines.append(f"커버리지 애널리스트: {raw_dict['numberOfAnalystOpinions']}명")
+            lines.append(f"커버리지 애널리스트{an}: {raw_dict['numberOfAnalystOpinions']}명")
         if raw_dict["recommendationKey"]:
-            lines.append(f"컨센서스 의견: {str(raw_dict['recommendationKey']).upper()}")
+            lines.append(f"컨센서스 의견{an}: {str(raw_dict['recommendationKey']).upper()}")
 
         if annual_data:
             lines.append("")
-            lines.append(f"【연간 실적 (최근 3개년, {src}) · 표기 통화 {fin_cur}】")
+            a_src = (f"{src} 사업보고서 · {'연결' if raw_dict.get('fsDiv') == 'CFS' else '별도'} · 순이익은 지배주주 귀속"
+                     if src == "DART" else src)
+            lines.append(f"【연간 실적 (최근 3개년, {a_src}) · 표기 통화 {fin_cur}】")
             for year, data in sorted(annual_data.items(), reverse=True):
                 parts = [f"  {year}년:"]
                 if data.get("total_revenue"):
@@ -1400,8 +1436,8 @@ def gather_industry_yfinance(meta: dict, market: str = "US") -> tuple[str, dict]
                     logger.warning("FMP 커버리지 종목 조회 실패 (%s) — yfinance 로 받는다: %s", ct, e)
             if info is None:
                 from backend.services.kr_valuation import apply_kr_valuation
-                info = apply_kr_valuation(ct, yf.Ticker(ct).info)   # 한국 P/E 는 네이버
-                sources.append("yfinance")
+                info = apply_kr_valuation(ct, yf.Ticker(ct).info)   # 한국 재무·P/E 는 공시(Open DART)
+                sources.append("DART" if info.get("financialsSource") == "DART" else "yfinance")
             # 주가·시가총액은 거래 통화(`currency`) 기준이다. 재무제표 통화
             # (`financialCurrency`)와 다를 수 있으나 여기서는 쓰지 않는다.
             cur        = info.get("currency") or market_cur

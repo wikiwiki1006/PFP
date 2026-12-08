@@ -394,6 +394,11 @@ def on_startup():
     # 미국 시세·재무의 1차 출처. 키가 없으면 조용히 yfinance 로 돌므로 기동 때 남긴다.
     from backend.services import fmp
     fmp.log_status()
+    # 한국 상장목록·시총·ETF(공공데이터포털)와 업종·재무·배당(Open DART)의 공식 출처. 키가 없으면 그 기능이
+    # '받을 수 없음' 으로 닫히므로(빈 값을 성공으로 내지 않는다) 기동 때 남긴다.
+    from backend.services import datagokr, opendart
+    datagokr.log_status()
+    opendart.log_status()
 
     schema_applied = False
 

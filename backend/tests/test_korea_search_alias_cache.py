@@ -122,9 +122,9 @@ def test_kind_failure_is_not_retried_on_every_call(monkeypatch):
     monkeypatch.setattr("backend.db.market_cache.save_common", lambda *a, **k: None)
     monkeypatch.setattr(ku, "fetch_listed_from_krx",
                         lambda: calls.append(1) or (_ for _ in ()).throw(RuntimeError("403")))
-    # KIND 가 실패하면 네이버 전 페이지로 받는다 — 그 원천도 막힌 상태로 둔다 (바깥 네트워크 금지).
-    monkeypatch.setattr(ku, "fetch_listed_from_naver",
-                        lambda: (_ for _ in ()).throw(RuntimeError("naver down")))
+    # 상장목록의 1차 원천(공공데이터포털)도 막힌 상태로 둔다 (바깥 네트워크 금지).
+    monkeypatch.setattr(ku, "fetch_listed_from_datagokr",
+                        lambda: (_ for _ in ()).throw(RuntimeError("portal down")))
     monkeypatch.setattr(ku, "_kind_down_until", 0.0)
     ku.clear_memory_cache()
     assert ku.get_listed_all() == []
