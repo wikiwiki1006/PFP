@@ -2193,7 +2193,8 @@ def _indicator_line(t: str, row: dict, st: dict | None, *, intraday: bool = Fals
         parts.append(f"거래량 {_VOLUME_AVG_DAYS}일 평균의 {vr:.1f}배" if vr is not None else "거래량 정보 없음")
         if st.get("lo52") is not None and st.get("hi52") is not None:
             pos = f" 중 {st['pos52']}% 위치" if st.get("pos52") is not None else ""
-            parts.append(f"52주 종가 범위 {_money(st['lo52'], cur)}~{_money(st['hi52'], cur)}{pos}")
+            rng = _money(st["lo52"], cur) + "~" + _money(st["hi52"], cur)
+            parts.append(f"52주 종가 범위 {rng}{pos}")
         else:
             parts.append("52주 범위 정보 없음")
     return "* **지표:** " + " · ".join(parts)
