@@ -457,3 +457,11 @@ def test_table_rows_are_refolded_with_the_current_ksic_table(cache, monkeypatch)
         "066570.KS": {"induty": "264", "sector": "Technology", "at": time.time(), "why": None}}
     got = sl._bulk_sectors("KR", may_fetch=False)
     assert got == {"005930.KS": "Technology", "066570.KS": "Consumer Discretionary"},         "옛 접기(292 → Industrials)가 남았거나 LG전자 개별 지정이 빠졌다"
+
+
+def test_hanwha_systems_is_industrials_by_override(cache, monkeypatch):
+    """한화시스템은 방산 전자 — GICS 항공우주·방위(Industrials). 업종 코드가 IT 쪽이어도 개별 지정이 이긴다 (2026-12-09)."""
+    import time
+    cache["store"][sl._DART_TABLE_KEY] = {
+        "272210.KS": {"induty": "264", "sector": "Technology", "at": time.time(), "why": None}}
+    assert sl._bulk_sectors("KR", may_fetch=False) == {"272210.KS": "Industrials"}
