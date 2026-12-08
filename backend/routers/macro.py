@@ -274,6 +274,15 @@ def _direct_view(data):
                 kept.append(a)
         except (TypeError, ValueError):
             continue    # id 를 못 읽는 항목은 무엇인지 모르므로 내보내지 않는다 (닫힌 쪽)
+    # 남긴 항목도 옛 표현 규칙(비중 확대 관점 예시를 권하던 `scenario_opinion_rule`)으로 쓰였다 —
+    # 종목·티커·비중·매매 의견이 남아 있으면 그 항목도 내보내지 않는다 (반박 리뷰 2026-12-08).
+    if kept:
+        from backend.services import ai_analysis
+        kr_names = ai_analysis._kr_stock_names()
+        clean = [a for a in kept if not ai_analysis.check_direct_scope(str(a.get("text") or ""), kr_names)]
+        if len(clean) != len(kept):
+            logger.info("옛 시나리오 기록: 범위 밖 표현이 있는 항목 %d개를 더 뺐다", len(kept) - len(clean))
+        kept = clean
     out = {k: v for k, v in data.items()
            if k not in ("agents", "verdict_cards", "ticker_impacts", "portfolio_actions")}
     out["agents"] = kept

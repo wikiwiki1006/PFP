@@ -695,16 +695,24 @@ def _call_perplexity(prompt: str, max_tokens: int = 1200, market: str = "US") ->
                              label="macro-news")
 
 
-def gather_perplexity_context(ev: str, market: str = "US") -> str:
+def gather_perplexity_context(ev: str, market: str = "US", variant: str = VARIANT_PICK) -> str:
     """Perplexity로 이벤트 관련 최신 뉴스·전문가 코멘트만 수집.
     시장 수치는 yfinance에서 별도로 가져오므로 여기서는 서사·뉴스만 요청한다.
 
     검색 방향도 시장을 따른다. 그러지 않으면 로이터·골드만 같은 미국 매체
     기사만 모이고, 모델은 그 재료로 답을 쓴다 — 프롬프트에 "한국 관점으로
     쓰라"고 해도 근거가 미국뿐이면 한국 이야기가 나올 수 없다.
+
+    `variant` — AI PICK(기본)은 아래 프롬프트 그대로 (회사명·셀사이드 의견까지 모은다 — 종목별 영향을
+    쓰는 공용 리포트다). 직접 시나리오는 `_direct_news_prompt` — 산업·국가·자산군 단위로만 묻고
+    회사·증권사 의견·목표가를 요청하지 않는다 (종목을 들지 말라는 에이전트에게 종목 재료를 주지 않는다).
     """
     from backend.services.markets import normalize
     is_kr = normalize(market) == "KR"
+    if variant == VARIANT_DIRECT:
+        return _call_perplexity(_direct_news_prompt(ev, is_kr), max_tokens=1200, market=market)
+    if variant != VARIANT_PICK:
+        raise ValueError(f"알 수 없는 시나리오 갈래: {variant!r}")
 
     # 영어로 수집 — 이 텍스트는 그대로 Claude 입력이 되며, 같은 내용도
     # 한국어는 영어의 약 3배 토큰을 쓴다 (실측 2,308 → 791).
@@ -734,18 +742,92 @@ Do NOT quote index levels or rates — narrative and commentary only.
     return _call_perplexity(prompt, max_tokens=1200, market=market)
 
 
-def gather_news_block(ev: str, market: str = "US") -> str:
+def _direct_news_prompt(ev: str, is_kr: bool) -> str:
+    """직접 시나리오의 뉴스 검색 프롬프트 — 산업·국가·자산군·금리·환율 단위. 회사·증권사 의견을 묻지 않는다."""
+    focus = (
+        """
+[Focus: SOUTH KOREA]
+- Prioritise Korean market impact: KOSPI/KOSDAQ, KRW/USD, exports, foreign investor flows
+- Use Korean press (Korea Economic Daily, Maeil Business) for reported facts
+- Mention US/global items only where they transmit into the Korean market"""
+        if is_kr else
+        """
+[Focus: UNITED STATES]
+- Prioritise US market impact: indices, rates, the dollar, US industries"""
+    )
+    return f"""Today: {_today()}
+Event to analyze: {ev}
+
+Collect the following **in English**, concise bullet points.
+Do NOT quote index levels or rates — narrative and reported facts only.
+Report at the level of countries, industries, asset classes, rates and currencies.
+Do NOT name individual firms or tickers. Do NOT include analyst ratings, price targets,
+or buy/sell/hold/overweight/underweight calls.
+{focus}
+
+[Latest news on this event, last 48 hours]
+- 3-5 major press items (title, source, date, one-sentence summary each)
+- Industries, countries and asset classes directly affected, and through which channel"""
+
+
+# 직접 시나리오 뉴스에서 뺄 줄 — 증권사 투자의견·목표가 (검색 프롬프트가 묻지 않아도 실려 올 수 있다).
+# 줄 단위로 뺀다: 사실 보도(수출·환율·운임)는 남기고, 종목 판정 재료만 에이전트에 가지 않게 한다.
+_ANALYST_CALL_RE = re.compile(
+    r"\bprice[- ]targets?\b|\btarget[- ]prices?\b"
+    r"|\b(?:overweight|underweight|outperform\w*|underperform\w*|equal[- ]weight|market[- ]perform|sector[- ]perform)\b"
+    r"|\b(?:to|at|rated|reiterat\w*|maintain\w*|initiat\w*(?:\s+coverage)?(?:\s+with|\s+at)?)\s+(?:a\s+)?(?:strong\s+)?(?:buy|sell|hold)\b"
+    r"|\b(?:buy|sell|hold)\s+(?:ratings?|recommendations?|calls?)\b"
+    r"|\btop\s+picks?\b",
+    re.IGNORECASE,
+)
+_ANALYST_CALL_RE_CS = re.compile(
+    r"\b(?:TP|PT)\b"
+    r"|목표\s*주?가|투자\s*의견|(?:매수|매도|중립|보유)\s*(?:의견|추천|등급)|최선호|추천\s*종목"
+    r"|비중\s*(?:확대|축소)|(?:탑|Top)\s*픽"
+)
+
+
+def _strip_analyst_calls(news: str) -> tuple[str, int]:
+    """뉴스 본문에서 증권사 의견·목표가 줄을 뺀다 → (남은 본문, 뺀 줄 수)."""
+    kept, dropped = [], 0
+    for line in (news or "").splitlines():
+        if _ANALYST_CALL_RE.search(line) or _ANALYST_CALL_RE_CS.search(line):
+            dropped += 1
+        else:
+            kept.append(line)
+    return "\n".join(kept), dropped
+
+
+def gather_news_block(ev: str, market: str = "US", variant: str = VARIANT_PICK) -> str:
     """뉴스 블록만. 못 받았으면 **못 받았다고 적은 블록**을 돌려준다(빈 문자열 아님).
 
     시장 지표와 분리해 둔다. 예전에는 `gather_context` 가 둘을 한 문자열로
     합쳤고, `inject_perplexity` 플래그가 그 합친 것을 통째로 막았다 — 이름은
     뉴스를 말하는데 실제로는 시장 지표까지 잘랐다. 둘을 나누면 "어느
     에이전트에 무엇을 주는가" 가 서로 독립된 결정이 된다.
+
+    `variant=VARIANT_DIRECT` — 직접 시나리오용 검색(`_direct_news_prompt`)을 하고, 그래도 실려 온
+    증권사 의견·목표가 줄은 빼고 몇 줄 뺐는지 로그로 남긴다. AI PICK(기본)은 예전과 바이트 단위로 같다.
     """
     from backend.services import perplexity
+    direct = variant == VARIANT_DIRECT
+    if not direct and variant != VARIANT_PICK:
+        raise ValueError(f"알 수 없는 시나리오 갈래: {variant!r}")
+    stripped_all = False
     with perplexity.tracking() as log:
-        news_data = gather_perplexity_context(ev, market)
+        if direct:
+            news_data = gather_perplexity_context(ev, market, variant=VARIANT_DIRECT)
+        else:
+            news_data = gather_perplexity_context(ev, market)
+    if direct and news_data.strip():
+        news_data, dropped = _strip_analyst_calls(news_data)
+        if dropped:
+            logger.info("직접 시나리오 뉴스(%s): 증권사 의견·목표가 %d줄을 뺐다", market, dropped)
+        stripped_all = dropped > 0 and not news_data.strip()
     if news_data.strip():
+        if direct:
+            return ("[Latest news — Perplexity]\n"
+                    + perplexity.window_notice("48시간") + "\n" + news_data)
         return ("[Latest news & expert commentary — Perplexity]\n"
                 # 요청한 범위는 `gather_perplexity_context` 의 "last 48 hours" 다.
                 + perplexity.window_notice("48시간") + "\n" + news_data)
@@ -754,6 +836,8 @@ def gather_news_block(ev: str, market: str = "US") -> str:
     # 것을 적어 두면 모델도 사용자도 그 리포트의 근거 범위를 안다.
     # 실패와 빈 결과를 가른다 — 검색이 성공했는데 비어 있던 것은 실패가 아니다 (§2.3).
     what = ("News collection failed for this run." if log.failed else
+            "News search returned only analyst ratings or price targets, which this analysis does not use."
+            if stripped_all else
             "News search returned nothing for this run." if log.calls else
             "News collection failed or returned nothing for this run.")
     return (
@@ -1410,16 +1494,78 @@ AI와 반도체가 새로운 변수로 등장한 점이 어떻게 다른지
 
 # 직접 시나리오 결과에 남으면 안 되는 표현 — 생성 뒤 경고만 남긴다 (`opinion_tone_pass` 와 같은 원칙:
 # 자동 치환은 역사 서술까지 바꾼다). 지시형·보유 전제 검사(`check_opinion_tone`)에 더해 본다.
-_DIRECT_OFF_SCOPE = (
-    "비중 확대", "비중 축소", "비중 확대 관점", "비중 축소 관점", "매수 관점", "매도 관점",
-    "모델 포트폴리오", "자산 배분 예시", "확신도", "목표가", "예상 수익률",
+# 정확한 구만 찾던 첫 판은 종목명·티커와 어미·띄어쓰기가 다른 비중 의견을 놓쳤다 (반박 리뷰 2026-12-08) —
+# 그래서 ① 비중·매매 의견·확신도·목표가 꼴을 정규식으로, ② 영문 대문자 티커 꼴(지수·지표 약어는 허용 목록),
+# ③ 한국 종목명(시총 상위 사전, 캐시만) · 자주 나오는 미국 대형주 이름을 본다.
+_DIRECT_OFF_SCOPE_RE = re.compile(
+    r"비중\s*(?:확대|축소)"
+    r"|비중을?\s*(?:늘|줄|높이|낮추|키우|확대|축소)"
+    r"|(?:매수|매도)\s*(?:관점|의견|추천|권고|기회|시점|타이밍|전략)"
+    r"|모델\s*포트폴리오|자산\s*배분\s*(?:예시|비율)|자산배분\s*(?:예시|비율)"
+    r"|확신도|목표\s*주?가|(?:예상|기대)\s*수익률"
+    r"|(?:수혜|관련|추천|유망|최선호|테마)주"
+    r"|손절|익절"
+    r"|\d{6}\.K[SQ]"
 )
+# 대문자 2~5자 — 앞뒤가 영숫자가 아니어야 한다 (KOSPI200·VKOSPI 처럼 붙은 것은 보지 않는다).
+_TICKER_LIKE_RE = re.compile(r"(?<![A-Za-z0-9&.])[A-Z]{2,5}(?![A-Za-z0-9&])")
+# 티커 꼴이지만 종목이 아닌 약어 — 지수·지표·기관·통화·산업·기술 용어.
+_NOT_TICKERS = frozenset("""
+KOSPI KRX NYSE CBOE CME VIX ETF ETFS ETN ETNS REIT REITS SPX NDX DJIA MSCI FTSE
+GDP GNP CPI PPI PCE PMI ISM NFP ADP JOLTS YOY QOQ MOM
+FOMC FED FRB ECB BOJ BOK BOE PBOC RBA SNB IMF OECD OPEC WTO IEA EIA BIS FSB SEC CFTC FDIC OCC
+MPC CBDC IRA CHIPS NATO ASEAN APEC RCEP FTA USMCA NAFTA CPTPP TPP UN WHO EU UK US USA UAE GCC
+WTI LNG LPG USD KRW JPY CNY CNH EUR GBP CHF AUD CAD DXY FX
+AI AGI LLM GPU CPU NPU HBM DRAM NAND SSD OLED LCD EV EVS HEV PHEV BEV ICE ESS SMR LFP NCM
+IT SW HW PC AR VR XR IOT ADAS
+EM DM QE QT IPO CEO CFO CDS MBS ABS CLO HY IG OIS SOFR TIPS UST KTB JGB BEI ROE EPS PER PBR PSR
+EBIT CAPEX OPEX ESG BTC ETH ADR OTC PF SOC LTV DSR DTI NPL RRP TGA SLR LCR
+KDI BLS BEA FRED ECOS CBO OMB CNBC CNN WSJ FT NYT BBC AP KBS MBC SBS YTN
+""".split())
+# 자주 나오는 미국 대형주 — 한글 표기와 영문 이름. 애플은 '애플리케이션' 을 피한다.
+_US_COMPANY_RE = re.compile(
+    r"애플(?!리)|엔비디아|마이크로소프트|테슬라|아마존|알파벳|구글|넷플릭스|브로드컴|인텔|마이크론|퀄컴"
+    r"|엑슨모빌|셰브론|JP모건|골드만삭스|보잉|록히드|버크셔|월마트|코스트코|일라이\s*릴리|화이자"
+    r"|\b(?:Apple|Nvidia|NVIDIA|Microsoft|Tesla|Amazon|Alphabet|Google|Netflix|Broadcom|Intel|Micron"
+    r"|Qualcomm|Exxon|Chevron|JPMorgan|Goldman|Boeing|Lockheed|Berkshire|Walmart|Costco|Pfizer)\b"
+)
+# 두 글자 이름은 일반어와 겹친다 ('대상' '동서' '한일') — 알려진 몇 개만 본다.
+_KR_SHORT_NAMES_OK = frozenset({"기아", "한화", "효성", "농심"})
 
 
-def check_direct_scope(text: str) -> list[str]:
-    """직접 시나리오 글에 남은 종목 판정·비중·확신도 표현 (중복 없이, 나온 순서)."""
+def _kr_stock_names() -> list[str]:
+    """한국 종목명 (시총 상위 사전, 캐시만 — 네트워크 없음). 못 읽거나 비었으면 경고 후 빈 목록 (검사만 건너뛴다)."""
+    try:
+        from backend.services import korea_universe
+        raw = korea_universe.cached_name_dict()
+    except Exception as e:
+        logger.warning("직접 시나리오 사후 점검: 한국 종목명 사전을 읽지 못해 종목명 검사를 건너뛴다 — %s", e)
+        return []
+    names = {str(n).strip() for n in (raw or {}).values()}
+    names = sorted((n for n in names if len(n) >= 3 or n in _KR_SHORT_NAMES_OK), key=len, reverse=True)
+    if not names:
+        logger.warning("직접 시나리오 사후 점검: 한국 종목명 사전이 비어 종목명 검사를 건너뛴다")
+    return names
+
+
+def check_direct_scope(text: str, kr_names: "list[str] | None" = None) -> list[str]:
+    """직접 시나리오 글에 남은 종목·티커·비중·매매 의견·확신도 표현 (중복 없이, 나온 순서).
+
+    `kr_names` 를 주지 않으면 `_kr_stock_names()` 로 읽는다 — 여러 글을 볼 때는 한 번 읽어 넘긴다.
+    """
     t = text or ""
-    return [p for p in dict.fromkeys(_DIRECT_OFF_SCOPE) if p in t]
+    if kr_names is None:
+        kr_names = _kr_stock_names()
+    hits: list[tuple[int, str]] = []
+    hits += [(m.start(), m.group(0)) for m in _DIRECT_OFF_SCOPE_RE.finditer(t)]
+    hits += [(m.start(), m.group(0)) for m in _TICKER_LIKE_RE.finditer(t)
+             if m.group(0) not in _NOT_TICKERS]
+    hits += [(m.start(), m.group(0)) for m in _US_COMPANY_RE.finditer(t)]
+    for name in kr_names:
+        i = t.find(name)
+        if i >= 0:
+            hits.append((i, name))
+    return list(dict.fromkeys(h for _i, h in sorted(hits)))
 
 
 def _company_names(tickers) -> dict[str, str]:
@@ -1684,7 +1830,10 @@ def run_macro_agents(
     # 검색이 (재시도 뒤에도) 실패했는지 기록한다 — 뉴스를 받는 에이전트에 표시한다 (아래).
     from backend.services import perplexity
     with perplexity.tracking(should_cancel=should_cancel) as news_log:
-        news_ctx = gather_news_block(event, market)
+        if variant == VARIANT_DIRECT:
+            news_ctx = gather_news_block(event, market, variant=VARIANT_DIRECT)
+        else:
+            news_ctx = gather_news_block(event, market)
     _check()
     all_agents = _agents_for(variant, event, watchlist_str, None, CONTEXT_CHAR_LIMIT, market)
     news_ids = {ag["id"] for ag in all_agents
@@ -1720,14 +1869,15 @@ def run_macro_agents(
 
     # 표현 규칙의 사후 점검 (운영자 결정 2026-12-07) — 지시형·보유 전제 표현이 남았으면 경고만.
     # 직접 작성과 AI PICK(scenario_picks.generate_one) 둘 다 여기를 지난다.
+    kr_names = _kr_stock_names() if variant == VARIANT_DIRECT else []
     for ag_id, (text, _secs) in all_results.items():
         if text and not text.startswith("[오류"):
             opinion_tone_pass(text, f"시나리오 에이전트 #{ag_id}({market})")
             if variant == VARIANT_DIRECT:
-                off = check_direct_scope(text)
+                off = check_direct_scope(text, kr_names)
                 if off:
-                    logger.warning("직접 시나리오 에이전트 #%d(%s): 범위 밖 표현이 남았다 — %s",
-                                   ag_id, market, off[:5])
+                    logger.warning("직접 시나리오 에이전트 #%d(%s): 범위 밖 표현이 남았다 — %d건 %s",
+                                   ag_id, market, len(off), off[:8])
 
     out = [
         {

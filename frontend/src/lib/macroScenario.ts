@@ -256,7 +256,12 @@ export const DIRECT_SCENARIO_KIND = 'direct'
 
 /** 옛 형식 기록을 열었을 때 결과 위에 보이는 한 줄. */
 export const LEGACY_TRIMMED_NOTICE =
-  '예전 형식으로 만든 기록이라 지금 제공하지 않는 항목(투자 전략·리스크 관리·섹터 영향·종목별 영향·최종 판정)은 표시하지 않습니다.'
+  '예전 형식으로 만든 기록이라 지금 제공하지 않는 항목(투자 전략·리스크 관리·섹터 영향·종목별 영향·최종 판정)과 '
+  + '종목·비중 언급이 들어간 항목은 표시하지 않습니다.'
+
+/** 잡이 끝났는데 결과가 옛 형식일 때(배포 직전 옛 서버에서 시작한 잡) — 그리지 않고 다시 실행을 권한다. */
+export const STALE_RESULT_NOTICE =
+  '예전 형식으로 끝난 분석이라 표시하지 않습니다. 다시 실행해 주세요.'
 
 /** 직접 시나리오 결과로 그려도 되는가 — 지금 형식이거나 서버가 옛 형식을 걸러 낸 것만. */
 export function isShowableDirectResult(r: unknown): boolean {

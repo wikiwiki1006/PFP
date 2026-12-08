@@ -20,7 +20,7 @@ import { DISCLAIMER_TEXT, AI_LABEL_SCENARIO, AiGeneratedNote } from '@/component
 import { MARKETS, type Market } from '@/lib/market'
 import {
   resolvePicks, PICK_MODES, pickStatusLabel, readyCount,
-  isShowableDirectResult, LEGACY_TRIMMED_NOTICE,
+  isShowableDirectResult, LEGACY_TRIMMED_NOTICE, STALE_RESULT_NOTICE,
   type PicksResponse, type PickMode,
 } from '@/lib/macroScenario'
 import { MACRO_MODE_LABELS, macroModeLabel, prettyReportName, pdfFileName, localDateStamp } from '@/lib/reportHistory'
@@ -632,6 +632,8 @@ export default function MacroScenario() {
   const [showHist, setShowHist] = useState(false)
   // 중단 결과 (lib/jobCancel.ts) — 조용히 처음 화면으로 돌아가면 멈췄는지 알 수 없다.
   const [cancelState, setCancelState] = useState<CancelOutcome | null>(null)
+  // 끝난 잡의 결과가 옛 형식(종목 판정 포함)이라 그리지 않았다 — 배포 직전 옛 서버에서 시작한 잡.
+  const [staleResult, setStaleResult] = useState(false)
 
   const modesQ    = useQuery({ queryKey: ['macro-modes', pageMarket], queryFn: getMacroModes })
   // AI PICK — 이번 주 프리셋 8개 + 미리 만든 리포트의 준비 상태. 못 받으면(오류·로딩 중) 기본 8개를
@@ -793,6 +795,15 @@ export default function MacroScenario() {
     if (!pollQ.data) return
     if (pollQ.data.status === 'done' && pollQ.data.result) {
       const r = pollQ.data.result as MacroAnalysisResult
+      // sessionStorage 복원과 같은 검사 — 옛 형식 결과는 그리지도 저장하지도 않는다.
+      if (!isShowableDirectResult(r)) {
+        marketSession.remove(SK_PENDING)
+        marketSession.remove(SK_JOB_ID)
+        setProgress(0)
+        setJobId(null)
+        setStaleResult(true)
+        return
+      }
       marketSession.set(SK_RESULT, JSON.stringify(r))
       marketSession.remove(SK_PENDING)
       marketSession.remove(SK_JOB_ID)
@@ -860,6 +871,7 @@ export default function MacroScenario() {
     marketSession.remove(SK_JOB_ID)
     wantCancelRef.current = false
     setCancelState(null)
+    setStaleResult(false)
     setResult(null)
     setJobId(null)
     setProgress(0)
@@ -1240,6 +1252,9 @@ export default function MacroScenario() {
             다시 해도 안 되는 상황을 설명하지 못한다 — AI 리서치 화면과 같은 규칙이다.
             잡 실행 중 실패(pollQ 의 error)는 서버가 내부 예외 문자열(str(exc))을 싣으므로
             그대로 보여 주지 않고 기존 문구를 쓴다. */}
+        {staleResult && !isRunning && !displayResult && (
+          <ErrorMessage message={STALE_RESULT_NOTICE} retry={startAnalysis} />
+        )}
         {(startMut.isError || pollQ.data?.status === 'error') && (
           <ErrorMessage
             message={(startMut.isError && stringDetail(startMut.error)) || '분석 실패. 다시 시도해주세요.'}

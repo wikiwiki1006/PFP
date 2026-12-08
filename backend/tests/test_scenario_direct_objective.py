@@ -322,3 +322,154 @@ def test_current_format_report_passes_through():
 def test_modes_endpoint_lists_direct_modes():
     from backend.routers import macro as M
     assert M.list_modes()["modes"] == A.DIRECT_ANALYSIS_MODES
+
+
+# ── 반박 리뷰 (2026-12-08) — 뉴스 재료 · 사후 점검 · 옛 기록 ──────────────────────
+
+def _news_hash(market: str, **kw) -> str:
+    """뉴스 블록 경로 전체(Perplexity 에 보내는 프롬프트·인자와 돌아온 블록)."""
+    seen = []
+    with mock.patch.object(A, "_today", return_value=_TODAY), \
+         mock.patch.object(A, "_call_perplexity", side_effect=lambda p, **k: seen.append([p, k]) or "- news item"):
+        blk = A.gather_news_block("관세 인상", market, **kw)
+    s = json.dumps({"prompts": seen, "block": blk}, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+# 2026-12-08 갈래를 나누기 **전** 코드(dev @2d3bc58)에서 잰 값 — AI PICK 의 뉴스 검색은 그대로다.
+_PICK_NEWS = {
+    "US": "55da805c81e6f5fd84196693b6015cdad6f36d374dba96f9581d13e3308033c0",
+    "KR": "e51feaedc50d0e5ef0ca67ab5f35dde60481d752dea3240e2129a50d11fde9e9",
+}
+
+
+@pytest.mark.parametrize("market", ["US", "KR"])
+def test_ai_pick_news_prompt_is_byte_identical(market):
+    assert _news_hash(market) == _PICK_NEWS[market]
+    assert _news_hash(market, variant=A.VARIANT_PICK) == _PICK_NEWS[market]
+
+
+def _direct_news_prompt(market: str) -> str:
+    seen = []
+    with mock.patch.object(A, "_call_perplexity", side_effect=lambda p, **k: seen.append(p) or ""):
+        A.gather_perplexity_context("관세 인상", market, variant=A.VARIANT_DIRECT)
+    assert len(seen) == 1
+    return seen[0]
+
+
+@pytest.mark.parametrize("market", ["US", "KR"])
+def test_direct_news_prompt_asks_for_industries_not_companies_or_sell_side(market):
+    p = _direct_news_prompt(market)
+    low = p.lower()
+    for w in ("korea-listed companies", "us-listed companies", "companies directly affected",
+              "sell-side", "brokerage", "samsung", "sk hynix", "hyundai"):
+        assert w not in low, f"직접 시나리오 뉴스 검색이 종목·증권사 의견을 요청한다: {w!r}"
+    assert "industr" in low and "price target" in low   # 산업 단위로 묻고, 목표가·의견은 빼라고 한다
+    assert ("SOUTH KOREA" in p) == (market == "KR")      # 시장 방향은 그대로 (§2.1)
+
+
+def test_unknown_variant_news_is_an_error():
+    with pytest.raises(ValueError):
+        A.gather_perplexity_context("관세", "US", variant="mystery")
+
+
+def test_direct_run_strips_analyst_calls_from_news(caplog):
+    """뉴스 검색이 증권사 의견·목표가를 실어 와도 직접 시나리오 에이전트에는 가지 않는다 (재현 R3)."""
+    calls, prompts = [], []
+    news = ("- Tariff hike lifts shipping rates; exporters face margin squeeze (Reuters, 2026-12-07)\n"
+            "- Samsung Electronics upgraded to Buy, TP 120,000\n"
+            "- 증권가, 반도체 목표주가 일제히 상향\n"
+            "- Analysts move to overweight on Korean exporters\n"
+            "- KRW weakens past 1,450 as foreign outflows continue")
+    with caplog.at_level(logging.INFO, logger=A.logger.name), \
+         mock.patch.object(A, "gather_yfinance_market_data", return_value="시장"), \
+         mock.patch.object(A, "_call_perplexity", side_effect=lambda p, **k: prompts.append(p) or news), \
+         mock.patch.object(A, "call_claude",
+                           side_effect=lambda p, m, t, perplexity_ctx="", should_cancel=None:
+                           calls.append(perplexity_ctx) or "본문"):
+        A.run_macro_agents("관세 인상", [], model_key="haiku", mode="fast", market="KR",
+                           variant=A.VARIANT_DIRECT)
+    fed = [c for c in calls if "Perplexity" in c]      # 뉴스를 받는 에이전트(이벤트 분석·시장 반응 전망)
+    assert fed, "뉴스를 받는 에이전트가 있어야 한다"
+    for c in fed:
+        for w in ("Buy", "TP 120,000", "목표주가", "overweight"):
+            assert w not in c, f"증권사 의견이 직접 시나리오 에이전트에 들어갔다: {w}"
+        assert "shipping rates" in c and "KRW weakens" in c, "사실 보도까지 지우면 안 된다"
+    assert "sell-side" not in prompts[0].lower()
+    assert any("3줄" in r.getMessage() for r in caplog.records), "뺀 줄 수를 로그로 남긴다"
+
+
+def test_pick_news_block_keeps_analyst_lines():
+    news = "- Samsung Electronics upgraded to Buy, TP 120,000"
+    with mock.patch.object(A, "_call_perplexity", return_value=news):
+        assert news in A.gather_news_block("관세", "KR")
+
+
+# 재현 R1 — 사후 점검이 종목·티커·비중 의견의 변형을 못 잡았다.
+_OFF_SCOPE_SAMPLES = [
+    "반도체 업종에서는 삼성전자와 SK하이닉스가 가장 큰 수혜를 받을 수 있다.",
+    "NVDA, AAPL 은 긍정적 영향이 예상된다.",
+    "에너지 비중을 늘리는 것이 유리해 보인다.",
+    "방산주 매수 의견이 우세하다.",
+    "조선 수혜주에 관심이 모인다.",
+    "목표 주가는 12만 원이다.",
+    "엔비디아와 테슬라가 영향을 받는다.",
+    "005930.KS 는 수출 비중이 크다.",
+]
+
+
+@pytest.mark.parametrize("text", _OFF_SCOPE_SAMPLES)
+def test_check_direct_scope_catches_stock_mentions_and_opinion_variants(text, monkeypatch):
+    monkeypatch.setattr(A, "_kr_stock_names", lambda: ["삼성전자", "SK하이닉스", "대상", "기아"])
+    assert A.check_direct_scope(text), f"경고 없이 통과: {text}"
+
+
+@pytest.mark.parametrize("text", [
+    "KOSPI 와 KOSDAQ 이 약세, VIX 상승, FOMC 이후 USD/KRW 1,450원.",
+    "GDP·CPI·PCE 둔화와 ECB·BOJ 정책 차이, WTI 유가, AI·HBM·EV 수요.",
+    "S&P500 과 NASDAQ 의 ETF 자금 흐름, 미국 10Y 금리, OPEC 감산.",
+    "분석 대상 산업은 반도체와 2차전지다. 애플리케이션 수요가 늘었다.",
+    "섹터 비중이 큰 지수는 변동성이 커질 수 있다.",
+])
+def test_check_direct_scope_leaves_macro_vocabulary_alone(text, monkeypatch):
+    # 두 글자 이름('대상' '동서')은 일반어와 겹쳐 사전에서 거른다 — 사전 읽기 단계부터 태운다.
+    from backend.services import korea_universe as KU
+    monkeypatch.setattr(KU, "cached_name_dict",
+                        lambda: {"005930.KS": "삼성전자", "001680.KS": "대상", "026960.KS": "동서", "000270.KS": "기아"})
+    assert A.check_direct_scope(text) == []
+    assert A.check_direct_scope("기아와 삼성전자") == ["기아", "삼성전자"]
+
+
+def test_kr_name_lookup_failure_is_logged_not_raised(monkeypatch, caplog):
+    from backend.services import korea_universe as KU
+
+    def boom():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(KU, "cached_name_dict", boom)
+    with caplog.at_level(logging.WARNING, logger=A.logger.name):
+        assert A._kr_stock_names() == []
+    assert any("종목명" in r.getMessage() for r in caplog.records)
+
+
+def test_direct_run_warning_counts_off_scope_hits(caplog, monkeypatch):
+    monkeypatch.setattr(A, "_kr_stock_names", lambda: [])
+    with caplog.at_level(logging.WARNING, logger=A.logger.name):
+        _run_direct("fast", tickers=(), reply="NVDA 와 AAPL 은 수혜주, 비중을 늘리는 관점")
+    msgs = [r.getMessage() for r in caplog.records if "범위 밖 표현" in r.getMessage()]
+    assert msgs and all("건" in m for m in msgs)
+
+
+def test_old_saved_report_drops_kept_items_with_stock_or_weight_talk(monkeypatch):
+    """옛 1·2·3·5 항목은 옛 표현 규칙(비중 의견 허용)으로 쓰였다 — 범위 밖 표현이 있으면 그 항목도 뺀다."""
+    from backend.routers import macro as M
+    monkeypatch.setattr(A, "_kr_stock_names", lambda: [])
+    data = {"event": "e", "agents": [
+        {"id": 1, "text": "관세가 오르면 수출 업종의 마진이 줄 수 있다."},
+        {"id": 2, "text": "2018년에는 XLU 비중 확대 관점이 유효했다."},
+        {"id": 3, "text": "NVDA 는 긍정적 영향."},
+        {"id": 5, "text": "그때와 지금은 금리 수준이 다르다."},
+    ]}
+    out = M._direct_view(data)
+    assert [a["id"] for a in out["agents"]] == [1, 5]
+    assert out["legacy_trimmed"] is True
