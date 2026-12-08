@@ -178,6 +178,22 @@ OBJECTIVE_TONE_RULE = (
     "  · 독자의 보유·포트폴리오·계좌를 전제하거나 언급하지 마라 — 이 글은 모든 이용자에게 똑같이 간다.\n"
 )
 
+# 섹션 2(종목별 뉴스 요약) 규칙 — 위 규칙에서 '원인 단정 금지' 만 '보도에 기댄 등락 설명' 으로 바꾼 것
+# (운영자 결정 2026-12-09). 평가·권유·전망 금지는 같다. 검사는 `check_objective_tone(news_cause=True)`.
+NEWS_CAUSE_TONE_RULE = (
+    "표현 규칙 — 평가·권유·전망 없이, 수집된 보도에 기대어 사실과 등락 배경만 쓴다.\n"
+    "  · 등락의 배경은 보도를 근거로 밝혀 쓴다 — 예: \"…라는 보도가 나왔고, 이 소식에 주가가 4.2% 올랐다 [N1]\" · "
+    "\"…를 발표한 뒤 3.1% 내렸다 [N2]\". 자료에 등락과 이어지는 보도가 없으면 원인을 지어내지 말고 "
+    "'등락과 직접 관련된 보도는 수집되지 않았다.' 한 문장으로 그렇다고 쓴다.\n"
+    "  · 매매·비중·보유에 관한 제안('매수'·'매도'·'비중'·'검토해 볼'·'고려해 볼'·'살펴볼 필요'), "
+    "종목 평가('유망'·'저평가'·'매력적'·'호재'·'악재'·'위험하다'·'매수/매도 기회'), "
+    "네 전망('~할 전망이다'·'~것으로 예상된다'·'가능성이 높다'·'~것으로 보인다'), "
+    "보도에 기대지 않은 네 해석('~로 풀이된다'·'~것으로 분석된다')을 쓰지 마라.\n"
+    "  · 다른 사람의 말(애널리스트 의견·당국 발표)은 누가 한 말인지 밝혀 옮기고 네 의견처럼 바꿔 쓰지 마라 — 예: "
+    "\"골드만삭스는 목표가를 250달러로 올렸다(로이터)\".\n"
+    "  · 독자의 보유·포트폴리오·계좌를 전제하거나 언급하지 마라 — 이 글은 모든 이용자에게 똑같이 간다.\n"
+)
+
 # 평가·행동 제안·자기 전망·원인 단정 — 객관 서술 검사(`check_objective_tone`)가 직접 권유(`_DIRECT_ADVICE`)
 # 와 함께 본다. `check_review_tone`(=ai_analysis.check_opinion_tone 이 쓰는 검사)에는 넣지 않는다:
 # 시나리오 분석은 '비중 확대 관점' 같은 일반 의견을 허용한다 (test_scenario_opinion_tone).
@@ -206,12 +222,8 @@ _EVALUATIVE = (
     re.compile(r"바람직|(?:추천|권)할\s*만"),
     # 자기 전망 — '오를/늘어날/이어질 것으로 보인다'. 남의 전망을 옮긴 '~것으로 전망했다' 는 걸지 않는다.
     re.compile(r"것으로\s*(?:보인다|보입니다|예상된다|예상됩니다|전망된다|전망됩니다)"),
-    re.compile(r"때문(?:이다|입니다)(?!\s*(?:라고|라며|라는|고\s))|(?:으로|로)\s*풀이(?:된다|됩니다)"
-               r"|것으로\s*분석(?:된다|됩니다)"),
-    # 원인 단정 — '기대감에 힘입어 올랐다' · '금리 영향으로 하락했다'. 남의 말로 옮긴 '…하락했다고 보도했다' 는
-    # 걸지 않는다 (`_NOT_REPORTED`). 섹션 2 프롬프트가 금지하는 꼴을 검사로도 본다 (리뷰 2026-12-08).
-    re.compile(r"(?:에\s*힘입어|영향으로|여파로|덕분에|탓에)[ \t]+(?:\S+[ \t]+){0,3}?\S*?"
-               r"(?:상승|하락|올랐|내렸|급등|급락|반등|약세|강세)" + _NOT_REPORTED),
+    # 모델 자신의 해석 — '…으로 풀이된다' · '…것으로 분석된다'. 섹션 2 에서도 건다 (보도에 기대지 않은 해석).
+    re.compile(r"(?:으로|로)\s*풀이(?:된다|됩니다)|것으로\s*분석(?:된다|됩니다)"),
     # 자기 전망 — '작용할 전망이다' · '가능성이 높다' · '수혜가 기대된다' · '오를 것으로 예상한다'.
     # 'ㄹ' 받침 음절 + 전망이다 만 건다 — '골드만삭스의 전망이다' 는 남의 전망을 옮긴 말이다.
     re.compile(r"[" + _RIEUL_FINAL + r"]\s*전망(?:이다|입니다)|전망(?:된다|됩니다)" + _NOT_REPORTED),
@@ -220,6 +232,17 @@ _EVALUATIVE = (
     re.compile(r"것으로\s*(?:예상|기대)(?:한다|합니다)"),
     # 평가 — 호재·악재·저평가·투자 매력·전략이 유효하다·긍정적 신호
     re.compile(r"호재|악재|저평가|고평가|매력(?:적|이\s*(?:높|크))|유효(?:하다|합니다)|(?:긍정|부정)적인?\s*신호"),
+)
+
+# 원인 단정 — '하락은 수출 규제 때문이다' · '기대감에 힘입어 올랐다' · '금리 영향으로 하락했다'. 남의 말로 옮긴
+# '…하락했다고 보도했다' 는 걸지 않는다 (`_NOT_REPORTED`).
+# 섹션 1·3 은 이것도 건다. **섹션 2(종목별 뉴스 요약)는 걸지 않는다** — 운영자 결정 2026-12-09: 종목이 왜
+# 올랐는지·내렸는지를 수집된 뉴스에 기대어 설명한다 ("…라는 보도가 나왔고, 이 소식에 주가가 5% 올랐다").
+# 평가·권유·전망은 섹션 2 에서도 그대로 건다 (`check_objective_tone(news_cause=True)`).
+_CAUSAL = (
+    re.compile(r"때문(?:이다|입니다)(?!\s*(?:라고|라며|라는|고\s))"),
+    re.compile(r"(?:에\s*힘입어|영향으로|여파로|덕분에|탓에)[ \t]+(?:\S+[ \t]+){0,3}?\S*?"
+               r"(?:상승|하락|올랐|내렸|급등|급락|반등|약세|강세)" + _NOT_REPORTED),
 )
 
 # 검사에서 빼는 자리 — **누가 한 말인지 밝힌** 따옴표 안 원문(기사 제목·인용)과 링크 글자. 기사 제목의
@@ -253,38 +276,43 @@ def _split_sentences(body: str) -> list[str]:
     return [s for s in out if s.strip()]
 
 
-def check_objective_tone(text: str) -> list[str]:
-    """객관 서술 규칙 위반 표현 (중복 없이, 나온 순서) — 직접 권유 + 평가·제안·전망·원인 단정.
-    따옴표 안 원문·링크 글자는 보지 않는다. 비면 규칙을 지킨 것이다."""
+def check_objective_tone(text: str, *, news_cause: bool = False) -> list[str]:
+    """객관 서술 규칙 위반 표현 (중복 없이, 나온 순서) — 직접 권유 + 평가·제안·전망 + 원인 단정.
+    `news_cause=True`(섹션 2 종목 뉴스 요약)는 원인 단정(`_CAUSAL`)을 보지 않는다 — 등락을 보도에 기대어
+    설명하는 것이 그 섹션의 일이다 (운영자 결정 2026-12-09). 따옴표 안 원문·링크 글자는 보지 않는다.
+    비면 규칙을 지킨 것이다."""
     masked = _mask_quotes(text)
     hits: list[str] = []
-    for pat in _DIRECT_ADVICE + _EVALUATIVE:
+    for pat in _DIRECT_ADVICE + _EVALUATIVE + (() if news_cause else _CAUSAL):
         for m in pat.finditer(masked):
             if m.group(0) not in hits:
                 hits.append(m.group(0))
     return hits
 
 
-def strip_tone_sentences(text: str) -> tuple[str, list[str]]:
+def strip_tone_sentences(text: str, *, news_cause: bool = False) -> tuple[str, list[str]]:
     """규칙 위반 표현이 든 **문장**을 뺀다 → (남은 글, 뺀 문장들). 문장을 다 뺀 목록 줄은 줄째 뺀다.
 
     줄 머리(`* **[분류] 제목:**`)에 위반이 있거나, 문장을 뺀 뒤에도 줄 전체가 걸리면 그 줄을 통째로 뺀다 —
     머리를 검사 없이 남기면 빅 이벤트 제목의 '매수 기회' 가 공용 캐시에 그대로 저장됐다 (리뷰 2026-12-08).
     돌려주는 글에는 위반 표현이 없다 (불변식)."""
+    def bad(s: str) -> list[str]:
+        return check_objective_tone(s, news_cause=news_cause)
+
     out_lines: list[str] = []
     removed: list[str] = []
     for line in (text or "").split("\n"):
-        if not check_objective_tone(line):
+        if not bad(line):
             out_lines.append(line)
             continue
         head = _LINE_HEAD_RE.match(line).group(1)
-        if check_objective_tone(head):
+        if bad(head):
             removed.append(line.strip())
             continue
         body = line[len(head):]
         kept = []
         for s in _split_sentences(body):
-            if check_objective_tone(s):
+            if bad(s):
                 removed.append(s.strip())
             else:
                 kept.append(s.strip())
@@ -292,7 +320,7 @@ def strip_tone_sentences(text: str) -> tuple[str, list[str]]:
         if not rest:
             continue
         joined = head + rest
-        if check_objective_tone(joined):          # 문장 경계를 넘는 표현 — 줄째 뺀다
+        if bad(joined):                           # 문장 경계를 넘는 표현 — 줄째 뺀다
             removed.append(joined.strip())
             continue
         out_lines.append(joined)
@@ -368,7 +396,9 @@ def brief_session_date(market: str, now: datetime | None = None) -> date:
 
 
 # 브리핑 재사용 지문의 형식 — 브리핑 본문 규칙을 크게 바꿔 같은 날 옛 브리핑을 다시 쓰면 안 될 때 올린다.
-_BRIEF_REUSE_FORMAT = "v2"      # v2 = 객관화 (섹션 1 코드 · 섹션 3 빅 이벤트, 2026-12-08)
+# v2 = 객관화 (섹션 1 코드 · 섹션 3 빅 이벤트, 2026-12-08)
+# v3 = 섹션 1 핵심 수치만 · 섹션 2 보도에 기댄 등락 설명 · 섹션 3 2~3개 · 안내 문구 삭제 (2026-12-09)
+_BRIEF_REUSE_FORMAT = "v3"
 
 
 def brief_fingerprint(trade_log: list, market: str, session: date) -> str:
@@ -607,7 +637,7 @@ def _fetch_price_data(holdings: dict, market: str = "US",
     for meta_key, sym in bench:
         dc, why = _change(sym)
         if dc is None:
-            # 넣지 않으면 프롬프트가 "{이름}: 데이터 없음" 으로 적는다 (`_bench_text`).
+            # 넣지 않는다 — 섹션 1 이 그 지수를 "시세 확인하지 못함" 으로 적는다 (0 으로 채우지 않는다).
             logger.warning("브리프(%s): 벤치마크 %s(%s) 등락 없음 — %s", market, meta_key, sym, why)
             continue
         result[f"__{meta_key}"] = {
@@ -1271,33 +1301,6 @@ def _news_section(news_text: str, kr_press: str | None, web_ctx: str,
     return "\n\n".join(blocks)
 
 
-def _bench_text(label: str, info: dict | None, unit: str = "") -> str:
-    """매크로 지표 한 칸. **없으면 없다고, 있으면 있는 대로 적는다.**
-
-    예전에는 `info.get('close', '?')` · `info.get('chg_pct', 0)` 이었다. 두 지표 중
-    하나만 빠지면 `원/달러: ? (+0.00%)` 가 나갔다 — `?` 는 모델이 값처럼 인용하고
-    (B2), `+0.00%` 는 '보합' 이라는 관측이다 (§1.3a).
-    """
-    if not info or info.get("close") is None:
-        return f"{label}: 데이터 없음"
-    chg = info.get("chg_pct")
-    move = f"{chg:+.2f}%" if chg is not None else "전일 대비 불명"
-    # 다른 출처에서 온 값(`__VOL`)만 기준일을 들고 온다 (`_volatility_entry`).
-    when = f", {info['as_of']} 기준" if info.get("as_of") else ""
-    return f"{label}: {info['close']}{unit} ({move}{when})"
-
-
-def _macro_line(parts: list[tuple[str, dict | None, str]]) -> str:
-    """매크로 지표 줄. 받은 지표가 **하나도** 없을 때만 '매크로 데이터 없음'.
-
-    예전 미국 줄은 VIX 가 있는지만 보고 줄 전체를 정해서, VIX 가 빠지면 받아 온
-    10년물 금리까지 '매크로 데이터 없음' 으로 사라졌다.
-    """
-    if not any(info and info.get("close") is not None for _, info, _ in parts):
-        return "매크로 데이터 없음"
-    return "  ".join(_bench_text(label, info, unit) for label, info, unit in parts)
-
-
 # ── 뉴스 제목 링크 (운영자 요청 2026-11-30) ─────────────────────────────────────
 # 브리핑의 '주요 관련 뉴스' 제목을 눌러 기사를 열 수 있게 한다. **URL 은 모델이 쓰지 않는다.**
 # 프롬프트의 종목 헤드라인마다 번호 표식([N3])을 붙이고 모델에게 인용할 때 그 표식만 옮기게
@@ -1582,15 +1585,12 @@ _KR_VIEW = (
 
 # ── 섹션 1 — 포트폴리오 요약은 코드가 지표 문장으로 만든다 (운영자 결정 2026-12-08) ────────────
 #
-# 개인 데이터가 들어가는 유일한 섹션이라 모델을 쓰지 않는다 — 평가액·손익·기준 지수 대비·기여·섹터
-# 비중·큰 등락·거래량·배당락/실적일 같은 **수치와 사실만** 적고, '높다/위험/점검/검토' 같은 평가·권유
-# 말은 쓰지 않는다. 예전에는 사용자마다 모델이 섹션 1·3 을 썼다 (브리핑 한 번에 모델 1회 + 웹 수집 1~2회).
+# 개인 데이터가 들어가는 유일한 섹션이라 모델을 쓰지 않는다 — 손익·기준 지수 대비·최고 상승/최대 하락·
+# 기여 상위/하위 **수치만** 적고 (운영자 요청 2026-12-09 — 그 밖의 줄은 뺐다), 평가·권유 말은 쓰지 않는다.
+# 예전에는 사용자마다 모델이 섹션 1·3 을 썼다 (브리핑 한 번에 모델 1회 + 웹 수집 1~2회).
 # 금액은 시장 통화 규칙(§2.4) — `report_writer._fmt_price` (원화 소수점 없음, 원화에 $ 없음).
 
-_SNAPSHOT_MOVE_PCT = 3.0         # '큰 등락' 줄의 기준 (섹션 2 의 `_WHY_MOVE_PCT` 와 같은 값)
-_VOLUME_SURGE_X = 2.0            # '거래량' 줄 — 20일 평균의 몇 배 이상을 적는가
-_VOLUME_AVG_DAYS = 20
-_EARN_HORIZON_DAYS = 7           # 실적 발표일 — 기준일부터 며칠 안을 적는가
+_VOLUME_AVG_DAYS = 20            # 섹션 2 지표 줄의 거래량 배수 — 그 앞 며칠 평균과 비교하는가
 _BENCH_OF = {"KR": ("KOSPI", "KOSPI"), "US": ("SPY", "S&P 500(SPY)")}
 
 
@@ -1678,56 +1678,6 @@ def _ticker_stats(days: dict) -> dict | None:
     return out
 
 
-def _ticker_facts(days: dict) -> dict | None:
-    """{티커: {"ex_div": 주당 배당 | True, "earn": 'YYYY-MM-DD'}} — 기준일의 배당락, 기준일부터
-    `_EARN_HORIZON_DAYS` 일 안의 실적 발표(예정)일. 둘 다 못 읽으면 None(모름) — 호출자가 그렇게 적는다.
-
-    한쪽만 모르면 그 종목 칸에 `ex_div_unknown` / `earn_unknown` 을 단다 — 비워 두면 '해당 종목 없음' 으로
-    읽혀 '모름' 이 '해당 없음' 으로 위장됐다 (§2.3, 리뷰 2026-12-08). 배당락은 종목별 판정이 '모름'(None)인
-    종목도 그렇게 단다 (이력을 못 받았거나 그 날을 덮지 못함)."""
-    from datetime import timedelta
-    if not days:
-        return {}
-    tickers = sorted(days)
-    entries = earn = None
-    try:
-        from backend.services.ex_dividend import ex_dividend_entries
-        entries = ex_dividend_entries(tickers)
-    except Exception:
-        logger.warning("브리핑 사실(배당락)을 읽지 못했다", exc_info=True)
-    try:
-        from backend.services.market_data import get_earnings_dividends
-        earn = {str(r.get("ticker")): r for r in get_earnings_dividends(tickers) or []}
-    except Exception:
-        logger.warning("브리핑 사실(실적일)을 읽지 못했다", exc_info=True)
-    if entries is None and earn is None:
-        return None
-    from backend.services.ex_dividend import ex_dividend_on
-    out: dict = {}
-    for t in tickers:
-        d = _iso_date(days[t])
-        f: dict = {}
-        out[t] = f
-        if entries is None:
-            f["ex_div_unknown"] = True
-        if earn is None:
-            f["earn_unknown"] = True
-        if d is None:                       # 기준일을 모르면 둘 다 모른다
-            f["ex_div_unknown"] = f["earn_unknown"] = True
-            continue
-        if entries is not None and t in entries:
-            flag, amt = ex_dividend_on(entries.get(t), t, d)
-            if flag:
-                f["ex_div"] = amt if amt is not None else True
-            elif flag is None:
-                f["ex_div_unknown"] = True
-        iso = ((earn or {}).get(t) or {}).get("earn_date_iso")
-        e = _iso_date(iso) if iso else None
-        if e is not None and d <= e <= d + timedelta(days=_EARN_HORIZON_DAYS):
-            f["earn"] = e.isoformat()
-    return out
-
-
 def _contributions(rows: dict, missing: dict) -> dict | None:
     """종목별 기여(%p) = 종목 손익 ÷ 전일 종가 기준 보유 평가액 합계 × 100. 못 재면 None.
 
@@ -1754,12 +1704,17 @@ def _contributions(rows: dict, missing: dict) -> dict | None:
     return {t: float(r.get("day_pnl") or 0.0) / base * 100 for t, r in rows.items()}
 
 
-def snapshot_section(price_data: dict, market: str, *, names: dict | None = None,
-                     stats: dict | None = None, facts: dict | None = None,
-                     intraday: bool = False) -> str:
-    """섹션 1 — 포트폴리오 요약을 **지표 문장으로만** (모델 없음). 전날·장중 브리핑이 같이 쓴다.
+_SNAPSHOT_TOP_N = 2              # 기여 상위·하위 — 각 몇 종목까지 (운영자 요청 2026-12-09: 짧게)
 
-    `stats`·`facts` 는 `_ticker_stats`·`_ticker_facts` 의 결과 — None 이면 '확인하지 못함' 으로 적는다.
+
+def snapshot_section(price_data: dict, market: str, *, names: dict | None = None,
+                     intraday: bool = False) -> str:
+    """섹션 1 — 포트폴리오 핵심 수치만 (모델 없음). 전날·장중 브리핑이 같이 쓴다.
+
+    운영자 요청 2026-12-09 — 자세하면 읽히지 않는다. 다섯 가지만 적는다:
+      손익(금액·%) · 기준 지수 대비(%p) · 최고 상승·최대 하락 종목 · 기여 상위·하위(각 `_SNAPSHOT_TOP_N`).
+    평가액 합계·섹터 비중·큰 등락 목록·거래량·배당락/실적일·데이터 없음 목록·매매 표시·시장 지표 줄은 뺐다.
+    모르는 값은 '—' 또는 '확인하지 못함' 이다 — 0 으로 채우지 않는다 (§2.3).
     """
     cur = _cur_of_market(market)
     rows = {t: r for t, r in price_data.items() if not t.startswith("__") and isinstance(r, dict)}
@@ -1771,162 +1726,52 @@ def snapshot_section(price_data: dict, market: str, *, names: dict | None = None
 
     title = ("## 1. 포트폴리오 장중 현황 (Intraday Snapshot)" if intraday
              else "## 1. 포트폴리오 전일 요약 (Portfolio Snapshot)")
-    when = (f"{price_data.get('__date') or '지금'} 장중 시세 — 정규장 마감까지 바뀐다" if intraday
-            else f"{price_data.get('__date') or '기준 세션'} 정규장 마감 종가")
-    lines.append(f"* **기준:** {when}")
-
-    miss_names = ", ".join(lbl(t) for t in missing)
-    if missing:
-        lines.append(f"* **보유 종목 평가액:** 합산 불가 — {miss_names} 시세 없음")
-    else:
-        total_val = sum(float(r.get("pos_val") or 0.0) for r in held.values())
-        lines.append(f"* **보유 종목 평가액:** {_money(total_val, cur)} ({len(held)}종목)")
+    when = (f"{price_data.get('__date') or '지금'} 장중" if intraday
+            else f"{price_data.get('__date') or '기준 세션'} 마감 기준")
+    miss_note = f" (시세 없음: {', '.join(lbl(t) for t in missing)})" if missing else ""
 
     pnl_label = "오늘 손익(장중)" if intraday else "전일 손익"
     port_pct = None
     if missing:
-        lines.append(f"* **{pnl_label}:** 합산 불가 — {miss_names} 데이터 없음")
+        lines.append(f"* **{pnl_label}:** 확인하지 못함{miss_note}")
     elif pnl and pnl.get("pct") is not None and pnl.get("val") is not None:
         port_pct = float(pnl["pct"])
-        lines.append(f"* **{pnl_label}:** {_signed_money(float(pnl['val']), cur)} ({port_pct:+.2f}%) — "
-                     "보유 종목의 하루 시간가중 수익률 (그날 매매는 체결가 기준)")
+        lines.append(f"* **{pnl_label}:** {_signed_money(float(pnl['val']), cur)} ({port_pct:+.2f}%)")
     else:
         tot = sum(float(r.get("day_pnl") or 0.0) for r in rows.values())
-        lines.append(f"* **{pnl_label}:** {_signed_money(tot, cur)} (수익률은 계산하지 못함)")
+        lines.append(f"* **{pnl_label}:** {_signed_money(tot, cur)} (수익률 —)")
 
     bench_key, bench_name = _BENCH_OF.get(market, _BENCH_OF["US"])
     b = price_data.get(f"__{bench_key}") or {}
     b_chg = b.get("chg_pct")
+    b_unknown = "시세 확인하지 못함"
     if intraday and b and not b.get("live"):
-        lines.append(f"* **기준 지수:** {bench_name} 실시간 시세 없음 (마지막 확정 세션 {b.get('as_of')} "
-                     f"{b['chg_pct']:+.2f}%) — 비교하지 않음")
-    elif b_chg is None:
-        lines.append(f"* **기준 지수:** {bench_name} 데이터 없음 — 비교하지 않음")
-    elif port_pct is None:
-        lines.append(f"* **기준 지수:** {bench_name} {b_chg:+.2f}% (포트폴리오 수익률이 없어 차이는 계산하지 않음)")
+        b_chg, b_unknown = None, "실시간 시세 없음"     # 장중에는 전 세션 값과 비교하지 않는다
+    if b_chg is not None and port_pct is not None:
+        lines.append(f"* **기준 지수 대비:** {port_pct - b_chg:+.2f}%p "
+                     f"(포트폴리오 {port_pct:+.2f}% · {bench_name} {b_chg:+.2f}%)")
     else:
-        lines.append(f"* **기준 지수 대비:** {bench_name} {b_chg:+.2f}% · 포트폴리오 {port_pct:+.2f}% · "
-                     f"차이 {port_pct - b_chg:+.2f}%p")
+        lines.append(f"* **기준 지수 대비:** — ({bench_name} "
+                     + (f"{b_chg:+.2f}%" if b_chg is not None else b_unknown) + ")")
 
     moves = sorted(((t, float(r["chg_pct"])) for t, r in held.items() if r.get("chg_pct") is not None),
                    key=lambda x: (-x[1], x[0]))
     if moves:
-        up = sum(1 for _, c in moves if c > 0)
-        down = sum(1 for _, c in moves if c < 0)
-        lines.append(f"* **상승·하락 종목 수:** 상승 {up} · 하락 {down} · 보합 {len(moves) - up - down}")
         top, bottom = moves[0], moves[-1]
-        lines.append(f"* **최고 상승:** " + (f"{lbl(top[0])} {top[1]:+.2f}%" if top[1] > 0 else "상승 종목 없음")
-                     + " · **최대 하락:** "
-                     + (f"{lbl(bottom[0])} {bottom[1]:+.2f}%" if bottom[1] < 0 else "하락 종목 없음"))
+        lines.append("* **최고 상승:** " + (f"{lbl(top[0])} {top[1]:+.2f}%" if top[1] > 0 else "없음")
+                     + " · **최대 하락:** " + (f"{lbl(bottom[0])} {bottom[1]:+.2f}%" if bottom[1] < 0 else "없음"))
+    else:
+        lines.append("* **최고 상승:** — · **최대 하락:** —")
 
     contrib = _contributions(rows, missing)
     if contrib is None:
-        lines.append("* **종목별 기여:** 계산하지 않음 — " + (f"{miss_names} 데이터 없음" if missing
-                                                       else "전일 종가 기준 평가액을 알 수 없음"))
+        lines.append("* **기여:** 확인하지 못함" + (miss_note if missing else ""))
     else:
-        ups = sorted(((t, c) for t, c in contrib.items() if c > 0), key=lambda x: (-x[1], x[0]))[:3]
-        downs = sorted(((t, c) for t, c in contrib.items() if c < 0), key=lambda x: (x[1], x[0]))[:3]
-        approx = " (세션 중 매매 종목은 근사)" if any(
-            r.get("traded_in_session") or r.get("sold_in_session") for r in rows.values()) else ""
+        ups = sorted(((t, c) for t, c in contrib.items() if c > 0), key=lambda x: (-x[1], x[0]))[:_SNAPSHOT_TOP_N]
+        downs = sorted(((t, c) for t, c in contrib.items() if c < 0), key=lambda x: (x[1], x[0]))[:_SNAPSHOT_TOP_N]
         lines.append("* **기여 상위:** " + (" · ".join(f"{lbl(t)} {c:+.2f}%p" for t, c in ups) or "없음")
-                     + " · **기여 하위:** " + (" · ".join(f"{lbl(t)} {c:+.2f}%p" for t, c in downs) or "없음")
-                     + approx)
-
-    sec_val: dict[str, float] = {}
-    for r in held.values():
-        sec = r.get("sector") or "섹터 정보 없음"
-        sec_val[sec] = sec_val.get(sec, 0.0) + float(r.get("pos_val") or 0.0)
-    total = sum(sec_val.values())
-    if total > 0:
-        parts = sorted(sec_val.items(), key=lambda x: (-x[1], x[0]))
-        lines.append("* **섹터 비중(평가액 기준):** "
-                     + " · ".join(f"{s} {v / total * 100:.1f}%" for s, v in parts)
-                     + (f" (시세 없는 {miss_names} 제외)" if missing else ""))
-
-    big = [(t, c) for t, c in sorted(moves, key=lambda x: (-abs(x[1]), x[0])) if abs(c) >= _SNAPSHOT_MOVE_PCT]
-    lines.append(f"* **{_SNAPSHOT_MOVE_PCT:.0f}% 이상 등락:** "
-                 + (" · ".join(f"{lbl(t)} {c:+.2f}%" for t, c in big) if big else "없음"))
-
-    if not intraday:
-        if stats is None:
-            lines.append("* **거래량:** 확인하지 못함")
-        else:
-            surge = sorted(((t, (stats.get(t) or {}).get("vol_ratio")) for t in held), key=lambda x: x[0])
-            known = [(t, v) for t, v in surge if v is not None]
-            hits = sorted(((t, v) for t, v in known if v >= _VOLUME_SURGE_X), key=lambda x: (-x[1], x[0]))
-            unknown = [lbl(t) for t, v in surge if v is None]
-            if hits:
-                txt = " · ".join(f"{lbl(t)} {v:.1f}배" for t, v in hits)
-            elif known:
-                txt = "해당 종목 없음"
-            else:
-                txt = "거래량 데이터 없음"
-            # 일부 종목만 모르면 그 종목을 밝힌다 — '해당 종목 없음' 이 그 종목까지 덮지 않게 (§2.3)
-            if known and unknown:
-                txt += f" (거래량 정보 없음: {', '.join(unknown)})"
-            lines.append(f"* **거래량({_VOLUME_AVG_DAYS}일 평균의 {_VOLUME_SURGE_X:.0f}배 이상):** {txt}")
-
-    if facts is None:
-        lines.append("* **배당락·실적 일정:** 확인하지 못함")
-    else:
-        fl = []
-        ex_unknown: list[str] = []
-        earn_unknown: list[str] = []
-        for t in sorted(held, key=lambda x: lbl(x)):
-            f = facts.get(t) or {}
-            if "ex_div" in f:
-                amt = f["ex_div"]
-                fl.append(f"{lbl(t)} 배당락일" + (f"(주당 {_money(amt, _cur_of_ticker(t))})"
-                                                  if isinstance(amt, (int, float)) and amt is not True else ""))
-            elif f.get("ex_div_unknown"):
-                ex_unknown.append(lbl(t))
-            if f.get("earn"):
-                fl.append(f"{lbl(t)} 실적 발표(예정)일 {f['earn']}")
-            elif f.get("earn_unknown"):
-                earn_unknown.append(lbl(t))
-        # 모르는 쪽은 '해당 없음' 과 따로 적는다 — 한쪽 출처만 실패해도 '해당 종목 없음' 이 되던 것 (§2.3)
-        unk = []
-        if ex_unknown:
-            unk.append("배당락 확인하지 못함" + ("" if len(ex_unknown) == len(held) else f": {', '.join(ex_unknown)}"))
-        if earn_unknown:
-            unk.append("실적일 확인하지 못함" + ("" if len(earn_unknown) == len(held)
-                                              else f": {', '.join(earn_unknown)}"))
-        none_note = f"해당 종목 없음 (배당락은 기준일 당일, 실적은 {_EARN_HORIZON_DAYS}일 안)"
-        if fl:
-            txt = " · ".join(fl + unk)
-        elif unk:
-            all_unknown = len(ex_unknown) == len(held) and len(earn_unknown) == len(held)
-            txt = " · ".join(unk) + ("" if all_unknown else f" — 그 밖에는 {none_note}")
-        else:
-            txt = none_note
-        lines.append("* **배당락·실적 일정:** " + txt)
-
-    for t, why in missing.items():
-        lines.append(f"* **데이터 없음:** {lbl(t)} — {why}")
-    sold = [lbl(t) for t, r in rows.items() if r.get("sold_in_session")]
-    traded = [lbl(t) for t, r in rows.items() if r.get("traded_in_session") and not r.get("sold_in_session")]
-    if sold or traded:
-        word = "오늘" if intraday else "세션 중"
-        lines.append(f"* **{word} 매매:** " + " · ".join(
-            [f"{x}(전량 매도)" for x in sold] + [f"{x}(매매 있음)" for x in traded])
-            + " — 손익은 체결가 기준")
-
-    if market == "KR":
-        usd = price_data.get("__USDKRW") or {}
-        macro_parts = [
-            ("KOSDAQ", price_data.get("__KOSDAQ"), ""),
-            ("원/달러" + ("" if not usd.get("chg_pct")
-                         else "(하락 = 원화 강세 · 달러 약세)" if usd["chg_pct"] < 0
-                         else "(상승 = 원화 약세 · 달러 강세)"),
-             price_data.get("__USDKRW"), ""),
-        ]
-    else:
-        macro_parts = [("VIX", price_data.get("__VIX"), ""), ("10Y TNX", price_data.get("__TNX"), "%")]
-    vol_label = _vol_outside_benchmarks(market)
-    if vol_label:
-        macro_parts.append((vol_label, price_data.get("__VOL"), ""))
-    lines.append(f"* **시장 지표:** {_macro_line(macro_parts)}")
-    return title + "\n" + "\n".join(lines) + "\n\n---\n"
+                     + " · **기여 하위:** " + (" · ".join(f"{lbl(t)} {c:+.2f}%p" for t, c in downs) or "없음"))
+    return f"{title}\n> {when}\n" + "\n".join(lines) + "\n\n---\n"
 
 
 def _perplexity_search(query: str, market: str = "US") -> str:
@@ -2002,7 +1847,8 @@ def _web_catalog(registry: list[dict] | None) -> list[tuple[str, str, dict]]:
 #
 # "두 사용자가 겹치는 종목이 포함되면 해당 종목에 대한 분석과 뉴스 링크는 최초 사용자 때 만들어진 것을
 # 저장해서 다른 사용자에게도 사용해서 똑같이 보여 주도록" (2026-12-07). 2026-12-08 부터 블록은 **객관
-# 지표 + 뉴스 요약**만 담는다 — 원인 단정·평가·전망·권유 없음 (투자자문 위험, 위 `OBJECTIVE_TONE_RULE`).
+# 지표 + 뉴스 요약**만 담는다 — 평가·전망·권유 없음 (투자자문 위험). 2026-12-09 부터 요약은 주요 사건과
+# 등락의 배경을 **수집된 보도에 기대어** 설명한다 (`NEWS_CAUSE_TONE_RULE` · `check_objective_tone(news_cause=True)`).
 #
 #   · 키 = (그 종목 **자기 시장**, 그 시장의 확정 세션 = 그 종목 등락의 기준일 `as_of`, 티커).
 #     미국 종목은 16:00 ET(조기 폐장 13:00) 확정 세션, 한국 종목은 16:00 KST 확정 세션 — 사용자
@@ -2017,43 +1863,42 @@ def _web_catalog(registry: list[dict] | None) -> list[tuple[str, str, dict]]:
 #     사용자의 섹션 2 에 '만들지 못했다' 로 나가고, 그 브리핑은 재사용 대상이 아니다
 #     (`__why_failed` → routers/reports 의 complete=false).
 
-# 섹션 2 에 싣는 종목 (코드가 정한다):
-#   |전일 대비| ≥ 3% 인 보유 종목 **전부**, 그런 종목이 3개보다 적으면 |등락|이 큰 순으로 3개까지 채운다.
-#   등락을 못 구한 종목(`__missing`)은 넣지 않는다 (섹션 1 에 '데이터 없음' 으로 나간다).
-#   순서: |등락| 큰 순, 같으면 티커 순.
-_WHY_MOVE_PCT = 3.0
-_WHY_MIN_ITEMS = 3
+# 섹션 2 에 싣는 종목 (코드가 정한다, 운영자 요청 2026-12-09): 등락을 구한 보유 종목 **전부**.
+#   예전에는 |등락| ≥ 3% 종목(없으면 상위 3개)만 실었다. 이제 뉴스가 있는 종목은 모두 요약하고, 수집된 뉴스가
+#   없는 종목은 섹션 2 끝에 '관련 뉴스 없음' 한 줄로 묶는다 (`_why_section`). 등락을 못 구한 종목(`__missing`)은
+#   넣지 않는다. 순서: |등락| 큰 순, 같으면 티커 순.
+#   비용: 블록은 종목·세션 공용이라 모델 호출 수 = ceil(새 종목 수 / `_WHY_BATCH`) (시장·세션마다), 묶음은
+#   `_WHY_PARALLEL` 개까지 동시에 만든다 — 30종목이면 5묶음 · 약 2바퀴(묶음 하나 30~60초).
 
 _WHY_PREFIX = "brief_why"          # shared_cache.SHARED_PREFIXES 에 등록돼 있다 (만료 행 정리)
 # 블록 형식·규칙을 크게 바꾸면 올린다 (같은 세션의 옛 블록을 버린다). v2 = 객관 지표 + 뉴스 요약 (2026-12-08).
-_WHY_FORMAT = "v2"
+# v3 = 보도에 기댄 등락 설명 허용 (2026-12-09).
+_WHY_FORMAT = "v3"
 # 블록은 그 세션 동안만 새로 읽힌다 — 지난 브리핑은 reports 본문에 통째로 저장돼 다시 열 때 이 캐시를
 # 보지 않는다. 주말·연휴를 건너 같은 세션을 다시 보는 경우만 덮으면 된다.
 _WHY_TTL = 4 * 86400
 _WHY_NEG_TTL = 120                 # 실패 표식 — 사용자 수만큼 모델을 다시 부르지 않게 짧게만
 _WHY_WAIT = 180.0                  # 다른 인스턴스가 만드는 블록을 기다리는 상한 (모델 호출은 30~60초)
 _WHY_BATCH = 6                     # 모델 한 번에 싣는 종목 수 — 길어지면 출력이 잘린다
+# 동시에 만드는 묶음 수 — 보유가 많은 사용자(30종목 = 5묶음)도 다른 이용자의 대기 상한(`_WHY_WAIT`) 안에
+# 끝나게. 묶음마다 웹 수집(Perplexity) 1회 + 모델 1~2회다.
+_WHY_PARALLEL = 4
 _WHY_GATHER_SEC = 0.15             # 같은 브리핑의 키들이 한 번의 모델 호출로 모이기를 기다리는 시간
 _WHY_FAILED_NOTE = "뉴스 요약을 만들지 못했습니다 — 잠시 뒤 브리핑을 다시 만들면 새로 작성합니다."
 _NO_NEWS_SUMMARY = "수집된 관련 뉴스가 없습니다."
 _NEWS_LIST_MAX = 3                 # 블록의 '관련 기사' 목록 건수
 _SECTION2_TITLE = "## 2. 주요 종목별 등락과 관련 뉴스 (Movers & News)"
-_SECTION2_NOTE = ("> 종목 지표와 뉴스 요약은 모든 이용자에게 같은 공용 정리입니다. 주가 등락의 원인을 "
-                  "단정하지 않습니다.")
 
 # 블록 구분 줄 — `=== 블록: 005930.KS ===`.
 _WHY_DELIM_RE = re.compile(r"^[ \t]*=+[ \t]*블록[ \t]*[:：][ \t]*(?P<t>[^\s=]+)[ \t]*=+[ \t]*$", re.M)
 
 
 def why_it_moved_tickers(price_data: dict) -> list[str]:
-    """섹션 2 에 실을 종목 — 위 규칙 (`_WHY_MOVE_PCT`·`_WHY_MIN_ITEMS`). 결정적이다."""
+    """섹션 2 에 실을 종목 — 등락을 구한 보유 종목 전부, |등락| 큰 순 (위 규칙). 결정적이다."""
     rows = [(t, float(r["chg_pct"])) for t, r in price_data.items()
             if not t.startswith("__") and isinstance(r, dict) and r.get("chg_pct") is not None]
     rows.sort(key=lambda x: (-abs(x[1]), x[0]))
-    big = [t for t, c in rows if abs(c) >= _WHY_MOVE_PCT]
-    if len(big) >= _WHY_MIN_ITEMS:
-        return big
-    return [t for t, _ in rows[:_WHY_MIN_ITEMS]]
+    return [t for t, _ in rows]
 
 
 def _stock_market(ticker: str) -> str:
@@ -2063,7 +1908,7 @@ def _stock_market(ticker: str) -> str:
 
 
 def why_block_key(ticker: str, session: date) -> str:
-    """공용 블록 키 — `brief_why:v2:{종목 시장}:{세션}:{티커}`. 개인 정보는 들어가지 않는다 (§2.2)."""
+    """공용 블록 키 — `brief_why:v3:{종목 시장}:{세션}:{티커}`. 개인 정보는 들어가지 않는다 (§2.2)."""
     t = str(ticker).upper().strip()
     return f"{_WHY_PREFIX}:{_WHY_FORMAT}:{_stock_market(t)}:{session.isoformat()}:{t}"
 
@@ -2160,21 +2005,54 @@ def _finish_links(text: str, catalog: list[tuple[str, str, dict]], what: str) ->
         return _NEWS_MARKER_ANY_RE.sub("", text or "")
 
 
-def _news_list_md(items: list[dict], max_items: int = _NEWS_LIST_MAX) -> str:
-    """'관련 기사' 목록 — 수집한 기사 원문 제목 그대로, 주소가 있으면 링크 (`- "[제목](url)" (매체 / 시각)`)."""
+def _listed_titles_ko(news_by_ticker: dict, tickers: list[str], market: str,
+                      max_items: int = _NEWS_LIST_MAX) -> dict[str, str]:
+    """'관련 기사' 에 실릴 미국 기사 제목의 한국어 번역 {원문: 번역} — 블록 전체를 한 번에 (`headline_ko`).
+
+    한국 시장·한국 종목은 옮기지 않는다. 실패하면 빈 dict — 목록은 원문으로 나간다 (경고는 headline_ko 가)."""
+    if market != "US":
+        return {}
+    titles = [str(n.get("title") or "").strip()
+              for t in tickers if _stock_market(t) != "KR"
+              for n in (news_by_ticker.get(t) or [])[:max_items]]
+    titles = [x for x in titles if x]
+    if not titles:
+        return {}
+    try:
+        from backend.services import headline_ko
+        return headline_ko.translate_now(titles, market)
+    except Exception:
+        logger.warning("관련 기사 제목 번역 실패 — 원문 제목으로 둔다", exc_info=True)
+        return {}
+
+
+def _news_list_md(items: list[dict], max_items: int = _NEWS_LIST_MAX, *,
+                  ko: dict[str, str] | None = None) -> str:
+    """'관련 기사' 목록 — 수집한 기사 제목, 주소가 있으면 링크 (`- "[제목](url)" (매체 / 시각)`).
+
+    `ko`({원문: 한국어})에 있는 제목은 번역으로 쓰고 머리에 '제목 번역: AI' 를 단다 (미국 기사, 2026-12-09)."""
+    from backend.services.disclaimer import AI_LABEL_TITLE
     if not items:
         return "* **관련 기사:** 수집된 기사 없음"
     out = ["* **관련 기사:**"]
+    translated = False
     for n in items[:max_items]:
         title = str(n.get("title") or "").strip()
         if not title:
             continue
+        tr = (ko or {}).get(title)
+        if tr and tr != title:
+            title, translated = tr, True
         url = _safe_news_url(n.get("link"))
         head = f"\"[{_md_link_text(title)}]({url})\"" if url else f"\"{title}\""
         meta = " / ".join(x for x in (str(n.get("publisher") or "").strip(), str(n.get("time") or "").strip())
                           if x)
         out.append(f"  - {head}" + (f" ({meta})" if meta else ""))
-    return "\n".join(out) if len(out) > 1 else "* **관련 기사:** 수집된 기사 없음"
+    if len(out) == 1:
+        return "* **관련 기사:** 수집된 기사 없음"
+    if translated:
+        out[0] = f"* **관련 기사** ({AI_LABEL_TITLE}):"
+    return "\n".join(out)
 
 
 def _indicator_line(t: str, row: dict, st: dict | None, *, intraday: bool = False) -> str:
@@ -2207,8 +2085,9 @@ def _build_why_prompt(rows: dict, news: dict, market: str, session: date, *,
                       names: dict | None = None, intraday_label: str | None = None) -> str:
     """공용 종목 뉴스 요약 프롬프트. `rows` 는 {티커: `_public_row`} — 한 시장·한 세션(또는 장중 구간)의 종목들.
 
-    **개인 정보를 싣지 않는다.** 등락률도 싣지 않는다 — 요약이 등락과 뉴스를 원인·결과로 잇지 않게
-    (지표 줄은 코드가 붙인다). `intraday_label` 을 주면 장중 블록(그 시각까지의 기사)이다.
+    **개인 정보를 싣지 않는다.** 종목의 그날 등락률(공개 시세 — 그 종목을 보는 누구에게나 같다)은 싣는다:
+    섹션 2 는 등락의 배경을 수집된 보도에 기대어 설명한다 (운영자 결정 2026-12-09). 장중 블록
+    (`intraday_label`)은 방향(상승·하락)만 싣는다 — 30분 구간 공용 글이라 숫자는 금방 낡는다(지표 줄은 코드가 붙인다).
     """
     is_kr = market == "KR"
 
@@ -2231,8 +2110,8 @@ def _build_why_prompt(rows: dict, news: dict, market: str, session: date, *,
     if intraday_label:
         head = (f"아래는 {intraday_label} 기준(오늘 {'한국' if is_kr else '미국'} 정규장 진행 중) 종목별 관련 "
                 "뉴스입니다. 목록은 전일 정규장 마감 뒤부터 지금까지 나온 기사입니다.")
-        window = ("웹 수집 블록에 전일 마감보다 오래된 사건이 있으면 쓰지 마라. 오늘 지수·종목의 등락·현재가는 "
-                  "쓰지 마라 (장중 값은 시스템이 따로 붙인다).\n")
+        window = ("웹 수집 블록에 전일 마감보다 오래된 사건이 있으면 쓰지 마라. 오늘 지수·종목의 등락률 숫자·"
+                  "현재가는 쓰지 말고 오름·내림 방향으로만 쓴다 (장중 값이라 바뀐다 — 숫자는 시스템이 따로 붙인다).\n")
         when_rule = ""
     else:
         close_label = _session_close_label("MACRO", session, market)
@@ -2241,20 +2120,30 @@ def _build_why_prompt(rows: dict, news: dict, market: str, session: date, *,
         window = ("웹 수집 블록에 마감보다 늦게 나온 사건(장 마감 후 공시·다음 날 보도 등)이 있으면 쓰지 마라.\n")
         when_rule = _rule_dates(date_str)
     rules = (window + _rule_news_time(news_zone) + when_rule + _rule_sources() + _RULE_MARKERS
-             + (_RULE_KR_NAVER if is_kr else "") + OBJECTIVE_TONE_RULE)
+             + (_RULE_KR_NAVER if is_kr else "") + NEWS_CAUSE_TONE_RULE)
     privacy = ("이 글은 이 종목을 가진 여러 이용자의 브리핑에 글자 그대로 실리는 공용 요약이다. 특정 이용자의 "
                "보유 수량·평가액·손익·매입가·매매는 자료에 없으니 지어내지 말고, '보유'·'포트폴리오'·'비중'·"
                "'계좌' 같은 개인 관점의 말을 쓰지 마라.\n")
     style = ("아래 제공된 자료로만 작성하라. 검색하거나 기억에 의존하지 마라.\n"
-             "종목마다 그 종목의 관련 뉴스를 2~3문장으로 요약한다 — 무엇이 언제 보도·발표됐는지와 수치만 쓴다. "
-             "주가 등락과 뉴스를 원인·결과로 잇지 마라 ('~로 하락했다'·'~에 힘입어' 같은 말 금지). "
-             f"그 종목의 뉴스가 자료에 없으면 '{_NO_NEWS_SUMMARY}' 한 문장만 쓴다.\n"
+             "종목마다 2~3문장으로, 그 종목의 주요 사건(무엇이 언제 보도·발표됐는지와 수치)과 주가가 오르거나 "
+             "내린 배경을 수집된 뉴스로 설명한다. 배경은 보도에 기대어 쓴다 — 예: \"…라는 보도가 나왔고, 이 "
+             "소식에 주가가 4.2% 올랐다 [N1]\" · \"…를 발표한 뒤 하락했다 [N2]\". 관련 뉴스는 있지만 등락과 "
+             "이어지는 보도가 없으면 원인을 지어내지 말고 '등락과 직접 관련된 보도는 수집되지 않았다.' 라고 쓴다. "
+             f"그 종목의 뉴스가 자료에 아예 없으면 '{_NO_NEWS_SUMMARY}' 한 문장만 쓴다.\n"
              "블록마다 그 종목의 이야기만 쓴다 — 함께 묶인 다른 종목의 뉴스를 섞지 마라 (블록은 종목별로 따로 "
              "저장돼 그 종목을 보는 이용자에게 간다).\n"
              + (_KR_VIEW + "\n" if is_kr else ""))
     name_rule = ("종목은 위 목록의 종목명(괄호 앞 이름)으로 쓴다. 숫자 종목 코드만 적지 마라.\n" if is_kr else "")
     first = order[0] if order else "티커"
-    listed = "\n".join(f"  {_lbl(t)}" for t in order)
+    def _move(t: str) -> str:
+        chg = rows[t].get("chg_pct")
+        if chg is None:
+            return "등락 확인하지 못함"
+        if intraday_label:
+            return ("작성 시각 장중 상승" if chg > 0 else "작성 시각 장중 하락" if chg < 0 else "작성 시각 장중 보합")
+        return f"{date_str} 종가 전일 대비 {float(chg):+.2f}%"
+
+    listed = "\n".join(f"  {_lbl(t)} — {_move(t)}" for t in order)
     return f"""{head}
 
 === 종목 ===
@@ -2278,7 +2167,8 @@ def _build_why_prompt(rows: dict, news: dict, market: str, session: date, *,
 def _why_system(market: str) -> str:
     return (("당신은 한국 금융 뉴스 편집자입니다. 금액은 원화(조/억)로 씁니다. " if market == "KR" else
              "당신은 금융 뉴스 편집자입니다. ")
-            + "제공된 기사의 사실만 한국어로 요약하고, 평가·권유·전망·원인 단정을 쓰지 않습니다. "
+            + "제공된 기사의 사실과 주가 등락의 배경을 그 보도에 기대어 한국어로 요약하고, 평가·권유·전망은 "
+              "쓰지 않습니다. "
               "지정된 구분 줄 형식을 정확히 따르고, 종목마다 2~3문장으로 간결하게 씁니다.")
 
 
@@ -2364,8 +2254,8 @@ def _summarize_news(market: str, session: date, rows: dict, news: dict, *, api_k
         p = _build_why_prompt({t: rows[t] for t in subset}, news, market, session, kr_press=kr_press,
                               names=names, intraday_label=intraday_label)
         if feedback:
-            p += (f"\n\n직전 답이 표현 규칙을 어겼다 — {feedback}. 그런 표현 없이, 기사에 적힌 사실만 "
-                  "다시 써라.")
+            p += (f"\n\n직전 답이 표현 규칙을 어겼다 — {feedback}. 그런 표현(평가·권유·전망) 없이, 기사에 적힌 "
+                  "사실과 보도에 기댄 등락 배경만 다시 써라.")
         return p
 
     text = _call_brief_model(api_key, _prompt(ask), system=system,
@@ -2373,7 +2263,11 @@ def _summarize_news(market: str, session: date, rows: dict, news: dict, *, api_k
     got = _split_why_blocks(text, ask)
     catalog = _news_catalog(sub, ask_rows) + _web_catalog(_WEB_SOURCES.get())
     cat_of = {t: catalog for t in got}
-    bad = {t: check_objective_tone(s) for t, s in got.items()}
+    for t, s in got.items():
+        if s.strip().rstrip(".").startswith(_NO_NEWS_SUMMARY.rstrip(".")) and len(s) < len(_NO_NEWS_SUMMARY) + 12:
+            got[t] = _NO_NEWS_SUMMARY            # 표식·마침표가 달라도 '뉴스 없음' 으로 묶이게 (`_why_section`)
+    # 섹션 2 규칙 — 보도에 기댄 등락 설명(원인)은 두고 평가·권유·전망만 본다 (운영자 결정 2026-12-09).
+    bad = {t: check_objective_tone(s, news_cause=True) for t, s in got.items()}
     bad = {t: h for t, h in bad.items() if h}
     if bad:
         logger.warning("%s: 요약에 평가·권유 표현 %s — 그 종목만 다시 묻는다", what,
@@ -2393,8 +2287,8 @@ def _summarize_news(market: str, session: date, rows: dict, news: dict, *, api_k
             if again.get(t):
                 cat_of[t] = redo_catalog
             s = again.get(t) or got[t]
-            if check_objective_tone(s):
-                s, removed = strip_tone_sentences(s)
+            if check_objective_tone(s, news_cause=True):
+                s, removed = strip_tone_sentences(s, news_cause=True)
                 logger.warning("%s(%s): 다시 물어도 평가·권유 표현이 남아 문장 %d개를 뺐다 — %s",
                                what, t, len(removed), [r[:60] for r in removed[:3]])
             got[t] = s.strip() or "요약 문장이 표현 규칙에 걸려 빠졌습니다 — 아래 기사 목록을 참고하세요."
@@ -2436,6 +2330,7 @@ def _generate_why_blocks(market: str, session: date, rows: dict,
         summaries = _summarize_news(market, session, rows, news, api_key=api_key, kr_press=press,
                                     names=names, what=f"전날 브리핑 종목 블록({market} {session})")
         sub = _before_close(news, tickers)
+        ko = _listed_titles_ko(sub, [t for t in tickers if summaries.get(t)], market)
         out: dict[str, str] = {}
         for t in tickers:
             s = summaries.get(t)
@@ -2445,7 +2340,7 @@ def _generate_why_blocks(market: str, session: date, rows: dict,
             out[t] = (f"### {_move_emoji(r['chg_pct'])} {_stock_label(t, names)} ({float(r['chg_pct']):+.2f}%)\n"
                       + _indicator_line(t, r, (stats or {}).get(t)) + "\n"
                       + f"* **뉴스 요약:** {s}\n"
-                      + _news_list_md(sub.get(t) or []))
+                      + _news_list_md(sub.get(t) or [], ko=ko))
         return out
     finally:
         _WEB_SOURCES.reset(token)
@@ -2511,23 +2406,37 @@ class _BlockGen:
         for k in keys:
             mkt, grp, t = self._plan[k]
             groups.setdefault((mkt, grp), []).append(t)
-        out: dict[str, dict | None] = {}
+        jobs: list[tuple[str, object, list[str]]] = []
         for (mkt, grp), tickers in sorted(groups.items(), key=lambda x: (x[0][0], str(x[0][1]))):
             tickers.sort(key=lambda t: (self._order(t), t))
             for i in range(0, len(tickers), _WHY_BATCH):
-                chunk = tickers[i:i + _WHY_BATCH]
-                self._log(f"종목 뉴스 요약 작성: {', '.join(chunk)}")
-                try:
-                    got = self._make_fn(mkt, grp, chunk) or {}
-                except Exception:
-                    logger.warning("종목 블록(%s %s %s) 생성 실패 — 저장하지 않는다", mkt, grp, chunk,
-                                   exc_info=True)
-                    got = {}
-                for t in chunk:
-                    v = got.get(t)
-                    out[self._key_of[(mkt, grp, t)]] = v
-                    if v:
-                        self.generated.append(t)
+                jobs.append((mkt, grp, tickers[i:i + _WHY_BATCH]))
+
+        def _one(job: tuple[str, object, list[str]]) -> dict:
+            mkt, grp, chunk = job
+            self._log(f"종목 뉴스 요약 작성: {', '.join(chunk)}")
+            try:
+                return self._make_fn(mkt, grp, chunk) or {}
+            except Exception:
+                logger.warning("종목 블록(%s %s %s) 생성 실패 — 저장하지 않는다", mkt, grp, chunk,
+                               exc_info=True)
+                return {}
+
+        # 묶음은 서로 독립이다 (각자 수집·번호표·모델 호출) — 보유가 많아도 대기 상한 안에 끝나게 동시에.
+        if len(jobs) <= 1:
+            results = [_one(j) for j in jobs]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(_WHY_PARALLEL, len(jobs)),
+                                    thread_name_prefix="brief-why") as ex:
+                results = list(ex.map(_one, jobs))
+        out: dict[str, dict | None] = {}
+        for (mkt, grp, chunk), got in zip(jobs, results):
+            for t in chunk:
+                v = got.get(t)
+                out[self._key_of[(mkt, grp, t)]] = v
+                if v:
+                    self.generated.append(t)
         return out
 
 
@@ -2595,35 +2504,55 @@ def _why_blocks(price_data: dict, tickers: list[str], api_key: str,
     return {t: out.get(t) for t in tickers}
 
 
+_NO_NEWS_GROUP = "관련 뉴스 없음"
+
+
+def _is_no_news_block(md: str | None) -> bool:
+    """수집된 뉴스가 하나도 없는 블록 — 요약이 `_NO_NEWS_SUMMARY` 이고 관련 기사도 없다 (블록은 코드가
+    `_generate_why_blocks` 에서 만든 글이라 글자로 판정한다). 기사가 하나라도 있으면 묶지 않는다."""
+    return (bool(md) and f"* **뉴스 요약:** {_NO_NEWS_SUMMARY}" in md
+            and "* **관련 기사:** 수집된 기사 없음" in md)
+
+
+def _no_news_line(labels: list[str]) -> str:
+    return f"* **{_NO_NEWS_GROUP}:** " + " · ".join(labels)
+
+
 def _why_section(tickers: list[str], blocks: dict, price_data: dict) -> str:
-    """섹션 2 본문 — 공용 블록을 순서대로. 못 만든 종목은 그렇다고 적는다(0% 나 빈칸으로 숨기지 않는다)."""
+    """섹션 2 본문 — 공용 블록을 순서대로. 뉴스가 없는 종목은 끝에 '관련 뉴스 없음' 한 줄로 묶는다
+    (운영자 요청 2026-12-09). 못 만든 종목은 그렇다고 적는다(0% 나 빈칸으로 숨기지 않는다)."""
     names: dict = {}
-    kr = [t for t in tickers if _stock_market(t) == "KR" and not blocks.get(t)]
+    kr = [t for t in tickers if _stock_market(t) == "KR" and (not blocks.get(t) or _is_no_news_block(blocks.get(t)))]
     if kr:
         try:
             from backend.services.markets import name_map_for
             names = name_map_for(kr, "KR")
         except Exception:
             logger.warning("섹션 2: 한국 종목명 조회 실패 — 코드로 쓴다", exc_info=True)
-    parts = [_SECTION2_TITLE, _SECTION2_NOTE]
+    parts = [_SECTION2_TITLE]
     if not tickers:
         parts.append("* 등락을 구한 보유 종목이 없습니다.")
+    quiet: list[str] = []
     for t in tickers:
         md = blocks.get(t)
+        chg = float(price_data[t]["chg_pct"])
+        if md and _is_no_news_block(md):
+            quiet.append(f"{names.get(t) or t} {chg:+.2f}%")
+            continue
         if md:
             parts.append(md.strip())
             continue
-        chg = float(price_data[t]["chg_pct"])
         parts.append(f"### {_move_emoji(chg)} {names.get(t) or t} ({chg:+.2f}%)\n* {_WHY_FAILED_NOTE}")
+    if quiet:
+        parts.append(_no_news_line(quiet))
     return "\n\n".join(parts) + "\n\n---\n"
 
 
 def brief_header(price_data: dict, market: str) -> str:
-    """머리말 — 제목 줄(이력 제목이 여기서 세션 날짜를 읽는다, routers/reports `_session_from_text`)과 안내."""
+    """머리말 — 제목 줄뿐 (이력 제목이 여기서 세션 날짜를 읽는다, routers/reports `_session_from_text`).
+    섹션 구성을 설명하던 안내 문단은 지웠다 (운영자 요청 2026-12-09) — 고지·AI 생성물 표기는 끝에 붙는다."""
     tz_label = "한국시간" if market == "KR" else "미국 동부시간"
-    return (f"# 📊 ALPHA TERMINAL DAILY BRIEF ({price_data.get('__date', '기준 세션')} 정산({tz_label}))\n\n"
-            "> 섹션 1 은 보유 종목의 수치를 시스템이 계산한 것이고, 섹션 2·3 은 모든 이용자에게 같은 공용 "
-            "뉴스·일정 정리입니다. 매매를 권유하거나 종목을 평가하지 않습니다.\n\n")
+    return f"# 📊 ALPHA TERMINAL DAILY BRIEF ({price_data.get('__date', '기준 세션')} 정산({tz_label}))\n\n"
 
 
 def generate_daily_report(
@@ -2707,9 +2636,7 @@ def _generate_daily_report(holdings, log, market, on_progress, trade_log) -> tup
     # 섹션 1 — 코드가 지표로 (개인 데이터는 이 함수 안에서만 쓴다, 모델에 넘기지 않는다).
     _progress(20, "포트폴리오 지표 정리 중")
     _log("1/3 포트폴리오 지표 정리 중...")
-    days = {t: price_data[t].get("as_of") or price_data.get("__session") for t in stocks}
-    section1 = snapshot_section(price_data, market, names=names, stats=_ticker_stats(days),
-                                facts=_ticker_facts(days))
+    section1 = snapshot_section(price_data, market, names=names)
 
     # 섹션 2 — 모든 사용자가 같이 쓰는 종목 블록. 실을 종목은 코드가 정하고(`why_it_moved_tickers`),
     # 이미 누가 만든 블록은 그대로, 없는 것만 따로 모델에 묻는다 (개인 정보 없는 호출).

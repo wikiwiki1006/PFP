@@ -7,7 +7,9 @@
 
   · 겹치는 종목의 블록은 두 사용자에게 글자 그대로 같다 (수량이 달라도) — 링크까지.
   · 블록을 만드는 모델 요청에는 아직 없는 종목만 실리고, 다 있으면 블록 요청은 0회다.
-  · 블록 프롬프트·저장된 블록에 수량·손익·평가액·매입가가 없다. 등락률도 프롬프트에 없다.
+  · 블록 프롬프트·저장된 블록에 수량·손익·평가액·매입가가 없다. 종목의 그날 등락률(공개 시세)은 프롬프트에
+    있다 — 섹션 2 는 등락의 배경을 보도에 기대어 설명한다 (운영자 결정 2026-12-09).
+  · 섹션 2 는 등락을 구한 보유 종목 전부, 뉴스가 하나도 없는 종목은 '관련 뉴스 없음' 한 줄로 묶는다.
   · 키는 (종목 자기 시장, 그 시장 확정 세션, 티커) — 미국 16:00 ET · 한국 16:00 KST 경계에서 바뀐다.
   · 데이터 없는 종목은 블록이 없고 섹션 1 에 '데이터 없음' 으로만.
   · 실패는 저장하지 않는다 (짧은 실패 표식만) — 그 브리핑은 재사용 대상이 아니다.
@@ -112,7 +114,8 @@ class _Model:
 
 def _listed(prompt: str) -> list[str]:
     sect = prompt.split("=== 종목 ===", 1)[1].split("=== 관련 뉴스 ===", 1)[0]
-    return [ln for ln in sect.strip("\n").splitlines() if ln.strip()]
+    # 목록 줄은 `  삼성전자(005930.KS) — 2026년 … 전일 대비 +3.50%` — 등락 꼬리는 떼고 종목 표기만
+    return [ln.split(" — ", 1)[0] for ln in sect.strip("\n").splitlines() if ln.strip()]
 
 
 class _User:
@@ -143,7 +146,6 @@ def model(monkeypatch):
                         lambda tickers, m=None: {"005930.KS": "삼성전자"})
     monkeypatch.setattr(dr, "_ticker_stats", lambda days: {t: {"vol_ratio": 1.5, "lo52": 50.0, "hi52": 150.0,
                                                                "pos52": 60} for t in days})
-    monkeypatch.setattr(dr, "_ticker_facts", lambda days: {t: {} for t in days})
     from backend.services import brief_digest
     monkeypatch.setattr(brief_digest, "big_events", lambda market, **kw: {
         "status": "ok", "md": "* **[경제지표] 공용 일정:** 발표 예정이다.", "session": "2026-11-26",
@@ -167,12 +169,13 @@ def _block(report: str, label: str) -> str:
 def test_why_it_moved_rule_is_deterministic():
     def pd_(chgs):
         return {**{t: {"chg_pct": c} for t, c in chgs.items()}, "__missing": {"ZZZ": "없음"}}
-    # 3% 이상 전부 (3개를 넘어도) · |등락| 큰 순
+    # 등락을 구한 보유 종목 전부 (운영자 요청 2026-12-09) · |등락| 큰 순, 같은 크기는 티커 순
     assert dr.why_it_moved_tickers(pd_({"A": 3.0, "B": -7.0, "C": 4.0, "D": -3.5, "E": 0.1})) == \
-        ["B", "C", "D", "A"]
-    # 3% 이상이 적으면 |등락| 큰 순으로 3개까지 — 같은 크기는 티커 순
+        ["B", "C", "D", "A", "E"]
     assert dr.why_it_moved_tickers(pd_({"A": 0.2, "B": -0.2, "C": 5.0, "D": 0.0, "E": -1.0})) == \
-        ["C", "E", "A"]
+        ["C", "E", "A", "B", "D"]
+    thirty = {f"T{i:02d}": (i - 15) / 10 for i in range(30)}
+    assert len(dr.why_it_moved_tickers(pd_(thirty))) == 30, "개수 상한으로 자르지 않는다"
     assert dr.why_it_moved_tickers(pd_({"A": 0.5})) == ["A"]
     assert dr.why_it_moved_tickers({"__missing": {"A": "x"}}) == []
 
@@ -223,13 +226,13 @@ def test_shared_prompt_and_blocks_carry_no_personal_numbers(monkeypatch, model):
     u = _User(monkeypatch, _price_data(rows, pnl={"val": -3885.0, "pct": -4.21}))
     rep, _ = u.run()
     # 수량·매입가·손익(합계·비율)·평가액 — 프롬프트에는 '개인 정보를 쓰지 마라' 는 규칙 문장이 있어
-    # 낱말이 아니라 값으로 본다. 등락률도 프롬프트에 없다 (요약이 등락과 뉴스를 원인·결과로 잇지 않게).
+    # 낱말이 아니라 값으로 본다. 종목의 그날 등락률은 공개 시세라 싣는다 (보도에 기댄 등락 설명, 2026-12-09).
     personal = ["777", "333", "123.45", "187.65", "3,885", "4.21", "85,470", "66,600", "P&L"]
     assert len(model.prompts) == 1
     for p in model.prompts:
         leaked = [s for s in personal if s in p]
         assert not leaked, f"공용 블록 프롬프트에 개인 정보: {leaked}"
-        assert "-5.00" not in p and "+1.40" not in p
+        assert "전일 대비 -5.00%" in p and "전일 대비 +1.40%" in p
     for k in (dr.why_block_key("NVDA", date(2026, 11, 25)), dr.why_block_key("AAPL", date(2026, 11, 25))):
         found, v = sc.peek(k, mem_ttl=dr._WHY_TTL)
         assert found and v["md"]
@@ -279,13 +282,13 @@ def test_block_session_flips_at_the_settle_time(monkeypatch, market, holdings, c
         out = dr._fetch_price_data(holdings, market, now=datetime.fromisoformat(now))
         sess = dr._why_session(t, out[t], out, market)
         keys.append(dr.why_block_key(t, sess))
-    assert keys == [f"brief_why:v2:{market}:2026-09-17:{t}", f"brief_why:v2:{market}:2026-09-18:{t}"]
+    assert keys == [f"brief_why:v3:{market}:2026-09-17:{t}", f"brief_why:v3:{market}:2026-09-18:{t}"]
 
 
 def test_block_market_is_the_tickers_own_market_not_the_brief_market(monkeypatch, model):
     """미국 브리핑에 들어 있는 한국 종목은 한국 키·한국 세션·KST 로 만들고, 한국 브리핑 사용자가 그대로 쓴다."""
-    assert dr.why_block_key("005930.KS", date(2026, 11, 25)).startswith("brief_why:v2:KR:2026-11-25:")
-    assert dr.why_block_key("AAPL", date(2026, 11, 25)).startswith("brief_why:v2:US:")
+    assert dr.why_block_key("005930.KS", date(2026, 11, 25)).startswith("brief_why:v3:KR:2026-11-25:")
+    assert dr.why_block_key("AAPL", date(2026, 11, 25)).startswith("brief_why:v3:US:")
     us_user = _User(monkeypatch, _price_data({"AAPL": _row("AAPL", 1, 1.0),
                                               "005930.KS": _row("005930.KS", 1, 1.0)}))
     rep_us, _ = us_user.run("US")
@@ -308,7 +311,7 @@ def test_missing_data_ticker_has_no_block_and_says_no_data(monkeypatch, model):
     rep, _ = u.run()
     assert all("ZZZQ" not in p for p in model.prompts)
     assert "ZZZQ" not in _section2(rep)
-    assert "* **데이터 없음:** ZZZQ — 2026-11-25 종가 없음" in rep.split("## 2.", 1)[0]
+    assert "* **전일 손익:** 확인하지 못함 (시세 없음: ZZZQ)" in rep.split("## 2.", 1)[0]
     assert not [k for k in md._cache if "ZZZQ" in str(k)]
 
 
@@ -337,11 +340,16 @@ def test_malformed_model_output_is_not_stored(monkeypatch, model):
 
 
 def test_ticker_without_any_news_skips_the_model(monkeypatch, model):
-    """뉴스(헤드라인·웹 수집)가 하나도 없는 종목은 모델을 부르지 않고 '수집된 관련 뉴스가 없습니다.'"""
-    rep, out = _User(monkeypatch, _price_data({"NVDA": _row("NVDA", 1, 1.0)}), news={}).run()
-    assert model.prompts == [] and "__why_failed" not in out
-    assert "* **뉴스 요약:** 수집된 관련 뉴스가 없습니다." in _block(rep, "NVDA")
-    assert "* **관련 기사:** 수집된 기사 없음" in _block(rep, "NVDA")
+    """뉴스(헤드라인·웹 수집)가 하나도 없는 종목은 모델을 부르지 않고, 섹션 2 끝의 '관련 뉴스 없음' 한 줄로
+    묶인다 (운영자 요청 2026-12-09). 저장된 블록은 그대로 '수집된 관련 뉴스가 없습니다.' 다."""
+    rep, out = _User(monkeypatch, _price_data({"NVDA": _row("NVDA", 1, 1.0), "AAPL": _row("AAPL", 1, 1.0)}),
+                     news={"AAPL": _NEWS["AAPL"]}).run()
+    assert len(model.prompts) == 1 and model.tickers_asked(0) == ["AAPL"] and "__why_failed" not in out
+    s2 = _section2(rep)
+    assert "### 📉 NVDA" not in s2 and "* **관련 뉴스 없음:** NVDA -5.00%" in s2
+    assert "### 🚀 AAPL (+1.40%)" in s2
+    _found, v = sc.peek(dr.why_block_key("NVDA", date(2026, 11, 25)), mem_ttl=dr._WHY_TTL)
+    assert "* **뉴스 요약:** 수집된 관련 뉴스가 없습니다." in v["md"] and dr._is_no_news_block(v["md"])
 
 
 # ── 조립 ─────────────────────────────────────────────────────────────────────

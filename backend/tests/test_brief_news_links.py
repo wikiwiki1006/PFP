@@ -216,7 +216,6 @@ def brief_env(monkeypatch):
     monkeypatch.setattr(dr, "_collect_news", lambda pd_, market="US": {t: v for t, v in _NEWS.items() if t in pd_})
     monkeypatch.setattr(dr, "_collect_us_news", lambda t, s=None, **kw: "")
     monkeypatch.setattr(dr, "_ticker_stats", lambda days: {})
-    monkeypatch.setattr(dr, "_ticker_facts", lambda days: {})
     from backend.services import brief_digest
     monkeypatch.setattr(brief_digest, "big_events", lambda market, **kw: {
         "status": "ok", "md": "* **[경제지표] 일정:** 발표 예정이다.", "session": "2026-11-26",

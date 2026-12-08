@@ -309,14 +309,12 @@ def test_corpus_covers_every_known_builder():
 # 아니라 경로의 흔적(섹션 머리 · 지수 이름과 값이 한 줄에)만 본다 — 문장 다듬기는
 # 막지 않는다.
 _PATH_MARKS = {
-    "daily_report.snapshot_section(변동성)[KR]": [r"\bVKOSPI\b[^\n]*43\.02"],
     "daily_report._build_why_prompt(뉴스)[KR]": [r"\[국내 매체 수집\]"],
     "daily_report._build_why_prompt(국내매체-빈수집)[KR]": [r"\[국내 매체 수집\][^\n]*없음"],
     "daily_report._build_why_prompt(뉴스)[US]": [r"\[웹 뉴스 수집\]"],
-    "daily_report.snapshot_section(결손·섹터없음)[KR]":
-        [r"데이터 없음:\*\* 000660\.KS — \S", r"합산 불가", r"섹터 정보 없음"],
-    "daily_report.snapshot_section(결손·섹터없음)[US]":
-        [r"데이터 없음:\*\* MSFT — \S", r"합산 불가", r"섹터 정보 없음"],
+    # 섹션 1 은 핵심 수치만 (2026-12-09) — 결손은 합계 줄의 '확인하지 못함 (시세 없음: …)' 로 지난다
+    "daily_report.snapshot_section(결손·섹터없음)[KR]": [r"확인하지 못함 \(시세 없음: 000660\.KS\)"],
+    "daily_report.snapshot_section(결손·섹터없음)[US]": [r"확인하지 못함 \(시세 없음: MSFT\)"],
 }
 
 

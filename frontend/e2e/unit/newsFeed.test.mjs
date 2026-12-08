@@ -10,6 +10,7 @@ import test, { describe } from 'node:test'
 import {
   NEWS_KINDS, defaultNewsKind, isNewsKind, filterStockNews, validTickerFilter,
   stockEmptyMessage, stockFailNote, macroFailNote, newsTimeLabel, splitDemoNews, newsRowKey,
+  hasTranslatedTitles, originalTitleTip,
 } from '../../src/lib/newsFeed.ts'
 import { resolveExtensionlessTs } from '../lib/resolveTs.mjs'
 
@@ -123,5 +124,20 @@ describe('뉴스 줄 key (점검 2026-12-04 — 비로그인 예시에서 React 
     assert.match(newsRowKey(a, 0), /https:\/\/n\/1/)
     assert.equal(newsRowKey({ url: '#', headline: '제목' }, 2), '2:제목')
     assert.equal(newsRowKey({ url: null, headline: null }, 3), '3:')
+  })
+})
+
+describe('미국 제목 번역 표지 (2026-12-09 — services/headline_ko)', () => {
+  test('옮긴 제목이 하나라도 있으면 표지, 없거나 원문과 같으면 없음', () => {
+    assert.equal(hasTranslatedTitles([{ headline: '애플 실적', title_original: 'Apple earnings' }]), true)
+    assert.equal(hasTranslatedTitles([{ headline: 'Apple', title_original: null }]), false)
+    assert.equal(hasTranslatedTitles([{ headline: '삼성전자 상승' }]), false)          // 한국 응답 — 필드 없음
+    assert.equal(hasTranslatedTitles([{ headline: 'X', title_original: 'X' }]), false)
+    assert.equal(hasTranslatedTitles([]), false)
+    assert.equal(hasTranslatedTitles(undefined), false)
+  })
+  test('툴팁은 원문', () => {
+    assert.equal(originalTitleTip({ headline: '애플 실적', title_original: 'Apple earnings' }), '원문: Apple earnings')
+    assert.equal(originalTitleTip({ headline: 'Apple', title_original: null }), undefined)
   })
 })

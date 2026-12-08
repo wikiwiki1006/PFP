@@ -271,6 +271,21 @@ def _no_fmp_key_by_default(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_title_translation_by_default(monkeypatch):
+    """미국 기사 제목 번역(`services/headline_ko`)을 끈 채로 테스트한다.
+
+    뉴스 탭·브리핑의 미국 경로는 제목을 Anthropic 으로 옮기려 한다. backend/.env 에 실제
+    ANTHROPIC_API_KEY 가 있으면 배경 스레드가 모델을 부르려다 네트워크 가드에 막히고, 응답은
+    그 일을 최대 1.5초 기다린다. 번역 경로를 재는 테스트(test_headline_ko.py)는 `_ai_on` 과
+    `_call_model` 을 직접 바꾼다."""
+    from backend.services import headline_ko
+    monkeypatch.setattr(headline_ko, "_ai_on", lambda: False)
+    headline_ko.reset_state()
+    yield
+    headline_ko.reset_state()
+
+
+@pytest.fixture(autouse=True)
 def _no_naver_search_key_by_default(monkeypatch):
     """네이버 뉴스 검색 키를 지운 채로 테스트한다 — 한국 뉴스가 야후 경로로 돈다.
 

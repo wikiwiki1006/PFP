@@ -383,19 +383,19 @@ def test_missing_live_price_is_no_data_not_zero(monkeypatch):
     assert "MSFT" not in pd_ and pd_["__missing"] == {"MSFT": "실시간 시세를 받지 못함"}
     assert "__pnl" not in pd_                      # 합계를 싣지 않는다
     # 섹션 1 은 코드가 지표로 쓴다 (2026-12-08)
-    s1 = dr.snapshot_section(pd_, "US", facts={}, intraday=True)
-    assert "* **데이터 없음:** MSFT — 실시간 시세를 받지 못함" in s1
-    assert "MSFT +" not in s1 and "MSFT -" not in s1 and "합산 불가" in s1
-    # 실시간이 아닌 지표(VIX)는 기준일과 함께
-    assert "VIX: 16.0 (+6.67%, 2026-12-04 기준)" in s1
+    s1 = dr.snapshot_section(pd_, "US", intraday=True)
+    # 섹션 1 은 핵심 수치만 (2026-12-09) — 모르는 합계는 '확인하지 못함' 한 줄 + 시세 없는 종목 이름
+    assert "* **오늘 손익(장중):** 확인하지 못함 (시세 없음: MSFT)" in s1
+    assert "MSFT +" not in s1 and "MSFT -" not in s1
+    assert "VIX" not in s1                         # 시장 지표 줄은 뺐다
 
 
 def test_bench_without_live_is_not_compared(monkeypatch):
     _price_env(monkeypatch, {"AAPL": 220.5, "MSFT": 405.0})
     pd_ = ir._fetch_intraday_price_data(HOLD2, TRADES2[:2], "US", US_OPEN)
-    s1 = dr.snapshot_section(pd_, "US", facts={}, intraday=True)
-    assert "* **기준 지수:** S&P 500(SPY) 실시간 시세 없음" in s1 and "비교하지 않음" in s1
-    assert "기준 지수 대비" not in s1
+    s1 = dr.snapshot_section(pd_, "US", intraday=True)
+    assert "* **기준 지수 대비:** — (S&P 500(SPY) 실시간 시세 없음)" in s1
+    assert "%p (포트폴리오" not in s1              # 전 세션 지수 값과 비교하지 않는다
 
 
 # ── 뉴스 창 ─────────────────────────────────────────────────────────────────────
@@ -435,7 +435,6 @@ def test_generate_wraps_header_and_disclaimer(monkeypatch):
     monkeypatch.setattr(ir, "_collect_intraday_news", lambda p, m, now=None: {"AAPL": [
         {"title": "Apple rallies", "publisher": "CNBC", "time": "12/07 09:45 ET",
          "link": "https://www.cnbc.com/aapl", "_after_close": False}]})
-    monkeypatch.setattr(dr, "_ticker_facts", lambda days: {})
     notes = []
     monkeypatch.setattr(dr, "_collect_us_news",
                         lambda t, s=None, session_note=None: notes.append(session_note) or "")
@@ -452,7 +451,9 @@ def test_generate_wraps_header_and_disclaimer(monkeypatch):
     report, out = ir.generate_intraday_report(HOLD, lambda m: None, "US", trade_log=TRADES, now=US_OPEN)
     _clear_brief_memory()
     assert report.startswith("# ⏱ ALPHA TERMINAL INTRADAY BRIEF (2026년 12월 07일 (월) 10:32 ET 기준)")
-    assert "장중 값입니다." in report and "(한국 시각 12월 08일 00:32)" in report and "16:00 ET" in report
+    # 머리말은 기준 시각 한 줄뿐 — 섹션 구성을 설명하던 안내 문단은 지웠다 (2026-12-09)
+    assert "> 장중 값 · 기준 2026년 12월 07일 (월) 10:32 ET (한국 시각 12월 08일 00:32)\n" in report
+    assert "공용 정리" not in report and "모든 이용자에게" not in report and "권유하거나" not in report
     assert "## 1. 포트폴리오 장중 현황 (Intraday Snapshot)" in report
     assert "* **오늘 손익(장중):** " in report.split("## 2.", 1)[0]
     s2 = report.split("## 2.", 1)[1].split("## 3.", 1)[0]
@@ -463,8 +464,9 @@ def test_generate_wraps_header_and_disclaimer(monkeypatch):
     assert report.rstrip().endswith(AI_LABEL_BRIEF)
     assert len(prompts) == 1
     assert "정규장 진행 중" in prompts[0] and "장 마감 뒤 보도" not in prompts[0]
-    # 공용 프롬프트에는 개인 수치가 없다 (수량·평가액·손익), 등락률도 없다
+    # 공용 프롬프트에는 개인 수치가 없다 (수량·평가액·손익). 장중 등락은 방향만 (숫자는 30분 공용 글에서 낡는다)
     assert not [x for x in ("2205", "105.0", "10.0", "+5.00", "220.5") if x in prompts[0]]
+    assert "  AAPL — 작성 시각 장중 상승" in prompts[0]
     assert notes and "IN PROGRESS" in notes[0]
     assert hot_calls and "__shared_failed" not in out and "__why_failed" not in out
 
@@ -508,7 +510,9 @@ def test_model_call_uses_intraday_prompt_and_mover_query(monkeypatch):
     assert "IN PROGRESS" in queries[0] and "2026년 12월 07일 (월) 10:32 ET" in queries[0]
     prompt = calls[0]["messages"][0]["content"]
     assert "정규장 진행 중" in prompt and "웹 수집 요약" in prompt and "+5.00" not in prompt
-    assert "평가·권유·전망·원인 단정을 쓰지 않습니다" in calls[0]["system"]
+    # 등락 배경은 보도에 기대어 설명하고 (2026-12-09), 평가·권유·전망은 쓰지 않는다
+    assert "등락의 배경을 그 보도에 기대어" in calls[0]["system"]
+    assert "평가·권유·전망은 쓰지 않습니다" in calls[0]["system"]
     assert "tools" not in calls[0]
 
 
