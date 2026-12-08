@@ -188,9 +188,11 @@ def test_a_ticker_without_a_close_on_the_session_is_named_not_copied(brief):
     assert set(out["__missing"]) == {"000660.KS"} and out["__missing"]["000660.KS"].strip()
     assert out["005930.KS"]["chg_pct"] == _chg(frame, "005930.KS", "2026-09-17", "2026-09-16")
 
-    s1 = dr.snapshot_section(out, "KR", stats={}, facts={})
-    assert f"* **데이터 없음:** 000660.KS — {out['__missing']['000660.KS']}" in s1
-    assert "합산 불가" in s1, "the totals still summed the tickers that do have a change"
+    s1 = dr.snapshot_section(out, "KR")
+    # 섹션 1 은 핵심 수치만 (2026-12-09) — 모르는 합계는 '확인하지 못함' + 시세 없는 종목 이름 한 번
+    assert "* **전일 손익:** 확인하지 못함 (시세 없음: 000660.KS)" in s1, \
+        "the totals still summed the tickers that do have a change"
+    assert "* **기여:** 확인하지 못함" in s1
     assert "000660.KS +0.00%" not in s1, "a ticker without data was shown as flat"
 
 
@@ -200,8 +202,9 @@ def test_a_holding_without_a_sector_says_so(brief):
                          krx_until=date(2026, 9, 17))
 
     assert out["005930.KS"]["sector"] is None
-    s1 = dr.snapshot_section(out, "KR", stats={}, facts={})
-    assert "섹터 정보 없음 100.0%" in s1 and "None" not in s1
+    s1 = dr.snapshot_section(out, "KR")
+    # 섹터 비중 줄은 섹션 1 에서 뺐다 (2026-12-09) — 섹터가 없어도 'None' 이 새어 나가지 않는다
+    assert "None" not in s1 and "섹터" not in s1
 
 
 def test_no_brief_is_generated_when_no_holding_has_a_change(monkeypatch):

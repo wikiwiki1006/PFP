@@ -246,7 +246,8 @@ def intraday_fingerprint(trade_log: list, market: str, today: date) -> str:
 
 
 def _header(market: str, at: datetime) -> str:
-    """시스템이 붙이는 머리말 — 기준 시각(분)과 '장중 값' 안내. 모델에게 맡기지 않는다."""
+    """시스템이 붙이는 머리말 — 제목과 기준 시각(분) 한 줄. 모델에게 맡기지 않는다.
+    섹션 구성을 설명하던 안내 문단은 지웠다 (운영자 요청 2026-12-09)."""
     from backend.services.market_calendar import KST
     at = at.astimezone(_tz(market))
     label = as_of_label(market, at)
@@ -254,11 +255,7 @@ def _header(market: str, at: datetime) -> str:
     if market != "KR":
         k = at.astimezone(KST)
         extra = f" (한국 시각 {k.month:02d}월 {k.day:02d}일 {k:%H:%M})"
-    close = regular_close_at(market, at.date()).strftime("%H:%M")
-    return (f"# ⏱ ALPHA TERMINAL INTRADAY BRIEF ({label} 기준)\n\n"
-            f"> **장중 값입니다.** 기준 시각 {label}{extra}. 정규장 마감({close} {_tz_label(market)})까지 "
-            "등락·손익이 바뀔 수 있습니다. 섹션 1 은 보유 종목의 수치를 시스템이 계산한 것이고, 섹션 2·3 은 "
-            "모든 이용자에게 같은 공용 뉴스 정리입니다. 매매를 권유하거나 종목을 평가하지 않습니다.\n\n")
+    return f"# ⏱ ALPHA TERMINAL INTRADAY BRIEF ({label} 기준)\n\n> 장중 값 · 기준 {label}{extra}\n\n"
 
 
 # ── 시세 ─────────────────────────────────────────────────────────────────────
@@ -486,10 +483,12 @@ def _web_session_note(price_data: dict, market: str) -> str:
 # 예전에는 사용자마다 모델이 보유 스냅샷(손익 포함)을 받아 '장중 등락 원인' 과 '남은 장 체크포인트'(검토해
 # 볼 만한 점)를 썼다 — 개인 사정을 반영한 조언으로 읽힐 수 있다. 이제 종목 부분은 **뉴스 요약만**이고,
 # 같은 종목·같은 시간 구간(`INTRA_NEWS_BUCKET_MIN`)이면 모든 이용자에게 같은 글이다. 프롬프트·키·저장값에
-# 개인 정보가 없다 (등락률도 넣지 않는다 — 장중 값은 그 사용자 화면의 지표 줄이 코드로 붙인다).
+# 개인 정보가 없다. 2026-12-09 부터 요약은 등락의 배경을 보도에 기대어 설명한다 — 프롬프트에는 작성 시각의
+# 방향(상승·하락·보합)만 싣고 숫자는 싣지 않는다(30분 공용 글이라 낡는다). 방향이 바뀌면 다른 글이어야 하므로
+# 방향을 키에 넣는다 (`intra_news_key(…, chg)`).
 
 INTRA_NEWS_PREFIX = "brief_intra_news"   # shared_cache.SHARED_PREFIXES 에 등록 (만료 행 정리)
-INTRA_NEWS_FORMAT = "v1"
+INTRA_NEWS_FORMAT = "v2"               # v2 = 보도에 기댄 등락 설명 · 키에 방향 (2026-12-09)
 INTRA_NEWS_BUCKET_MIN = 30
 INTRA_NEWS_TTL = 3 * 3600                # 키에 구간이 있다 — 수명은 정리용
 INTRA_NEWS_NEG_TTL = 120
@@ -503,10 +502,16 @@ def news_bucket(ticker: str, now: datetime | None = None) -> str:
     return f"{n.date().isoformat()}T{m // 60:02d}:{m % 60:02d}"
 
 
-def intra_news_key(ticker: str, bucket: str) -> str:
-    """`brief_intra_news:v1:{종목 시장}:{구간}:{티커}` — 사용자·보유는 들어가지 않는다 (§2.2)."""
+def _direction(chg) -> str:
+    return "up" if chg > 0 else "down" if chg < 0 else "flat"
+
+
+def intra_news_key(ticker: str, bucket: str, chg: float | None = None) -> str:
+    """`brief_intra_news:v2:{종목 시장}:{구간}:{티커}[:{up|down|flat}]` — 사용자·보유는 들어가지 않는다 (§2.2).
+    `chg` 를 주면 그 방향을 붙인다 — 같은 구간에 상승에서 하락으로 바뀌면 '올랐다' 는 글을 다시 쓰지 않게."""
     t = str(ticker).upper().strip()
-    return f"{INTRA_NEWS_PREFIX}:{INTRA_NEWS_FORMAT}:{dr._stock_market(t)}:{bucket}:{t}"
+    key = f"{INTRA_NEWS_PREFIX}:{INTRA_NEWS_FORMAT}:{dr._stock_market(t)}:{bucket}:{t}"
+    return key if chg is None else f"{key}:{_direction(float(chg))}"
 
 
 def _decode_intra(d):
@@ -554,7 +559,7 @@ def _intra_blocks(price_data: dict, tickers: list[str], api_key: str, log, now: 
     plan: dict = {}
     for t in tickers:
         b = news_bucket(t, now)
-        plan[intra_news_key(t, b)] = (dr._stock_market(t), b, t)
+        plan[intra_news_key(t, b, price_data[t]["chg_pct"])] = (dr._stock_market(t), b, t)
     if not plan:
         return {}
     # 공용 프롬프트에 넘기는 칸 — 시세 일부(정렬·뉴스 창용)와 전일 세션. 수량·손익은 없다.
@@ -575,21 +580,27 @@ def _intra_blocks(price_data: dict, tickers: list[str], api_key: str, log, now: 
 
 def _intra_section(tickers: list[str], blocks: dict, price_data: dict, names: dict, at: datetime,
                    market: str) -> str:
-    parts = [_SECTION2_TITLE,
-             f"> 뉴스 요약은 모든 이용자에게 같은 공용 정리입니다 ({INTRA_NEWS_BUCKET_MIN}분마다 새로). "
-             "주가 등락의 원인을 단정하지 않습니다."]
+    """섹션 2 — 종목별 공용 요약. 수집된 뉴스가 없는 종목은 끝에 '관련 뉴스 없음' 한 줄로 묶는다
+    (운영자 요청 2026-12-09, 전날 브리핑 `_why_section` 과 같다)."""
+    parts = [_SECTION2_TITLE]
     if not tickers:
         parts.append("* 시세를 구한 보유 종목이 없습니다.")
+    quiet: list[str] = []
     for t in tickers:
         r = price_data[t]
         chg = float(r["chg_pct"])
+        b = blocks.get(t)
+        if b and b.get("summary") == dr._NO_NEWS_SUMMARY and "수집된 기사 없음" in (b.get("news_md") or ""):
+            quiet.append(f"{dr._stock_label(t, names)} {chg:+.2f}%")
+            continue
         head = (f"### {dr._move_emoji(chg)} {dr._stock_label(t, names)} ({chg:+.2f}% 장중)\n"
                 + dr._indicator_line(t, r, None, intraday=True))
-        b = blocks.get(t)
         if b:
             parts.append(f"{head}\n* **뉴스 요약:** {b['summary']}\n{b.get('news_md') or ''}".rstrip())
         else:
             parts.append(f"{head}\n* {dr._WHY_FAILED_NOTE}")
+    if quiet:
+        parts.append(dr._no_news_line(quiet))
     return "\n\n".join(parts) + "\n\n---\n"
 
 
@@ -654,9 +665,7 @@ def _generate(holdings, log, market, on_progress, trade_log, now) -> tuple[str, 
 
     _progress(20, "포트폴리오 지표 정리 중")
     _log("1/3 포트폴리오 지표 정리 중...")
-    today = at.date()
-    facts = dr._ticker_facts({t: today for t in stocks if not price_data[t].get("sold_in_session")})
-    section1 = dr.snapshot_section(price_data, market, names=names, facts=facts, intraday=True)
+    section1 = dr.snapshot_section(price_data, market, names=names, intraday=True)
 
     why = dr.why_it_moved_tickers(price_data)
     _progress(35, "종목 뉴스 요약 중")

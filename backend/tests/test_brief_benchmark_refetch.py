@@ -92,7 +92,7 @@ def test_a_benchmark_missing_from_the_first_frame_is_fetched_and_used(monkeypatc
     assert out["__missing"] == {}
 
     # 섹션 1 은 코드가 쓴다 (2026-12-08) — 다시 받은 벤치마크로 비교하고, 지표 줄에 '데이터 없음' 이 없다.
-    s1 = dr.snapshot_section(out, "US", stats={"AAPL": {"vol_ratio": 1.0}}, facts={})
+    s1 = dr.snapshot_section(out, "US")
     assert f"S&P 500(SPY) {_chg(722.29, 689.81):+.2f}%" in s1
     assert "S&P 500(SPY) 데이터 없음" not in s1, "the brief still says the benchmark is missing"
     assert "데이터 없음" not in s1, "the snapshot still reports a missing benchmark/indicator"
@@ -130,8 +130,8 @@ def test_still_missing_after_the_refetch_stays_missing_not_flat(monkeypatch):
 
     assert seams.refresh_calls == [["SPY", "^TNX"]], "tried exactly once"
     assert "__SPY" not in out and "__TNX" not in out
-    s1 = dr.snapshot_section(out, "US", stats={}, facts={})
-    assert "* **기준 지수:** S&P 500(SPY) 데이터 없음 — 비교하지 않음" in s1
+    s1 = dr.snapshot_section(out, "US")
+    assert "* **기준 지수 대비:** — (S&P 500(SPY) 시세 확인하지 못함)" in s1
 
 
 def test_a_failed_refetch_does_not_fail_the_brief_and_is_logged(monkeypatch, caplog):

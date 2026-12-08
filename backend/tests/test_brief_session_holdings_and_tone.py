@@ -87,7 +87,7 @@ def test_us_brief_uses_the_holdings_at_the_session_close(monkeypatch):
     assert pd_["__pnl"]["pct"] == pytest.approx(US_PCT, abs=1e-3)
 
     # 섹션 1 은 코드가 지표로 쓴다 (2026-12-08)
-    s1 = dr.snapshot_section(pd_, "US", stats={}, facts={})
+    s1 = dr.snapshot_section(pd_, "US")
     assert f"* **전일 손익:** +${US_CHG:,.2f} ({US_PCT:+.2f}%)" in s1
     assert "현금" not in s1, "현금 줄이 남았다 — 현금 개념이 없다"
     assert "NVDA" not in s1
@@ -139,8 +139,12 @@ def test_kr_trades_inside_the_session_count_at_execution_prices(monkeypatch):
     pd_ = dr._fetch_price_data(now_h, "KR", now=KR_NOW, trade_log=log)
     assert pd_[HY]["sold_in_session"] is True and pd_[HY]["pos_val"] == 0
     assert pd_[HY]["day_pnl"] == pytest.approx(3 * (1_100_000 - 1_033_000))
-    s1 = dr.snapshot_section(pd_, "KR", stats={}, facts={})
-    assert f"* **세션 중 매매:** {HY}(전량 매도) — 손익은 체결가 기준" in s1
+    s1 = dr.snapshot_section(pd_, "KR")
+    # 섹션 1 은 핵심 수치만 (2026-12-09) — 매매 표시 줄은 없고, 판 종목의 체결가 손익은 기여에 든다.
+    # 판 종목은 '최고 상승·최대 하락' 에는 넣지 않는다 (지금 보유가 아니다).
+    assert "세션 중 매매" not in s1
+    assert f"**기여 상위:** {HY} +" in s1
+    assert not any(HY in ln for ln in s1.splitlines() if ln.startswith("* **최고 상승:**"))
 
 
 # ── 프롬프트: 날짜 · 출처 · 표현 규칙 ─────────────────────────────────────────────
@@ -169,9 +173,10 @@ def test_prompt_requires_concrete_outlets(monkeypatch):
 
 
 def test_prompt_carries_the_objective_tone_rule_not_review_suggestions(monkeypatch):
-    """브리핑은 '점검해 볼 거리' 도 쓰지 않는다 — 평가·권유·전망 없이 사실 요약 (운영자 결정 2026-12-08)."""
+    """브리핑은 '점검해 볼 거리' 도 쓰지 않는다 — 평가·권유·전망 없이 사실 요약 (운영자 결정 2026-12-08).
+    섹션 2 는 보도에 기댄 등락 설명을 허용하는 규칙(`NEWS_CAUSE_TONE_RULE`)을 싣는다 (2026-12-09)."""
     p = _us_prompt(monkeypatch)
-    assert dr.OBJECTIVE_TONE_RULE in p
+    assert dr.NEWS_CAUSE_TONE_RULE in p and dr.OBJECTIVE_TONE_RULE not in p
     assert dr.REVIEW_TONE_RULE not in p
     assert "좋은 예:" not in p and "검토해 볼 만합니다" not in p
     assert "[검토해 볼 만한 점]" not in p and "기회 포착" not in p
@@ -245,7 +250,6 @@ def test_generation_pass_regenerates_then_drops_advice_sentences(monkeypatch, ca
          "link": "https://www.cnbc.com/a"}]})
     monkeypatch.setattr(dr, "_collect_us_news", lambda t, s=None, **kw: "")
     monkeypatch.setattr(dr, "_ticker_stats", lambda days: {})
-    monkeypatch.setattr(dr, "_ticker_facts", lambda days: {})
     monkeypatch.setattr(brief_digest, "big_events", lambda market, **kw: {"status": "ok", "md": "* x [W1]",
                                                                          "session": "2026-11-30"})
     calls: list[str] = []

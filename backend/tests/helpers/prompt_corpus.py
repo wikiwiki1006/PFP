@@ -131,8 +131,8 @@ def _daily_prompts_with_gaps(daily_report, kr_prices: dict, us_prices: dict) -> 
     """기준일 등락을 못 구한 종목(`__missing`)과 섹터가 없는 종목 — e0545d3, 리포트 품질 요청.
 
     `_fetch_price_data` 가 기준일 종가가 없는 보유 종목을 `__missing` 에 사유와 함께 남기고, 섹션 1 은
-    "데이터 없음: {종목} — {사유}" 와 합계 "합산 불가" 를 적는다. 섹터가 NULL 이면 "섹터 정보 없음".
-    사유 문자열은 `_fetch_price_data` 가 만드는 모양 그대로다.
+    합계를 "확인하지 못함 (시세 없음: {종목})" 으로 적는다 (2026-12-09 — 섹터 비중·'데이터 없음' 목록 줄은
+    섹션 1 에서 뺐다). 사유 문자열은 `_fetch_price_data` 가 만드는 모양 그대로다.
     """
     kr_gap = {**kr_prices,
               "005930.KS": {**kr_prices["005930.KS"], "sector": None},
@@ -152,15 +152,11 @@ def _daily_prompts_with_news(daily_report, kr_prices: dict, us_prices: dict, kr_
                              us_rows: dict) -> list[Prompt]:
     """위 기본 항목이 못 지나는 경로 — 리포트 품질 역할의 요청.
 
-    기본 항목은 뉴스가 비고(`"수집된 뉴스 없음"`) 한국 변동성이 없다 (`"VKOSPI: 데이터 없음"`). 그래서
-    **값이 있는 VKOSPI 줄**(섹션 1)과 뉴스 섹션의 머리(`[국내 매체 수집]` · 그 수집이 비었다는 줄)를 따로 담는다.
-    뉴스 본문은 규칙에 걸리지 않는 평범한 문장으로 둔다 — 재려는 것은 빌더가 만드는 틀이다.
-
-    `__VOL` 은 `daily_report._volatility_entry` 가 만드는 모양 그대로다.
+    기본 항목은 뉴스가 비었다 (`"수집된 뉴스 없음"`). 그래서 뉴스 섹션의 머리(`[국내 매체 수집]` · 그 수집이
+    비었다는 줄)를 따로 담는다. 뉴스 본문은 규칙에 걸리지 않는 평범한 문장으로 둔다 — 재려는 것은 빌더가
+    만드는 틀이다. (섹션 1 의 VKOSPI 줄 변형은 2026-12-09 에 뺐다 — 섹션 1 에 시장 지표 줄이 없다.)
     """
     from datetime import date
-    vol = {"close": 43.02, "prev": 44.40, "chg_pct": -3.11, "as_of": "2026-09-17"}
-    kr_movers = {**kr_prices, "005930.KS": {**kr_prices["005930.KS"], "chg_pct": 4.1}, "__VOL": vol}
     kr_news = {"005930.KS": [{"title": "삼성전자, HBM 공급 확대", "publisher": "한국경제",
                               "time": "2026-09-17 08:10"}]}
     us_news = {"AAPL": [{"title": "Apple trims iPhone orders", "publisher": "Reuters",
@@ -168,7 +164,6 @@ def _daily_prompts_with_news(daily_report, kr_prices: dict, us_prices: dict, kr_
     kr_press = ("- 삼성전자: 3분기 영업이익 10조원 안팎 (매일경제, 09-17)\n"
                 "- 코스피: 외국인 순매도 5,000억원 (연합인포맥스, 09-17)")
     return [
-        Prompt("daily_report.snapshot_section(변동성)", "KR", daily_report.snapshot_section(kr_movers, "KR")),
         Prompt("daily_report._build_why_prompt(뉴스)", "KR",
                daily_report._build_why_prompt(kr_rows, kr_news, "KR", date(2026, 9, 17), kr_press=kr_press)),
         # 다른 뉴스가 **있어야** "받은 것 없음" 줄이 나온다 — 아무 뉴스도 없으면

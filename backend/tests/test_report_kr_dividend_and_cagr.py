@@ -395,19 +395,15 @@ def test_saved_reports_carry_the_data_version():
     assert '"data_version": report_data_version("industry_research")' in src
 
 
-# ── 8. 한국 전날 브리핑의 원/달러 방향 ─────────────────────────────────────────
+# ── 8. 한국 전날 브리핑 섹션 1 에는 시장 지표 줄(원/달러·KOSDAQ)이 없다 ─────────────────────
+# 예전에는 원/달러 방향을 풀어 적는 줄을 검사했다. 운영자 요청 2026-12-09 로 섹션 1 은 손익·지수 대비·
+# 최고 상승/최대 하락·기여만 적고 시장 지표 줄을 뺐다 — 그 줄이 되살아나지 않는지만 본다.
 
-@pytest.mark.parametrize("chg, close, want", [
-    (-0.47, 1345.6, "원/달러(하락 = 원화 강세 · 달러 약세): 1345.6 (-0.47%)"),
-    (0.31, 1352.0, "원/달러(상승 = 원화 약세 · 달러 강세): 1352.0 (+0.31%)"),
-    (0.0, 1350.0, "원/달러: 1350.0 (+0.00%)"),
-])
-def test_kr_brief_spells_out_krw_direction(chg, close, want):
+def test_kr_brief_snapshot_has_no_market_indicator_line():
     from backend.services import daily_report as dr
     prices = {"005930.KS": {"close": 71900, "chg_pct": -1.0, "day_pnl": -1000, "pos_val": 719_000,
                             "sector": "Technology"},
               "__KOSPI": {"close": 2600, "chg_pct": -1.1},
-              "__USDKRW": {"close": close, "chg_pct": chg}}
-    s1 = dr.snapshot_section(prices, "KR", stats={}, facts={})       # 섹션 1 은 코드가 쓴다 (2026-12-08)
-    macro = next(ln for ln in s1.splitlines() if "원/달러" in ln and "KOSDAQ" in ln)
-    assert want in macro, macro
+              "__USDKRW": {"close": 1345.6, "chg_pct": -0.47}}
+    s1 = dr.snapshot_section(prices, "KR")
+    assert "원/달러" not in s1 and "KOSDAQ" not in s1 and "시장 지표" not in s1, s1

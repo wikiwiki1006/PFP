@@ -31,25 +31,25 @@ _NAMES = {"005930.KS": "삼성전자", "000660.KS": "SK하이닉스", "373220.KS
 
 def test_kr_brief_prompt_names_stocks_and_asks_for_names():
     # 섹션 1 (코드) — 종목명으로 적고, 데이터 없는 종목도 이름으로
-    s1 = daily_report.snapshot_section(_KR_PRICES, "KR", names=_NAMES, stats={}, facts={})
+    s1 = daily_report.snapshot_section(_KR_PRICES, "KR", names=_NAMES)
     assert "삼성전자 -7.01%" in s1 and "SK하이닉스 +3.20%" in s1
-    assert "* **데이터 없음:** LG에너지솔루션 — " in s1
-    assert "005930.KS" not in s1
+    assert "(시세 없음: LG에너지솔루션)" in s1
+    assert "005930.KS" not in s1 and "373220.KS" not in s1
     # 섹션 2 공용 요약 프롬프트 — 종목명(코드)을 싣고 종목명으로 쓰게 한다
     rows = {t: daily_report._public_row(r) for t, r in _KR_PRICES.items() if not t.startswith("__")}
     p = daily_report._build_why_prompt(rows, {}, "KR", date(2026, 11, 21), names=_NAMES)
-    assert "  삼성전자(005930.KS)" in p and "  SK하이닉스(000660.KS)" in p
+    assert "  삼성전자(005930.KS) — " in p and "  SK하이닉스(000660.KS) — " in p
     assert "종목명(괄호 앞 이름)으로 쓴다" in p
 
 
 def test_us_brief_keeps_tickers():
     us = {"AAPL": {"close": 231.45, "chg_pct": 1.2, "day_pnl": 25.5, "pos_val": 2314.5,
                    "sector": "Technology"}, "__SPY": {"close": 560.0, "chg_pct": 0.3}}
-    s1 = daily_report.snapshot_section(us, "US", stats={}, facts={})
+    s1 = daily_report.snapshot_section(us, "US")
     assert "AAPL +1.20%" in s1
     p = daily_report._build_why_prompt({"AAPL": daily_report._public_row(us["AAPL"])}, {}, "US",
                                        date(2026, 11, 21))
-    assert "\n  AAPL\n" in p and "종목명(괄호 앞 이름)" not in p
+    assert "\n  AAPL — " in p and "종목명(괄호 앞 이름)" not in p
 
 
 def test_generate_passes_korean_names_to_the_prompt(monkeypatch):

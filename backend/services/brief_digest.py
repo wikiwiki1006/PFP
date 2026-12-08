@@ -35,7 +35,9 @@ logger = logging.getLogger(__name__)
 
 EVENTS_PREFIX = "brief_events"     # shared_cache.SHARED_PREFIXES 에 등록 (만료 행 정리)
 HOT_PREFIX = "brief_hot"           # 〃
-FORMAT = "v1"                      # 글 형식·규칙을 크게 바꾸면 올린다
+FORMAT = "v2"                      # 글 형식·규칙을 크게 바꾸면 올린다 (v2 = 2~3개만, 2026-12-09)
+# 섹션 3 은 가장 중요한 2~3개만 (운영자 요청 2026-12-09). 프롬프트로 시키고, 코드로도 자른다(`_items`).
+MAX_ITEMS = 3
 
 # 빅 이벤트: 같은 세션 키라도 6시간이 지나면 새로 만든다 — 장 전 밤사이 사건이 바뀐다. 그 6시간 안의
 # 이용자는 모두 같은 글을 본다.
@@ -106,7 +108,7 @@ def events_session_date(market: str, now: Optional[datetime] = None) -> date:
 
 
 def events_key(market: str, session: date) -> str:
-    """`brief_events:v1:{US|KR}:{세션}` — 시장·날짜뿐. 사용자·보유는 들어가지 않는다 (§2.1·§2.2)."""
+    """`brief_events:v2:{US|KR}:{세션}` — 시장·날짜뿐. 사용자·보유는 들어가지 않는다 (§2.1·§2.2)."""
     return f"{EVENTS_PREFIX}:{FORMAT}:{market}:{session.isoformat()}"
 
 
@@ -198,7 +200,8 @@ def _events_prompt(market: str, session: date, web: str) -> str:
 === 지시사항 ===
 아래 자료로만 작성하라. 검색하거나 기억에 의존하지 마라. 자료에 없는 일정·수치·날짜를 지어내지 마라.
 {label} {_market_name(market)} 정규장 시작 전에 알려진 주요 발표 일정(경제지표 발표 시각, 중앙은행·정부 발표,
-주요 기업 실적 발표 예정)과 시장에서 화제가 되는 사건(증권사 리포트로 화제가 된 이슈 포함)을 3~6개 고른다.
+주요 기업 실적 발표 예정)과 시장에서 화제가 되는 사건(증권사 리포트로 화제가 된 이슈 포함) 가운데 가장 중요한
+2~3개만 고른다 (중요한 순서로, 3개를 넘기지 마라).
 항목마다 한 줄로 쓴다: `* **[분류] 제목:** 사실 설명 1~2문장 [W번호]` — 분류는 경제지표·중앙은행·정부·실적·
 증권가·사건 중 하나. 시각은 자료의 표기를 시간대({zone})까지 옮기고, 모르면 날짜만 쓴다.
 문장 끝에 근거의 출처 번호([W2])를 붙인다. 번호가 없는 내용은 쓰지 말고 번호를 지어 붙이지 마라.
@@ -217,7 +220,8 @@ def _hot_prompt(market: str, as_of: str, web: str) -> str:
 
 === 지시사항 ===
 아래 자료로만 작성하라. 검색하거나 기억에 의존하지 마라. 자료에 없는 사건·수치·시각을 지어내지 마라.
-지금 {_market_name(market)} 증시에서 가장 화제가 되고 있는 사건·이벤트를 2~3개 고른다.
+지금 {_market_name(market)} 증시에서 가장 화제가 되고 있는 사건·이벤트를 가장 중요한 순서로 2~3개만 고른다
+(3개를 넘기지 마라).
 항목마다 한 줄로 쓴다: `* **제목:** 무엇이 언제 있었는지 사실 설명 1~2문장 [W번호]`. 시각은 시간대({zone})까지.
 오늘 지수·종목의 등락률·현재가는 쓰지 마라 (장중 값이라 바뀐다).
 문장 끝에 근거의 출처 번호([W2])를 붙인다. 번호가 없는 내용은 쓰지 말고 번호를 지어 붙이지 마라.
@@ -313,7 +317,7 @@ def big_events(market: str, *, now: Optional[datetime] = None, api_key: Optional
         if not web:
             logger.warning("%s: 근거 수집(Perplexity)이 비었다 — 근거 없이 만들지 않는다", what)
             return None
-        md = _compose(_events_prompt(market, session, web), api_key=key_, max_items=6, what=what,
+        md = _compose(_events_prompt(market, session, web), api_key=key_, max_items=MAX_ITEMS, what=what,
                       registry=registry)
         if not md:
             return None
@@ -346,7 +350,8 @@ def hot_topics(market: str, *, now: Optional[datetime] = None, api_key: Optional
         if not web:
             logger.warning("%s: 근거 수집(Perplexity)이 비었다 — 근거 없이 만들지 않는다", what)
             return None
-        md = _compose(_hot_prompt(market, at, web), api_key=key_, max_items=3, what=what, registry=registry)
+        md = _compose(_hot_prompt(market, at, web), api_key=key_, max_items=MAX_ITEMS, what=what,
+                      registry=registry)
         if not md:
             return None
         return {"md": md, "market": market, "bucket": bucket, "as_of": at,
@@ -395,16 +400,15 @@ def events_section(d: dict, market: str) -> str:
         ts = _created_at(d.get("created_at"))
         late = (" · 정규장 시작 뒤 정리 — 이미 지난 일정이 섞여 있을 수 있음"
                 if ts is not None and session is not None and ts >= _session_open(market, session) else "")
-        return (f"{EVENTS_TITLE}\n> {when} · 모든 이용자에게 같은 공용 정리 · "
-                f"{_created_label(d.get('created_at'), market)}{late}\n{d['md'].strip()}\n")
+        return (f"{EVENTS_TITLE}\n> {when} · {_created_label(d.get('created_at'), market)}{late}\n"
+                f"{_items(d['md'], MAX_ITEMS) or d['md'].strip()}\n")
     msg = AI_OFF if d.get("status") == "disabled" else EVENTS_FAILED
     return f"{EVENTS_TITLE}\n> {when}\n* {msg}\n"
 
 
 def hot_section(d: dict, market: str) -> str:
     if d.get("status") == "ok" and d.get("md"):
-        return (f"{HOT_TITLE}\n> 모든 이용자에게 같은 공용 정리 · "
-                f"{_created_label(d.get('created_at'), market)} ({HOT_BUCKET_MIN}분마다 새로)\n"
-                f"{d['md'].strip()}\n")
+        return (f"{HOT_TITLE}\n> {_created_label(d.get('created_at'), market)}\n"
+                f"{_items(d['md'], MAX_ITEMS) or d['md'].strip()}\n")
     msg = AI_OFF if d.get("status") == "disabled" else HOT_FAILED
     return f"{HOT_TITLE}\n* {msg}\n"
