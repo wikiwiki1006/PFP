@@ -1672,11 +1672,11 @@ def _fundamentals(sym: str) -> "tuple[dict, bool]":
     fsym = _fmp_equity_symbol(sym)
     if fsym is not None:
         return _fmp_fundamentals(sym, fsym)
-    from backend.services.kr_valuation import apply_kr_valuation, fetch_naver_valuation, is_kr
-    # 한국 종목은 아래 apply_kr_valuation 이 네이버 밸류에이션을 받는다. 야후 info 와 서로 무관해 같이
-    # 받아 둔다 — 결과(실패 포함)는 fetch_naver_valuation 이 메모리에 두므로 아래 호출은 그것을 읽는다.
+    from backend.services.kr_valuation import apply_kr_valuation, fetch_kr_valuation, is_kr
+    # 한국 종목은 아래 apply_kr_valuation 이 공시(Open DART) 밸류에이션을 받는다. 야후 info 와 서로 무관해
+    # 같이 받아 둔다 — 결과(실패 포함)는 fetch_kr_valuation 이 공용 캐시에 두므로 아래 호출은 그것을 읽는다.
     # 이 함수는 `_DETAIL_POOL` 안에서도 돈다 — 기다리는 상대는 그 풀이 아니라 `_LEAF_POOL` 이다.
-    nav_f = _submit_leaf(fetch_naver_valuation, sym) if is_kr(sym) else None
+    nav_f = _submit_leaf(fetch_kr_valuation, sym) if is_kr(sym) else None
     try:
         info, ok = _yf_info(sym), True
     except Exception as e:
@@ -1688,10 +1688,11 @@ def _fundamentals(sym: str) -> "tuple[dict, bool]":
     if not is_kr(sym):
         return info, ok
     # 한국 종목: 야후는 trailingPE 를 주지 않고 forwardPE·pegRatio 는 엉터리다 —
-    # PER·추정PER·PBR 을 네이버에서 받는다 (services/kr_valuation 머리말). 네이버가
-    # 실패해 대체 값(시총 ÷ TTM 순이익)으로 나간 본문은 DB 캐시(24h)에 넣지 않는다.
+    # 재무(ROE·마진·성장 — 퀀트 퀄리티 입력)·시가총액·PER·PBR 을 공시(Open DART 재무 + 공공데이터포털
+    # 시가총액)로 만든다 (services/kr_valuation 머리말). 베타·회사 정보는 야후 그대로.
+    # 공시가 실패해 대체 값(시총 ÷ TTM 순이익)으로 나간 본문은 DB 캐시(24h)에 넣지 않는다.
     info = apply_kr_valuation(sym, info)
-    return info, ok and info.get("valuationSource") == "naver"
+    return info, ok and info.get("valuationSource") == "dart"
 
 
 def _optimizer_for(sym: str, uid: "str | None", closes, market: str,
@@ -1727,7 +1728,8 @@ def _overlay_with_optimizer(body: dict, sym: str, uid: "str | None", market: str
 # v4: 하루 등락은 체결 종가, 52주 고저는 체결가 고가·저가 + s52w_basis (`_traded_bars`).
 # v5: 퀀트·공포 라벨을 구간 이름으로 (매매 판단 문구 삭제, 운영자 결정 2026-12-08 —
 #     quant_metrics.quant_label·panic_status). 옛 본문의 라벨이 24시간 남지 않게 올린다.
-_BODY_VERSION = 5
+# v6: 한국 재무(ROE·순이익률 → 퀀트 퀄리티)·시가총액·P/E 를 공시(Open DART)·공공데이터포털로 (kr_valuation).
+_BODY_VERSION = 6
 
 
 @router.get("/{ticker}/detail")
@@ -1957,8 +1959,8 @@ def _ticker_detail(sym: str, period: str, uid: "str | None", market: str, starte
     if sym.endswith((".KS", ".KQ")):
         div_yield = _kr_dividend_yield(sym, float(c_close.iloc[-1]))
         if div_yield is None:
-            # 배당 이력을 못 받았을 때만 네이버 배당수익률(퍼센트, 최근 결산 기준)로 채운다.
-            div_yield = _safe(info.get("naverDividendYield"), None)
+            # 배당 이력을 못 받았을 때만 공시 배당수익률(퍼센트, 직전 사업보고서 주당 배당금 기준)로 채운다.
+            div_yield = _safe(info.get("krDividendYield"), None)
     else:
         div_yield = _safe(info.get("dividendYield"), None)
 
@@ -1978,6 +1980,11 @@ def _ticker_detail(sym: str, period: str, uid: "str | None", market: str, starte
             "market_cap": _fmt_cap(info.get("marketCap")),
             "pe":         _safe(info.get("trailingPE"),   None),
             "div_yield":  div_yield,
+            # 한국 종목의 시가총액·P/E 출처 (화면이 출처 줄을 고른다 — 공공누리 4유형 출처 표시).
+            # 'datagokr' = 금융위원회(공공데이터포털) 전 영업일 시가총액, 'DART' = 재무(P/E 분모)가 공시.
+            # 공시·공공데이터를 못 받아 야후 값으로 나간 경우는 'yfinance' 라 그 줄을 붙이지 않는다.
+            "market_cap_source": info.get("marketCapSource") if sym.endswith((".KS", ".KQ")) else None,
+            "financials_source": info.get("financialsSource") if sym.endswith((".KS", ".KQ")) else None,
         },
         "performance": performance,
         "risk": {

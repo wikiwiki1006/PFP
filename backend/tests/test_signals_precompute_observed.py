@@ -79,7 +79,7 @@ def db(monkeypatch):
     monkeypatch.setattr(sch, "_pairs_targets", lambda m, u: [SYM, "000660.KS"])
     # 섹터(같은 섹터 우선 — Q-13)는 대역으로. 한국 단건 조회는 yfinance `.info` 다.
     monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: SECTORS.get(t))
-    monkeypatch.setattr(sl, "_seed_bulk", lambda m: None)        # 한국 일괄 출처(네이버 업종)
+    monkeypatch.setattr(sl, "_fill_from_dart", lambda table, tickers, limit: (0, []))   # 한국 일괄 출처(Open DART 업종)
     monkeypatch.setattr(mc, "get_common_entries", lambda keys: {})
     return {"sparse": sparse, "store": store, "seen": seen}
 

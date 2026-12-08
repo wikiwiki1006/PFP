@@ -1396,7 +1396,7 @@ def get_earnings_dividends(tickers: list[str], ttl: int = 3600) -> list[dict]:
                         y = ttm_dividend_yield(divs, px, today=today)
                     if (has_divs and y == 0) or (not has_divs and divs is not None):
                         # 12개월 실지급 0 이거나 이력이 비었다 — 배당을 멈췄거나 원래 안 주는 종목,
-                        # 또는 야후가 이력을 빠뜨렸거나 배당락일이 밀린 것이다. 네이버(직전 결산
+                        # 또는 야후가 이력을 빠뜨렸거나 배당락일이 밀린 것이다. 공시(직전 결산
                         # 배당수익률)와 맞춰 본다 — 종목 상세·리포트와 같은 규칙.
                         y = _kr_reconcile_zero(t, y, no_payment_history=not has_divs)
                     if y == 0:
@@ -1527,26 +1527,25 @@ def _us_today():
 
 
 def _kr_reconcile_zero(t: str, ttm_pct, *, no_payment_history: bool):
-    """한국 종목의 12개월 실지급이 0 이거나 이력이 비었을 때 네이버와 맞춰 본다.
+    """한국 종목의 12개월 실지급이 0 이거나 이력이 비었을 때 공시 배당과 맞춰 본다.
 
-      0.0   배당 없음이 확인됐다 (실지급 0 이고 네이버도 양수가 아님 / 이력이 비었고 네이버가
-            주식으로 응답했는데 배당수익률이 없다)
-      양수  네이버 배당수익률 — 배당락일이 밀렸거나 야후가 이력을 빠뜨렸다
-      None  확인할 수 없다 (네이버 실패·ETF 등) — 화면 '—'
+      0.0   배당 없음이 확인됐다 (실지급 0 이고 공시도 양수가 아님 / 이력이 비었고 공시가
+            주식으로 확인됐는데 배당수익률이 없다)
+      양수  공시 배당수익률 — 배당락일이 밀렸거나 야후가 이력을 빠뜨렸다
+      None  확인할 수 없다 (공시 실패·ETF 등) — 화면 '—'
     """
-    from backend.services.kr_valuation import fetch_naver_valuation, reconcile_kr_dividend_yield
+    from backend.services.kr_valuation import fetch_kr_valuation, reconcile_kr_dividend_yield
     try:
-        nav = fetch_naver_valuation(t)
-    except Exception as e:       # fetch_naver_valuation 은 실패를 None 으로 준다 — 그 밖의 사고만
-        _logger.warning("네이버 배당수익률 확인 실패 (%s): %s", t, e)
-        nav = None
-    # ETF 는 네이버가 PER·EPS·BPS 를 주지 않는다 — '배당 없음' 확인에 쓰지 않는다
+        val = fetch_kr_valuation(t)
+    except Exception as e:       # fetch_kr_valuation 은 실패를 None 으로 준다 — 그 밖의 사고만
+        _logger.warning("공시 배당수익률 확인 실패 (%s): %s", t, e)
+        val = None
+    # ETF 는 공시 재무가 없다(isStock False) — '배당 없음' 확인에 쓰지 않는다
     # (kr_valuation.apply_kr_valuation 과 같은 판정).
-    is_stock = nav is not None and any(nav.get(f) is not None
-                                       for f in ("trailingEps", "bookValue", "trailingPE"))
+    is_stock = val is not None and bool(val.get("isStock"))
     return reconcile_kr_dividend_yield(
-        t, ttm_pct, nav.get("dividendYieldPct") if nav is not None else None,
-        no_payment_history=no_payment_history, naver_ok=is_stock)
+        t, ttm_pct, val.get("dividendYieldPct") if val is not None else None,
+        no_payment_history=no_payment_history, disclosed_ok=is_stock)
 
 
 # 마지막 배당락이 이보다 오래됐으면 '지금의 배당수익률' 을 만들지 않는다 —

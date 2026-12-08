@@ -36,6 +36,7 @@ import { panicRows, PANIC_SCALE_NOTE, ohlcAdjustedBadge, s52wLabels, varWarning,
 import LightweightDailyChart, { type DailyChartPalette } from './LightweightDailyChart'
 import { detailLag, headerStaleness, lagText } from './timing/asOf'
 import { signedPct } from '@/lib/pct'
+import { KR_DART_SOURCE, KR_PRICE_SOURCE } from '@/lib/dataSources'
 
 // ── 색상 팔레트 ──────────────────────────────────────────────────────────────
 /**
@@ -949,6 +950,14 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                       </span>
                     </div>
                   ))}
+                  {/* 한국 시가총액·P/E 의 출처 (공공누리 4유형 출처 표시, 운영자 결정 2026-12-09).
+                      서버가 실제로 그 출처를 쓴 경우에만 — 야후로 내려간 값에 공식 출처를 달지 않는다. */}
+                  {dataMarket === 'KR' && data.info.market_cap_source === 'datagokr' && (
+                    <div style={{ color: C.muted, fontSize: T.note, marginTop: 2 }}>{KR_PRICE_SOURCE}</div>
+                  )}
+                  {dataMarket === 'KR' && data.info.financials_source === 'DART' && (
+                    <div style={{ color: C.muted, fontSize: T.note, marginTop: 2 }}>{KR_DART_SOURCE}</div>
+                  )}
                 </div>
 
                 {/* 성과 */}

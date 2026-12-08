@@ -83,7 +83,7 @@ def env(monkeypatch):
     # 기준일 표지(뒤처짐)는 여기서 재지 않는다 — KRX 캘린더가 대역 yf.Ticker 로 만들어지지 않게.
     monkeypatch.setattr(md, "last_session_for", lambda t: None)
     # 한국 P/E 는 네이버에서 받는다 (services/kr_valuation) — 바깥으로 나가지 않게.
-    monkeypatch.setattr("backend.services.kr_valuation.fetch_naver_valuation", lambda sym: None)
+    monkeypatch.setattr("backend.services.kr_valuation.fetch_kr_valuation", lambda sym, live_price=None: None)
 
     today = now_kst().date()
     ex = today - timedelta(days=60)

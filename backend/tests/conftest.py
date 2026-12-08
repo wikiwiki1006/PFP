@@ -311,12 +311,31 @@ def _no_split_history_fetch_by_default(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_kr_official_keys_by_default(monkeypatch):
+    """한국 공식 출처 키(Open DART · 공공데이터포털)를 지운 채로 테스트한다 — 두 출처는 '키 없음' 으로 닫힌다.
+
+    backend/.env 에 실제 키가 들어가면 그대로 두는 한 한국 종목을 지나는 테스트가 opendart.fss.or.kr ·
+    apis.data.go.kr 로 나가려 한다 (위 네트워크 가드에 막힌다). 출처를 재는 테스트는 직접 키를 넣고
+    `opendart._http_get` · `datagokr._http_get` 을 대역으로 바꾼다. DART 한도 표식(프로세스 메모리)과
+    두 출처의 공용 캐시 메모리 사본도 테스트마다 비운다."""
+    for name in ("DART_API_KEY", "DATA_GO_KR_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    from backend.services import datagokr, opendart
+    from backend.services import shared_cache as sc
+    opendart._limit_until[0] = 0.0
+    for k in (datagokr.STOCK_TABLE_KEY, datagokr.LISTED_KEY, opendart.CORP_CODES_KEY):
+        sc.forget(k)
+    yield
+    opendart._limit_until[0] = 0.0
+
+
+@pytest.fixture(autouse=True)
 def _no_kr_etf_listing_fetch_by_default(monkeypatch):
-    """한국 ETF·ETN 목록(`korea_universe.fetch_etf_etn_from_naver`, 네이버)을 받지 않는다.
+    """한국 ETF·ETN 목록(`korea_universe.fetch_etf_etn_listing`, 공공데이터포털)을 받지 않는다.
 
     한국 검색·종목 확인(`search_listed` · `lookup`)이 상장목록에 없는 코드를 만나면 ETF 목록을 받으러
     간다 (2026-11-30 — 상장목록에는 ETF 가 없다). 상장목록·이름 사전만 대역으로 바꾼 기존 테스트가
-    그 길로 finance.naver.com 에 나가려 한다 (위 네트워크 가드에 막힌다). 기본은 '받지 못함' 이고,
+    그 길로 apis.data.go.kr 에 나가려 한다 (위 네트워크 가드에 막힌다). 기본은 '받지 못함' 이고,
     ETF 경로를 재는 테스트는 `korea_universe.etf_listing` 을 대역으로 바꾸거나 원래 함수를 import 시점에
     잡아 둔다 (test_timing_qa_followups.py).
 
@@ -327,9 +346,9 @@ def _no_kr_etf_listing_fetch_by_default(monkeypatch):
 
     def _offline():
         raise RuntimeError("tests: 한국 ETF 목록은 받지 않는다 (conftest)")
-    monkeypatch.setattr(ku, "fetch_etf_etn_from_naver", _offline)
-    # 검색 정렬의 시총 순위 예비(`search_rank` — 스캔 유니버스가 비면 네이버 시총 순위, 2026-12-04)도
-    # 같다. 유니버스를 빈 대역으로 둔 검색 테스트가 그 길로 m.stock.naver.com 에 나가려 한다. 그 경로를
+    monkeypatch.setattr(ku, "fetch_etf_etn_listing", _offline)
+    # 검색 정렬의 시총 순위 예비(`search_rank` — 스캔 유니버스가 비면 공공데이터포털 시총 순위, 2026-12-04)도
+    # 같다. 유니버스를 빈 대역으로 둔 검색 테스트가 그 길로 출처에 나가려 한다. 그 경로를
     # 재는 테스트(test_korea_search_rank_fallback.py)는 원래 함수를 import 시점에 잡아 둔다.
     def _offline_rank():
         raise RuntimeError("tests: 한국 시총 순위는 받지 않는다 (conftest)")

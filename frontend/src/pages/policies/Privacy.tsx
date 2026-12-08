@@ -273,7 +273,7 @@ const sections: PolicySection[] = [
             AI 결과물은 사실과 다르거나 부정확할 수 있습니다. 부적절한 답변을 발견하면 {mail} 로 알려 주세요.
           </li>
           <li>
-            시세·뉴스를 조회할 때 외부 데이터 제공자(Financial Modeling Prep, Yahoo Finance, 네이버 등)에는 종목 코드·종목명만 보내며,
+            시세·뉴스를 조회할 때 외부 데이터 제공자(Financial Modeling Prep, Yahoo Finance, 금융감독원 전자공시(Open DART), 금융위원회(공공데이터포털), 네이버 뉴스 검색 등)에는 종목 코드·종목명만 보내며,
             누가 그 종목을 보유했는지는 보내지 않습니다.
           </li>
         </ul>

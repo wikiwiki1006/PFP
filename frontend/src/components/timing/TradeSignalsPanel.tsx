@@ -4,6 +4,7 @@ import { Search, ChevronLeft, ChevronRight, X } from 'lucide-react'
 import { LANDSCAPE_PHONE_QUERY, useCompactTiming, useMediaQuery, useShortWideTouch } from './compactLayout'
 import { getSignalScan, getSignalScore } from '@/api'
 import { getMarket } from '@/lib/market'
+import { KR_PRICE_SOURCE } from '@/lib/dataSources'
 import BollingerChart from './BollingerChart'
 import { COLOR_UP, COLOR_DOWN } from './colors'
 import { scoreStaleness, shortDay } from './asOf'
@@ -396,6 +397,11 @@ export default function TradeSignalsPanel() {
                     </span>
                   )}
                 </div>
+                {/* 한국 스캔 대상(시가총액 상위 종목)은 금융위원회 시세로 고른다 — 출처 표시
+                    (운영자 결정 2026-12-09). 지표 계산에 쓰는 일봉은 그 출처가 아니다. */}
+                {getMarket() === 'KR' && (
+                  <div className="text-[10px] text-[#374151]">종목 선정(시가총액) {KR_PRICE_SOURCE}</div>
+                )}
                 <div className="text-[10px] text-[#475569] leading-relaxed border-t border-[#1e2d40] pt-2 mt-1">
                   기술적 지표로 계산한 참고 정보입니다. 특정 종목의 매매를 권유하지 않으며,
                   투자 결과에 대한 책임은 투자자 본인에게 있습니다.

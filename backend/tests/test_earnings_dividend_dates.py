@@ -36,12 +36,12 @@ def env(monkeypatch):
 
 
 def _naver(monkeypatch, value):
-    """네이버 밸류에이션 응답. value=None 은 조회 실패."""
-    monkeypatch.setattr("backend.services.kr_valuation.fetch_naver_valuation", lambda sym: value)
+    """한국 공시 밸류에이션 응답 (kr_valuation.fetch_kr_valuation — 2026-12-08 네이버에서 옮김). None 은 조회 실패."""
+    monkeypatch.setattr("backend.services.kr_valuation.fetch_kr_valuation", lambda sym, live_price=None: value)
 
 
 _NAVER_STOCK_NO_DIV = {"trailingEps": -115.0, "trailingPE": None, "bookValue": 3000.0,
-                       "dividendYieldPct": None}
+                       "dividendYieldPct": None, "isStock": True}
 
 
 def _row(ticker, dividends, calendar=None, info=None):

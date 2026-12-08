@@ -746,6 +746,10 @@ interface TickerDetailInfo {
   pe: number | null
   /** null = 배당 정보 없음. 0 (무배당)과 구분해야 한다. */
   div_yield: number | null
+  /** 한국 종목의 시가총액 출처 — 'datagokr'(금융위원회·공공데이터포털) | 'yfinance' | null. 출처 줄을 고른다. */
+  market_cap_source?: string | null
+  /** 한국 종목의 재무(P/E 분모) 출처 — 'DART' | 'yfinance' | null. */
+  financials_source?: string | null
 }
 
 interface TickerDetailPerformance {

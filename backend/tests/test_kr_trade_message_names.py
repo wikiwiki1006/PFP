@@ -36,7 +36,7 @@ def caches(monkeypatch):
     monkeypatch.setattr(ku, "_common", lambda key, remember_empty=False: state.get(key))
     monkeypatch.setattr(ku, "_stale", lambda key, max_age=3600.0: None)
     for fn in ("name_map", "get_listed_all", "fetch_top_by_marketcap", "fetch_listed_from_krx",
-               "fetch_listed_from_naver", "fetch_etf_etn_from_naver"):
+               "fetch_listed_from_datagokr", "fetch_etf_etn_listing"):
         if hasattr(ku, fn):
             monkeypatch.setattr(ku, fn, _no_network)
     return state

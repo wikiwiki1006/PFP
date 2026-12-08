@@ -131,7 +131,7 @@ def test_industry_coverage_drops_implausible_values(monkeypatch):
     monkeypatch.setattr("backend.services.market_data.get_close_df",
                         lambda *a, **k: pd.DataFrame())
     monkeypatch.setattr("backend.services.korea_universe.lookup", lambda t: {"name": "HD현대중공업"})
-    monkeypatch.setattr("backend.services.kr_valuation.fetch_naver_valuation", lambda sym: None)
+    monkeypatch.setattr("backend.services.kr_valuation.fetch_kr_valuation", lambda sym, live_price=None: None)
 
     class _T:
         info = {"shortName": "HD HHI", "currency": "KRW", "currentPrice": 400000.0,

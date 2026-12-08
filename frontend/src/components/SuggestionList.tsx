@@ -24,6 +24,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { cn } from '@/lib/utils'
+import { KR_PRICE_SOURCE } from '@/lib/dataSources'
 import { useMarket } from '@/lib/useMarket'
 import { pickOnRelease, type Suggestion } from '@/lib/suggestions'
 import { placeSuggestions, intersectBounds, NARROW_W, type SugPlacement } from './suggestionPlacement'
@@ -289,6 +290,16 @@ export default function SuggestionList<T extends Suggestion>({
           </div>
         )
       })}
+      {items.some(s => (s.market ?? market) === 'KR') && (
+        // 한국 종목 목록·이름의 출처 (공공누리 4유형 출처 표시, 운영자 결정 2026-12-09).
+        // option 뒤에 둔다 — listRef.children[highlighted] 로 줄을 찾는 스크롤이 어긋나지 않게.
+        <div aria-hidden="true"
+             onMouseDown={e => e.preventDefault()}
+             className={palette ? undefined : 'px-3 py-1.5 text-[10px] text-[#64748b] border-t border-[#1e2d40]'}
+             style={palette ? { padding: '4px 12px', fontSize: 10, color: palette.muted, borderTop: `1px solid ${palette.border}` } : undefined}>
+          {KR_PRICE_SOURCE}
+        </div>
+      )}
     </div>,
     document.body,
   )

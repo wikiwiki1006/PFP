@@ -59,7 +59,7 @@ _PAIRS_PRECOMPUTE_TICKERS = [
     "XOM", "UNH", "PG", "MA", "HD", "CVX", "MRK", "ABBV", "LLY", "PEP",
 ]
 # 페어 사전 계산이 한 번에 새로 조회하는 섹터 수 (sector_lookup.sector_map 의 max_fetch).
-# 대부분은 일괄 출처(미국 S&P500 구성표 · 한국 네이버 업종, 7일)가 한 번에 채운다. 여기는 그 표에 없는
+# 대부분은 일괄 출처(미국 S&P500 구성표 · 한국 Open DART 업종 — 회사마다 30일)가 채운다. 여기는 그 표에 없는
 # 종목만 종목마다(yfinance `.info` 0.5~1초) — 수집 호출이 길어지지 않게 조금씩. 못 찾은 종목은
 # sector_map 이 6시간 건너뛴다 (같은 종목이 매번 상한을 다 쓰지 않게).
 _PAIRS_SECTOR_FETCH = 20
@@ -75,8 +75,8 @@ def _universe_for(market: str) -> list[str]:
 
     한국 유니버스는 캐시에 있으면 읽고, 비어 있으면 즉석에서 만든다.
 
-    **탐색량에 상한을 준다.** "네이버 시총 순위는 7 요청 · 2초" 는 네이버
-    경로가 살아 있을 때만 맞다. 네이버가 부족하면 yfinance 폴백이 도는데,
+    **탐색량에 상한을 준다.** "공공데이터포털 시총 순위는 몇 요청" 은 그
+    경로가 살아 있을 때만 맞다(키 없음·트래픽 초과면 아니다). 부족하면 yfinance 폴백이 도는데,
     `max_probe` 없이 부르면 상장 2,600여 종목을 캡 캐시에 없는 만큼 전부
     `yf.Ticker(t).info` 로 훑는다 — 종목당 1초가 넘으므로 **45분이 이 함수
     안에서 돈다.** 그리고 이 함수는 Cloud Scheduler 의 HTTP 요청 안에서,
@@ -85,7 +85,7 @@ def _universe_for(market: str) -> list[str]:
 
     `korea_universe.rebuild_scan_universe` 의 docstring 이 "요청 경로에서
     부르면 그대로 타임아웃" 이라고 적어 두었는데, 여기가 그 요청 경로다.
-    실제로 그 폴백은 한 번 돌았다 — 네이버가 302 로 바뀌어 fast 가 항상
+    실제로 그 폴백은 한 번 돌았다 — 예전 출처(네이버)가 302 로 바뀌어 fast 가 항상
     비었던 동안이다.
 
     상한을 주면 한 번에 다 못 채우지만 진척은 캐시에 남고(`kr_market_caps`)
@@ -557,7 +557,7 @@ def _update_daily_prices(max_tickers: int | None = None, market: str = "US") -> 
 
     if market == "KR":
         # 한국 전체 상장목록을 미리 받아 둔다 — 없거나 7일이 지났을 때만 (그 밖에는 DB 조회 한 번).
-        # 첫 한국 요청이 네이버 전 페이지(~11초)를 기다리지 않게 (korea_universe.warm_listing).
+        # 첫 한국 요청이 상장목록 수집(수 초)을 기다리지 않게 (korea_universe.warm_listing).
         # 실패해도 가격 수집은 계속한다 — warm_listing 이 로그를 남기고, 예외는 _run_safe 가 받는다.
         from backend.services.korea_universe import warm_listing
         _run_safe("kr_listing_warm", warm_listing)
@@ -713,8 +713,8 @@ def _precompute_pairs(market: str = "US"):
     거래된 날만 남는다.
 
     같은 섹터 후보를 먼저 고른다 (ISSUES Q-13 — `pairs_auto_detail` 의 `sectors`). 섹터 표는
-    `pair_sectors` 가 공용 캐시에서 읽는다. 한국은 네이버 업종으로 상장 전체를 한 번에 채우고
-    (`sector_lookup._seed_kr_from_naver`, 7일), 거기 없는 종목만 호출마다 `_PAIRS_SECTOR_FETCH` 개씩
+    `pair_sectors` 가 공용 캐시에서 읽는다. 한국은 Open DART 기업개황 업종(KSIC)으로 유니버스를 호출마다
+    조금씩 채우고(`sector_lookup._bulk_sectors`, 회사마다 30일), 거기 없는 종목만 호출마다 `_PAIRS_SECTOR_FETCH` 개씩
     단건 조회한다. 표가 채워지면 입력 지문이 바뀌어 다시 계산된다.
     """
     from backend.services.trading_signals import (

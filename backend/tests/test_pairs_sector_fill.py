@@ -3,8 +3,9 @@
 
   1. 한국 페어 설명이 후보의 섹터가 **모를 뿐**인데 '같은 섹터에서 조건을 만족하는 종목이 없다' 고
      단정했다. 섹터 표는 수집 주기마다 20종목씩만 찼다 (yfinance `.info`). → `sector_basis` 가 모르는
-     후보를 따로 세고(unknown_available · unknown_filled, 결과 판 v3), 한국 섹터는 네이버 업종으로
-     상장 전체를 한 번에 채운다 (`sector_lookup._seed_kr_from_naver`, shared_cache 7일).
+     후보를 따로 세고(unknown_available · unknown_filled, 결과 판 v3), 한국 섹터는 일괄 출처로 채운다 —
+     2026-12-08 부터 Open DART 기업개황 업종(KSIC → GICS, `sector_lookup._bulk_sectors`, 회사마다 30일).
+     그 전에는 네이버 업종(비공식)이었다.
   2. `sector_map` 이 못 찾은 티커를 기억하지 않아 유니버스 앞쪽의 못 찾는 종목들이 매번 `max_fetch`
      를 다 썼다 (표가 자라지 않았다). → 6시간 음성 캐시. `/pairs-auto` 의 `sector_info::` 는
      'Unknown' 도 7일 두었다 → 짧게.
@@ -93,96 +94,110 @@ def test_result_version_moved_past_v2():
     assert "::v2::" not in pairs_precomputed_key(A)
 
 
-# ── 한국 섹터: 네이버 업종 일괄 ───────────────────────────────────────────────
+# ── 한국 섹터: Open DART 기업개황 업종(KSIC) ───────────────────────────────────
 
-def _naver_fake(pages_by_pass: list, total: int, calls: list):
-    """업종 1(반도체) 의 쪽을 훑을 때마다 다른 순서(장중 등락률 순)를 준다."""
-    state = {"pass": 0}
+@pytest.fixture
+def dart(monkeypatch):
+    """Open DART 대역 — 고유번호 표와 기업개황(induty_code). asked 에 물은 고유번호가 쌓인다."""
+    from backend.services import opendart
+    induty = {"00126380": "264", "00164779": "261", "00688996": "64110", "00181712": "64992",
+              "00999999": "99999"}
+    codes = {"005930": "00126380", "000660": "00164779", "105560": "00688996", "034730": "00181712",
+             "123450": "00999999"}
+    state = {"asked": [], "induty": induty, "codes": codes, "limit_after": None, "names": {}}
 
-    def fake(sess, url, params):
-        calls.append((url, dict(params)))
-        if url == sl._NAVER_INDUSTRY_API:
-            return {"totalCount": 3,
-                    "groups": [{"no": 1, "name": "반도체와반도체장비", "totalCount": total},
-                               {"no": 25, "name": "기타", "totalCount": 9999},
-                               {"no": 7, "name": "은행", "totalCount": 1}]}
-        if url.endswith("/7"):
-            return {"totalCount": 1, "stocks": [
-                {"itemCode": "105560", "stockEndType": "stock", "stockExchangeType": {"code": "KS"}}]}
-        assert url.endswith("/1"), url
-        page = params["page"]
-        cur = pages_by_pass[min(state["pass"], len(pages_by_pass) - 1)]
-        rows = cur[page - 1] if page - 1 < len(cur) else []
-        if page == len(cur):
-            state["pass"] += 1
-        return {"totalCount": total, "stocks": rows}
-    return fake
-
-
-def _row(code, ex="KS", end="stock"):
-    return {"itemCode": code, "stockEndType": end, "stockExchangeType": {"code": ex}}
+    def company(corp):
+        if state["limit_after"] is not None and len(state["asked"]) >= state["limit_after"]:
+            raise opendart.DartUnavailable("요청 한도 초과(020)", status="020")
+        state["asked"].append(corp)
+        if corp not in state["induty"]:
+            raise opendart.DartNoData("013", status="013")
+        ko, en = state["names"].get(corp, ("", ""))
+        return {"status": "000", "corp_code": corp, "induty_code": state["induty"][corp],
+                "corp_name": ko, "corp_name_eng": en}
+    monkeypatch.setattr(opendart, "corp_codes", lambda: state["codes"])
+    monkeypatch.setattr(opendart, "company", company)
+    return state
 
 
-def test_naver_seed_reads_again_until_every_member_is_seen(monkeypatch):
-    """업종 목록은 등락률 순이고 정렬 인자를 받지 않는다 — 장중엔 쪽을 넘기는 사이 순위가 움직여
-    한 종목이 두 쪽에 다 나오거나 어디에도 안 나온다 (2026-11-30 실측: 삼성전자가 빠졌다)."""
-    monkeypatch.setattr(sl, "_NAVER_PAGE", 2)
-    pass1 = [[_row("000660"), _row("005930")], [_row("000660"), _row("091990", "KQ")]]   # 042700 빠짐
-    pass2 = [[_row("042700"), _row("005930")], [_row("000660"), _row("091990", "KQ")]]
-    calls: list = []
-    monkeypatch.setattr(sl, "_naver_json", _naver_fake([pass1, pass2], total=4, calls=calls))
-    out, complete = sl._seed_kr_from_naver()
-    assert complete is True
-    assert out == {"000660.KS": "Technology", "005930.KS": "Technology", "042700.KS": "Technology",
-                   "091990.KQ": "Technology", "105560.KS": "Financials"}
-    assert not any(u.endswith("/25") for u, _ in calls), "'기타'(섹터 아님)를 받았다"
-
-
-def test_naver_seed_says_incomplete_when_members_never_show(monkeypatch, caplog):
-    monkeypatch.setattr(sl, "_NAVER_PAGE", 2)
-    stuck = [[_row("000660"), _row("005930")], [_row("000660"), _row("123456", end="etf")]]
-    monkeypatch.setattr(sl, "_naver_json", _naver_fake([stuck], total=5, calls=[]))
-    out, complete = sl._seed_kr_from_naver()
-    assert complete is False
-    assert "123456.KS" not in out, "보통주가 아닌 행(ETF)에 섹터를 붙였다"
-    assert "다 모으지 못했다" in caplog.text
-
-
-def test_kr_sector_map_fills_the_whole_universe_from_the_bulk_source(cache, monkeypatch):
-    calls = {"bulk": 0, "one": []}
-
-    def bulk(market):
-        calls["bulk"] += 1
-        return {"005930.KS": "Technology", "000660.KS": "Technology", "105560.KS": "Financials"}, True
-    monkeypatch.setattr(sl, "_seed_bulk", bulk, raising=False)
-    monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: calls["one"].append(t) or None)
+def test_kr_sector_map_fills_the_universe_from_dart(cache, dart, monkeypatch):
+    one: list = []
+    monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: one.append(t) or None)
     uni = ["005930.KS", "000660.KS", "105560.KS", "999999.KQ"]
     got = sl.sector_map(uni, "KR", max_fetch=20)
     assert got == {"005930.KS": "Technology", "000660.KS": "Technology", "105560.KS": "Financials"}
-    assert calls["one"] == ["999999.KQ"], "일괄 출처에 있는 종목까지 하나씩 조회했다"
-    assert cache["ttls"][sl._SEED_KEY.format(market="KR")] == sl._SEED_TTL
-    # 다른 인스턴스(메모리 없음)도 일괄 출처를 다시 부르지 않는다 — 공용 캐시를 읽는다
+    assert one == ["999999.KQ"], "공시 표에 있는 종목까지 하나씩 조회했다"
+    assert cache["ttls"][sl._DART_TABLE_KEY] == sl._DART_TABLE_TTL
+    row = cache["store"][sl._DART_TABLE_KEY]["999999.KQ"]
+    assert row["sector"] is None and row["why"] == "no_corp_code", "고유번호가 없는 종목을 기억하지 않았다"
+    # 다른 인스턴스(메모리 없음)도 공시를 다시 묻지 않는다 — 공용 표를 읽는다
+    n = len(dart["asked"])
     md._cache.clear()
-    cache["store"].pop("ticker_sectors:KR")
+    cache["store"].pop("ticker_sectors:v3:KR")
     assert sl.sector_map(uni, "KR", max_fetch=20)["005930.KS"] == "Technology"
-    assert calls["bulk"] == 1
+    assert len(dart["asked"]) == n
 
 
-def test_partial_bulk_is_kept_only_briefly(cache, monkeypatch):
-    monkeypatch.setattr(sl, "_seed_bulk", lambda m: ({"005930.KS": "Technology"}, False), raising=False)
+def test_fill_is_capped_per_collector_call(cache, dart, monkeypatch):
+    """회사마다 한 번 묻는 API 라 한 번에 조금씩 — 하루 한도(약 20,000건)와 수집 호출 시간을 지킨다."""
+    monkeypatch.setattr(sl, "_DART_FILL_PER_RUN", 2)
     monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: None)
-    sl.sector_map(["005930.KS"], "KR", max_fetch=5)
-    assert cache["ttls"][sl._SEED_KEY.format(market="KR")] == sl._SEED_RETRY_TTL
+    uni = ["005930.KS", "000660.KS", "105560.KS"]
+    sl.sector_map(uni, "KR", max_fetch=1)
+    assert len(dart["asked"]) == 2
+    sl.sector_map(uni, "KR", max_fetch=1)
+    assert len(dart["asked"]) == 3, "다음 호출이 남은 종목을 이어받지 않았다"
 
 
-def test_request_path_never_calls_the_bulk_source(cache, monkeypatch):
-    """요청 경로(max_fetch=0)는 받아 둔 것만 — 일괄 출처(~90요청)는 수집기 몫이다."""
-    monkeypatch.setattr(sl, "_seed_bulk",
-                        lambda m: (_ for _ in ()).throw(AssertionError("요청 경로가 일괄 출처를 불렀다")),
-                        raising=False)
+def test_request_path_never_calls_dart(cache, dart):
+    """요청 경로(max_fetch=0)는 받아 둔 표만 — 공시 조회는 수집기 몫이다."""
     assert sl.sector_map(["005930.KS"], "KR", max_fetch=0) == {}
-    cache["store"][sl._SEED_KEY.format(market="KR")] = {"sectors": {"005930.KS": "Technology"}, "complete": True}
+    assert dart["asked"] == []
+    cache["store"][sl._DART_TABLE_KEY] = {"005930.KS": {"induty": "264", "sector": "Technology", "at": time.time()}}
     assert sl.sector_map(["005930.KS"], "KR", max_fetch=0) == {"005930.KS": "Technology"}
+
+
+def test_ambiguous_and_unknown_ksic_codes_are_not_guessed(cache, dart, monkeypatch, caplog):
+    """지주회사(64992)는 금융지주·사업지주가 섞여 정하지 않는다. 표에 없는 코드(99999)는 경고만 —
+    둘 다 단건 조회(야후)로 넘어간다. 보정 표에 있는 지주사(SK㈜)는 보정 값을 쓴다."""
+    one: list = []
+    monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: one.append(t) or None)
+    import logging
+    with caplog.at_level(logging.WARNING, logger=sl.logger.name):
+        got = sl.sector_map(["034730.KS", "123450.KQ"], "KR", max_fetch=5)
+    assert got == {"034730.KS": "Industrials"}, "보정 표(SK㈜ → 산업재)가 적용되지 않았다"
+    assert one == ["123450.KQ"]
+    assert "KSIC 표에 없는 업종 코드" in caplog.text and "123450.KQ=99999" in caplog.text
+    table = cache["store"][sl._DART_TABLE_KEY]
+    assert table["034730.KS"]["induty"] == "64992" and table["034730.KS"]["sector"] is None
+
+
+def test_daily_limit_stops_the_run_and_keeps_what_was_read(cache, dart, monkeypatch):
+    monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: None)
+    dart["limit_after"] = 1
+    got = sl.sector_map(["005930.KS", "000660.KS", "105560.KS"], "KR", max_fetch=1)
+    assert got == {"005930.KS": "Technology"}
+    assert set(cache["store"][sl._DART_TABLE_KEY]) == {"005930.KS"}, "한도에 걸린 종목을 '모름' 으로 굳혔다"
+
+
+def test_without_a_key_nothing_is_filled_and_it_says_so(cache, monkeypatch, caplog):
+    import logging
+    monkeypatch.delenv("DART_API_KEY", raising=False)
+    monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: None)
+    with caplog.at_level(logging.WARNING):
+        assert sl.sector_map(["005930.KS"], "KR", max_fetch=5) == {}
+    assert "Open DART" in caplog.text
+    assert sl._DART_TABLE_KEY not in cache["store"], "키가 없는데 '모름' 을 표에 적었다"
+
+
+def test_stale_rows_are_asked_again_after_thirty_days(cache, dart, monkeypatch):
+    monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: None)
+    old = time.time() - sl._DART_REFRESH_SEC - 10
+    cache["store"][sl._DART_TABLE_KEY] = {"005930.KS": {"induty": "26", "sector": "Technology", "at": old},
+                                         "000660.KS": {"induty": "261", "sector": "Technology", "at": time.time()}}
+    sl.sector_map(["005930.KS", "000660.KS"], "KR", max_fetch=5)
+    assert dart["asked"] == ["00126380"]
+    assert cache["store"][sl._DART_TABLE_KEY]["005930.KS"]["induty"] == "264"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -191,7 +206,7 @@ def test_request_path_never_calls_the_bulk_source(cache, monkeypatch):
 
 def test_failed_lookups_do_not_block_the_rest_of_the_universe(cache, monkeypatch):
     """검토 재현: 앞쪽 20종목이 섹터를 못 받으면 매번 같은 20개를 조회하고 표가 안 자랐다."""
-    monkeypatch.setattr(sl, "_seed_bulk", lambda m: None, raising=False)
+    monkeypatch.setattr(sl, "_fill_from_dart", lambda table, tickers, limit: (0, []))
     uni = [f"{i:06d}.KS" for i in range(30)]
     bad = set(uni[:20])
     asked: list = []
@@ -206,7 +221,7 @@ def test_failed_lookups_do_not_block_the_rest_of_the_universe(cache, monkeypatch
 
 
 def test_failed_lookups_are_retried_after_the_miss_window(cache, monkeypatch):
-    monkeypatch.setattr(sl, "_seed_bulk", lambda m: None, raising=False)
+    monkeypatch.setattr(sl, "_fill_from_dart", lambda table, tickers, limit: (0, []))
     asked: list = []
     monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: asked.append(t) or None)
     t0 = time.time()
@@ -364,32 +379,6 @@ def test_us_badge_cache_still_wins_over_the_wiki_table(monkeypatch):
     assert ts.pair_sectors(["AMZN"], "US") == {"AMZN": "Consumer Cyclical"}
 
 
-def test_missing_total_count_is_not_called_complete(monkeypatch, caplog):
-    """totalCount 가 없으면 0 으로 읽어 첫 쪽(100개)만 받고 '빠짐없이' 라고 했다 (repro.py A) —
-    반도체 175 · 제약 174 의 절반이 7일 동안 빠진다."""
-    rows = [{"itemCode": f"{i:06d}", "stockEndType": "stock", "stockExchangeType": {"code": "KS"}}
-            for i in range(175)]
-
-    def fake(sess, url, params):
-        p = params["page"]
-        return {"stocks": rows[(p - 1) * 100:p * 100]}              # totalCount 없음
-    monkeypatch.setattr(sl, "_naver_json", fake)
-    codes, ok = sl._naver_industry_codes(None, 278, "반도체와반도체장비")
-    assert len(codes) == 175, "짧은 쪽이 올 때까지 넘기지 않았다"
-    assert ok is False, "전체 수를 모르는데 '빠짐없이' 라고 했다"
-    assert "totalCount" in caplog.text
-
-
-def test_industry_list_is_checked_against_its_own_count(monkeypatch):
-    def fake(sess, url, params):
-        if url == sl._NAVER_INDUSTRY_API:
-            return {"totalCount": 80, "groups": [{"no": 7, "name": "은행", "totalCount": 1}]}   # 79개가 빠졌다
-        return {"totalCount": 1, "stocks": [_row("105560")]}
-    monkeypatch.setattr(sl, "_naver_json", fake)
-    out, complete = sl._seed_kr_from_naver()
-    assert out == {"105560.KS": "Financials"} and complete is False
-
-
 def test_request_path_does_not_call_wikipedia(cache, monkeypatch):
     """요청 경로(max_fetch=0)에서 미국 표가 비면 위키피디아를 불렀다 — 실패하면 요청마다 최대 10초 (repro.py B)."""
     n = {"wiki": 0}
@@ -420,26 +409,59 @@ def test_full_table_ttl_is_renewed_by_the_collector(cache, monkeypatch):
     assert cache["ttls"].get(key) == sl._CACHE_TTL, "수명이 절반 넘게 지났는데 수집기가 밀지 않았다"
 
 
-def test_energy_equipment_and_ticker_overrides(monkeypatch):
-    """한국 '에너지장비및서비스' 는 풍력·태양광·연료전지 설비 — GICS 산업재. 업종이 어긋나는 개별 종목은
-    보정 표가 덮는다 (지주사 SK㈜ → 산업재 등)."""
-    def fake(sess, url, params):
-        if url == sl._NAVER_INDUSTRY_API:
-            return {"totalCount": 2, "groups": [{"no": 295, "name": "에너지장비및서비스", "totalCount": 2},
-                                                {"no": 272, "name": "화학", "totalCount": 1}]}
-        if url.endswith("/295"):
-            return {"totalCount": 2, "stocks": [_row("112610"), _row("336260")]}     # 씨에스윈드 · 두산퓨얼셀
-        return {"totalCount": 1, "stocks": [_row("034730")]}                     # SK㈜ (다른 업종으로 들어왔다고 치자)
-    monkeypatch.setattr(sl, "_naver_json", fake)
-    out, complete = sl._seed_kr_from_naver()
-    assert complete is True
-    assert out["112610.KS"] == "Industrials" and out["336260.KS"] == "Industrials"
-    assert out["034730.KS"] == "Industrials", "개별 종목 보정이 업종 접기 뒤에 적용되지 않았다"
-    assert {sl._NAVER_TICKER_OVERRIDE[c] for c in ("140410", "048410")} == {"Healthcare"}
-    assert sl._NAVER_TICKER_OVERRIDE["298020"] == "Materials"
-    assert all(sl.normalize_sector(v) == v for v in sl._NAVER_TICKER_OVERRIDE.values())
+def test_ticker_overrides_are_valid_sector_names():
+    """KSIC 접기가 GICS 와 어긋나는 개별 종목은 보정 표가 덮는다 (지주사 SK㈜ → 산업재 등)."""
+    assert {sl._KR_TICKER_OVERRIDE[c] for c in ("140410", "048410")} == {"Healthcare"}
+    assert sl._KR_TICKER_OVERRIDE["298020"] == "Materials"
+    assert all(sl.normalize_sector(v) == v for v in sl._KR_TICKER_OVERRIDE.values())
 
 
-def test_seed_key_moved_past_the_first_mapping():
-    """접기를 고쳤으니 판을 올린다 — 배포 직후 옛 접기(7일)를 읽지 않게."""
-    assert sl._SEED_KEY.format(market="KR") != "ticker_sectors_seed:KR"
+def test_kr_table_key_moved_past_the_naver_mapping():
+    """출처를 바꿨으니 한국 표의 판을 올린다 — 배포 직후 옛 네이버 접기(30일)를 읽지 않게. 미국 표는 그대로."""
+    assert sl._cache_key("KR") == "ticker_sectors:v3:KR"
+    assert sl._cache_key("US") == "ticker_sectors:US"
+
+
+# ── 2026-12-08 라이브 대조 뒤 (DART 업종 vs 네이버, GICS 기준) ──────────────────────
+
+def test_financial_holding_companies_are_financials_by_name(cache, dart, monkeypatch):
+    """금융지주회사법상 금융지주는 상호에 '금융지주' 를 쓴다 — 지주회사 코드(64992·649)라도 이름이 금융지주면 Financials.
+    사업지주(LG)는 정하지 않고 단건 조회(야후)로 간다."""
+    one: list = []
+    monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: one.append(t) or None)
+    dart["codes"].update({"086790": "C1", "003550": "C2", "999990": "C3", "175330": "C4"})
+    dart["induty"].update({"C1": "64992", "C2": "64992", "C3": "649", "C4": "649"})
+    dart["names"].update({"C1": ("하나금융지주", "Hana Financial Group Inc."), "C2": ("LG", "LG Corp."),
+                          "C3": ("가나지주", "GANA FINANCIAL GROUP CO., LTD"), "C4": ("JB금융지주", "")})
+    got = sl.sector_map(["086790.KS", "003550.KS", "999990.KS", "175330.KS"], "KR", max_fetch=10)
+    assert got == {"086790.KS": "Financials", "999990.KS": "Financials", "175330.KS": "Financials"}
+    assert one == ["003550.KS"], "사업지주는 야후 단건 조회로"
+    assert cache["store"][sl._DART_TABLE_KEY]["003550.KS"]["why"] == "deliberate_none"
+
+
+def test_three_digit_codes_that_straddle_sectors_go_to_the_single_lookup(cache, dart, monkeypatch):
+    """'292'(특수 목적용 기계)는 반도체 장비(2927)를 품는다 — 3자리만 오면 정하지 않고 야후가 채운다."""
+    monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: {"042700.KQ": "Technology"}.get(t))
+    dart["codes"].update({"042700": "D1", "240810": "D2", "012450": "D3"})
+    dart["induty"].update({"D1": "292", "D2": "29271", "D3": "29241"})
+    got = sl.sector_map(["042700.KQ", "240810.KQ", "012450.KS"], "KR", max_fetch=10)
+    assert got == {"042700.KQ": "Technology", "240810.KQ": "Technology", "012450.KS": "Industrials"}
+
+
+def test_table_rows_are_refolded_with_the_current_ksic_table(cache, monkeypatch):
+    """표를 고치면 30일 재조회를 기다리지 않는다 — 저장된 행의 sector 가 아니라 induty 로 다시 접는다."""
+    import time
+    cache["store"][sl._DART_TABLE_KEY] = {
+        "042700.KQ": {"induty": "292", "sector": "Industrials", "at": time.time(), "why": None},
+        "005930.KS": {"induty": "264", "sector": "Technology", "at": time.time(), "why": None},
+        "066570.KS": {"induty": "264", "sector": "Technology", "at": time.time(), "why": None}}
+    got = sl._bulk_sectors("KR", may_fetch=False)
+    assert got == {"005930.KS": "Technology", "066570.KS": "Consumer Discretionary"},         "옛 접기(292 → Industrials)가 남았거나 LG전자 개별 지정이 빠졌다"
+
+
+def test_hanwha_systems_is_industrials_by_override(cache, monkeypatch):
+    """한화시스템은 방산 전자 — GICS 항공우주·방위(Industrials). 업종 코드가 IT 쪽이어도 개별 지정이 이긴다 (2026-12-09)."""
+    import time
+    cache["store"][sl._DART_TABLE_KEY] = {
+        "272210.KS": {"induty": "264", "sector": "Technology", "at": time.time(), "why": None}}
+    assert sl._bulk_sectors("KR", may_fetch=False) == {"272210.KS": "Industrials"}

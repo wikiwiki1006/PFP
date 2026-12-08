@@ -57,40 +57,25 @@ def test_operating_companies_are_not_funds(name):
     assert not ku.is_fund_name(name), f"{name!r} is an operating company but is filtered out"
 
 
-class _Resp:
-    def __init__(self, js):
-        self._js = js
-
-    def raise_for_status(self):
-        pass
-
-    def json(self):
-        return self._js
-
-
-def _row(code, name, end="stock"):
-    return {"itemCode": code, "stockName": name, "stockEndType": end}
-
-
-def test_naver_marketcap_ranking_skips_etf_and_etn_structurally():
-    kospi = [_row("005930", "삼성전자"), _row("069500", "KODEX 200", "etf"),
-             _row("000660", "SK하이닉스"),
-             _row("123450", "이름만 보면 주식 같은 ETF", "etf"),          # 이름 규칙에 안 걸려도
-             _row("580010", "무슨무슨 ETN 같은 상품", "etn"),
-             _row("395400", "SK리츠"),                                    # 'stock' 으로 오는 리츠
-             _row("035420", "NAVER")]
-    kosdaq = [_row("247540", "에코프로비엠"), _row("063570", "NICE인프라")]
-
-    class _Sess:
-        def __init__(self):
-            self.headers = {}
-
-        def get(self, url, params=None, timeout=None):
-            rows = kospi if url.endswith("KOSPI") else kosdaq
-            return _Resp({"stocks": rows if params["page"] == 1 else []})
-
-    with mock.patch("requests.Session", _Sess):
-        universe, names = ku.fetch_top_by_marketcap()
+def test_marketcap_ranking_skips_etf_and_etn_structurally(monkeypatch):
+    """공식 출처는 ETF·ETN 을 증권상품시세(따로)로 준다 — 그 목록에 있는 티커는 이름과 상관없이 뺀다.
+    리츠·인프라펀드는 주식시세에 주식으로 오므로 이름 규칙으로 가린다."""
+    def r(name, mcap):
+        return {"name": name, "mcap": mcap, "close": 1.0, "shares": 1.0}
+    rows = {"005930.KS": r("삼성전자", 900.0), "069500.KS": r("KODEX 200", 800.0),
+            "000660.KS": r("SK하이닉스", 700.0),
+            "123450.KS": r("이름만 보면 주식 같은 ETF", 600.0),          # 이름 규칙에 안 걸려도
+            "580010.KS": r("무슨무슨 ETN 같은 상품", 550.0),
+            "395400.KS": r("SK리츠", 500.0),                             # 주식으로 오는 리츠
+            "035420.KS": r("NAVER", 400.0), "005935.KS": r("삼성전자우", 390.0),   # 우선주는 스캔 밖
+            "247540.KQ": r("에코프로비엠", 300.0), "063570.KQ": r("NICE인프라", 200.0)}
+    etfs = [{"ticker": "069500.KS", "name": "KODEX 200", "kind": "etf"},
+            {"ticker": "123450.KS", "name": "이름만 보면 주식 같은 ETF", "kind": "etf"},
+            {"ticker": "580010.KS", "name": "무슨무슨 ETN 같은 상품", "kind": "etn"}]
+    monkeypatch.setattr("backend.services.datagokr.stock_table", lambda **k: {"basDt": "20261127", "rows": rows})
+    monkeypatch.setattr(ku, "etf_listing", lambda fetch=True: list(etfs))
+    monkeypatch.setattr(ku, "_common", lambda key, remember_empty=False: None)
+    universe, names = ku.fetch_top_by_marketcap()
     assert universe == ["005930.KS", "000660.KS", "035420.KS", "247540.KQ", "063570.KQ"]
     assert {"069500.KS", "123450.KS", "580010.KS", "395400.KS"} <= ku._structural_funds
     assert "069500.KS" not in names
