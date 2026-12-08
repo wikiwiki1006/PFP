@@ -736,7 +736,7 @@ def _generate_ai_views(
 
 ━━━ 편향 방지 ━━━
 - 주식시장 장기 평균 수익률은 연 8~10%. 개별 종목은 이보다 훨씬 낮거나 높을 수 있다.
-- 모든 종목이 Bullish/양수라면 근거가 압도적으로 강해야 한다. 그렇지 않으면 하향 조정.
+- 모든 종목이 양수라면 근거가 압도적으로 강해야 한다. 그렇지 않으면 하향 조정.
 - 데이터가 하락을 시사하는데 양수를 부여하는 것은 분석 오류다.
 
 다음 종목들을 분석해 순수 JSON만 출력하라 (코드블록·설명 없이):
@@ -747,8 +747,7 @@ def _generate_ai_views(
   "<ticker>": {{
     "expected_return": <float, -0.50~+0.60, 음수 적극 사용>,
     "confidence": <float, 0.20~0.90>,
-    "sentiment": <"Bullish" | "Neutral" | "Bearish">,
-    "key_driver": <한국어 1~2문장, 역사적 수익률 단순 반복 금지>
+    "key_driver": <한국어 1~2문장 — 최근 이슈·지표 요약, 매수·매도 권유 문구 금지, 역사적 수익률 단순 반복 금지>
   }}
 }}"""
 
@@ -819,13 +818,12 @@ def _generate_ai_views(
 # AI 뷰 값의 허용 구간 — 프롬프트 출력 스키마(-0.50~+0.60 · 0.20~0.90)와 같다.
 _VIEW_RETURN_RANGE = (-0.5, 0.6)
 _VIEW_CONF_RANGE = (0.20, 0.90)
-_VIEW_SENTIMENTS = {"bullish": "Bullish", "neutral": "Neutral", "bearish": "Bearish"}
 
 
 def _parse_ai_view(v) -> tuple[Optional[dict], Optional[str]]:
     """AI 응답에서 종목 하나의 객체 → `(뷰, None)` 또는 `(None, 이유)`.
 
-    **네 필드가 전부 제대로 와야 뷰다.** 예전에는 빠진 것을 기본값으로 채웠다 —
+    **세 필드가 전부 제대로 와야 뷰다.** 예전에는 빠진 것을 기본값으로 채웠다 —
     종목이 통째로 없으면 `0.0 · 0.5 · "Neutral" · ""`, 필드 하나가 없으면 그
     필드만. AI 가 답하지 않은 자리를 "보합 전망, 신뢰도 50%" 로 위장한 것이다
     (§1.3 (a)). 실측(전, 합성 3종목):
@@ -840,9 +838,11 @@ def _parse_ai_view(v) -> tuple[Optional[dict], Optional[str]]:
 
     - expected_return · confidence: 숫자(불리언 제외)이고 유한해야 한다. 범위
       밖이면 스키마 구간으로 자른다 (예전과 같다).
-    - sentiment: 대소문자만 다른 것은 받는다 ("bullish" → "Bullish"). 그 밖의
-      값은 예전처럼 "Neutral" 로 바꾸지 않고 뷰가 아닌 것으로 본다.
     - key_driver: 비지 않은 문자열. 200자로 자른다 (예전과 같다).
+
+    `sentiment`(Bullish/Neutral/Bearish)는 2026-12-08 에 뺐다 (운영자 결정 — 투자 권유로
+    읽히는 표시). 화면 표시 전용이었고 Black-Litterman 은 expected_return·confidence 만
+    쓴다. 옛 응답이 실어 보내도 읽지 않는다 — 뷰에 남기면 응답·공용 캐시로 다시 나간다.
     """
     # 이 함수는 예외를 내지 않아야 한다 — 호출자의 종목 루프는 try 밖이라, 한
     # 종목의 이상한 값이 최적화 전체를 죽이면 예전(전 종목 대체 뷰)보다 나빠진다.
@@ -860,17 +860,12 @@ def _parse_ai_view(v) -> tuple[Optional[dict], Optional[str]]:
         if not math.isfinite(f):
             return None, f"{k} 가 유한하지 않다 ({f!r})"
         nums[k] = f
-    sentiment = (_VIEW_SENTIMENTS.get(v["sentiment"].strip().lower())
-                 if isinstance(v.get("sentiment"), str) else None)
-    if sentiment is None:
-        return None, f"sentiment 허용값 아님 ({v.get('sentiment')!r:.40})"
     driver = v.get("key_driver")
     if not isinstance(driver, str) or not driver.strip():
         return None, "key_driver 없음"
     return {
         "expected_return": float(np.clip(nums["expected_return"], *_VIEW_RETURN_RANGE)),
         "confidence":      float(np.clip(nums["confidence"], *_VIEW_CONF_RANGE)),
-        "sentiment":       sentiment,
         "key_driver":      driver[:200],
     }, None
 
@@ -1783,8 +1778,7 @@ def run_ai_optimization(
             ai_views[t] = {
                 "expected_return": float(np.clip((price_stats.get(t, {}).get("ret_1y") or 0.0) / 100.0, -0.4, 0.5)),
                 "confidence":  0.30,
-                "sentiment":   "Neutral",
-                "key_driver":  "AI 분석 불가 — 과거 수익률 기반 추정 (신뢰도 낮음)",
+                "key_driver":  "AI 분석 불가 — 과거 수익률로 만든 대체 가정 (반영 비율 낮음)",
             }
             ai_view_source[t] = "fallback"
             fallback.append(t)

@@ -139,7 +139,7 @@ def test_scan_is_computed_from_each_tickers_own_observations(db):
     sch._update_signal_scan("KR")
     assert ("prices", False) in db["seen"] and ("prices", True) not in db["seen"], \
         "스캔이 ffill 프레임을 읽었다"
-    scan = db["store"]["signal_scan:v3:KR"]
+    scan = db["store"]["signal_scan:v4:KR"]
     assert scan["as_of"] == "2026-11-24"                           # 시장의 마지막 세션
     sparse, vol = db["sparse"], _volume(db["sparse"])
     own = sparse[SYM].dropna()
@@ -155,7 +155,7 @@ def test_scan_is_computed_from_each_tickers_own_observations(db):
 
 def test_scan_score_as_of_is_verified_from_the_precomputed_scan(db):
     sch._update_signal_scan("KR")
-    scan = db["store"]["signal_scan:v3:KR"]
+    scan = db["store"]["signal_scan:v4:KR"]
     assert sig._scan_score_as_of(SYM, scan["as_of"], scan["scores"][SYM]["price"]) == ("2026-11-23", True)
     assert sig._scan_score_as_of("000660.KS", scan["as_of"],
                                  scan["scores"]["000660.KS"]["price"]) == ("2026-11-24", True)
@@ -163,10 +163,17 @@ def test_scan_score_as_of_is_verified_from_the_precomputed_scan(db):
 
 def test_scan_picks_only_tickers_observed_on_the_scan_day(db):
     """목록의 표지는 '스캔 날짜 종가 기준' 이다 — 그 날 거래가 없는 종목은 목록에 올리지 않는다."""
+    # 목록은 이제 이동평균 조건을 충족한 종목만 싣는다 (2026-12-08 — 예전에는 완화 마지막 단계가
+    # 남은 종목 전부로 채웠다). 그래서 세 종목 모두에 같은 상승 추세를 얹어 조건을 충족하게 한다 —
+    # 삼성전자가 빠진다면 그 이유는 조건이 아니라 '스캔 날짜에 관측치 없음' 뿐이다.
+    sp = db["sparse"]
+    sp.iloc[:, :] = sp.to_numpy() * np.exp(np.linspace(0.0, 1.0, len(sp)))[:, None]
+    own = sp[SYM].dropna()
+    assert score_ticker_both_sides(SYM, own, _volume(sp)[SYM].reindex(own.index))["long_filter_pass"],         "시나리오 확인: 삼성전자도 자기 관측치로는 상승 조건을 충족한다"
     sch._update_signal_scan("KR")
-    scan = db["store"]["signal_scan:v3:KR"]
+    scan = db["store"]["signal_scan:v4:KR"]
     picked = {p["ticker"] for p in scan["long_picks"] + scan["short_picks"]}
-    assert picked, "시나리오 확인: 완화 단계 끝에는 남은 종목이 전부 후보다"
+    assert picked, "시나리오 확인: 조건을 충족한 다른 종목은 목록에 오른다"
     assert SYM not in picked, "11-23 에서 끝난 종목이 11-24 스캔 목록에 올랐다"
     assert SYM in scan["scores"]                                   # 상세 점수는 남는다
 

@@ -788,10 +788,11 @@ def _update_signal_scan(market: str = "US"):
     # 라우터가 읽는 키와 같아야 한다. 예전에는 'signal_scan_sp500' 로 저장하고
     # 라우터는 'signal_scan:US' 를 읽어, 미리 계산해 둔 결과가 한 번도 쓰이지
     # 않고 매 요청이 즉석 계산을 다시 하고 있었다.
-    # 키의 버전(v3)은 저장 내용이 바뀔 때 올린다. 키가 같으면 옛 캐시가 TTL 동안
-    # 그대로 읽혀(여기서는 `scores` 가 없어 상세가 목록과 다른 경로로 떨어진다),
-    # 코드를 고쳐도 몇 시간 동안 옛 동작이 계속된다.
-    save_common(f"signal_scan:v3:{market}", result, ttl_seconds=_SIGNAL_SCAN_INTERVAL * 5)
+    # 키의 버전(v4)은 저장 내용이 바뀔 때 올린다. 키가 같으면 옛 캐시가 TTL 동안
+    # 그대로 읽혀(v2 는 `scores` 가 없어 상세가 목록과 다른 경로로 떨어졌고, v3 는 조건 밖
+    # 종목으로 채운 목록이다), 코드를 고쳐도 몇 시간 동안 옛 동작이 계속된다.
+    # 라우터(`routers/signals._scan_cache_key`)와 같은 키여야 한다.
+    save_common(f"signal_scan:v4:{market}", result, ttl_seconds=_SIGNAL_SCAN_INTERVAL * 5)
     # 완화 단계가 적용됐으면(level > 0) 로그에 남긴다 — '진짜 통과 종목이 없는 시장
     # 상황'인지 '수집 타이밍 등으로 인한 일시적 결핍'인지 나중에 원인을 추적할 때 쓴다.
     long_lv, short_lv = result.get("long_filter_level", 0), result.get("short_filter_level", 0)

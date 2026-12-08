@@ -35,8 +35,9 @@ from backend.db import ai_view_cache as avc
 _LOGGER = "backend.db.ai_view_cache"
 
 
-def _view(er=0.12, conf=0.6, sent="Bullish", drv="실적 가이던스 상향"):
-    return {"expected_return": er, "confidence": conf, "sentiment": sent, "key_driver": drv}
+def _view(er=0.12, conf=0.6, drv="실적 가이던스 상향"):
+    # `sentiment` 는 2026-12-08 에 뷰에서 뺐다 (운영자 결정 — ai_view_cache 모듈 docstring).
+    return {"expected_return": er, "confidence": conf, "key_driver": drv}
 
 
 def _sql(query, params=None, fetch=False):
@@ -83,7 +84,7 @@ def fixed_reset(monkeypatch):
 def test_saved_views_come_back_for_the_same_market_and_horizon(tag, caplog):
     caplog.set_level(logging.DEBUG, logger=_LOGGER)
     a, b = f"{tag}A", f"{tag}B"
-    va, vb = _view(0.12, 0.6, "Bullish", "AI 수요"), _view(-0.05, 0.4, "Bearish", "밸류에이션")
+    va, vb = _view(0.12, 0.6, "AI 수요"), _view(-0.05, 0.4, "밸류에이션")
 
     written = avc.save_ai_views("US", 1.0, {a: va, f" {b.lower()} ": vb})
     got = avc.get_ai_views("US", 1.0, [a, b.lower()])
@@ -207,9 +208,9 @@ def test_markets_keep_separate_rows(tag, caplog):
     caplog.set_level(logging.WARNING, logger=_LOGGER)
     t = f"{tag}SAME"
 
-    assert avc.save_ai_views("US", 1.0, {t: _view(0.30, 0.7, "Bullish", "미국 뷰")}) == 1
+    assert avc.save_ai_views("US", 1.0, {t: _view(0.30, 0.7, "미국 뷰")}) == 1
     assert avc.get_ai_views("KR", 1.0, [t]) == {}, "a US view was served to Korea"
-    assert avc.save_ai_views("KR", 1.0, {t: _view(-0.10, 0.5, "Bearish", "한국 뷰")}) == 1, (
+    assert avc.save_ai_views("KR", 1.0, {t: _view(-0.10, 0.5, "한국 뷰")}) == 1, (
         "the Korean save for the same ticker string did not get its own row"
     )
     assert avc.get_ai_views("US", 1.0, [t])[t]["key_driver"] == "미국 뷰"
@@ -251,15 +252,14 @@ def test_a_horizon_that_is_not_whole_months_is_not_cached(tag, caplog):
 # ── 저장 거부 ─────────────────────────────────────────────────────────────────
 
 _BROKEN = {
-    "필수키-없음": {"expected_return": 0.1, "confidence": 0.5, "sentiment": "Bullish"},
+    "필수키-없음": {"expected_return": 0.1, "confidence": 0.5},
     "NaN": _view(er=float("nan")),
     "Inf": _view(conf=float("inf")),
     "불리언": _view(er=True),
     "숫자-문자열": _view(er="0.1"),
     "confidence-1초과": _view(conf=1.5),
     "confidence-음수": _view(conf=-0.01),
-    "sentiment-허용밖": _view(sent="Positive"),
-    "key_driver-빈문자열": _view(er=0.0, conf=0.5, sent="Neutral", drv=""),
+    "key_driver-빈문자열": _view(er=0.0, conf=0.5, drv=""),
     "key_driver-공백만": _view(drv="   "),
     "dict-아님": [0.1, 0.5, "Bullish", "x"],
 }
@@ -390,10 +390,10 @@ def test_a_bare_string_is_not_read_as_a_list_of_tickers(caplog):
 def test_the_first_view_of_a_cycle_wins(tag, fixed_reset):
     """같은 날 사용자마다 뷰가 달라지지 않게 — 사용자 요청 "하루 한 번 갱신"."""
     t = f"{tag}FWW"
-    assert avc.save_ai_views("US", 1.0, {t: _view(0.10, 0.5, "Bullish", "먼저 온 뷰")}) == 1
+    assert avc.save_ai_views("US", 1.0, {t: _view(0.10, 0.5, "먼저 온 뷰")}) == 1
     first = _row("US", 12, t)
 
-    later = avc.save_ai_views("US", 1.0, {t: _view(0.50, 0.9, "Bullish", "나중에 온 뷰")})
+    later = avc.save_ai_views("US", 1.0, {t: _view(0.50, 0.9, "나중에 온 뷰")})
 
     assert later == 0, "a second save in the same cycle was counted as written"
     assert _row("US", 12, t)[:2] == first[:2], "the same cycle's first view was overwritten"

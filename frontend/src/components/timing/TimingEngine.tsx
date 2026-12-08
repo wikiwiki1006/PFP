@@ -13,7 +13,8 @@ interface TimingEngineProps {
 // 되어 탭 줄이 옆으로 밀리고 'Pairs Trading' 끝이 잘렸다. 휴대폰은 한글 짧은 이름 하나만.
 const TABS = [
   { label: 'Market Regime', sub: '종목별 시장 상황', short: '시장 상황' },
-  { label: 'Signal Scan', sub: '매매신호', short: '매매신호' },
+  // 예전 한글 이름(사고팔기 신호)은 매매 권유로 읽혀 바꿨다 (운영자 결정 2026-12-08). 영문 제목은 브라우저 검사가 찾는다.
+  { label: 'Signal Scan', sub: '모멘텀 지표 스캔', short: '모멘텀 스캔' },
   { label: 'Pairs Trading', sub: '페어 트레이딩', short: '페어' },
 ]
 

@@ -15,7 +15,7 @@ import pytest
 
 from backend.db import ai_view_cache as avc
 
-VIEW = {"expected_return": 0.08, "confidence": 0.6, "sentiment": "Bullish", "key_driver": "AI 수요"}
+VIEW = {"expected_return": 0.08, "confidence": 0.6, "key_driver": "AI 수요"}
 
 
 def _fake_conn(rows):

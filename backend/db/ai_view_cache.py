@@ -5,8 +5,10 @@ backend/db/ai_view_cache.py
 
 최적화는 바구니의 종목마다 뷰 하나를 AI 에게 받는다:
 
-    {"expected_return": float, "confidence": float,
-     "sentiment": "Bullish" | "Neutral" | "Bearish", "key_driver": str}
+    {"expected_return": float, "confidence": float, "key_driver": str}
+
+(v1 까지는 `sentiment`: "Bullish" | "Neutral" | "Bearish" 가 있었다. 화면 표시 전용이었고
+투자 권유로 읽혀 2026-12-08 에 뺐다 — 운영자 결정. 키 버전을 v2 로 올렸다.)
 
 사용자 요구는 "다른 사용자가 이미 분석한 종목이면 AI 가 다시 분석하지 않게
 재사용하라, 갱신은 하루 한 번" 이다. 그래서 먼저 만든 사람의 뷰를 종목 단위로
@@ -28,10 +30,11 @@ backend/db/ai_view_cache.py
   반올림하면 다른 기간으로 만든 뷰를 나눠 쓰게 된다.
 - **티커**: 앞뒤 공백을 떼고 대문자. 돌려주는 dict 의 키도 이 형태다.
 
-실제 저장 키는 `ai_view::v1::{시장}::{개월}m::{티커}` 이다. 시장·개월 자리에는
+실제 저장 키는 `ai_view::v2::{시장}::{개월}m::{티커}` 이다. 시장·개월 자리에는
 `::` 가 들어갈 수 없어 서로 다른 (시장, 개월, 티커) 가 같은 키가 되지 않는다.
-`v1` 은 뷰의 의미가 바뀌는 배포(프롬프트·스키마 변경)에서 올린다 — 올리면 옛 뷰는
+버전은 뷰의 의미가 바뀌는 배포(프롬프트·스키마 변경)에서 올린다 — 올리면 옛 뷰는
 읽히지 않고, 안 올리면 다음 초기화까지 옛 뷰가 모든 사용자에게 나간다.
+v2 (2026-12-08): 프롬프트·스키마에서 `sentiment` 를 뺐다.
 
 ## 만료 — 다음 '장 마감 + 30분'
 
@@ -100,9 +103,8 @@ from backend.db.jsonb import decode_jsonb
 
 logger = logging.getLogger(__name__)
 
-_KEY_PREFIX = "ai_view::v1"
-_REQUIRED_KEYS = ("expected_return", "confidence", "sentiment", "key_driver")
-_SENTIMENTS = frozenset({"Bullish", "Neutral", "Bearish"})
+_KEY_PREFIX = "ai_view::v2"
+_REQUIRED_KEYS = ("expected_return", "confidence", "key_driver")
 
 # 정수 개월로 볼 허용 오차. 1e-6 개월은 약 2.6초다 — 부동소수 흔들림은 흡수하고
 # 3.6개월 같은 실제로 다른 기간은 걸러낸다.
@@ -162,17 +164,16 @@ def _cache_key(market: str, months: int, ticker: str) -> str:
 # ── 뷰 검사 ───────────────────────────────────────────────────────────────────
 
 def _clean_view(view: Any) -> tuple[Optional[dict], Optional[str]]:
-    """내보내도 되는 뷰면 `(필수 키 넷만 담은 dict, None)`, 아니면 `(None, 이유)`.
+    """내보내도 되는 뷰면 `(필수 키 셋만 담은 dict, None)`, 아니면 `(None, 이유)`.
 
-    저장과 조회가 같은 검사를 쓴다. 필수 키 넷만 남기므로 호출자가 넘긴 다른 키
-    (예: 캐시에서 꺼낸 뷰의 `cached_at`)는 저장되지 않는다.
+    저장과 조회가 같은 검사를 쓴다. 필수 키 셋만 남기므로 호출자가 넘긴 다른 키
+    (예: 캐시에서 꺼낸 뷰의 `cached_at`, 옛 모양의 `sentiment`)는 저장되지 않는다.
 
     - `expected_return` · `confidence`: 숫자(불리언 제외)이고 유한해야 한다.
       `confidence` 는 Black-Litterman(Idzorek) 의 신뢰도라 0~1 이어야 한다.
-    - `sentiment`: "Bullish" | "Neutral" | "Bearish".
     - `key_driver`: 비지 않은 문자열. **빈 문자열을 거부하는 이유** —
       `_generate_ai_views` 는 AI 응답에 없는 종목을 `expected_return=0.0 ·
-      confidence=0.5 · "Neutral" · ""` 로 채운다. 숫자는 멀쩡해 보이지만 AI 가
+      confidence=0.5 · ""` 로 채웠다. 숫자는 멀쩡해 보이지만 AI 가
       답하지 않은 자리다. 그걸 저장하면 "모름" 이 "보합 전망" 으로 위장한 채
       하루 동안 모든 사용자에게 나간다 (§1.3 (a)).
     """
@@ -197,11 +198,6 @@ def _clean_view(view: Any) -> tuple[Optional[dict], Optional[str]]:
     if not 0.0 <= clean["confidence"] <= 1.0:
         return None, f"confidence 가 0~1 밖이다 ({clean['confidence']})"
 
-    sentiment = view["sentiment"]
-    if not isinstance(sentiment, str) or sentiment not in _SENTIMENTS:
-        return None, f"sentiment 가 허용값이 아니다 ({sentiment!r})"
-    clean["sentiment"] = sentiment
-
     driver = view["key_driver"]
     if not isinstance(driver, str) or not driver.strip():
         return None, "key_driver 가 비었다 (AI 가 답하지 않은 종목의 기본값 모양)"
@@ -215,7 +211,7 @@ def get_ai_views(market: str, horizon_years: float, tickers: list[str]) -> dict[
     """유효한(만료 전) 캐시 뷰만. 키는 대문자 티커. 각 뷰 dict 에 "cached_at"(ISO 문자열) 을 더해 돌려준다.
 
     반환: `{"AAPL": {"expected_return": float, "confidence": float,
-    "sentiment": str, "key_driver": str, "cached_at": "2026-09-17T13:05:12.345678+00:00"}}`
+    "key_driver": str, "cached_at": "2026-09-17T13:05:12.345678+00:00"}}`
 
     - 캐시에 없거나 만료된 종목은 **키가 빠진다.** 일부만 있으면 있는 것만 온다.
     - `cached_at` 은 그 뷰를 저장한 DB 시각(UTC)이다.

@@ -5,7 +5,7 @@ import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, Cell,
 } from 'recharts'
-import { Brain, Plus, X, ChevronRight, TrendingUp, TrendingDown, Minus, Square, Info } from 'lucide-react'
+import { Brain, Plus, X, ChevronRight, Square, Info } from 'lucide-react'
 import LoadingSpinner from '@/components/LoadingSpinner'
 import { startAIOptimizeJob, getAIOptimizeJob, cancelAIOptimizeJob, checkTickerExists, searchTickers } from '@/api'
 import { AiGeneratedNote, AI_LABEL_OPTIMIZER_VIEW } from '@/components/Disclaimer'
@@ -97,7 +97,7 @@ const OPT_CARDS = [
     subtitle: 'Black-Litterman + AI 뷰',
     color: '#8b5cf6',
     text: 'text-[#8b5cf6]',
-    desc: '시장 평균 수준의 기대수익에 AI 전망을 더해 정한 비중입니다. AI 가 확신하는 전망일수록 더 크게 반영됩니다.',
+    desc: '시장 평균 수준의 기대수익(균형수익률)에 AI 가 만든 모델 입력 가정을 섞어 계산한 비중입니다. 가정마다 정해진 반영 비율만큼만 움직입니다.',
   },
   {
     key: 'max_sharpe_hist' as const,
@@ -239,24 +239,6 @@ function GlossaryTip({ term }: { term: string }) {
         </div>,
         document.body,
       )}
-    </span>
-  )
-}
-
-function SentimentBadge({ s }: { s: string }) {
-  if (s === 'Bullish') return (
-    <span className="flex items-center gap-0.5 text-[#10b981] text-xs font-medium">
-      <TrendingUp className="w-3 h-3" /> Bullish
-    </span>
-  )
-  if (s === 'Bearish') return (
-    <span className="flex items-center gap-0.5 text-[#ef4444] text-xs font-medium">
-      <TrendingDown className="w-3 h-3" /> Bearish
-    </span>
-  )
-  return (
-    <span className="flex items-center gap-0.5 text-[#64748b] text-xs font-medium">
-      <Minus className="w-3 h-3" /> Neutral
     </span>
   )
 }
@@ -869,6 +851,12 @@ function RetCell({ v }: { v: number | null | undefined }) {
 
 /** 균형수익률 칸의 설명 — 무엇의 출발점인지만 (계산식은 적지 않는다, 운영자 요청 2026-12-02). */
 const PRIOR_TITLE = 'AI 뷰 반영 비중의 출발점 — 시장 평균 수준의 기대수익'
+// AI 뷰 칸의 이름 — 계산에 넣는 **가정**이라는 사실만 말한다 (운영자 결정 2026-12-08).
+// 서버의 confidence 는 Black-Litterman(Idzorek) 이 이 가정을 균형수익률 대비 얼마나 반영하는지다.
+const VIEW_RETURN_LABEL = '모델 입력 가정 (기대수익)'
+const VIEW_WEIGHT_LABEL = '반영 비율'
+const VIEW_WEIGHT_TITLE = '이 가정을 균형수익률 대비 얼마나 반영했는지 (Black-Litterman 불확실성 가중). 높을수록 BL 사후수익이 가정 쪽에 가깝습니다. 예측이 맞을 확률이 아닙니다.'
+const VIEW_DRIVER_LABEL = '최근 이슈 요약'
 
 /** AI 가 답하지 않아 과거 수익률로 채운 행의 설명. 이 값들은 AI 판단이 아니다. */
 const FALLBACK_NOTE = 'AI 분석 불가 — 과거 1년 수익률로 만든 대체 값입니다 (AI 판단이 아닙니다).'
@@ -896,15 +884,18 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
     <div className="space-y-3">
       <div>
         <h3 className="text-xs font-semibold text-[#64748b] uppercase tracking-wider">
-          AI 분석 뷰 (<GlossaryTip term="균형수익률" /> + AI 전망 → <GlossaryTip term="BL 사후수익률" />)
+          AI 모델 입력 가정 (<GlossaryTip term="균형수익률" /> + AI 가정 → <GlossaryTip term="BL 사후수익률" />)
         </h3>
+        {/* 예전에는 AI 의 종목별 강세·약세 배지, 확신 퍼센트, 예상수익을 보였다 — 종목별 매매 판단과
+            확신으로 읽혀 계산 입력이라는 사실만 적는다 (운영자 결정 2026-12-08). 숫자·계산은 그대로다. */}
         <p className="text-[10px] text-[#4a5568] mt-1 leading-relaxed">
-          BL 사후수익은 균형수익률에 AI 전망을 <b className="text-[#64748b]">신뢰도만큼</b> 더한 종목별 기대수익입니다.
+          BL 사후수익은 균형수익률에 AI 가 만든 기대수익 가정을 <b className="text-[#64748b]">반영 비율만큼</b> 섞은 종목별 기대수익입니다.
+          가정은 계산에 넣는 입력값이며 예측이나 추천이 아닙니다.
           아래 네 카드의 기대수익은 모두 이 값을 바탕으로 하므로 카드끼리 나란히 비교할 수 있습니다.
         </p>
       </div>
       {/* 휴대폰: 종목마다 카드 하나 (OPT-1). 9칸 표(최소 938px)를 293px 상자에 넣으면 종목·현재가·
-          수익률만 보이고 핵심인 AI 예상수익·BL 사후수익은 옆에 숨었으며, 옆으로 밀면 종목 칸이
+          수익률만 보이고 핵심인 AI 가정·BL 사후수익은 옆에 숨었으며, 옆으로 밀면 종목 칸이
           같이 밀려 어느 줄이 어느 종목인지 알 수 없었다. 값·색·'—' 규칙은 아래 표와 같다. */}
       <div className="md:hidden space-y-2" data-testid="ai-view-cards">
         {tickers.map(t => {
@@ -931,9 +922,6 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                     {formatPrice(stats?.current_price, priceMarketOf(t))}
                   </p>
                 </div>
-                <div className="shrink-0" title={aiTitle}>
-                  {view && !isFallback ? <SentimentBadge s={view.sentiment} /> : <span className="text-xs text-[#64748b]">AI 심리 —</span>}
-                </div>
               </div>
               <dl className="grid grid-cols-2 gap-x-3 gap-y-2 mt-2.5 text-xs">
                 {kv('1M / 3M / 1Y', stats ? (
@@ -948,7 +936,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                 {kv('변동성', <span className="font-mono text-[#94a3b8]">
                   {stats?.annual_vol_1y != null ? `${stats.annual_vol_1y.toFixed(1)}%` : '—'}
                 </span>)}
-                {kv('AI 예상수익', <span className={cn('font-mono font-semibold',
+                {kv(VIEW_RETURN_LABEL, <span className={cn('font-mono font-semibold',
                   isFallback ? 'text-[#64748b]' : colorForValue(view?.expected_return))}>
                   {view ? signedPct(view.expected_return * 100, 1) : '—'}
                   {view && isFallback && (
@@ -957,14 +945,14 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                     </span>
                   )}
                 </span>, aiTitle)}
-                {kv('신뢰도', view ? (
+                {kv(VIEW_WEIGHT_LABEL, view ? (
                   <span className="flex flex-nowrap items-center gap-1.5">
                     <span className="w-14 h-1.5 bg-[#1e2d40] rounded-full overflow-hidden">
                       <span data-grow="x" className="block h-full bg-[#10b981] rounded-full" style={{ width: `${confPct}%` }} />
                     </span>
                     <span className="font-mono text-[#94a3b8]">{confPct}%</span>
                   </span>
-                ) : <span className="text-[#64748b]">—</span>, aiTitle)}
+                ) : <span className="text-[#64748b]">—</span>, aiTitle ?? VIEW_WEIGHT_TITLE)}
                 {kv('균형수익률', <span className="font-mono text-[#94a3b8]">
                   {typeof prior === 'number' && Number.isFinite(prior)
                     ? signedPct(prior * 100, 1) : '—'}
@@ -980,7 +968,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
               )}
               {view?.key_driver && (
                 <p className="text-[10px] text-[#64748b] mt-2 pt-2 border-t border-[#1e2d40] leading-relaxed break-keep">
-                  <span className="text-[#94a3b8] font-medium mr-1">근거</span>{view.key_driver}
+                  <span className="text-[#94a3b8] font-medium mr-1">{VIEW_DRIVER_LABEL}</span>{view.key_driver}
                 </p>
               )}
             </div>
@@ -991,7 +979,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
         <table className="w-full text-xs">
           <thead>
             <tr className="border-b border-[#1e2d40]">
-              {['종목', '현재가', '1M / 3M / 1Y', '변동성', 'AI 심리', 'AI 예상수익', '신뢰도', '균형수익률', 'BL 사후수익'].map(h => (
+              {['종목', '현재가', '1M / 3M / 1Y', '변동성', VIEW_RETURN_LABEL, VIEW_WEIGHT_LABEL, '균형수익률', 'BL 사후수익'].map(h => (
                 <th key={h} className="py-2 px-3 text-left text-[#64748b] font-medium whitespace-nowrap">{h}</th>
               ))}
             </tr>
@@ -1003,9 +991,8 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
               const post  = posterior_returns[t]
               const prior = priorReturns[t]
               const confPct = view ? Math.round(view.confidence * 100) : 0
-              // 대체 뷰는 'AI 심리'·'AI 예상수익' 칸에 AI 판단처럼 앉아 있었다 — 서버가
-              // Neutral · 과거 1년 수익률로 채운 값이다 (§1.3). 심리는 판단이 없으므로
-              // '—', 예상수익은 최적화에 실제로 쓰인 값이라 보여 주되 AI 가 아님을 붙인다.
+              // 대체 뷰는 'AI 예상수익' 칸에 AI 판단처럼 앉아 있었다 — 서버가 과거 1년
+              // 수익률로 채운 값이다 (§1.3). 최적화에 실제로 쓰인 값이라 보여 주되 AI 가 아님을 붙인다.
               // 재사용은 강조하지 않고 제목(마우스를 올리면 보인다)으로만 알린다.
               const isFallback = source[t] === 'fallback'
               const aiTitle = isFallback ? FALLBACK_NOTE
@@ -1031,9 +1018,6 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                   <td className="py-2 px-3 font-mono text-[#64748b]">
                     {stats?.annual_vol_1y != null ? `${stats.annual_vol_1y.toFixed(1)}%` : '—'}
                   </td>
-                  <td className="py-2 px-3" title={aiTitle}>
-                    {view && !isFallback ? <SentimentBadge s={view.sentiment} /> : <span className="text-[#64748b]">—</span>}
-                  </td>
                   {/* 색도 값과 같은 판단을 해야 한다. `?? 0` 이면 view 가 없을 때
                       0 >= 0 이 되어 '—' 가 초록으로 칠해진다 — 값은 모른다고 하면서
                       색은 긍정을 말하는 셈이다. colorForValue 는 null 을 회색으로 준다.
@@ -1048,7 +1032,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
                       </span>
                     )}
                   </td>
-                  <td className="py-2 px-3" title={aiTitle}>
+                  <td className="py-2 px-3" title={aiTitle ?? VIEW_WEIGHT_TITLE}>
                     {view ? (
                       <div className="flex items-center gap-1.5">
                         <div className="w-14 h-1.5 bg-[#1e2d40] rounded-full overflow-hidden">
@@ -1073,9 +1057,9 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
               if (view?.key_driver) {
                 rows.push(
                   <tr key={`${t}-d`} className="border-b border-[#1e2d40]/30">
-                    <td colSpan={9} className="px-3 pb-2.5 pt-0">
+                    <td colSpan={8} className="px-3 pb-2.5 pt-0">
                       <p className="text-[10px] text-[#4a5568] leading-relaxed">
-                        <span className="text-[#374151] font-medium mr-1">근거</span>{view.key_driver}
+                        <span className="text-[#374151] font-medium mr-1">{VIEW_DRIVER_LABEL}</span>{view.key_driver}
                       </p>
                     </td>
                   </tr>
@@ -1086,7 +1070,7 @@ function AIViewsTable({ result }: { result: OptimizerResult }) {
           </tbody>
         </table>
       </div>
-      {/* AI 뷰(기대수익률·신뢰도·근거)는 LLM 이 쓴다 — 산출물 끝에 표기한다
+      {/* AI 가정(기대수익률·반영 비율·최근 이슈 요약)은 LLM 이 쓴다 — 산출물 끝에 표기한다
           (인공지능기본법 제31조 제2항). */}
       <AiGeneratedNote text={AI_LABEL_OPTIMIZER_VIEW} className="px-3 py-2 border-t border-[#1e2d40]" />
     </div>

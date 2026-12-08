@@ -43,49 +43,28 @@ def mean_reversion_signal(
     window: int = 20,
     n_std: float = 2.0,
 ) -> dict:
+    """볼린저 밴드(이동평균 ± n_std·표준편차)와 z-score.
+
+    예전에는 밴드 밖을 'BUY'/'SELL' 신호 시계열로 바꿔 `current_signal` 로 돌려줬다.
+    화면은 그 값을 그리지 않았고, 매매 판단 문구라 투자 권유로 읽힐 수 있어 뺐다
+    (운영자 결정 2026-12-08). 밴드 위치는 `current_z` · `pct_b` 가 그대로 말한다.
+    """
     mid    = price.rolling(window).mean()
     std    = price.rolling(window).std()
     upper  = mid + n_std * std
     lower  = mid - n_std * std
     zscore = (price - mid) / std
 
-    signals = pd.Series(None, index=price.index, dtype=object)
-    signals[price <= lower] = "BUY"
-    signals[price >= upper] = "SELL"
-
-    current_z      = float(zscore.iloc[-1]) if not pd.isna(zscore.iloc[-1]) else 0.0
-    current_signal = _signal_at(signals)
+    current_z = float(zscore.iloc[-1]) if not pd.isna(zscore.iloc[-1]) else 0.0
 
     return {
         "mid_band": mid, "upper_band": upper, "lower_band": lower,
-        "zscore": zscore, "signals": signals,
-        "current_z": current_z, "current_signal": current_signal,
+        "zscore": zscore,
+        "current_z": current_z,
         "current_price": float(price.iloc[-1]),
         "pct_b": float((price.iloc[-1] - lower.iloc[-1]) / (upper.iloc[-1] - lower.iloc[-1]))
                  if (upper.iloc[-1] - lower.iloc[-1]) > 0 else 0.5,
     }
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# 3. 모멘텀 돌파
-# ══════════════════════════════════════════════════════════════════════════════
-
-def _signal_at(series: pd.Series, i: int = -1):
-    """신호 시계열의 한 시점 값. **신호 없음은 None 이다.**
-
-    `pd.Series(None, index=..., dtype=object)` 는 pandas 3.x 에서 None 이 아니라
-    `float('nan')` 으로 채워진다. NaN 은 truthy 라서 `str(x) if x else None`
-    같은 가드를 그대로 통과하고, 화면에는 신호 이름 자리에 **문자열 "nan"**
-    이 나갔다 (`/api/signals/momentum`, `/api/signals/mean-reversion` 에서 실측).
-
-    외부 계약이 바뀐 것을 코드가 못 따라간 형태다 — 야후가 미확정 종가를
-    NaN 대신 실시간 값으로 주기 시작한 것, dividendYield 의 단위가 바뀐 것과
-    같은 계열이고, 여기서는 pandas 쪽이었다. 판정을 한 곳으로 모은다.
-    """
-    if len(series) == 0:
-        return None
-    v = series.iloc[i]
-    return None if pd.isna(v) else v
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -269,15 +248,19 @@ def _score_ticker_side(
 # 재시도한다 — 실무에서 이 상황의 가장 흔한 원인은 종목 자체가 아니라 '당일
 # 거래량이 아직 다 반영되지 않아 20일 평균보다 낮게 잡히는' 데이터 타이밍이라
 # (장 마감 1시간 뒤 수집이면 뒤늦게 들어오는 체결분이 못 잡힌다), 거래량 조건부터
-# 누그러뜨린다. 그래도 부족하면 추세·가격 조건까지 순서대로 제거해 최후에는
-# 유효 종목 전체를 스코어링해서라도 top_n 을 채운다.
+# 누그러뜨린다. **추세·가격(이동평균) 조건은 끝까지 완화하지 않는다.**
+#
+# 예전에는 그래도 부족하면 추세(20/50일선) 조건, 마지막에는 가격 조건까지 지워 '전 종목
+# 스코어링(최후 수단)' 으로 top_n 을 채웠다. 그러면 하락장의 '상승 모멘텀' 목록에 조건을
+# 하나도 충족하지 않은 종목 10개가 같은 제목 아래 올라갔다 — 목록 제목이 사실이 아니게
+# 되고, 매수 후보처럼 읽혔다 (운영자 결정 2026-12-08). 이제 조건을 충족한 종목이 모자라면
+# 모자란 대로, 없으면 빈 목록을 돌려준다 (빈 값은 실패가 아니다 — 화면이 '없다' 고 적는다).
+# `_RELAX_LEVELS[i]` 의 번호(= 응답의 `*_filter_level`)는 그대로다.
 _RELAX_LEVELS: list[dict] = [
     {"label": "기준 그대로",                "vol_ratio_min": 1.0, "require_trend": True,  "require_price": True},
     {"label": "거래량 조건 완화(평균 80%)",  "vol_ratio_min": 0.8, "require_trend": True,  "require_price": True},
     {"label": "거래량 조건 완화(평균 50%)",  "vol_ratio_min": 0.5, "require_trend": True,  "require_price": True},
     {"label": "거래량 조건 제외",            "vol_ratio_min": 0.0, "require_trend": True,  "require_price": True},
-    {"label": "추세(20/50일선) 조건도 제외", "vol_ratio_min": 0.0, "require_trend": False, "require_price": True},
-    {"label": "전 종목 스코어링(최후 수단)", "vol_ratio_min": 0.0, "require_trend": False, "require_price": False},
 ]
 
 
@@ -366,13 +349,14 @@ def sma_macd_rsi_scan(
     Step 1 — 벡터 SMA 필터로 유니버스 축소 (for 문 없이 마지막 행만 비교):
       · 매수 통과: 현재가 > SMA100  AND  SMA20 > SMA50  AND  당일거래량 > 20일평균거래량
       · 매도 통과: 현재가 < SMA200  AND  SMA20 < SMA50  AND  당일거래량 > 20일평균거래량
-      통과 종목이 top_n 에 못 미치면 `_RELAX_LEVELS` 순서대로 조건을 완화해 재시도한다
-      (long/short 독립적으로). 응답의 `*_filter_level`/`*_filter_note` 로 실제 적용된
+      통과 종목이 top_n 에 못 미치면 `_RELAX_LEVELS` 순서대로 **거래량 조건만** 완화해
+      재시도한다 (long/short 독립적으로). 이동평균 조건은 완화하지 않는다 — 그래도
+      모자라면 모자란 대로 돌려준다 (목록을 조건 밖 종목으로 채우지 않는다). 응답의 `*_filter_level`/`*_filter_note` 로 실제 적용된
       단계를 알 수 있다 — 0 이면 원래 기준 그대로 통과한 것이고, 그보다 크면 완화가
       적용된 것이니 화면에서 그 사실을 사용자에게 알려줘야 한다.
     Step 2 — 후보만 MACD 히스토그램 / RSI(14) 로 통합점수(0~100) 산출 후 상위 top_n.
 
-    거래량 데이터가 아예 없는 티커는 완화 최종 단계 전까지는 후보에서 빠진다.
+    거래량 데이터가 아예 없는 티커는 Step 2 점수를 매길 수 없어 목록에 오르지 않는다.
 
     `score_all` — True 면 응답에 `scores` 를 더한다: 유니버스 **전 종목**의 매수·매도
     점수(`score_ticker_both_sides` 형태)를 이 스캔과 **같은 프레임**에서 계산한 것.
@@ -665,15 +649,12 @@ def technical_chart_detail(
             "resistance": res_c[i],
         })
 
-    current_z = mr["current_z"]
-    bias = "LONG" if current_z <= -1.0 else "SHORT" if current_z >= 1.0 else "NEUTRAL"
-
+    # 예전에는 `current_signal`(BUY/SELL) · `bias`(LONG/SHORT) 를 함께 실었다. 화면은 둘 다
+    # 그리지 않았고 매매 판단 문구라 뺐다 (운영자 결정 2026-12-08) — 밴드 위치는 current_z 다.
     return {
         "series":         series,
         "key_points":     points,
-        "current_z":      round(float(current_z), 3),
-        "current_signal": mr["current_signal"],   # _signal_at 이 이미 None 으로 정규화한다
-        "bias":           bias,
+        "current_z":      round(float(mr["current_z"]), 3),
     }
 
 

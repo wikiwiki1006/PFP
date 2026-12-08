@@ -287,10 +287,12 @@ _UNIVERSE_LABEL = {"US": "S&P500", "KR": "KOSPI200·KOSDAQ150"}
 
 
 # 스캔 결과 캐시 키. scheduler._update_signal_scan 과 **같은 키**여야 한다.
-# 버전은 저장 내용이 바뀔 때 올린다 — v3 는 `scores`(유니버스 전 종목의 매수·매도
-# 점수)를 함께 담는다. 키가 같으면 옛 캐시가 TTL 동안 계속 읽힌다.
+# 버전은 저장 내용이 바뀔 때 올린다 — v3 는 `scores`(유니버스 전 종목의 상승·하락 지표
+# 점수)를 함께 담는다. v4 (2026-12-08): 목록을 조건 밖 종목으로 채우지 않는다 (완화 사다리의
+# 추세·가격 제거 단계 삭제) — v3 캐시에는 채워 넣은 목록이 남아 있다. 키가 같으면 옛 캐시가
+# TTL 동안 계속 읽힌다.
 def _scan_cache_key(market: str) -> str:
-    return f"signal_scan:v3:{market}"
+    return f"signal_scan:v4:{market}"
 
 
 # ── 기준일은 그 종목의 실제 관측치로 ──────────────────────────────────────────
@@ -506,8 +508,9 @@ def _load_or_compute_scan(market: str) -> dict:
 def signal_scan(top_n: int = Query(default=10, ge=1, le=30),
                 market: str = Depends(market_param)):
     """
-    매매신호 스캔 (미국 S&P500 · 한국 KOSPI200·KOSDAQ150) — SMA 1차 필터 → 통과 종목만
-    MACD/RSI 스코어링 → 매수/매도 **점수 상위 N개(섹터 무관)**. 응답의
+    모멘텀 지표 스캔 (미국 S&P500 · 한국 KOSPI200·KOSDAQ150) — SMA 1차 필터 → 통과 종목만
+    MACD/RSI 스코어링 → 상승(long)·하락(short) 쪽 **점수 상위 최대 N개(섹터 무관)**. 조건을
+    충족한 종목이 N개보다 적으면 그만큼만, 없으면 빈 목록이다 (채우지 않는다). 응답의
     `universe_label` 이 스캔 대상 이름이다.
 
     잠시 섹터별 상위 5개로 바꿨다가 되돌렸다(사용자 요청). 섹터 조회 의존도
@@ -556,7 +559,7 @@ def signal_score(ticker: str = Query(..., description="점수를 조회할 티�
                  market: str = Depends(market_param),
                  _quota: Optional[dict] = Depends(anon_quote_limit)):      # D-3
     """
-    단일 종목의 매수/매도 점수. 응답의 `as_of` 가 점수의 기준일, `basis` 가 출처다.
+    단일 종목의 상승·하락 지표 점수. 응답의 `as_of` 가 점수의 기준일, `basis` 가 출처다.
 
     · basis="scan"      — 스캔 유니버스 종목. 스캔이 **같은 프레임에서** 미리 계산해 둔
                           값을 그대로 돌려준다. 그래서 목록에 오른 종목은 목록 점수와

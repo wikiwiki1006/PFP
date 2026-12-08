@@ -83,7 +83,7 @@ def report_data_version(report_type: str) -> int:
 # ── 시스템 프롬프트 ──────────────────────────────────────────────────────────────
 
 # 규칙 7~10 은 2026-11-23 첫 사용자 점검에서 나온 것이다 (ISSUES Q-21·Q-22·Q-23):
-#   7  산업 리포트가 제목 줄("lens capital research", "2026년 11월 22일 — 산업 보고서")을
+#   7  산업 리포트가 제목 줄(옛 가상 발행처 이름, "2026년 11월 22일 — 산업 보고서")을
 #      먼저 쓰고, 심층 두 번째 묶음이 "# 회사명 / ## 기업분석 보고서 (섹션 VI–X)" 를 썼다.
 #   8  HEADER 를 표(`| **의견** | OVERWEIGHT |`)나 굵게로 써서 '핵심 지표' 카드가 못 읽었다.
 #   9  Bear 목표주가가 현재가보다 높았다 (AMD Bear $550 = +29.6%, SK하이닉스 Bear +62%).
@@ -103,7 +103,7 @@ _COMMON_RULES = """
 _OPINION_RULE = """11. This is a general research opinion for an unspecified audience. Never assume the reader's holdings (e.g. "현재 보유분 50% 매도", "기존 포지션 유지") and never command a trade (e.g. "매수하라", "전량 매도", "사야 할 종목", "손절하세요"). State views as research opinions instead — e.g. "비중 확대 의견", "매도 관점", "비중 축소 관점". The investment-opinion labels and price targets in the template stay as they are.
 """
 
-EQUITY_SYSTEM_PROMPT = """You are the lead analyst at LENS CAPITAL RESEARCH.
+EQUITY_SYSTEM_PROMPT = """You write AI-generated equity research notes for ZOOPZOOP, published as reference material (not a licensed research firm or investment adviser).
 
 **Write the entire report in Korean.** Only these instructions are in English.
 
@@ -116,7 +116,7 @@ Rules — follow strictly:
 6. Finish through the last section. If tokens run short, shorten the content but keep every section.""" + _COMMON_RULES + """10. Price targets must satisfy Bear target < current price < Bull target, and every section that states a target must use the same Bull/Bear values as `## HEADER`.
 """ + _OPINION_RULE
 
-INDUSTRY_SYSTEM_PROMPT = """You are the lead industry analyst at LENS CAPITAL RESEARCH.
+INDUSTRY_SYSTEM_PROMPT = """You write AI-generated industry research notes for ZOOPZOOP, published as reference material (not a licensed research firm or investment adviser).
 
 **Write the entire report in Korean.** Only these instructions are in English.
 
