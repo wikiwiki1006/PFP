@@ -40,8 +40,10 @@ backend/
     portfolio_calculator.py  지표·보유 표           holdings_returns.py  보유 종목 평가손익 곡선·일별 수익률·기간 막대
     quant_metrics.py  퀀트/패닉 점수               splits.py         분할 이력·재생 환산
     portfolio_optimizer.py   Black-Litterman + AI 뷰  cash_ledger.py    원장 재생·보유 재계산 (현금 없음)
-    report_writer.py   종목·산업 리포트   ai_analysis.py  매크로 시나리오 에이전트 · 브리핑 프롬프트
-    daily_report.py    전날 브리핑        perplexity.py   뉴스 검색   disclaimer.py  법정 고지
+    report_writer.py   종목·산업 리포트   ai_analysis.py  매크로 시나리오 에이전트 (직접 / AI PICK)
+    daily_report.py    전날 브리핑 (섹션 1 코드 지표 · 섹션 2 종목 공용 뉴스 요약)   intraday_report.py  장중 브리핑
+    brief_digest.py    브리핑 섹션 3 — 시장 공용 '빅 이벤트'·'화제' (개인 데이터 없음)
+    perplexity.py      뉴스 검색          disclaimer.py  법정 고지
     job_store.py       잡 상태 (DB, 소유자 검사, 취소)   auth.py  토큰 검증 · 기능 게이트
   db/
     schema.py          DDL 전부. 기동 시 자동 적용(멱등). init_schema() 는 True/False 를 준다
@@ -99,7 +101,15 @@ GET `/…/job/{id}` 폴링 → DELETE 로 취소. Firebase Hosting→Cloud Run �
 - 상수 사용자 ID(`"default"`) 금지. 모든 개인 데이터는 토큰의 `uid` 로만 조회한다. 경로·쿼리의 사용자 식별자는 믿지 않는다.
 - 잡 조회는 소유자가 다르면 **404** (403 은 잡의 존재를 흘린다). 관리자 라우트도 비관리자에게 404.
 - `optional_user` 엔드포인트에서 비로그인은 `ANONYMOUS` 소유자다 — `None` 을 넘기면 job_store 가 "검사 생략" 으로 읽는다.
-- 보유 종목을 입력으로 쓰는 분석(전날 브리핑, AI 피드백, 종목 상세의 '내 포트폴리오 내 위치', 최적화의 '포트폴리오에서 불러오기')은 **허용한다** — 운영자 결정 2026-11-30: 지금은 테스트 단계라 투자자문업 관련 법률 제약은 고려하지 않는다(예전 규칙 "보유 종목을 입력으로 쓰는 분석을 새로 만들지 않는다"는 폐지). 공개 서비스로 바꿀 때 다시 검토한다. 리포트·브리핑·피드백 끝에는 `disclaimer.py`/`Disclaimer.tsx` 의 고지와 AI 생성물 표기가 붙고 두 사본은 같이 고친다.
+- **개인 데이터에는 모델을 쓰지 않고, 개인 화면에는 평가·권유를 쓰지 않는다** (운영자 결정 2026-12-08 — 투자자문업 위험 제거, 2026-11-30 결정을 대체).
+  개인 보유·거래로 만드는 화면은 시스템이 계산한 **지표만** 보여 준다. AI 가 쓰는 해석·이벤트는 시장·종목 단위 키의 **공용 콘텐츠**(모든 이용자에게 같음)로만 만든다.
+  - AI 피드백은 삭제했다(저장분은 `schema.purge_analyst_feedback` 가 기동 때 지운다). 최적화의 '포트폴리오에서 불러오기'도 없앴다. 종목 상세의 '내 포트폴리오 내 위치'(관측값만)는 유지.
+  - 브리핑: 섹션 1 은 코드 문장(`daily_report.snapshot_section`), 섹션 2 는 종목별 공용 뉴스 요약(`brief_why:v2`·`brief_intra_news`), 섹션 3 은 시장 공용 빅 이벤트·화제(`brief_digest`, `brief_events`·`brief_hot`).
+    표현은 `OBJECTIVE_TONE_RULE` + `check_objective_tone` — 위반하면 한 번 다시 만들고, 그래도 남으면 그 문장·줄을 빼고 경고한다.
+  - 직접 시나리오는 산업·요인 설명만(종목 입력·종목 판정·전략·최종 판정 없음, 사후 점검 `check_direct_scope`). **AI PICK(주간 공용)은 그대로** — 프롬프트 해시 테스트가 고정한다.
+  - 화면 라벨은 지표 서술: 퀀트·공포 라벨에 매수/매도/주의/위험 없음, 모멘텀 스캔은 조건을 충족한 종목만(빈자리를 채우지 않음), 최적화 AI 뷰는 '모델 입력 가정·반영 비율'. 회귀 검사는 `test_neutral_wording.py`·`e2e/unit/landingScope.test.mjs`.
+  - 유료화하면 AI PICK·리포트·스캔은 유사투자자문업 신고 대상이고, 이용자 입력에 답하는 기능(직접 시나리오)을 유료로 주면 투자자문업 등록 영역이다 — 유료화 전에 다시 검토한다.
+  - 리포트·브리핑·시나리오 끝에는 `disclaimer.py`/`Disclaimer.tsx` 의 고지와 AI 생성물 표기가 붙고 두 사본은 같이 고친다.
 - 외부 API 비용이 나가는 경로는 전부 관리자 스위치 `ai_enabled`(`services/auth.ai_enabled_for`) 를 지난다 — 로그인 필수 경로는 `ai_feature_user`, 비로그인 허용 경로(`/api/optimizer/ai-optimize-job`)는 직접 부른다. 비로그인은 거기에 **IP 레이트리밋**(3회/시간/IP + 전체 60회/시간, `db/rate_limit_repo.py`)이 붙고, 확인이 불가능하면 503 으로 닫는다. 새 비로그인 AI 경로를 열면 둘 다 붙인다.
 - 사용자별 쓰기 락 `user_write_lock` 은 **트랜잭션 락**이어야 한다. DB 주소가 Neon pooler(PgBouncer 트랜잭션 모드)라 세션 락은 요청에 붙지 않는다 — 실제로 운영에서 락이 동작하지 않고 있었다. 새 advisory lock 도 `pg_advisory_xact_lock` 으로 쓴다. 락 블록 안의 `get_conn()` 은 **락 커넥션을 그대로**(savepoint 로) 쓴다 — 블록 전체가 한 트랜잭션이라 중간 실패 시 반쪽 기록이 남지 않는다. 느린 네트워크 일(티커 확인·시세 조회)은 락을 잡기 **전에** 한다.
 - 토큰 **폐기 확인**은 성공 결과를 60초(≤ 토큰 exp) 기억한다 (운영자 결정 2026-12-04, 요청당 0.25초). 서명·만료는 매 요청 로컬 검증. 다른 곳에서 폐기된 토큰은 워커(프로세스)당 최대 60초 통과하고, 우리 탈퇴는 즉시 지운다 (`services/auth`).
@@ -172,6 +182,9 @@ DB 를 채우는 쪽은 `services/price_source.refresh_prices` 다 (수집기·`
   분할 이력을 못 받으면 '분할 없음' 으로 위장하지 않고 응답 `split_unavailable` 에 싣는다.
 - **미국 스핀오프는 원가 배분**(2026-12-04) — 스핀오프일에 원가 × f(가격 출처의 조정 비율), 그 전 가격은 실제 체결가로 되돌린다. 신설 회사 주식은 장부에 넣지 않는다. 사건은 재생 일정에만 있고 원장에 저장하지 않는다 (`services/splits`·`cash_ledger.with_spinoffs`).
 - 가격을 못 받은 보유는 마지막 DB 종가, 없으면 원가로 평가하고(`price_source`) 수익률은 `None`.
+- **장중 장부는 증분 재생이다** (2026-12-08). 마지막 행 앞(n−2)까지의 상태를 체크포인트로 두고, 장중 틱은 마지막 행만 다시 돈다.
+  체크포인트가 맞는지는 시계·쓰기 이벤트가 아니라 **루프가 읽는 입력의 내용 지문**(분할 환산 뒤 일정 · 체결가 변환·스핀오프 뒤 px · 종목·s0·시장)으로 정한다 — 과거 거래·가격·분할이 바뀌면 처음부터.
+  루프가 새 입력을 읽게 바꾸면 지문에도 넣는다(`holdings_returns` '증분 재생' 절, `test_book_incremental_equivalence.py`). 운영 확인: 로그 "장부 증분 재생 (지난 N초)", 그림자 검증 `PFP_BOOK_SHADOW_RATE`(0~1, 기본 0).
 - 최적화는 종목당 비중 **최대 70%** (`portfolio_optimizer.MAX_SINGLE_WEIGHT`, 운영자 결정) — 모든 카드 공통.
 - 최적화 BL 출발점은 **기준 지수 대비 CAPM 균형수익률** π = rf + (0.67β+0.33)·ERP (ERP 미국 5.0% · 한국 5.5%, `_EQUITY_RISK_PREMIUM`, 2026-12-02).
   입력 종목을 '시장' 으로 보던 시총 균형수익률은 NVDA 출발점이 44~66% 로 부풀고 함께 담은 종목에 따라 바뀌어 버렸다. 네 카드의 기대수익·변동성은
