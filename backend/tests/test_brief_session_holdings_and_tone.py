@@ -1,6 +1,6 @@
 """
 전날 브리핑 — 그 세션 마감의 보유로 손익을 잰다 · 날짜와 출처를 지어내지 않는다 · 매매 지시 대신
-'점검해 볼 거리' 로 쓴다 (QA 2026-11-30 · 운영자 지시 2026-11-30). 모델은 부르지 않는다.
+평가·권유 없이 사실만 쓴다 (QA 2026-11-30 · 운영자 결정 2026-12-08). 모델은 부르지 않는다.
 
 QA 에서 본 것:
   · 미국 11-27 세션 브리핑에 11-30 에 산 NVDA 가 들어가고 11-30 에 2주 판 뒤의 AAPL 8주로 손익을
@@ -87,10 +87,11 @@ def test_us_brief_uses_the_holdings_at_the_session_close(monkeypatch):
     assert pd_["__pnl"]["val"] == pytest.approx(US_CHG, abs=0.01)
     assert pd_["__pnl"]["pct"] == pytest.approx(US_PCT, abs=1e-3)
 
-    p = dr._build_prompt(now_h, pd_, {}, "US")
-    assert f"전일 총 P&L: +${US_CHG:,.2f} ({US_PCT:+.2f}%" in p
-    assert "현금:" not in p, "현금 줄이 프롬프트에 남았다 — 현금 개념이 없다"
-    assert "NVDA" not in p.split("=== 관련 뉴스 ===")[0]
+    # 섹션 1 은 코드가 지표로 쓴다 (2026-12-08)
+    s1 = dr.snapshot_section(pd_, "US", stats={}, facts={})
+    assert f"* **전일 손익:** +${US_CHG:,.2f} ({US_PCT:+.2f}%)" in s1
+    assert "현금" not in s1, "현금 줄이 남았다 — 현금 개념이 없다"
+    assert "NVDA" not in s1
 
 
 def test_us_brief_without_the_ledger_keeps_the_old_contract(monkeypatch):
@@ -139,8 +140,8 @@ def test_kr_trades_inside_the_session_count_at_execution_prices(monkeypatch):
     pd_ = dr._fetch_price_data(now_h, "KR", now=KR_NOW, trade_log=log)
     assert pd_[HY]["sold_in_session"] is True and pd_[HY]["pos_val"] == 0
     assert pd_[HY]["day_pnl"] == pytest.approx(3 * (1_100_000 - 1_033_000))
-    p = dr._build_prompt(now_h, pd_, {}, "KR")
-    assert "세션 중 전량 매도" in p
+    s1 = dr.snapshot_section(pd_, "KR", stats={}, facts={})
+    assert f"* **세션 중 매매:** {HY}(전량 매도) — 손익은 체결가 기준" in s1
 
 
 # ── 프롬프트: 날짜 · 출처 · 표현 규칙 ─────────────────────────────────────────────
@@ -149,7 +150,9 @@ def _us_prompt(monkeypatch):
     _frame(monkeypatch, US_COLS, US_DATES)
     now_h = _replayed(US_LOG, "US")
     pd_ = dr._fetch_price_data(now_h, "US", now=US_NOW, trade_log=US_LOG)
-    return dr._build_prompt(now_h, pd_, {}, "US", kr_press="- Nasdaq +2.31% on Nov 30 (Reuters)")
+    rows = {t: dr._public_row(r) for t, r in pd_.items() if not t.startswith("__")}
+    return dr._build_why_prompt(rows, {}, "US", date(2026, 11, 27),
+                                kr_press="- Nasdaq +2.31% on Nov 30 (Reuters)")
 
 
 def test_prompt_pins_every_market_move_to_the_session_date(monkeypatch):
@@ -166,12 +169,13 @@ def test_prompt_requires_concrete_outlets(monkeypatch):
     assert "'연합뉴스 계열'" in p and "'국내 경제지'" in p      # 금지 예로 실린다
 
 
-def test_prompt_carries_the_review_tone_rule_and_slot(monkeypatch):
+def test_prompt_carries_the_objective_tone_rule_not_review_suggestions(monkeypatch):
+    """브리핑은 '점검해 볼 거리' 도 쓰지 않는다 — 평가·권유·전망 없이 사실 요약 (운영자 결정 2026-12-08)."""
     p = _us_prompt(monkeypatch)
-    assert dr.REVIEW_TONE_RULE in p
-    assert "나쁜 예:" in p and "좋은 예:" in p and "검토해 볼 만합니다" in p
-    assert "[검토해 볼 만한 점]" in p
-    assert "기회 포착" not in p
+    assert dr.OBJECTIVE_TONE_RULE in p
+    assert dr.REVIEW_TONE_RULE not in p
+    assert "좋은 예:" not in p and "검토해 볼 만합니다" not in p
+    assert "[검토해 볼 만한 점]" not in p and "기회 포착" not in p
 
 
 @pytest.mark.parametrize("sectors", [True, False])
@@ -232,21 +236,47 @@ def test_tone_rule_keeps_third_party_words_verbatim():
     assert "누가 한 말인지 밝혀 원문" in rule and "기사 제목은 따옴표 안에 원문 그대로" in rule
 
 
-def test_generation_pass_warns_without_changing_the_text(monkeypatch, caplog):
+def test_generation_pass_regenerates_then_drops_advice_sentences(monkeypatch, caplog):
+    """공용 요약이 표현 규칙을 어기면 한 번 다시 묻고, 그래도면 그 문장을 빼고 경고한다 (조용히 통과 금지)."""
+    from backend.services import brief_digest
+    from backend.services import market_data as md
+    with md._cache_lock:
+        for k in [k for k in md._cache if str(k).startswith("shared:brief_")]:
+            md._cache.pop(k, None)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     monkeypatch.setattr(dr, "_fetch_price_data", lambda h, m, now=None, trade_log=None: {
-        "AAPL": {"chg_pct": 0.8}, "__date": "2026년 11월 27일 (금)", "__session": "2026-11-27"})
-    monkeypatch.setattr(dr, "_collect_news", lambda pd_, market="US": {})
-    monkeypatch.setattr(dr, "_collect_us_news", lambda t, s=None: "")
-    body = "AAPL 비중 확대를 권장합니다. 지금 매수하세요. (국내 경제지 / 11/27)"
-    monkeypatch.setattr(dr, "_generate_with_claude", lambda *a, **kw: body)
-    monkeypatch.setattr(dr, "_why_blocks", lambda *a, **kw: {})      # 섹션 2 공용 블록은 대상 밖
+        "AAPL": {"chg_pct": 0.8, "close": 201.6, "prev": 200.0, "qty": 1, "pos_val": 201.6, "day_pnl": 1.6,
+                 "as_of": "2026-11-27"},
+        "__date": "2026년 11월 27일 (금)", "__session": "2026-11-27", "__missing": {}})
+    monkeypatch.setattr(dr, "_collect_news", lambda pd_, market="US": {"AAPL": [
+        {"title": "Apple demand steady", "publisher": "CNBC", "time": "11/27 10:00 ET",
+         "link": "https://www.cnbc.com/a"}]})
+    monkeypatch.setattr(dr, "_collect_us_news", lambda t, s=None, **kw: "")
+    monkeypatch.setattr(dr, "_ticker_stats", lambda days: {})
+    monkeypatch.setattr(dr, "_ticker_facts", lambda days: {})
+    monkeypatch.setattr(brief_digest, "big_events", lambda market, **kw: {"status": "ok", "md": "* x [W1]",
+                                                                         "session": "2026-11-30"})
+    calls: list[str] = []
+    body = ("애플 수요가 유지됐다고 보도됐다 [N1]. AAPL 비중 확대를 권장합니다. 지금 매수하세요. "
+            "(국내 경제지 / 11/27)")
+
+    def model(api_key, prompt, **kw):
+        calls.append(prompt)
+        return f"=== 블록: AAPL ===\n{body}"
+
+    monkeypatch.setattr(dr, "_call_brief_model", model)
     with caplog.at_level(logging.INFO, logger="backend.services.daily_report"):
         report, _ = dr.generate_daily_report({"AAPL": {"q": 1, "avg": 1}}, lambda m: None, "US",
                                              trade_log=[])
-    assert report.startswith(body)
+    assert len(calls) == 2 and "직전 답이 표현 규칙을 어겼다" in calls[1]
+    assert "애플 수요가 유지됐다고 보도됐다" in report
+    assert "권장합니다" not in report and "매수하세요" not in report
     warned = " ".join(r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
-    assert "권장합니다" in warned and "매수하세요" in warned and "국내 경제지" in warned
+    assert "권장합니다" in warned and "매수하세요" in warned and "문장 2개를 뺐다" in warned
+    assert "국내 경제지" in warned
+    with md._cache_lock:
+        for k in [k for k in md._cache if str(k).startswith("shared:brief_")]:
+            md._cache.pop(k, None)
 
 
 # ── 브리핑의 종목 줄 합 = 합계 (세션 뒤 기록이 섞여도) ─────────────────────────────

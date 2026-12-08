@@ -382,18 +382,20 @@ def test_missing_live_price_is_no_data_not_zero(monkeypatch):
     pd_ = ir._fetch_intraday_price_data(HOLD2, TRADES2[:2], "US", US_OPEN)
     assert "MSFT" not in pd_ and pd_["__missing"] == {"MSFT": "실시간 시세를 받지 못함"}
     assert "__pnl" not in pd_                      # 합계를 싣지 않는다
-    prompt = ir._build_intraday_prompt(HOLD2, pd_, {}, "US")
-    assert "MSFT: 데이터 없음 — 실시간 시세를 받지 못함" in prompt
-    assert "MSFT: 현재가" not in prompt and "합산 불가" in prompt
-    # 실시간이 아닌 벤치마크(VIX)는 기준일과 함께, 비교에 쓰지 않는다.
-    assert "VIX: 16.0 (+6.67%, 2026-12-04 기준)" in prompt
+    # 섹션 1 은 코드가 지표로 쓴다 (2026-12-08)
+    s1 = dr.snapshot_section(pd_, "US", facts={}, intraday=True)
+    assert "* **데이터 없음:** MSFT — 실시간 시세를 받지 못함" in s1
+    assert "MSFT +" not in s1 and "MSFT -" not in s1 and "합산 불가" in s1
+    # 실시간이 아닌 지표(VIX)는 기준일과 함께
+    assert "VIX: 16.0 (+6.67%, 2026-12-04 기준)" in s1
 
 
 def test_bench_without_live_is_not_compared(monkeypatch):
     _price_env(monkeypatch, {"AAPL": 220.5, "MSFT": 405.0})
     pd_ = ir._fetch_intraday_price_data(HOLD2, TRADES2[:2], "US", US_OPEN)
-    prompt = ir._build_intraday_prompt(HOLD2, pd_, {}, "US")
-    assert "SPY 실시간 시세 없음" in prompt and "대비 성과는 판단하지 않았습니다" in prompt
+    s1 = dr.snapshot_section(pd_, "US", facts={}, intraday=True)
+    assert "* **기준 지수:** S&P 500(SPY) 실시간 시세 없음" in s1 and "비교하지 않음" in s1
+    assert "기준 지수 대비" not in s1
 
 
 # ── 뉴스 창 ─────────────────────────────────────────────────────────────────────
@@ -413,40 +415,69 @@ def test_news_window_is_previous_close_to_now():
 
 # ── 생성 (모델 모킹) ────────────────────────────────────────────────────────────
 
+def _clear_brief_memory() -> None:
+    from backend.services import market_data as md
+    with md._cache_lock:
+        for k in [k for k in md._cache if str(k).startswith("shared:brief_")]:
+            md._cache.pop(k, None)
+
+
 def test_generate_wraps_header_and_disclaimer(monkeypatch):
+    """섹션 1 코드 · 섹션 2 공용 뉴스 요약 · 섹션 3 공용 화제 — 체크포인트 같은 행동 항목은 없다."""
+    from backend.services import brief_digest
+    _clear_brief_memory()
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     pdata = {"AAPL": {"chg_pct": 5.0, "prev_as_of": "2026-12-04", "close": 220.5, "prev": 210.0,
                       "pos_val": 2205.0, "day_pnl": 105.0, "qty": 10.0},
              "__missing": {}, "__date": "2026년 12월 07일 (월) 10:32 ET", "__session": "2026-12-07",
              "__as_of": "2026-12-07T10:32-05:00"}
-    monkeypatch.setattr(ir, "_fetch_intraday_price_data", lambda h, t, m, now=None: pdata)
-    monkeypatch.setattr(ir, "_collect_intraday_news", lambda p, m, now=None: {})
+    monkeypatch.setattr(ir, "_fetch_intraday_price_data", lambda h, t, m, now=None: dict(pdata))
+    monkeypatch.setattr(ir, "_collect_intraday_news", lambda p, m, now=None: {"AAPL": [
+        {"title": "Apple rallies", "publisher": "CNBC", "time": "12/07 09:45 ET",
+         "link": "https://www.cnbc.com/aapl", "_after_close": False}]})
+    monkeypatch.setattr(dr, "_ticker_facts", lambda days: {})
     notes = []
     monkeypatch.setattr(dr, "_collect_us_news",
                         lambda t, s=None, session_note=None: notes.append(session_note) or "")
-    seen = {}
+    hot_calls = []
+    monkeypatch.setattr(brief_digest, "hot_topics", lambda market, **kw: hot_calls.append(kw) or {
+        "status": "ok", "md": "* **공용 화제:** 발표가 있었다.", "created_at": "2026-12-07T15:00:00+00:00"})
+    prompts = []
 
-    def fake_claude(holdings, price_data, news, key, log, market, kr_press=None):
-        seen["prompt"] = ir._build_intraday_prompt(holdings, price_data, news, market, kr_press=kr_press,
-                                                   web_ctx="", names={})
-        return "# 모델이 쓴 제목\n\n## 1. 포트폴리오 장중 현황\n본문"
-    monkeypatch.setattr(ir, "_generate_with_claude", fake_claude)
-    report, _ = ir.generate_intraday_report(HOLD, lambda m: None, "US", trade_log=TRADES, now=US_OPEN)
+    def model(api_key, prompt, **kw):
+        prompts.append(prompt)
+        return "=== 블록: AAPL ===\n애플 관련 보도가 나왔다 [N1]."
+
+    monkeypatch.setattr(dr, "_call_brief_model", model)
+    report, out = ir.generate_intraday_report(HOLD, lambda m: None, "US", trade_log=TRADES, now=US_OPEN)
+    _clear_brief_memory()
     assert report.startswith("# ⏱ ALPHA TERMINAL INTRADAY BRIEF (2026년 12월 07일 (월) 10:32 ET 기준)")
     assert "장중 값입니다." in report and "(한국 시각 12월 08일 00:32)" in report and "16:00 ET" in report
-    assert "모델이 쓴 제목" not in report and "## 1. 포트폴리오 장중 현황" in report
-    assert report.rstrip().endswith("※ 이 브리핑은 생성형 AI가 작성한 AI 생성물입니다.")
-    assert "진행 중인" in seen["prompt"] and "장 마감 뒤 보도" not in seen["prompt"]
+    assert "## 1. 포트폴리오 장중 현황 (Intraday Snapshot)" in report
+    assert "* **오늘 손익(장중):** " in report.split("## 2.", 1)[0]
+    s2 = report.split("## 2.", 1)[1].split("## 3.", 1)[0]
+    assert "* **뉴스 요약:** 애플 관련 보도가 나왔다 ([CNBC](https://www.cnbc.com/aapl))." in s2
+    assert "## 3. 지금 시장에서 화제인 사건" in report and "공용 화제" in report
+    assert "체크포인트" not in report and "검토해 볼" not in report
+    from backend.services.disclaimer import AI_LABEL_BRIEF
+    assert report.rstrip().endswith(AI_LABEL_BRIEF)
+    assert len(prompts) == 1
+    assert "정규장 진행 중" in prompts[0] and "장 마감 뒤 보도" not in prompts[0]
+    # 공용 프롬프트에는 개인 수치가 없다 (수량·평가액·손익), 등락률도 없다
+    assert not [x for x in ("2205", "105.0", "10.0", "+5.00", "220.5") if x in prompts[0]]
     assert notes and "IN PROGRESS" in notes[0]
+    assert hot_calls and "__shared_failed" not in out and "__why_failed" not in out
 
 
 def test_generate_refuses_when_no_live_prices(monkeypatch):
+    from backend.services import brief_digest
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     monkeypatch.setattr(ir, "_fetch_intraday_price_data", lambda h, t, m, now=None: {
         "__missing": {"AAPL": "실시간 시세를 받지 못함"}, "__date": "2026년 12월 07일 (월) 10:32 ET",
         "__session": "2026-12-07"})
     called = []
-    monkeypatch.setattr(ir, "_generate_with_claude", lambda *a, **kw: called.append(1) or "x")
+    monkeypatch.setattr(dr, "_call_brief_model", lambda *a, **kw: called.append(1) or "x")
+    monkeypatch.setattr(brief_digest, "hot_topics", lambda *a, **kw: called.append(2) or {})
     with pytest.raises(RuntimeError) as ei:
         ir.generate_intraday_report(HOLD, None, "US", trade_log=TRADES, now=US_OPEN)
     assert rep.user_sentence(ei.value, rep._BRIEF_USER_REASONS) is not None   # 사용자 문장으로 통과
@@ -454,29 +485,31 @@ def test_generate_refuses_when_no_live_prices(monkeypatch):
 
 
 def test_model_call_uses_intraday_prompt_and_mover_query(monkeypatch):
-    """모델 호출 경로(사본) — 가짜 Anthropic 으로 질의·프롬프트만 본다. 실제 호출 없음."""
+    """공용 장중 요약의 모델 호출 — 가짜 Anthropic 으로 질의·프롬프트만 본다. 실제 호출 없음, 도구 없음."""
     import anthropic
     calls = []
 
     class _Msgs:
         def create(self, **kw):
             calls.append(kw)
-            return SimpleNamespace(content=[SimpleNamespace(text="## 1. 본문")])
+            return SimpleNamespace(content=[SimpleNamespace(text="=== 블록: AAPL ===\n애플 보도가 나왔다.")],
+                                   stop_reason="end_turn")
 
     class _Client:
         def __init__(self, api_key=None):
             self.messages = _Msgs()
     monkeypatch.setattr(anthropic, "Anthropic", _Client)
     queries = []
-    monkeypatch.setattr(dr, "_perplexity_search", lambda q, market="US": queries.append(q) or "원인 요약")
-    pdata = {"AAPL": {"chg_pct": 5.0, "close": 220.5, "prev": 210.0, "pos_val": 2205.0, "day_pnl": 105.0},
-             "__missing": {}, "__date": "2026년 12월 07일 (월) 10:32 ET", "__session": "2026-12-07"}
-    out = ir._generate_with_claude(HOLD, pdata, {}, "k", lambda m: None, "US", "")
-    assert out == "## 1. 본문" and len(calls) == 1
-    assert "2026년 12월 07일 (월) 10:32 ET 현재 장중" in queries[0]
+    monkeypatch.setattr(dr, "_perplexity_search", lambda q, market="US": queries.append(q) or "웹 수집 요약")
+    monkeypatch.setattr(ir, "_collect_intraday_news", lambda p, m, now=None: {"AAPL": []})
+    rows = {"AAPL": {"close": 220.5, "prev": 210.0, "chg_pct": 5.0, "prev_as_of": "2026-12-04"}}
+    out = ir._make_intra_blocks("US", "2026-12-07T10:30", rows, "k", lambda m: None, US_OPEN)
+    assert out["AAPL"]["summary"] == "애플 보도가 나왔다." and len(calls) == 1
+    assert "IN PROGRESS" in queries[0] and "2026년 12월 07일 (월) 10:32 ET" in queries[0]
     prompt = calls[0]["messages"][0]["content"]
-    assert "Why It's Moving" in prompt and "원인 요약" in prompt and "오늘 장중" in prompt
-    assert "장중 값" in calls[0]["system"]
+    assert "정규장 진행 중" in prompt and "웹 수집 요약" in prompt and "+5.00" not in prompt
+    assert "평가·권유·전망·원인 단정을 쓰지 않습니다" in calls[0]["system"]
+    assert "tools" not in calls[0]
 
 
 # ── 저장소 (실DB) ─────────────────────────────────────────────────────────────

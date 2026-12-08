@@ -223,6 +223,9 @@ SHARED_PREFIXES = ["ticker_recent_bars", "ticker_long_hist", "ticker_raw_year", 
                    "auth_providers",
                    # services/daily_report 전날 브리핑 섹션 2 의 공용 종목 블록 (종목 시장·세션·티커마다 한 행, 4일)
                    "brief_why",
+                   # services/brief_digest 브리핑 시장 공용 섹션 — 빅 이벤트(시장·세션) · 장중 화제(시장·60분 구간)
+                   # · services/intraday_report 장중 종목 뉴스 요약(종목·30분 구간) (2026-12-08)
+                   "brief_events", "brief_hot", "brief_intra_news",
                    # services/live_quotes 한국 실시간가 단일 수집의 실패 표식 'live_quote:KR:<티커>::neg'
                    # (get_common_entries 로만 읽어 만료를 지킨다 — 표식 자체는 'lease:' 로 위에서 정리)
                    "live_quote"]

@@ -91,10 +91,11 @@ def test_a_benchmark_missing_from_the_first_frame_is_fetched_and_used(monkeypatc
     assert out["__VIX"]["chg_pct"] == _chg(26.62, 35.89)
     assert out["__missing"] == {}
 
-    prompt = dr._build_prompt(US_H, out, {}, "US")
-    assert f"SPY 전일 변동: {_chg(722.29, 689.81):+.2f}%" in prompt
-    assert "벤치마크(S&P 500) 등락 데이터가 없어" not in prompt,         "the brief was still told not to compare against the benchmark"
-    assert "데이터 없음" not in prompt, "the prompt still reports a missing benchmark/indicator"
+    # 섹션 1 은 코드가 쓴다 (2026-12-08) — 다시 받은 벤치마크로 비교하고, 지표 줄에 '데이터 없음' 이 없다.
+    s1 = dr.snapshot_section(out, "US", stats={"AAPL": {"vol_ratio": 1.0}}, facts={})
+    assert f"S&P 500(SPY) {_chg(722.29, 689.81):+.2f}%" in s1
+    assert "S&P 500(SPY) 데이터 없음" not in s1, "the brief still says the benchmark is missing"
+    assert "데이터 없음" not in s1, "the snapshot still reports a missing benchmark/indicator"
 
 
 def test_a_holding_behind_the_session_is_refetched_too(monkeypatch):
@@ -129,8 +130,8 @@ def test_still_missing_after_the_refetch_stays_missing_not_flat(monkeypatch):
 
     assert seams.refresh_calls == [["SPY", "^TNX"]], "tried exactly once"
     assert "__SPY" not in out and "__TNX" not in out
-    prompt = dr._build_prompt(US_H, out, {}, "US")
-    assert "SPY 데이터 없음" in prompt and "벤치마크(S&P 500) 등락 데이터가 없어" in prompt
+    s1 = dr.snapshot_section(out, "US", stats={}, facts={})
+    assert "* **기준 지수:** S&P 500(SPY) 데이터 없음 — 비교하지 않음" in s1
 
 
 def test_a_failed_refetch_does_not_fail_the_brief_and_is_logged(monkeypatch, caplog):

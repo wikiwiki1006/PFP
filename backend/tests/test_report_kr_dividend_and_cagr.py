@@ -408,6 +408,6 @@ def test_kr_brief_spells_out_krw_direction(chg, close, want):
                             "sector": "Technology"},
               "__KOSPI": {"close": 2600, "chg_pct": -1.1},
               "__USDKRW": {"close": close, "chg_pct": chg}}
-    p = dr._build_prompt({"005930.KS": {"q": 10, "avg": 70000}, "CASH": {"q": 0}}, prices, {}, "KR")
-    macro = next(ln for ln in p.splitlines() if "원/달러" in ln and "KOSDAQ" in ln)
+    s1 = dr.snapshot_section(prices, "KR", stats={}, facts={})       # 섹션 1 은 코드가 쓴다 (2026-12-08)
+    macro = next(ln for ln in s1.splitlines() if "원/달러" in ln and "KOSDAQ" in ln)
     assert want in macro, macro

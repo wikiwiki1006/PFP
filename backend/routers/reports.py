@@ -439,15 +439,17 @@ def daily_brief_start(_auth: dict = Depends(ai_feature_user), market: str = Depe
             session = (_price_data or {}).get("__date")
             meta = {"user_id": uid, "session": session}
             # 재사용 열쇠는 **실제로 다룬 세션**으로 다시 잰다 (시작과 생성 사이에 세션이 넘어갈 수 있다).
-            # 등락을 못 구한 종목이 있거나 섹션 2 의 공용 종목 분석을 못 만든 종목이 있으면(`__why_failed`)
-            # complete=false — 그 브리핑은 다시 쓰지 않는다 (다시 누르면 빠진 블록을 새로 만든다).
+            # 등락을 못 구한 종목이 있거나 섹션 2 의 공용 종목 요약을 못 만든 종목이 있거나(`__why_failed`)
+            # 섹션 3 빅 이벤트를 못 만들었으면(`__shared_failed` — 실패·ai_enabled 꺼짐) complete=false —
+            # 그 브리핑은 다시 쓰지 않는다 (다시 누르면 빠진 부분을 새로 만든다).
             try:
                 s_iso = (_price_data or {}).get("__session")
                 if s_iso:
                     meta.update(session_date=s_iso,
                                 holdings_sig=brief_fingerprint(trade_log, market, date.fromisoformat(s_iso)),
                                 complete=not (_price_data or {}).get("__missing")
-                                and not (_price_data or {}).get("__why_failed"))
+                                and not (_price_data or {}).get("__why_failed")
+                                and not (_price_data or {}).get("__shared_failed"))
             except Exception as e:
                 logger.warning("전날 브리핑 재사용 열쇠를 기록하지 못했다 (%s) — 이 브리핑은 재사용되지 않는다: %s",
                                market, e)
@@ -645,14 +647,17 @@ def intraday_brief_start(_auth: dict = Depends(ai_feature_user), market: str = D
             session = price_data.get("__date") or intraday.as_of_label(market, at)
             meta = {"user_id": uid, "kind": "intraday", "session": session,
                     "as_of": price_data.get("__as_of")}
-            # 재사용 열쇠 — 실제로 다룬 날(오늘)로 다시 잰다. 시세가 빠진 종목이 있으면 complete=false.
+            # 재사용 열쇠 — 실제로 다룬 날(오늘)로 다시 잰다. 시세가 빠진 종목·공용 요약/화제 사건을 못 만든
+            # 부분이 있으면 complete=false.
             try:
                 s_iso = price_data.get("__session")
                 if s_iso:
                     meta.update(session_date=s_iso,
                                 holdings_sig=intraday.intraday_fingerprint(trade_log, market,
                                                                            date.fromisoformat(s_iso)),
-                                complete=not price_data.get("__missing"))
+                                complete=not price_data.get("__missing")
+                                and not price_data.get("__why_failed")
+                                and not price_data.get("__shared_failed"))
             except Exception as e:
                 logger.warning("장중 브리핑 재사용 열쇠를 기록하지 못했다 (%s) — 재사용되지 않는다: %s",
                                market, e)

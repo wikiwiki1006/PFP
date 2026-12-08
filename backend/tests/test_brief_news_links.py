@@ -20,6 +20,7 @@ from markdown_it import MarkdownIt
 from backend.services import daily_report as dr
 
 _MD = MarkdownIt("commonmark")
+_REAL_COLLECT_US = dr._collect_us_news
 
 
 def _hrefs(md: str) -> list[str]:
@@ -64,19 +65,22 @@ def test_catalog_numbers_follow_prompt_order():
                    ("N3", "AAPL", "Apple Stock ")]
 
 
+def _rows(prices: dict) -> dict:
+    return {t: dr._public_row(r) for t, r in prices.items() if not t.startswith("__")}
+
+
 def test_prompt_carries_the_same_ids_and_no_urls():
-    p = dr._build_prompt({"NVDA": {"q": 10}, "AAPL": {"q": 10}, "CASH": {"q": 0}},
-                         _PRICES, _NEWS, "US")
+    """섹션 2 공용 요약 프롬프트 — 마감 전 기사만, 번호는 `_news_catalog(마감 전)` 와 같다."""
+    from datetime import date
+    p = dr._build_why_prompt(_rows(_PRICES), _NEWS, "US", date(2026, 11, 25))
     assert '[N1] "Trump open to pardoning Jensen Huang if needed" (CNBC, 11/25 02:09 ET)' in p
-    assert '[N3] "Apple Stock Has 3 Things Going for It in 2027"' in p
-    # 마감 뒤 기사도 번호가 있다 (섹션 3 에서 인용할 수 있다)
-    after = p.split(f"[{dr._AFTER_CLOSE_HEADER}]", 1)[1]
-    assert '[NVDA] [N2] "Nvidia guides above estimates"' in after
+    assert '[N2] "Apple Stock Has 3 Things Going for It in 2027"' in p
+    # 마감 뒤 기사는 공용 요약에 싣지 않는다 (그 세션의 사실이 아니다)
+    assert "Nvidia guides above estimates" not in p
     # 모델에게 주소를 주지 않는다 — 주소가 없으면 지어낼 재료도 없다
     assert "cnbc.com" not in p and "https://" not in p
     rules = p.split("=== 지시사항 ===", 1)[1]
     assert "번호 표식" in rules and "URL·마크다운 링크는 쓰지 마라" in rules
-    assert '[N번호] "[헤드라인]"' in rules
 
 
 # ── 표식 → 링크 ──────────────────────────────────────────────────────────────
@@ -194,41 +198,62 @@ def test_text_without_news_is_unchanged():
 
 
 # ── 생성 경로 — 저장되는 본문에 링크가 들어간다 ───────────────────────────────────
+# 2026-12-08 부터 모델은 섹션 2 공용 요약만 쓴다 (`_call_brief_model`). 섹션 1 은 코드, 섹션 3 은
+# 시장 공용(`brief_digest.big_events`) — 여기서는 대역으로 막는다.
 
-def test_generate_daily_report_stores_links_and_keeps_disclaimer_last(monkeypatch):
+def _clear_brief_memory() -> None:
+    from backend.services import market_data as md
+    with md._cache_lock:
+        for k in [k for k in md._cache if str(k).startswith("shared:brief_")]:
+            md._cache.pop(k, None)
+
+
+@pytest.fixture
+def brief_env(monkeypatch):
+    _clear_brief_memory()
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     monkeypatch.setattr(dr, "_fetch_price_data", lambda h, m, now=None, trade_log=None: dict(_PRICES))
-    monkeypatch.setattr(dr, "_collect_news", lambda pd_, market="US": _NEWS)
-    monkeypatch.setattr(dr, "_collect_us_news", lambda t, s=None: "")
-    # 섹션 2 공용 종목 블록(2026-12-07)은 이 검사의 대상이 아니다 — 모델·웹 수집을 부르지 않게 막는다.
-    monkeypatch.setattr(dr, "_why_blocks", lambda *a, **kw: {})
-    seen = {}
+    monkeypatch.setattr(dr, "_collect_news", lambda pd_, market="US": {t: v for t, v in _NEWS.items() if t in pd_})
+    monkeypatch.setattr(dr, "_collect_us_news", lambda t, s=None, **kw: "")
+    monkeypatch.setattr(dr, "_ticker_stats", lambda days: {})
+    monkeypatch.setattr(dr, "_ticker_facts", lambda days: {})
+    from backend.services import brief_digest
+    monkeypatch.setattr(brief_digest, "big_events", lambda market, **kw: {
+        "status": "ok", "md": "* **[경제지표] 일정:** 발표 예정이다.", "session": "2026-11-26",
+        "created_at": "2026-11-25T22:00:00+00:00"})
+    yield
+    _clear_brief_memory()
 
-    def fake_generate(holdings, price_data, news, key, log, market="US", kr_press=None):
-        seen["prompt"] = dr._build_prompt(holdings, price_data, news, market, kr_press=kr_press)
-        # 개인 본문은 섹션 1·3 이다 (섹션 2 는 공용 블록 — 모델이 쓴 섹션 2 는 조립이 걷어낸다).
-        return ('## 3. 오늘 장 시작 전 매크로 및 섹터 헤드업\n* **주요 관련 뉴스:**\n'
-                '  - [N1] "Trump open to pardoning Jensen Huang if needed" (CNBC / 11/25 02:09 ET)\n'
-                '  - "웹에서 본 기사" ([출처](https://invented.example/x))\n')
 
-    monkeypatch.setattr(dr, "_generate_with_claude", fake_generate)
+def _blocks_model(bodies: dict, seen: dict | None = None):
+    """공용 요약 모델 대역 — 프롬프트의 '종목' 목록 순서대로 `bodies[티커]` 를 블록으로 돌려준다."""
+    def call(api_key, prompt, **kw):
+        if seen is not None:
+            seen.setdefault("prompts", []).append(prompt)
+        listed = prompt.split("=== 종목 ===", 1)[1].split("=== 관련 뉴스 ===", 1)[0].split()
+        return "\n".join(f"=== 블록: {t} ===\n{bodies.get(t, '수집된 관련 뉴스가 없습니다.')}" for t in listed)
+    return call
+
+
+def test_generate_daily_report_stores_links_and_keeps_disclaimer_last(monkeypatch, brief_env):
+    seen: dict = {}
+    monkeypatch.setattr(dr, "_call_brief_model", _blocks_model({
+        "NVDA": "트럼프 대통령이 사면 가능성을 언급했다고 보도됐다 [N1]. "
+                "다른 글 ([출처](https://invented.example/x)).",
+        "AAPL": "애플 관련 전망 기사가 나왔다 [N2]."}, seen))
     report, _ = dr.generate_daily_report({"NVDA": {"q": 1, "avg": 1}, "AAPL": {"q": 1, "avg": 1}},
                                          lambda m: None, "US", trade_log=[])
-    assert '[N1] "Trump open' in seen["prompt"]
-    assert _hrefs(report) == ["https://www.cnbc.com/2026/11/25/trump-huang.html"]
-    assert "invented.example" not in "".join(_hrefs(report))
+    assert '[N1] "Trump open' in seen["prompts"][0]
+    hrefs = _hrefs(report)
+    assert "https://www.cnbc.com/2026/11/25/trump-huang.html" in hrefs
+    assert "invented.example" not in "".join(hrefs)
+    assert not re.search(r"\[[NW]\d", report)
     from backend.services.disclaimer import AI_LABEL_BRIEF
     assert report.rstrip().endswith(AI_LABEL_BRIEF.strip()) or AI_LABEL_BRIEF.strip() in report[-400:]
 
 
-def test_link_failure_still_ships_the_brief_without_markers(monkeypatch, caplog):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
-    monkeypatch.setattr(dr, "_fetch_price_data", lambda h, m, now=None, trade_log=None: dict(_PRICES))
-    monkeypatch.setattr(dr, "_collect_news", lambda pd_, market="US": _NEWS)
-    monkeypatch.setattr(dr, "_collect_us_news", lambda t, s=None: "")
-    monkeypatch.setattr(dr, "_why_blocks", lambda *a, **kw: {})      # 섹션 2 공용 블록은 대상 밖
-    monkeypatch.setattr(dr, "_generate_with_claude",
-                        lambda *a, **kw: '- [N1] "Trump open to pardoning Jensen Huang if needed"\n')
+def test_link_failure_still_ships_the_brief_without_markers(monkeypatch, brief_env, caplog):
+    monkeypatch.setattr(dr, "_call_brief_model", _blocks_model({"NVDA": "사면 언급이 보도됐다 [N1]."}))
 
     def boom(*a, **kw):
         raise RuntimeError("x")
@@ -237,7 +262,7 @@ def test_link_failure_still_ships_the_brief_without_markers(monkeypatch, caplog)
     with caplog.at_level("WARNING", logger="backend.services.daily_report"):
         report, _ = dr.generate_daily_report({"NVDA": {"q": 1, "avg": 1}}, lambda m: None, "US",
                                              trade_log=[])
-    assert "[N1]" not in report and '"Trump open' in report
+    assert "[N1]" not in report and "사면 언급이 보도됐다" in report
     assert any("링크 연결 실패" in r.getMessage() for r in caplog.records)
 
 
@@ -312,27 +337,20 @@ def test_web_markers_link_to_api_urls_without_title_match():
     assert re.search(r"\[[NW]\d", out) is None and '"Made-up web item"' in out
 
 
-def test_generate_daily_report_links_web_sources_end_to_end(monkeypatch):
+def test_generate_daily_report_links_web_sources_end_to_end(monkeypatch, brief_env):
     from backend.services import perplexity
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
-    monkeypatch.setattr(dr, "_fetch_price_data", lambda h, m, now=None, trade_log=None: dict(_PRICES))
-    monkeypatch.setattr(dr, "_collect_news", lambda pd_, market="US": _NEWS)
     monkeypatch.setattr(perplexity, "_post", lambda *a, **k: _PPLX_BODY)
-    monkeypatch.setattr(dr, "_why_blocks", lambda *a, **kw: {})      # 섹션 2 공용 블록은 대상 밖
-    seen = {}
-
-    def fake_generate(holdings, price_data, news, key, log, market="US", kr_press=None, **kw):
-        seen["press"] = kr_press
-        return ('* **주요 관련 뉴스:**\n'
-                '  - [N1] "Trump open to pardoning Jensen Huang if needed" (CNBC / 11/25 02:09 ET)\n'
-                '  - [W2] "SK hynix jumped on buyback hopes" (Maeil Business / 11/30)\n')
-
-    monkeypatch.setattr(dr, "_generate_with_claude", fake_generate)
+    monkeypatch.setattr(dr, "_collect_us_news", _REAL_COLLECT_US)     # 웹 수집은 실제 경로 (응답만 대역)
+    seen: dict = {}
+    monkeypatch.setattr(dr, "_call_brief_model", _blocks_model({
+        "NVDA": "사면 언급이 보도됐다 [N1]. 반도체주가 보도됐다 [W2]."}, seen))
     report, _ = dr.generate_daily_report({"NVDA": {"q": 1, "avg": 1}, "AAPL": {"q": 1, "avg": 1}},
                                          lambda m: None, "US", trade_log=[])
-    assert "[W1][W2]" in seen["press"] and "출처 목록" in seen["press"]
-    assert _hrefs(report) == ["https://www.cnbc.com/2026/11/25/trump-huang.html",
-                              "https://www.yna.co.kr/view/222"]
+    p = seen["prompts"][0]
+    assert "[W1][W2]" in p and "출처 목록" in p
+    hrefs = _hrefs(report)
+    assert "https://www.cnbc.com/2026/11/25/trump-huang.html" in hrefs
+    assert "https://www.yna.co.kr/view/222" in hrefs
     assert dr._WEB_SOURCES.get() is None, "번호표가 브리핑 뒤에도 열려 있다"
 
 
@@ -340,10 +358,11 @@ def test_korean_prompt_prefers_naver_headlines_for_why_it_moved():
     kr_prices = {"005930.KS": {"close": 1.0, "chg_pct": 7.0, "pos_val": 1.0, "day_pnl": 0.1,
                                "sector": "IT", "as_of": "2026-11-27"},
                  "__date": "2026년 11월 27일 (금)", "__session": "2026-11-27"}
-    kr = dr._build_prompt({"005930.KS": {"q": 1}}, kr_prices, {}, "KR")
-    us = dr._build_prompt({"NVDA": {"q": 1}}, _PRICES, _NEWS, "US")
+    from datetime import date
+    kr = dr._build_why_prompt(_rows(kr_prices), {}, "KR", date(2026, 11, 27))
+    us = dr._build_why_prompt(_rows(_PRICES), _NEWS, "US", date(2026, 11, 25))
     for p in (kr, us):
-        assert "[W2]" in p and "출처 목록" in p
-    assert "섹션 2(Why It Moved)의 핵심 원인과 주요 관련 뉴스는 이 목록을 첫 근거로" in kr
-    assert "반드시 1개 이상 [N] 번호와 원문 제목으로" in kr
+        assert "[W번호]" in p and "출처 목록" in p
+    assert "요약은 이 목록을 첫 근거로" in kr
+    assert "1개 이상 [N] 번호로 인용한다" in kr
     assert "첫 근거로" not in us

@@ -215,22 +215,18 @@ def test_untimed_headline_says_so_instead_of_a_dash():
 @pytest.mark.parametrize("market, zone, close", [("US", "ET", "16:00 ET"), ("KR", "KST", "15:30 KST")])
 def test_prompt_marks_post_close_items_and_names_the_zone(market, zone, close):
     ticker = "AAPL" if market == "US" else "005930.KS"
-    holdings = {ticker: {"q": 1, "avg": 100.0}, "CASH": {"q": 0}}
-    prices = {ticker: {"close": 110.0, "chg_pct": -4.0, "pos_val": 110.0, "day_pnl": -4.4,
-                       "sector": "Tech", "as_of": SESSION.isoformat()},
-              "__date": dr.session_label(SESSION)}
+    rows = {ticker: {"close": 110.0, "prev": 114.6, "chg_pct": -4.0, "sector": "Tech",
+                     "as_of": SESSION.isoformat()}}
     news = {ticker: [
         {"title": "마감 정리 기사", "publisher": "P", "time": f"11/25 16:10 {zone}", "_after_close": True},
         {"title": "장중 기사", "publisher": "P", "time": f"11/25 13:00 {zone}", "_after_close": False},
     ]}
-    p = dr._build_prompt(holdings, prices, news, market)
-    # 마감 뒤 기사는 원인 재료(종목 목록)가 아니라 따로 이름 붙은 블록에 간다.
-    cause_block, after_block = p.split(f"[{dr._AFTER_CLOSE_HEADER}]", 1)
-    assert '"마감 정리 기사" (P, 11/25 16:10 ' + zone + ')' in after_block
-    assert '"마감 정리 기사"' not in cause_block
+    # 섹션 2 공용 요약 (2026-12-08) — 마감 뒤 기사는 아예 싣지 않는다 (그 세션의 사실이 아니다).
+    p = dr._build_why_prompt(rows, news, market, SESSION)
+    assert '"마감 정리 기사"' not in p
     assert f'"장중 기사" (P, 11/25 13:00 {zone})' in p
-    assert f"(출처 / MM/DD HH:MM {zone})" in p
-    assert f"마감({close})" in p and "섹션 2의 원인으로 쓰지 말고" in p
+    assert f"시간대({zone})까지 그대로 옮기고" in p
+    assert f"마감({close})" in p and "마감보다 늦게 나온 사건" in p
 
 
 # ── ai_analysis.generate_daily_brief (화면 경로는 아니지만 같은 결함이 있었다) ────────
