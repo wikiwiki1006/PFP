@@ -182,34 +182,75 @@ OBJECTIVE_TONE_RULE = (
 # 와 함께 본다. `check_review_tone`(=ai_analysis.check_opinion_tone 이 쓰는 검사)에는 넣지 않는다:
 # 시나리오 분석은 '비중 확대 관점' 같은 일반 의견을 허용한다 (test_scenario_opinion_tone).
 # 오탐을 줄이려 좁혔다 — 서술('점검에 착수했다', '비중확대 의견을 유지했다', '전망했다')은 걸지 않는다.
+# 'ㄹ' 받침 음절 전부 (할·질·날·볼 …) — '…할 전망이다' 를 '…의 전망이다' 와 가른다.
+_RIEUL_FINAL = "".join(chr(0xAC00 + i) for i in range(11172) if i % 28 == 8)
+# 그 뒤가 '…다고'(남의 말을 옮김 — '하락했다고 보도했다' · '높다고 밝혔다') 면 걸지 않는다.
+_NOT_REPORTED = r"(?!\S*다고)"
+
 _EVALUATIVE = (
     re.compile(r"(?:검토|고려)\s*해\s*볼|(?:검토|고려)할\s*(?:만|필요|여지)|(?:검토|고려)가\s*필요"),
     re.compile(r"(?:검토|고려|점검)(?:하세요|하십시오|하라|해라|하시기)"),
-    re.compile(r"점검(?:해\s*볼|해\s*보|할\s*(?:필요|만|점|거리)|이\s*필요|\s*포인트|\s*사항|할\s*것)"),
+    # '점검할 것.'(지시) 은 걸고 '점검할 것이라고 밝혔다'(당국 발표 옮김) 는 걸지 않는다.
+    re.compile(r"점검(?:해\s*볼|해\s*보|할\s*(?:필요|만|점|거리)|이\s*필요|\s*포인트|\s*사항|"
+               r"할\s*것(?!\s*(?:이라|이다|으로|임을|이며)))"),
     re.compile(r"살펴\s*볼\s*(?:여지|필요|만)|살펴보(?:세요|십시오)|지켜볼\s*(?:필요|만)"),
     re.compile(r"비중을\s*(?:줄이|늘리|축소하|확대하|낮추|높이)"),
     re.compile(r"(?:매수|매도|진입|저가\s*매수)\s*(?:기회|적기|타이밍)|좋은\s*기회"),
-    re.compile(r"유망"),
+    # '유망' 은 평가로 본다 ('유망하다' · '유망 업종' · '업종 유망 리포트') — 정부·기관 지원 사업의 고유한 이름
+    # ('유망 스타트업 100곳을 선정했다' · '유망 중소기업') 만 뺀다. 좁은 쪽(평가형만 걸기)은 제목의 '업종 유망
+    # 리포트' 를 놓쳤다 (리뷰 2026-12-08) — 모든 이용자에게 가는 글이라 넓게 건다.
+    re.compile(r"유망(?!\s*(?:스타트업|중소기업|중소·벤처|벤처|신산업|창업))"),
     re.compile(r"위험(?:하다|합니다|해\s*보|할\s*수)"),
     re.compile(r"(?:주의|유의)(?:가\s*필요|해야|하세요|하십시오|할\s*필요|를\s*요)"),
     re.compile(r"집중도가\s*(?:높|과도)|쏠림이\s*(?:크|심|과도)|편중(?:되어|돼|이\s*심)"),
     re.compile(r"바람직|(?:추천|권)할\s*만"),
     # 자기 전망 — '오를/늘어날/이어질 것으로 보인다'. 남의 전망을 옮긴 '~것으로 전망했다' 는 걸지 않는다.
     re.compile(r"것으로\s*(?:보인다|보입니다|예상된다|예상됩니다|전망된다|전망됩니다)"),
-    re.compile(r"때문(?:이다|입니다)|(?:으로|로)\s*풀이(?:된다|됩니다)|것으로\s*분석(?:된다|됩니다)"),
+    re.compile(r"때문(?:이다|입니다)(?!\s*(?:라고|라며|라는|고\s))|(?:으로|로)\s*풀이(?:된다|됩니다)"
+               r"|것으로\s*분석(?:된다|됩니다)"),
+    # 원인 단정 — '기대감에 힘입어 올랐다' · '금리 영향으로 하락했다'. 남의 말로 옮긴 '…하락했다고 보도했다' 는
+    # 걸지 않는다 (`_NOT_REPORTED`). 섹션 2 프롬프트가 금지하는 꼴을 검사로도 본다 (리뷰 2026-12-08).
+    re.compile(r"(?:에\s*힘입어|영향으로|여파로|덕분에|탓에)[ \t]+(?:\S+[ \t]+){0,3}?\S*?"
+               r"(?:상승|하락|올랐|내렸|급등|급락|반등|약세|강세)" + _NOT_REPORTED),
+    # 자기 전망 — '작용할 전망이다' · '가능성이 높다' · '수혜가 기대된다' · '오를 것으로 예상한다'.
+    # 'ㄹ' 받침 음절 + 전망이다 만 건다 — '골드만삭스의 전망이다' 는 남의 전망을 옮긴 말이다.
+    re.compile(r"[" + _RIEUL_FINAL + r"]\s*전망(?:이다|입니다)|전망(?:된다|됩니다)" + _NOT_REPORTED),
+    re.compile(r"가능성이\s*(?:높|크)" + _NOT_REPORTED),
+    re.compile(r"(?:기대|우려)(?:된다|됩니다)" + _NOT_REPORTED),
+    re.compile(r"것으로\s*(?:예상|기대)(?:한다|합니다)"),
+    # 평가 — 호재·악재·저평가·투자 매력·전략이 유효하다·긍정적 신호
+    re.compile(r"호재|악재|저평가|고평가|매력(?:적|이\s*(?:높|크))|유효(?:하다|합니다)|(?:긍정|부정)적인?\s*신호"),
 )
 
-# 검사에서 빼는 자리 — 따옴표 안 원문(기사 제목·인용)과 링크 글자. 기사 제목의 '매수 기회' 는
-# 제3자의 말이고, 원문 그대로 옮기라는 규칙이 있다.
-_QUOTED_SPAN_RE = re.compile(r"[\"“][^\"“”\n]*[\"”]|\[[^\]\n]*\]\([^)\n]*\)")
-# 문장 경계 — 마침표·물음표·느낌표 뒤 공백. 한국어 문장은 대개 '다.' 로 끝난다.
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。])\s+")
+# 검사에서 빼는 자리 — **누가 한 말인지 밝힌** 따옴표 안 원문(기사 제목·인용)과 링크 글자. 기사 제목의
+# '매수 기회' 는 제3자의 말이고, 원문 그대로 옮기라는 규칙이 있다. 따옴표 뒤(같은 문장, 40자 안)에 옮김을
+# 밝히는 말('라는'·'라고'·'밝혔다'·'보도'…)이 없으면 가리지 않는다 — 모델이 제 평가를 따옴표로 감싸
+# ('“유망하다”고 판단된다') 검사를 피하지 못하게 (리뷰 2026-12-08).
+_QUOTED_SPAN_RE = re.compile(
+    r"[\"“][^\"“”\n]*[\"”](?=[^.!?。\n]{0,40}?(?:라는|이라는|라고|이라고|라며|이라며|밝혔|말했|보도|전했|"
+    r"제목|발언|언급|강조|평가했|분석했|썼|적었|덧붙였|인용))"
+    r"|\[[^\]\n]*\]\([^)\n]*\)")
+# 문장 경계 — 마침표·물음표·느낌표(와 그 뒤에 붙은 근거 표식 [N1]·[W2]) 뒤 공백. 한국어 문장은 대개 '다.'
+# 로 끝난다. 표식까지 앞 문장에 붙여 자른다 — "…했다. [N1] …" 에서 앞 문장을 빼면 [N1] 이 다음 문장의
+# 출처로 옮겨 붙었다 (리뷰 2026-12-08).
+_SENTENCE_END_RE = re.compile(r"[.!?。](?:\s*\[[NW]\d{1,3}\])*\s+")
 # 목록 줄 머리 — '* **뉴스 요약:** ' · '  - ' 같은 것. 문장을 다 빼면 줄째 뺀다.
 _LINE_HEAD_RE = re.compile(r"^(\s*(?:[*\-+]\s+)?(?:\*\*[^*\n]*\*\*\s*)?)")
 
 
 def _mask_quotes(text: str) -> str:
     return _QUOTED_SPAN_RE.sub(lambda m: " " * len(m.group(0)), text or "")
+
+
+def _split_sentences(body: str) -> list[str]:
+    """문장 조각들 — 각 조각은 끝의 근거 표식까지 포함한다 (공백은 떼어 낸다)."""
+    out: list[str] = []
+    pos = 0
+    for m in _SENTENCE_END_RE.finditer(body):
+        out.append(body[pos:m.end()].rstrip())
+        pos = m.end()
+    out.append(body[pos:])
+    return [s for s in out if s.strip()]
 
 
 def check_objective_tone(text: str) -> list[str]:
@@ -225,7 +266,11 @@ def check_objective_tone(text: str) -> list[str]:
 
 
 def strip_tone_sentences(text: str) -> tuple[str, list[str]]:
-    """규칙 위반 표현이 든 **문장**을 뺀다 → (남은 글, 뺀 문장들). 문장을 다 뺀 목록 줄은 줄째 뺀다."""
+    """규칙 위반 표현이 든 **문장**을 뺀다 → (남은 글, 뺀 문장들). 문장을 다 뺀 목록 줄은 줄째 뺀다.
+
+    줄 머리(`* **[분류] 제목:**`)에 위반이 있거나, 문장을 뺀 뒤에도 줄 전체가 걸리면 그 줄을 통째로 뺀다 —
+    머리를 검사 없이 남기면 빅 이벤트 제목의 '매수 기회' 가 공용 캐시에 그대로 저장됐다 (리뷰 2026-12-08).
+    돌려주는 글에는 위반 표현이 없다 (불변식)."""
     out_lines: list[str] = []
     removed: list[str] = []
     for line in (text or "").split("\n"):
@@ -233,16 +278,24 @@ def strip_tone_sentences(text: str) -> tuple[str, list[str]]:
             out_lines.append(line)
             continue
         head = _LINE_HEAD_RE.match(line).group(1)
+        if check_objective_tone(head):
+            removed.append(line.strip())
+            continue
         body = line[len(head):]
         kept = []
-        for s in _SENTENCE_SPLIT_RE.split(body):
+        for s in _split_sentences(body):
             if check_objective_tone(s):
                 removed.append(s.strip())
             else:
-                kept.append(s)
-        rest = " ".join(k for k in kept if k.strip()).strip()
-        if rest:
-            out_lines.append(head + rest)
+                kept.append(s.strip())
+        rest = " ".join(k for k in kept if k).strip()
+        if not rest:
+            continue
+        joined = head + rest
+        if check_objective_tone(joined):          # 문장 경계를 넘는 표현 — 줄째 뺀다
+            removed.append(joined.strip())
+            continue
+        out_lines.append(joined)
     return "\n".join(out_lines), removed
 
 
@@ -613,6 +666,7 @@ def _session_pnl(result: dict, missing: dict, current: dict, session_h: dict, ra
             continue
         row["day_pnl"] = round(got["pnl"], 2)
         row["traded_in_session"] = abs(got["q_session"] - got["q_prev"]) > 1e-9
+        row["q_prev"] = float(got["q_prev"])      # 세션 시작 수량 — 기여(%p)의 분모 (`_contributions`)
     if pc.chg_val is not None and not missing:
         result["__pnl"] = {"val": pc.chg_val, "pct": pc.chg_pct}
 
@@ -1561,8 +1615,19 @@ def _money(v, cur: str) -> str:
 
 
 def _signed_money(v, cur: str) -> str:
-    """손익은 부호가 보여야 한다. 음수 부호는 `_fmt_price` 가 붙인다."""
-    return f"+{_money(v, cur)}" if v is not None and v > 0 else _money(v, cur)
+    """손익은 부호가 보여야 한다 — 부호는 통화 기호 **앞**: `+$1,234.56` · `-₩26,000` (화면 `formatMoney`
+    와 같다, §2.4). `_fmt_price(-x)` 는 `$-1,234.56` 을 줘서 손실 난 날마다 화면과 달랐다 (리뷰 2026-12-08).
+    모르는 값은 `—`."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return _money(v, cur)
+    if f != f or f in (float("inf"), float("-inf")):
+        return _money(f, cur)
+    body = _money(abs(f), cur)
+    if body.strip("₩$,0. ") == "" or body.endswith(" 0.00"):   # 반올림하면 0 — 부호 없이
+        return body
+    return ("-" if f < 0 else "+") + body
 
 
 def _ticker_stats(days: dict) -> dict | None:
@@ -1615,7 +1680,11 @@ def _ticker_stats(days: dict) -> dict | None:
 
 def _ticker_facts(days: dict) -> dict | None:
     """{티커: {"ex_div": 주당 배당 | True, "earn": 'YYYY-MM-DD'}} — 기준일의 배당락, 기준일부터
-    `_EARN_HORIZON_DAYS` 일 안의 실적 발표(예정)일. 둘 다 못 읽으면 None(모름) — 호출자가 그렇게 적는다."""
+    `_EARN_HORIZON_DAYS` 일 안의 실적 발표(예정)일. 둘 다 못 읽으면 None(모름) — 호출자가 그렇게 적는다.
+
+    한쪽만 모르면 그 종목 칸에 `ex_div_unknown` / `earn_unknown` 을 단다 — 비워 두면 '해당 종목 없음' 으로
+    읽혀 '모름' 이 '해당 없음' 으로 위장됐다 (§2.3, 리뷰 2026-12-08). 배당락은 종목별 판정이 '모름'(None)인
+    종목도 그렇게 단다 (이력을 못 받았거나 그 날을 덮지 못함)."""
     from datetime import timedelta
     if not days:
         return {}
@@ -1639,12 +1708,19 @@ def _ticker_facts(days: dict) -> dict | None:
         d = _iso_date(days[t])
         f: dict = {}
         out[t] = f
-        if d is None:
+        if entries is None:
+            f["ex_div_unknown"] = True
+        if earn is None:
+            f["earn_unknown"] = True
+        if d is None:                       # 기준일을 모르면 둘 다 모른다
+            f["ex_div_unknown"] = f["earn_unknown"] = True
             continue
         if entries is not None and t in entries:
             flag, amt = ex_dividend_on(entries.get(t), t, d)
             if flag:
                 f["ex_div"] = amt if amt is not None else True
+            elif flag is None:
+                f["ex_div_unknown"] = True
         iso = ((earn or {}).get(t) or {}).get("earn_date_iso")
         e = _iso_date(iso) if iso else None
         if e is not None and d <= e <= d + timedelta(days=_EARN_HORIZON_DAYS):
@@ -1655,15 +1731,21 @@ def _ticker_facts(days: dict) -> dict | None:
 def _contributions(rows: dict, missing: dict) -> dict | None:
     """종목별 기여(%p) = 종목 손익 ÷ 전일 종가 기준 보유 평가액 합계 × 100. 못 재면 None.
 
-    분모는 세션 마감 보유의 (전일 종가 × 수량) 합이다. 세션 중 매매한 종목은 근사다 (호출자가 표시).
-    등락을 못 구한 종목이 있으면 분모를 모르므로 None (§2.3 — 일부로 잰 값을 전체처럼 쓰지 않는다)."""
+    분모는 **세션 시작** 보유의 (전일 종가 × 수량) 합이다 — 수량은 세션 손익 계산이 준 `q_prev`, 없으면(세션
+    손익 계산이 그 종목을 다루지 않음) 지금 수량. 예전에는 세션 마감 수량을 써서 세션 중 전량 매도한 종목이
+    분모에서 빠지고 분자에는 남아 기여가 부풀었다 (두 종목 중 하나를 다 팔면 그 종목 기여가 2배, 리뷰
+    2026-12-08). `q_prev` 를 모르는 전량 매도 종목만 예전처럼 빼고, 세션 중 매매한 종목은 여전히 근사다
+    (호출자가 표시). 등락을 못 구한 종목이 있으면 분모를 모르므로 None (§2.3 — 일부로 잰 값을 전체처럼 쓰지 않는다)."""
     if missing:
         return None
     base = 0.0
     for r in rows.values():
-        if r.get("sold_in_session"):
-            continue
-        q, prev = r.get("qty"), r.get("prev")
+        q = r.get("q_prev")
+        if q is None:
+            if r.get("sold_in_session"):
+                continue
+            q = r.get("qty")
+        prev = r.get("prev")
         if q is None or prev is None:
             return None
         base += float(prev) * float(q)
@@ -1772,28 +1854,52 @@ def snapshot_section(price_data: dict, market: str, *, names: dict | None = None
             surge = sorted(((t, (stats.get(t) or {}).get("vol_ratio")) for t in held), key=lambda x: x[0])
             known = [(t, v) for t, v in surge if v is not None]
             hits = sorted(((t, v) for t, v in known if v >= _VOLUME_SURGE_X), key=lambda x: (-x[1], x[0]))
+            unknown = [lbl(t) for t, v in surge if v is None]
             if hits:
                 txt = " · ".join(f"{lbl(t)} {v:.1f}배" for t, v in hits)
             elif known:
                 txt = "해당 종목 없음"
             else:
                 txt = "거래량 데이터 없음"
+            # 일부 종목만 모르면 그 종목을 밝힌다 — '해당 종목 없음' 이 그 종목까지 덮지 않게 (§2.3)
+            if known and unknown:
+                txt += f" (거래량 정보 없음: {', '.join(unknown)})"
             lines.append(f"* **거래량({_VOLUME_AVG_DAYS}일 평균의 {_VOLUME_SURGE_X:.0f}배 이상):** {txt}")
 
     if facts is None:
         lines.append("* **배당락·실적 일정:** 확인하지 못함")
     else:
         fl = []
+        ex_unknown: list[str] = []
+        earn_unknown: list[str] = []
         for t in sorted(held, key=lambda x: lbl(x)):
             f = facts.get(t) or {}
             if "ex_div" in f:
                 amt = f["ex_div"]
                 fl.append(f"{lbl(t)} 배당락일" + (f"(주당 {_money(amt, _cur_of_ticker(t))})"
                                                   if isinstance(amt, (int, float)) and amt is not True else ""))
+            elif f.get("ex_div_unknown"):
+                ex_unknown.append(lbl(t))
             if f.get("earn"):
                 fl.append(f"{lbl(t)} 실적 발표(예정)일 {f['earn']}")
-        lines.append("* **배당락·실적 일정:** " + (" · ".join(fl) if fl else
-                     f"해당 종목 없음 (배당락은 기준일 당일, 실적은 {_EARN_HORIZON_DAYS}일 안)"))
+            elif f.get("earn_unknown"):
+                earn_unknown.append(lbl(t))
+        # 모르는 쪽은 '해당 없음' 과 따로 적는다 — 한쪽 출처만 실패해도 '해당 종목 없음' 이 되던 것 (§2.3)
+        unk = []
+        if ex_unknown:
+            unk.append("배당락 확인하지 못함" + ("" if len(ex_unknown) == len(held) else f": {', '.join(ex_unknown)}"))
+        if earn_unknown:
+            unk.append("실적일 확인하지 못함" + ("" if len(earn_unknown) == len(held)
+                                              else f": {', '.join(earn_unknown)}"))
+        none_note = f"해당 종목 없음 (배당락은 기준일 당일, 실적은 {_EARN_HORIZON_DAYS}일 안)"
+        if fl:
+            txt = " · ".join(fl + unk)
+        elif unk:
+            all_unknown = len(ex_unknown) == len(held) and len(earn_unknown) == len(held)
+            txt = " · ".join(unk) + ("" if all_unknown else f" — 그 밖에는 {none_note}")
+        else:
+            txt = none_note
+        lines.append("* **배당락·실적 일정:** " + txt)
 
     for t, why in missing.items():
         lines.append(f"* **데이터 없음:** {lbl(t)} — {why}")
@@ -2142,6 +2248,8 @@ def _build_why_prompt(rows: dict, news: dict, market: str, session: date, *,
              "종목마다 그 종목의 관련 뉴스를 2~3문장으로 요약한다 — 무엇이 언제 보도·발표됐는지와 수치만 쓴다. "
              "주가 등락과 뉴스를 원인·결과로 잇지 마라 ('~로 하락했다'·'~에 힘입어' 같은 말 금지). "
              f"그 종목의 뉴스가 자료에 없으면 '{_NO_NEWS_SUMMARY}' 한 문장만 쓴다.\n"
+             "블록마다 그 종목의 이야기만 쓴다 — 함께 묶인 다른 종목의 뉴스를 섞지 마라 (블록은 종목별로 따로 "
+             "저장돼 그 종목을 보는 이용자에게 간다).\n"
              + (_KR_VIEW + "\n" if is_kr else ""))
     name_rule = ("종목은 위 목록의 종목명(괄호 앞 이름)으로 쓴다. 숫자 종목 코드만 적지 마라.\n" if is_kr else "")
     first = order[0] if order else "티커"
@@ -2174,10 +2282,12 @@ def _why_system(market: str) -> str:
 
 
 def _call_brief_model(api_key: str, prompt: str, *, system: str | None = None,
-                      max_tokens: int = 4000, tools: list | None = None) -> str:
+                      max_tokens: int = 4000, tools: list | None = None, cut: str = "block") -> str:
     """브리핑 공용 콘텐츠의 모델 호출 (시험 이음매). 본문 글자만 돌려준다.
 
-    출력이 길이 한도로 잘렸으면 마지막 블록은 잘렸을 수 있다 — 그 블록을 버린다(저장하지 않는다)."""
+    출력이 길이 한도로 잘렸으면 마지막 조각은 잘렸을 수 있다 — 그 조각을 버린다(저장하지 않는다).
+    `cut="block"` 은 구분 줄(`=== 블록: … ===`) 단위, `cut="line"` 은 목록 출력(빅 이벤트·화제)의 마지막 줄 —
+    구분 줄이 없는 목록을 블록 단위로 자르면 글 전체가 버려졌다 (리뷰 2026-12-08)."""
     from anthropic import Anthropic
     client = Anthropic(api_key=api_key)
     kw: dict = {"model": BRIEF_MODEL, "max_tokens": max_tokens,
@@ -2189,9 +2299,14 @@ def _call_brief_model(api_key: str, prompt: str, *, system: str | None = None,
     resp = client.messages.create(**kw)
     text = "\n".join(b.text for b in resp.content if getattr(b, "text", None))
     if getattr(resp, "stop_reason", None) == "max_tokens":
-        marks = list(_WHY_DELIM_RE.finditer(text))
-        logger.warning("브리핑 모델 출력이 길이 한도(%d)에서 잘렸다 — 마지막 블록을 버린다", max_tokens)
-        text = text[:marks[-1].start()] if marks else ""
+        if cut == "line":
+            logger.warning("브리핑 모델 출력이 길이 한도(%d)에서 잘렸다 — 마지막 줄을 버린다", max_tokens)
+            body = text.rstrip("\n")
+            text = body.rsplit("\n", 1)[0] if "\n" in body else ""
+        else:
+            marks = list(_WHY_DELIM_RE.finditer(text))
+            logger.warning("브리핑 모델 출력이 길이 한도(%d)에서 잘렸다 — 마지막 블록을 버린다", max_tokens)
+            text = text[:marks[-1].start()] if marks else ""
     return text
 
 

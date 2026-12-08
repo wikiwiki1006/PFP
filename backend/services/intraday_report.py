@@ -379,6 +379,7 @@ def _fetch_intraday_price_data(holdings: dict, trade_log: list | None, market: s
         if got is not None:
             row["day_pnl"] = round(got["pnl"], 2)
             row["traded_in_session"] = abs(got["q_session"] - got["q_prev"]) > 1e-9
+            row["q_prev"] = float(got["q_prev"])  # 세션 시작 수량 — 기여(%p)의 분모
         if not is_held:
             row["sold_in_session"] = True
         result[t] = row

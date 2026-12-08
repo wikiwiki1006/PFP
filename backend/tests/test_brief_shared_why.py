@@ -237,7 +237,7 @@ def test_shared_prompt_and_blocks_carry_no_personal_numbers(monkeypatch, model):
         assert set(v) == {"md", "ticker", "market", "session", "chg_pct", "created_at"}
     # 섹션 1 은 그 사용자의 수치 — 합계 = 1DAY 카드 정의(`__pnl`)
     s1 = rep.split("## 2.", 1)[0]
-    assert "* **전일 손익:** $-3,885.00 (-4.21%)" in s1
+    assert "* **전일 손익:** -$3,885.00 (-4.21%)" in s1          # 부호는 통화 기호 앞 (§2.4)
 
 
 # ── 세션이 바뀌면 새 블록 — 종목 자기 시장의 확정 시각 ─────────────────────────────────

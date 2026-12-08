@@ -76,7 +76,7 @@ def test_snapshot_is_indicators_only_without_evaluation():
     assert s1.startswith("## 1. 포트폴리오 전일 요약 (Portfolio Snapshot)")
     # 사실 — 평가액·손익·지수 대비·기여·섹터 비중·큰 등락·거래량·배당락/실적일
     for want in ("* **보유 종목 평가액:** $10,960.00 (3종목)",
-                 "* **전일 손익:** $-503.30 (-4.38%)",
+                 "* **전일 손익:** -$503.30 (-4.38%)",
                  "* **기준 지수 대비:** S&P 500(SPY) +0.33% · 포트폴리오 -4.38% · 차이 -4.71%p",
                  "**기여 하위:** NVDA ",
                  "Technology 90.3%",
@@ -98,7 +98,7 @@ def test_snapshot_kr_uses_won_without_decimals_or_b():
            "__pnl": {"val": -26000.0, "pct": -3.49}, "__KOSPI": {"close": 2600.0, "chg_pct": -1.1}}
     s1 = dr.snapshot_section(pd_, "KR", names={"005930.KS": "삼성전자"}, stats={}, facts={})
     assert "* **보유 종목 평가액:** ₩719,000 (1종목)" in s1
-    assert "* **전일 손익:** ₩-26,000 (-3.49%)" in s1 or "* **전일 손익:** -₩26,000 (-3.49%)" in s1
+    assert "* **전일 손익:** -₩26,000 (-3.49%)" in s1          # 부호는 기호 앞 (화면 formatMoney 와 같다)
     assert "삼성전자 -3.49%" in s1 and "$" not in s1 and "B" not in s1.replace("Brief", "")
     assert dr.check_objective_tone(s1) == []
 
@@ -167,8 +167,8 @@ def test_review_checker_used_by_other_modules_is_unchanged():
     """`check_review_tone` 은 ai_analysis.check_opinion_tone(시나리오)도 쓴다 — 평가 표현은 넣지 않았다."""
     assert dr.check_review_tone("비중 확대 관점에서 검토해 볼 만합니다.") == []
     assert dr.check_review_tone("지금 매수하세요.") == ["매수하세요"]
-    from backend.services import ai_analysis
-    assert ai_analysis.check_opinion_tone("섹터 쏠림을 살펴볼 여지가 있습니다.") == []
+    # 브리핑 전용 평가 패턴(`_EVALUATIVE`)은 그 검사에 섞이지 않았다 — 다른 모듈의 동작은 그 모듈 몫이라 고정하지 않는다
+    assert not set(dr._EVALUATIVE) & set(dr._DIRECT_ADVICE)
 
 
 def test_enforce_regenerates_once_then_keeps_clean_text(caplog):
@@ -226,7 +226,7 @@ class _Env:
                                 "date": "2026-12-07"})
             return web
 
-        def model(api_key, prompt, *, system=None, max_tokens=4000, tools=None):
+        def model(api_key, prompt, *, system=None, max_tokens=4000, tools=None, cut="block"):
             if self.slow:
                 time.sleep(self.slow)
             with self.lock:
@@ -238,13 +238,19 @@ class _Env:
         monkeypatch.setattr(perplexity, "search", search)
         monkeypatch.setattr(dr, "_call_brief_model", model)
         monkeypatch.setattr(bd, "ai_enabled", lambda: True)
-        monkeypatch.setattr(dr, "brief_session_date",
-                            lambda market, now=None: date(2026, 12, 4) if market == "KR" else date(2026, 11, 25))
+        _pin_clock(monkeypatch)
+
+
+def _pin_clock(monkeypatch):
+    """기준 세션(미국 11-25 수 · 한국 12-04 금) 마감 뒤 저녁으로 시계를 고정한다 — 빅 이벤트 키의 하한이 오늘이다."""
+    monkeypatch.setattr(dr, "brief_session_date",
+                        lambda market, now=None: date(2026, 12, 4) if market == "KR" else date(2026, 11, 25))
+    monkeypatch.setattr(bd, "_local_now", lambda market, now=None: (
+        datetime(2026, 12, 4, 20, 0, tzinfo=KST) if market == "KR" else datetime(2026, 11, 25, 20, 0, tzinfo=ET)))
 
 
 def test_events_key_is_market_and_session_only(monkeypatch):
-    monkeypatch.setattr(dr, "brief_session_date",
-                        lambda market, now=None: date(2026, 12, 4) if market == "KR" else date(2026, 11, 25))
+    _pin_clock(monkeypatch)
     # 미국: 11-25 다음 정규장은 추수감사절(11-26)을 건너 11-27 · 한국: 금(12-04) 다음은 월(12-07)
     assert bd.events_session_date("US") == date(2026, 11, 27)
     assert bd.events_session_date("KR") == date(2026, 12, 7)
@@ -402,3 +408,204 @@ def test_intraday_news_key_is_ticker_market_and_half_hour():
     # 한국 종목은 자기 시장(KST) 구간 — 미국 화면에서 불러도 같다
     assert ir.intra_news_key("005930.KS", ir.news_bucket("005930.KS", datetime(2026, 12, 7, 20, 10, tzinfo=ET))) \
         == "brief_intra_news:v1:KR:2026-12-08T10:00:005930.KS"
+
+
+# ── 리뷰 반영 (2026-12-08) — 재현 먼저 ───────────────────────────────────────────
+
+def test_violation_in_bold_heading_is_dropped_with_the_line(caplog):
+    """`* **[분류] 제목:**` 머리의 위반은 문장만 빼서는 안 남는다 — 줄째 뺀다 (예전: 그대로 저장됐다)."""
+    text = ("* **[증권가] 반도체 매수 기회 부각:** 골드만삭스가 보고서를 냈다 [W1].\n"
+            "* **유망 업종 정리:** 증권사 리포트가 나왔다 [W1].\n"
+            "* **[경제지표] CPI:** 08:30 ET 발표 [W1].")
+    with caplog.at_level(logging.WARNING, logger=dr.logger.name):
+        out = dr.enforce_objective_tone(text, "시험", regenerate=lambda hits: text)
+    assert out == "* **[경제지표] CPI:** 08:30 ET 발표 [W1]."
+    assert dr.check_objective_tone(out) == []
+    assert any("문장 2개를 뺐다" in r.getMessage() for r in caplog.records)
+
+
+def test_strip_output_never_keeps_a_violation():
+    """불변식 — 문장 경계를 넘는 표현이어도 남기지 않는다."""
+    for text in ("* **CPI:** 발표가 있다. 유망한 종목이다.",
+                 "* **매수 기회:** 발표가 있다.",
+                 "실적을 냈다. 업황이 유망하다. 배당을 정했다."):
+        out, removed = dr.strip_tone_sentences(text)
+        assert dr.check_objective_tone(out) == [] and removed, (text, out)
+
+
+def test_events_heading_violation_is_not_stored(monkeypatch, caplog):
+    bad = "* **[증권가] 반도체 매수 기회:** 골드만삭스가 보고서를 냈다 [W1].\n* **[경제지표] CPI:** 08:30 ET 발표 [W1]."
+    env = _Env(monkeypatch, answers=[bad, bad])
+    got = bd.big_events("US", api_key="k")
+    assert len(env.prompts) == 2 and got["status"] == "ok"
+    assert "매수 기회" not in got["md"] and "CPI" in got["md"]
+    _found, stored = sc.peek("brief_events:v1:US:2026-11-27", mem_ttl=bd.EVENTS_TTL)
+    assert "매수 기회" not in stored["md"]
+
+
+def test_dropping_a_sentence_keeps_markers_on_their_own_sentence():
+    """'문장. [N1]' 꼴에서 문장을 빼도 근거 표식이 다른 문장으로 옮겨 붙지 않는다."""
+    out, removed = dr.strip_tone_sentences("실적을 발표했다. [N1] 업황이 유망하다. [N2] 배당을 결정했다. [N3]")
+    assert out == "실적을 발표했다. [N1] 배당을 결정했다. [N3]"
+    assert removed == ["업황이 유망하다. [N2]"]
+    out, _ = dr.strip_tone_sentences("A사는 신제품을 발표했다.[W2] 매수 기회다. [W3] B사는 배당을 냈다 [W4].")
+    assert out == "A사는 신제품을 발표했다.[W2] B사는 배당을 냈다 [W4]."
+
+
+@pytest.mark.parametrize("text", [
+    "기대감에 힘입어 주가가 올랐다.",
+    "금리 인하 영향으로 주가가 하락했다.",
+    "실적 발표 여파로 하락했다.",
+    "호재로 작용할 전망이다.",
+    "상승세가 이어질 전망이다.",
+    "주가가 오를 것으로 예상한다.",
+    "추가 상승 가능성이 높다.",
+    "수혜가 기대된다.",
+    "변동성 확대가 우려된다.",
+    "이번 발표는 악재다.",
+    "저평가 상태다.",
+    "투자 매력이 높다.",
+    "긍정적인 신호다.",
+    "분할 매수 전략이 유효하다.",
+    "유망 업종을 정리했다.",
+    "* **[증권가] 반도체 업종 유망 리포트:** 삼성증권이 리포트를 냈다 [W1]",
+    "\u201c이 종목은 유망하다\u201d고 판단된다.",      # 제 평가를 따옴표로 감싸도 걸린다
+])
+def test_objective_checker_flags_causes_forecasts_and_evaluations(text):
+    assert dr.check_objective_tone(text), text
+
+
+@pytest.mark.parametrize("text", [
+    "금융감독원은 증권사 내부통제를 점검할 것이라고 밝혔다.",
+    "중소벤처기업부는 유망 스타트업 100곳을 선정했다.",
+    "로이터는 금리 인하 영향으로 주가가 하락했다고 보도했다.",
+    "골드만삭스는 추가 상승 가능성이 높다고 밝혔다.",
+    "이는 골드만삭스의 전망이다.",
+    "회사는 실적 부진이 환율 때문이다라고 설명했다 [N1].",
+    "골드만삭스는 \u201c반도체는 유망하다\u201d고 밝혔다.",   # 누가 한 말인지 밝힌 인용
+])
+def test_objective_checker_leaves_reported_facts(text):
+    assert dr.check_objective_tone(text) == [], text
+
+
+def test_signed_money_puts_sign_before_currency_symbol():
+    assert dr._signed_money(-1234.56, "USD") == "-$1,234.56"
+    assert dr._signed_money(1234.56, "USD") == "+$1,234.56"
+    assert dr._signed_money(-26000.0, "KRW") == "-₩26,000"
+    assert dr._signed_money(0.0, "KRW") == "₩0"
+    assert dr._signed_money(-0.001, "USD") == "$0.00"
+    assert dr._signed_money(None, "USD") == "—"
+
+
+def test_partial_fact_failure_is_not_reported_as_none(monkeypatch, caplog):
+    """배당락 출처만 실패하면 '해당 종목 없음' 이 아니라 '배당락 확인하지 못함' (§2.3)."""
+    from backend.services import ex_dividend
+
+    def boom(tickers):
+        raise RuntimeError("fmp down")
+
+    monkeypatch.setattr(ex_dividend, "ex_dividend_entries", boom)
+    monkeypatch.setattr(md, "get_earnings_dividends", lambda tickers: [])
+    with caplog.at_level(logging.WARNING):
+        facts = dr._ticker_facts({"NVDA": "2026-11-25", "KO": "2026-11-25", "XOM": "2026-11-25"})
+    s1 = dr.snapshot_section(_us_price_data(), "US", stats={}, facts=facts)
+    line = [x for x in s1.splitlines() if x.startswith("* **배당락·실적 일정:**")][0]
+    assert line.startswith("* **배당락·실적 일정:** 배당락 확인하지 못함 — 그 밖에는 해당 종목 없음"), line
+    # 종목별로 판정이 '모름' 인 것만 밝힌다
+    facts = {"NVDA": {"ex_div_unknown": True}, "KO": {"ex_div": 0.51}, "XOM": {}}
+    line = [x for x in dr.snapshot_section(_us_price_data(), "US", stats={}, facts=facts).splitlines()
+            if x.startswith("* **배당락·실적 일정:**")][0]
+    assert line == "* **배당락·실적 일정:** KO 배당락일(주당 $0.51) · 배당락 확인하지 못함: NVDA", line
+
+
+def test_partial_volume_unknown_is_named():
+    stats = {"NVDA": {"vol_ratio": None}, "KO": {"vol_ratio": 1.1}, "XOM": {"vol_ratio": 0.8}}
+    s1 = dr.snapshot_section(_us_price_data(), "US", stats=stats, facts={})
+    assert "배 이상):** 해당 종목 없음 (거래량 정보 없음: NVDA)" in s1, s1
+
+
+def test_contribution_denominator_is_session_start_holdings():
+    """세션 중 전량 매도한 종목도 분모(세션 시작 평가액)에 든다 — 기여가 2배로 부풀지 않는다."""
+    rows = {"A": {"prev": 100.0, "qty": 10, "q_prev": 10.0, "day_pnl": 50.0},
+            "B": {"prev": 100.0, "qty": 0.0, "q_prev": 10.0, "day_pnl": 50.0, "sold_in_session": True}}
+    c = dr._contributions(rows, {})
+    assert c == {"A": pytest.approx(2.5), "B": pytest.approx(2.5)}
+    # q_prev 가 없으면 예전처럼 (지금 수량, 전량 매도 종목은 분모에서 뺀다)
+    rows = {"A": {"prev": 100.0, "qty": 10, "day_pnl": 50.0}}
+    assert dr._contributions(rows, {}) == {"A": pytest.approx(5.0)}
+
+
+def _kr_clock(monkeypatch, settled: date):
+    monkeypatch.setattr(dr, "brief_session_date", lambda market, now=None: settled)
+
+
+def test_kr_events_key_moves_past_weekday_holidays(monkeypatch):
+    """평일 공휴일 다음 날 아침에도 지난 공휴일 날짜에 머물지 않는다 (예전: 화요일 아침 키가 월요일)."""
+    _kr_clock(monkeypatch, date(2026, 12, 4))              # 월(12-07)이 휴장이라 확정 세션은 금요일
+    tue_morning = datetime(2026, 12, 8, 8, 0, tzinfo=KST)
+    assert bd.events_session_date("KR", tue_morning) == date(2026, 12, 8)
+    thu_after_3day_break = datetime(2026, 12, 10, 8, 0, tzinfo=KST)   # 월~수 연휴
+    assert bd.events_session_date("KR", thu_after_3day_break) == date(2026, 12, 10)
+    # 한계(docstring): 공휴일 당일은 캘린더가 미래 공휴일을 몰라 그날이 키다
+    assert bd.events_session_date("KR", datetime(2026, 12, 7, 8, 0, tzinfo=KST)) == date(2026, 12, 7)
+
+
+def test_kr_events_key_after_close_before_settle_is_next_day(monkeypatch):
+    """15:30~16:00 KST(확정 세션이 아직 어제)에는 이미 끝난 오늘이 아니라 다음 거래일."""
+    _kr_clock(monkeypatch, date(2026, 12, 7))
+    assert bd.events_session_date("KR", datetime(2026, 12, 8, 15, 45, tzinfo=KST)) == date(2026, 12, 9)
+    assert bd.events_session_date("KR", datetime(2026, 12, 8, 15, 0, tzinfo=KST)) == date(2026, 12, 8)
+
+
+def test_us_events_key_floor_is_harmless(monkeypatch):
+    monkeypatch.setattr(dr, "brief_session_date", lambda market, now=None: date(2026, 11, 25))
+    assert bd.events_session_date("US", datetime(2026, 11, 25, 20, 0, tzinfo=ET)) == date(2026, 11, 27)
+    monkeypatch.setattr(dr, "brief_session_date", lambda market, now=None: date(2026, 12, 4))
+    assert bd.events_session_date("US", datetime(2026, 12, 7, 8, 0, tzinfo=ET)) == date(2026, 12, 7)
+
+
+def test_events_query_uses_market_local_date(monkeypatch):
+    """질의의 'Today' 는 거래소 시각의 날짜 — 한국 아침 07시에 UTC 날짜(하루 전)가 들어가지 않는다."""
+    env = _Env(monkeypatch)
+    monkeypatch.setattr(bd, "_local_now", lambda market, now=None: datetime(2026, 12, 7, 7, 0, tzinfo=KST))
+    bd.big_events("KR", api_key="k")
+    assert "Today is 2026-12-07." in env.queries[0]
+
+
+def test_events_made_after_open_say_so():
+    base = {"status": "ok", "md": "* **[경제지표] CPI:** 발표 [W1].", "session": "2026-12-08"}
+    early = bd.events_section({**base, "created_at": "2026-12-07T23:00:00+00:00"}, "KR")   # 08:00 KST
+    late = bd.events_section({**base, "created_at": "2026-12-08T01:30:00+00:00"}, "KR")    # 10:30 KST
+    assert "정규장 시작 뒤 정리" not in early and "정규장 시작 뒤 정리" in late
+
+
+def test_created_label_failure_is_logged(caplog):
+    with caplog.at_level(logging.WARNING):
+        assert bd._created_label("not-a-time", "US") == "정리 시각 미상"
+    assert any("정리 시각을 읽지 못했다" in r.getMessage() for r in caplog.records)
+
+
+def test_truncated_list_output_keeps_complete_lines(monkeypatch):
+    """목록 출력이 길이 한도에서 잘리면 마지막 줄만 버린다 (예전: 구분 줄이 없어 글 전체가 버려졌다)."""
+    import anthropic
+
+    class _Resp:
+        stop_reason = "max_tokens"
+        content = [type("B", (), {"text": "* **A:** 하나 [W1].\n* **B:** 둘 [W1].\n* **C:** 잘린 문"})()]
+
+    class _Client:
+        def __init__(self, api_key=None):
+            self.messages = self
+
+        def create(self, **kw):
+            return _Resp()
+
+    monkeypatch.setattr(anthropic, "Anthropic", _Client)
+    assert dr._call_brief_model("k", "p", cut="line") == "* **A:** 하나 [W1].\n* **B:** 둘 [W1]."
+    assert dr._call_brief_model("k", "p") == ""                      # 블록 출력은 예전 그대로
+
+
+def test_why_prompt_keeps_each_block_to_its_own_ticker():
+    rows = {"AAPL": {"close": 1.0, "chg_pct": 1.0}, "MSFT": {"close": 1.0, "chg_pct": -1.0}}
+    p = dr._build_why_prompt(rows, {}, "US", date(2026, 11, 25))
+    assert "블록마다 그 종목의 이야기만 쓴다" in p

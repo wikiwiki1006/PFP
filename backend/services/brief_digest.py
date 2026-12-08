@@ -54,22 +54,54 @@ _ITEM_RE = re.compile(r"^\s*[*\-•]\s+(?P<body>\S.*)$")
 
 # ── 키 ─────────────────────────────────────────────────────────────────────
 
-def events_session_date(market: str, now: Optional[datetime] = None) -> date:
-    """빅 이벤트가 다루는 세션 — 전날 브리핑 기준 세션(`brief_session_date`)의 **다음** 정규장.
+def _local_now(market: str, now: Optional[datetime] = None) -> datetime:
+    """그 시장 거래소 시각의 지금 (시험 이음매)."""
+    from backend.services.intraday_report import local_now
+    return local_now(market, now)
 
-    미국은 NYSE 규칙 캘린더(`is_us_trading_day`)로 휴장일을 건너뛴다. 한국은 캘린더가 관측 기반이라 미래의
-    공휴일을 모른다 — 주말만 건너뛴다 (평일 공휴일에는 그날 날짜가 키가 된다; 글은 '그 날짜의 정규장 전' 일
-    뿐이라 다음 날 키로 다시 만들어진다).
+
+def _session_open(market: str, d: date) -> datetime:
+    """그 날 정규장 시작 시각 (거래소 시간대) — 한국 09:00 KST · 미국 09:30 ET."""
+    from backend.services.market_calendar import ET, KST
+    if market == "KR":
+        return datetime(d.year, d.month, d.day, 9, 0, tzinfo=KST)
+    return datetime(d.year, d.month, d.day, 9, 30, tzinfo=ET)
+
+
+def _session_close(market: str, d: date) -> datetime:
+    """그 날 정규장 마감 시각 — 한국 15:30 KST · 미국 16:00 ET(조기 폐장일 13:00)."""
+    from backend.services.market_calendar import KST, us_close_datetime
+    if market == "KR":
+        return datetime(d.year, d.month, d.day, 15, 30, tzinfo=KST)
+    return us_close_datetime(d)
+
+
+def events_session_date(market: str, now: Optional[datetime] = None) -> date:
+    """빅 이벤트가 다루는 세션 — 아직 끝나지 않은 첫 정규장.
+
+    = max(전날 브리핑 기준 세션(`brief_session_date`)의 다음 거래일, 하한) 이상인 첫 거래일. 하한은 거래소 시각의
+    오늘, 오늘 정규장 마감이 지났으면 내일이다.
+
+    하한이 필요한 이유 (리뷰 2026-12-08): 한국 기준 세션은 **관측된** 거래일이라 평일 공휴일을 건너뛴다 — 월요일이
+    공휴일이면 화요일 아침에도 기준 세션은 금요일이고, 그 다음 평일인 지난 월요일이 키가 돼 지난 날짜의 '장 시작 전'
+    글이 모든 이용자에게 나갔다 (연휴 뒤 목요일까지도). 15:30~16:00 KST(종가 확정 전)에는 이미 끝난 오늘이 키였다.
+
+    미국은 NYSE 규칙 캘린더(`is_us_trading_day`)로 휴장일을 건너뛴다. 한국은 캘린더가 관측 기반이라 **미래의**
+    공휴일을 모른다 — 주말만 건너뛴다. 그래서 한국 평일 공휴일 **당일**(과 그 전날 마감 뒤)에는 그 공휴일 날짜가
+    키가 된다 (그날 글의 머리 줄 날짜가 휴장일이다). 다음 날이 되면 하한이 그 날을 넘어가 새 키로 만들어진다.
     """
     from backend.services.market_calendar import is_us_trading_day
-    d = dr.brief_session_date(market, now)
+    n = _local_now(market, now)
+    floor = n.date()
+    if n >= _session_close(market, floor):
+        floor += timedelta(days=1)
+    d = dr.brief_session_date(market, now) + timedelta(days=1)
+    if d < floor:
+        d = floor
     for _ in range(15):
-        d += timedelta(days=1)
-        if market == "KR":
-            if d.weekday() < 5:
-                return d
-        elif is_us_trading_day(d):
+        if (d.weekday() < 5) if market == "KR" else is_us_trading_day(d):
             return d
+        d += timedelta(days=1)
     raise RuntimeError(f"15일 안에 다음 {market} 거래일이 없다")
 
 
@@ -94,7 +126,15 @@ def hot_key(market: str, bucket: str) -> str:
 
 def ai_enabled() -> bool:
     """관리자 스위치 `ai_enabled` (관리자 예외 없음 — 공용 콘텐츠는 누가 불러도 같은 비용이다).
-    읽지 못하면 꺼진 것으로 본다 (닫힌 쪽, §2.3)."""
+
+    스위치 값은 `settings_repo.get_flag` 가 준다 — DB 를 못 읽어도 예외 없이 마지막 성공값(없으면 기본값 켜짐)을
+    준다 (앱의 다른 AI 경로와 같은 정책). 여기서 예외가 나는 것은 import·호출 자체가 깨졌을 때뿐이고, 그때는
+    꺼진 것으로 본다 (닫힌 쪽, §2.3).
+
+    섹션 2 의 종목 공용 블록(`daily_report._why_blocks`·`intraday_report` 의 종목 뉴스)은 이 스위치를 따로 보지
+    않는다 — 브리핑 라우트의 `ai_feature_user` 가 이미 일반 사용자를 막고(503), 관리자는 스위치가 꺼져도 브리핑을
+    만들 수 있어 그 블록은 만들어진다. 섹션 3(이 모듈)만 관리자도 새로 만들지 않는다: 한 번 만들면 모든 이용자에게
+    가는 시장 공용 글이라, 스위치를 끈 동안에는 새 글을 내지 않는다."""
     try:
         from backend.services.auth import ai_enabled_for
         return bool(ai_enabled_for(None))
@@ -204,7 +244,7 @@ def _items(text: str, max_items: int) -> str:
 def _compose(prompt: str, *, api_key: str, max_items: int, what: str,
              registry: list) -> Optional[str]:
     """모델 → 목록 → 표현 검사(위반이면 한 번 다시) → 근거 링크. 목록이 비면 None (실패)."""
-    text = _items(dr._call_brief_model(api_key, prompt, system=_SYSTEM, max_tokens=1800), max_items)
+    text = _items(dr._call_brief_model(api_key, prompt, system=_SYSTEM, max_tokens=1800, cut="line"), max_items)
     if not text:
         logger.warning("%s: 모델 출력에 목록 줄이 없다 — 저장하지 않는다", what)
         return None
@@ -212,12 +252,18 @@ def _compose(prompt: str, *, api_key: str, max_items: int, what: str,
     def _again(hits: list[str]) -> Optional[str]:
         fb = (f"\n\n직전 답이 표현 규칙을 어겼다 — {'; '.join(hits[:8])}. 그런 표현 없이, 자료에 적힌 사실·일정만 "
               "다시 써라.")
-        return _items(dr._call_brief_model(api_key, prompt + fb, system=_SYSTEM, max_tokens=1800), max_items)
+        return _items(dr._call_brief_model(api_key, prompt + fb, system=_SYSTEM, max_tokens=1800, cut="line"),
+                      max_items)
 
     text = dr.enforce_objective_tone(text, what, regenerate=_again)
     text = _items(text, max_items)
     if not text:
         logger.warning("%s: 표현 규칙에 걸린 문장을 빼니 남은 항목이 없다 — 저장하지 않는다", what)
+        return None
+    left = dr.check_objective_tone(text)
+    if left:
+        # `strip_tone_sentences` 의 불변식이 깨졌다 — 모든 이용자에게 가는 글이라 저장하지 않는다 (닫힌 쪽).
+        logger.error("%s: 표현 검사 뒤에도 평가·권유 표현이 남았다 %s — 저장하지 않는다", what, left[:5])
         return None
     vague = dr._vague_sources(text)
     if vague:
@@ -262,7 +308,7 @@ def big_events(market: str, *, now: Optional[datetime] = None, api_key: Optional
         if log:
             log(f"오늘 장 시작 전 빅 이벤트 수집 중 ({_market_name(market)} {session})")
         registry: list = []
-        today = (now or datetime.now(timezone.utc)).date()
+        today = _local_now(market, now).date()       # 거래소 시각의 오늘 — UTC 날짜는 한국 아침에 하루 이르다
         web = _search(_events_query(market, session, today), market, f"brief-events-{market}", registry)
         if not web:
             logger.warning("%s: 근거 수집(Perplexity)이 비었다 — 근거 없이 만들지 않는다", what)
@@ -317,14 +363,26 @@ EVENTS_TITLE = "## 3. 오늘 장 시작 전 빅 이벤트 (Today's Big Events)"
 HOT_TITLE = "## 3. 지금 시장에서 화제인 사건 (Market Talk Now)"
 
 
-def _created_label(iso: Optional[str], market: str) -> str:
+def _created_at(iso: Optional[str]) -> Optional[datetime]:
+    """저장값의 정리 시각. 못 읽으면 None + 경고 (§2.3 — 조용히 삼키지 않는다)."""
     try:
-        from backend.services.intraday_report import _tz, _tz_label
         ts = datetime.fromisoformat(str(iso))
-        ts = ts.astimezone(_tz(market))
-        return f"{ts:%m/%d %H:%M} {_tz_label(market)} 정리"
+        if ts.tzinfo is None:
+            raise ValueError("시간대 없음")
+        return ts
     except Exception:
+        logger.warning("브리핑 공용 섹션: 정리 시각을 읽지 못했다 (%r) — '정리 시각 미상' 으로 적는다", iso,
+                       exc_info=True)
+        return None
+
+
+def _created_label(iso: Optional[str], market: str) -> str:
+    from backend.services.intraday_report import _tz, _tz_label
+    ts = _created_at(iso)
+    if ts is None:
         return "정리 시각 미상"
+    ts = ts.astimezone(_tz(market))
+    return f"{ts:%m/%d %H:%M} {_tz_label(market)} 정리"
 
 
 def events_section(d: dict, market: str) -> str:
@@ -332,8 +390,13 @@ def events_section(d: dict, market: str) -> str:
     session = dr._iso_date(d.get("session"))
     when = f"{dr.session_label(session)} {_market_name(market)} 정규장 기준" if session else "다음 정규장 기준"
     if d.get("status") == "ok" and d.get("md"):
+        # 그 세션이 이미 시작된 뒤 정리한 글이면 그렇다고 적는다 — 제목의 '장 시작 전' 과 어긋나지 않게
+        # (장중·마감 직후에 처음 만든 경우, 리뷰 2026-12-08).
+        ts = _created_at(d.get("created_at"))
+        late = (" · 정규장 시작 뒤 정리 — 이미 지난 일정이 섞여 있을 수 있음"
+                if ts is not None and session is not None and ts >= _session_open(market, session) else "")
         return (f"{EVENTS_TITLE}\n> {when} · 모든 이용자에게 같은 공용 정리 · "
-                f"{_created_label(d.get('created_at'), market)}\n{d['md'].strip()}\n")
+                f"{_created_label(d.get('created_at'), market)}{late}\n{d['md'].strip()}\n")
     msg = AI_OFF if d.get("status") == "disabled" else EVENTS_FAILED
     return f"{EVENTS_TITLE}\n> {when}\n* {msg}\n"
 
