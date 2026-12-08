@@ -354,6 +354,11 @@ def test_ksic_table_is_explicit_and_uses_only_app_sectors():
     ("6311", "Technology"),              # 호스팅·자료처리
     ("58211", "Communication Services"), # 게임
     ("58221", "Technology"),             # 시스템 소프트웨어
+    ("582", None),                       # 3자리만 — 게임인지 시스템인지 모른다
+    ("292", None),                       # 3자리만 — 반도체 장비(2927)가 섞인다
+    ("29241", "Industrials"),            # 건설·광업용 기계
+    ("221", None), ("22110", "Consumer Discretionary"), ("22191", "Materials"),
+    ("649", None), ("6499", None), ("64999", "Financials"), ("64911", "Financials"),
     ("64110", "Financials"),             # 은행
     ("64992", None),                     # 지주회사 — 금융지주·사업지주가 섞인다
     ("70113", "Healthcare"),             # 의학·약학 연구개발
@@ -402,3 +407,16 @@ def test_no_naver_finance_endpoints_or_referer_spoofing_in_services():
                 if _FORBIDDEN.search(line):
                     hits.append(f"{p.relative_to(root)}:{i}: {line.strip()[:100]}")
     assert not hits, "네이버 금융 비공식 주소나 Referer 위장이 남아 있다:\n" + "\n".join(hits)
+
+
+@pytest.mark.parametrize("code, ko, en, want", [
+    ("64992", "하나금융지주", "Hana Financial Group", "Financials"),
+    ("64992", "신한지주", "SHINHAN FINANCIAL GROUP CO., LTD.", "Financials"),   # 영문명으로
+    ("649", "메리츠금융지주", "", "Financials"),
+    ("7151", "BNK금융지주", "", "Financials"),
+    ("64992", "LG", "LG Corp.", None),                                          # 사업지주
+    ("64992", "SK", "SK Inc.", None),
+    ("26110", "가나금융", "", None),                                             # 지주회사 코드가 아니면 이름을 보지 않는다
+])
+def test_financial_holding_company_rule(code, ko, en, want):
+    assert ksic_sector.holding_company_sector(code, ko, en) == want

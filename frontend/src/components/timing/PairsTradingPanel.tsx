@@ -18,6 +18,7 @@ import {
   type PriceUnit,
 } from '@/lib/priceAxis'
 import { toKoSector } from '@/lib/sectors'
+import { KR_DART_SOURCE } from '@/lib/dataSources'
 import { matchSectorBadges, pairsSectorNote } from './pairsSector'
 import { useTickerNames, displayTicker, tickerName } from '@/lib/useTickerNames'
 import { useTickerSearch } from '@/lib/useTickerSearch'
@@ -362,6 +363,13 @@ export default function PairsTradingPanel({ holdings = {} }: PairsTradingPanelPr
                 )
               })}
             </div>
+            {/* 한국 섹터는 DART 업종(KSIC)을 GICS 로 접은 것 (출처 표시, 운영자 결정 2026-12-09).
+                업종 코드가 두 섹터에 걸치는 종목은 서버가 야후 단건으로 채운다 — 그 사실도 같이 적는다. */}
+            {market === 'KR' && (
+              <div className="text-[10px] text-[#475569] mt-1.5">
+                섹터 {KR_DART_SOURCE} 업종 · 업종으로 못 가르는 종목은 Yahoo
+              </div>
+            )}
           </div>
 
           {/* 주가 비교 + 스프레드 — 하나의 날짜 x축을 syncId 로 공유한다.

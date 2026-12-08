@@ -455,11 +455,12 @@ def test_missing_account_is_none_not_guessed(dart, caplog):
 
 
 def test_non_standard_account_is_found_by_its_name(dart):
-    """표준계정을 안 쓰는 회사(금융업 등)는 account_id 가 '-표준계정코드 미사용-' 이다 — 정해진 계정명으로 찾는다."""
+    """표준계정을 안 쓰는 회사는 account_id 가 '-표준계정코드 미사용-' 이다 — 정해진 계정명(공백 무시)으로 찾는다.
+    ('영업수익' 은 매출로 치지 않는다 — 금융업 테스트 참고.)"""
     for k in list(dart["fs"]):
         for r in dart["fs"][k]:
             if r["account_id"] == "ifrs-full_Revenue":
-                r["account_id"], r["account_nm"] = "-표준계정코드 미사용-", "영업 수익"
+                r["account_id"], r["account_nm"] = "-표준계정코드 미사용-", "수익 (매출액)"
     assert kv.fetch_official_fundamentals("005930")["revenue_ttm"] == 37_000_000
 
 
@@ -529,7 +530,7 @@ def test_report_block_says_dart_and_uses_won_units(monkeypatch, dart):
     _, text, raw = rw.gather_equity_yfinance("005930.KS", "KR")
     assert "【삼성전자 (005930.KS) DART 실제 데이터】" in text
     assert "출처: 재무 = 금융감독원 전자공시(Open DART) 연결재무제표, 2026.09. 보고서까지" in text
-    assert "공공데이터포털 금융위원회 주식시세 (기준일 20261207" in text
+    assert "시가총액 = 금융위원회(공공데이터포털), 전 영업일 기준 (기준일 20261207" in text
     assert raw["source"] == "DART" and raw["fsDiv"] == "CFS"
     assert f"연매출 (TTM): {rw._fmt_amount(37_000_000, 'KRW')} [A]" in text
     assert "매출성장률 (최근 분기 YoY, 2026Q3): 25.0% [A]" in text
@@ -554,3 +555,64 @@ def test_report_fy_basis_is_labelled(monkeypatch, dart):
     monkeypatch.setattr(rw.yf, "Ticker", lambda s: _YTNoFinancials(dict(_YAHOO_SAMSUNG)))
     _, text, _ = rw.gather_equity_yfinance("005930.KS", "KR")
     assert "연매출 (FY2025 사업보고서):" in text and "연매출 (TTM)" not in text
+
+
+# ── 2026-12-08 라이브 대조 뒤: EPS 계정 모양 · 금융업 ─────────────────────────────
+
+@pytest.mark.parametrize("rows, want", [
+    # 기본·희석 한 줄 표준계정
+    ([_r("IS", "ifrs-full_BasicAndDilutedEarningsLossPerShare", "기본 및 희석주당이익", thstrm_amount=7)], "7"),
+    # 표준계정 미사용 — 계정명으로 (보통주 · 우선주 갈림)
+    ([_r("IS", "-표준계정코드 미사용-", "우선주 기본주당이익", thstrm_amount=9),
+      _r("IS", "-표준계정코드 미사용-", "보통주 기본주당이익(손실)", thstrm_amount=8)], "8"),
+    # 전체 EPS 가 계속영업 EPS 보다 먼저, 중단영업 EPS 는 쓰지 않는다
+    ([_r("CIS", "-표준계정코드 미사용-", "중단영업기본주당이익", thstrm_amount=1),
+      _r("CIS", "-표준계정코드 미사용-", "계속영업기본주당이익", thstrm_amount=2),
+      _r("CIS", "-표준계정코드 미사용-", "기본주당이익", thstrm_amount=3)], "3"),
+    # 계속영업 표준계정밖에 없으면 그것
+    ([_r("IS", "ifrs-full_BasicEarningsLossPerShareFromContinuingOperations", "계속영업 기본주당이익",
+         thstrm_amount=4)], "4"),
+    # 희석만 있으면 고르지 않는다
+    ([_r("IS", "-표준계정코드 미사용-", "희석주당이익", thstrm_amount=5)], None),
+])
+def test_eps_row_shapes(rows, want):
+    got = kv._pick_eps(rows)
+    assert (got["thstrm_amount"] if got else None) == want
+
+
+def _bank_rows_q3():
+    return [
+        _r("IS", "ifrs-full_RevenueFromInterest", "이자수익", thstrm_amount=50_000_000, thstrm_add_amount=150_000_000,
+           frmtrm_q_amount=45_000_000, frmtrm_add_amount=135_000_000),
+        _r("IS", "-표준계정코드 미사용-", "영업수익", thstrm_amount=90_000_000, thstrm_add_amount=270_000_000,
+           frmtrm_q_amount=80_000_000, frmtrm_add_amount=240_000_000),
+        _r("IS", "ifrs-full_ProfitLossAttributableToOwnersOfParent", "지배기업 소유주지분 순이익",
+           thstrm_amount=7_000_000, thstrm_add_amount=20_000_000, frmtrm_q_amount=6_000_000,
+           frmtrm_add_amount=17_500_000),
+        _r("IS", "ifrs-full_BasicEarningsLossPerShare", "기본주당이익", thstrm_amount=1_200,
+           thstrm_add_amount=4_000, frmtrm_add_amount=3_500),
+        _r("BS", "ifrs-full_EquityAttributableToOwnersOfParent", "지배기업 소유주지분", thstrm_amount=400_000_000),
+    ]
+
+
+def test_financial_company_has_no_revenue_and_it_is_not_a_warning(dart, caplog):
+    """은행·보험·금융지주의 '영업수익'(이자·보험·수수료)은 매출이 아니다 — 매출·마진·P/S 는 None, 경고 대신 info."""
+    fy = [r for r in _bank_rows_q3()]
+    for r in fy:
+        r["thstrm_amount"] = r.get("thstrm_add_amount") or r["thstrm_amount"]
+    dart["fs"] = {(2026, "11014", "CFS"): _bank_rows_q3(), (2025, "11011", "CFS"): fy}
+    with caplog.at_level(logging.INFO, logger=kv.logger.name):
+        v = kv.fetch_kr_valuation("005930.KS")
+    assert v["totalRevenue"] is None and v["grossMargins"] is None and v["priceToSalesTrailing12Months"] is None
+    assert v["profitMargins"] is None and v["revenueGrowth"] is None
+    assert v["trailingPE"] is not None and v["returnOnEquity"] is not None, "순이익·자본 기반 값은 그대로"
+    warns = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert not warns, [r.getMessage() for r in warns]
+    assert "금융업 손익 구조" in caplog.text
+
+
+def test_non_financial_company_missing_revenue_still_warns(dart, caplog):
+    dart["fs"] = {k: [r for r in v if r["account_id"] != "ifrs-full_Revenue"] for k, v in dart["fs"].items()}
+    with caplog.at_level(logging.WARNING, logger=kv.logger.name):
+        kv.fetch_official_fundamentals("005930")
+    assert "매출" in caplog.text and "못 읽었다" in caplog.text

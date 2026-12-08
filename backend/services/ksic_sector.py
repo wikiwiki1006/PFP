@@ -46,7 +46,9 @@ KSIC_SECTOR: dict[str, Optional[str]] = {
     "20422": CS, "20423": CS,                     #   치약·비누·세제 / 화장품
     "21": HC,                                     # 의료용 물질·의약품
     "22": MAT,                                    # 고무·플라스틱
+    "221": None,                                  #   고무제품 (3자리만 오면 타이어인지 모른다 — 아래 세분류로만)
     "2211": CD,                                   #   고무 타이어·튜브 (자동차 부품)
+    "2219": MAT,                                  #   기타 고무제품
     "23": MAT, "24": MAT,                         # 비금속 광물제품 · 1차 금속
     "25": IND,                                    # 금속가공제품 (구조용 금속·무기 포함)
     "26": IT,                                     # 전자부품·컴퓨터·통신장비 (반도체 261, 통신 264)
@@ -57,6 +59,9 @@ KSIC_SECTOR: dict[str, Optional[str]] = {
     "28": IND,                                    # 전기장비 (전동기·축전지·전선·조명)
     "285": CD,                                    #   가정용 기기 (냉장고·세탁기 — 가전)
     "29": IND,                                    # 기타 기계·장비
+    "292": None,                                  #   특수 목적용 기계 — 3자리만 오면 반도체 장비(2927)인지 모른다.
+                                                  #   라이브 대조(2026-12-08): '292' 로만 등록된 6종목이 네이버 Technology.
+    "2921": IND, "2922": IND, "2923": IND, "2924": IND, "2925": IND, "2926": IND, "2928": IND, "2929": IND,
     "2927": IT,                                   #   반도체·디스플레이 제조용 기계 (반도체 장비)
     "30": CD,                                     # 자동차·트레일러 (완성차·부품)
     "31": IND,                                    # 기타 운송장비 (선박·철도·항공기)
@@ -82,15 +87,20 @@ KSIC_SECTOR: dict[str, Optional[str]] = {
     "55": CD, "56": CD,
     # J 정보통신
     "58": COM,                                    # 출판 (서적·잡지·신문)
-    "582": IT,                                    #   소프트웨어 개발·공급 (시스템·응용)
+    "582": None,                                  #   소프트웨어 개발·공급 — 3자리만 오면 게임(COM)인지 시스템(IT)인지 모른다
     "5821": COM,                                  #   게임 소프트웨어 (GICS 인터랙티브 엔터테인먼트)
+    "5822": IT,                                   #   시스템·응용 소프트웨어
     "59": COM, "60": COM, "61": COM,              # 영상·음반 · 방송 · 통신
     "62": IT,                                     # 컴퓨터 프로그래밍·시스템 통합·관리 (IT 서비스)
     "63": COM,                                    # 정보서비스 (포털·인터넷 정보매개 63120 — 인터랙티브 미디어)
     "6311": IT,                                   #   자료처리·호스팅 (IT 서비스)
     # K 금융·보험
     "64": FIN, "65": FIN, "66": FIN,
+    "649": None,                                  #   기타 금융업 — 3자리만 오면 지주회사(64992)가 섞인다 (라이브: 사업지주 3)
+    "6491": FIN, "6492": FIN, "64991": FIN, "64999": FIN,
+    "6499": None,
     "64992": None,                                #   지주회사 — 금융지주(Financials)와 사업지주(Industrials)가 섞인다
+                                                  #   → 금융지주는 이름으로 가른다 (`holding_company_sector`)
     # L 부동산
     "68": RE,
     # M 전문·과학·기술 서비스
@@ -116,11 +126,12 @@ KSIC_SECTOR: dict[str, Optional[str]] = {
 # 라이브 대조 전까지 의심하는 자리 — 프로브(scratchpad krofficial/probe.py)가 섹터별 일치율로 본다.
 KNOWN_WEAK = {
     "20": "2차전지 양극재(에코프로비엠·엘앤에프)가 화학(20)이면 Materials — 예전 네이버 접기도 갈렸다",
-    "26": "LG전자 등 가전 대기업이 264(통신장비)로 등록돼 있으면 Technology 로 간다 (GICS 는 경기소비재)",
+    "26": "가전 대기업이 264(통신장비)로 등록돼 있으면 Technology 로 간다 — LG전자는 개별 지정(경기소비재)",
     "46": "도매업 등록 회사 중 IT·의약품 유통(GICS IT·헬스케어)이 산업재로 간다",
-    "58": "582 소프트웨어 중 게임(5821)만 커뮤니케이션 — 세분류 없이 '582' 로만 오면 게임사도 IT",
-    "63": "카카오페이처럼 결제를 하는 인터넷 회사가 커뮤니케이션으로 간다 (2023 GICS 는 Financials)",
-    "64992": "지주회사는 정하지 않는다 — 야후 단건 조회 또는 _KR_TICKER_OVERRIDE 가 채운다",
+    "58": "582 는 3자리만 오면 정하지 않는다(게임/시스템) — 야후 단건 조회가 채운다",
+    "292": "3자리만 오면 정하지 않는다(반도체 장비 2927 이 섞인다) — 야후 단건 조회가 채운다",
+    "63": "결제를 하는 인터넷 회사가 커뮤니케이션으로 간다 (2023 GICS 는 Financials) — 카카오페이는 개별 지정",
+    "64992": "사업지주는 정하지 않는다(야후 단건 조회·개별 지정). 금융지주는 이름 규칙(holding_company_sector)",
 }
 
 
@@ -138,6 +149,28 @@ def sector_for(induty_code) -> Optional[str]:
         p = s[:n]
         if p in KSIC_SECTOR:
             return KSIC_SECTOR[p]
+    return None
+
+
+# 지주회사 코드(정하지 않음)로 등록된 회사 중 **금융지주** — 이름으로 가른다. 근거: 금융지주회사법상 금융지주는
+# 상호에 '금융지주' 를 쓴다(제12조, 예외: 신한지주 · KB금융 은 영문 'Financial Group'). 사업지주(SK·LG·CJ)는
+# 이 말을 쓰지 않는다. 표 밖(개별 지정)은 sector_lookup._KR_TICKER_OVERRIDE.
+_HOLDING_PREFIXES = ("64992", "649", "6499", "7151")
+_FIN_HOLDING_KO = ("금융지주", "금융그룹", "금융")
+_FIN_HOLDING_EN = ("FINANCIAL GROUP", "FINANCIAL HOLDINGS", "FINANCE HOLDINGS")
+
+
+def holding_company_sector(induty_code, corp_name: str = "", corp_name_eng: str = "") -> Optional[str]:
+    """지주회사 업종코드(64992·649·6499·7151)인데 이름이 금융지주면 Financials. 그 밖은 None (사업지주는 섞인다)."""
+    s = _digits(induty_code)
+    if not s or not any(s == p or s.startswith(p) for p in _HOLDING_PREFIXES):
+        return None
+    if s.startswith(("6491", "6492", "64991", "64999")):
+        return None
+    ko = str(corp_name or "").replace(" ", "")
+    en = str(corp_name_eng or "").upper()
+    if any(w in ko for w in _FIN_HOLDING_KO) or any(w in en for w in _FIN_HOLDING_EN):
+        return FIN
     return None
 
 

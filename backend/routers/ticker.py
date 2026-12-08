@@ -1980,6 +1980,11 @@ def _ticker_detail(sym: str, period: str, uid: "str | None", market: str, starte
             "market_cap": _fmt_cap(info.get("marketCap")),
             "pe":         _safe(info.get("trailingPE"),   None),
             "div_yield":  div_yield,
+            # 한국 종목의 시가총액·P/E 출처 (화면이 출처 줄을 고른다 — 공공누리 4유형 출처 표시).
+            # 'datagokr' = 금융위원회(공공데이터포털) 전 영업일 시가총액, 'DART' = 재무(P/E 분모)가 공시.
+            # 공시·공공데이터를 못 받아 야후 값으로 나간 경우는 'yfinance' 라 그 줄을 붙이지 않는다.
+            "market_cap_source": info.get("marketCapSource") if sym.endswith((".KS", ".KQ")) else None,
+            "financials_source": info.get("financialsSource") if sym.endswith((".KS", ".KQ")) else None,
         },
         "performance": performance,
         "risk": {

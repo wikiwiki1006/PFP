@@ -95,14 +95,20 @@ _NI_OWNERS = "ifrs-full_ProfitLossAttributableToOwnersOfParent"
 _EQ_OWNERS = "ifrs-full_EquityAttributableToOwnersOfParent"
 _EQ_TOTAL = "ifrs-full_Equity"
 _EPS_BASIC = "ifrs-full_BasicEarningsLossPerShare"
+# 기본주당이익을 다른 표준계정으로 내는 회사 — 계속영업 EPS, 기본·희석 한 줄.
+_EPS_IDS = (_EPS_BASIC, "ifrs-full_BasicAndDilutedEarningsLossPerShare",
+            "ifrs-full_BasicEarningsLossPerShareFromContinuingOperations",
+            "ifrs-full_BasicAndDilutedEarningsLossPerShareFromContinuingOperations")
 _PERIOD_END = {"11013": "03", "11012": "06", "11014": "09", "11011": "12"}
 _QUARTER = {"11013": 1, "11012": 2, "11014": 3, "11011": 4}
 _FLOW = ("IS", "CIS")
 
 # 계정 찾기: (표준계정 id 들, 계정명(공백 제거) 들, 재무제표 구분). id 가 먼저, 이름은 회사가 표준계정을 안 쓸 때.
 _ACCT: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
+    # '영업수익'·'보험수익' 은 넣지 않는다 — 은행·보험·지주의 영업수익(이자·보험·배당 수익)은 매출과 뜻이 달라
+    # 매출총이익률·P/S 가 엉뚱해진다 (통합 결정 2026-12-08: 금융업은 매출 None).
     "revenue": (("ifrs-full_Revenue", "ifrs-full_RevenueFromContractsWithCustomers"),
-                ("매출액", "매출", "수익(매출액)", "영업수익", "매출및지분법손익"), _FLOW),
+                ("매출액", "매출", "수익(매출액)", "매출및지분법손익"), _FLOW),
     "gross_profit": (("ifrs-full_GrossProfit",), ("매출총이익", "매출총이익(손실)"), _FLOW),
     "operating_income": (("dart_OperatingIncomeLoss",),
                          ("영업이익", "영업이익(손실)", "영업손익", "영업손실"), _FLOW),
@@ -185,13 +191,28 @@ def _pick(rows: list[dict], key: str) -> Optional[dict]:
 
 
 def _pick_eps(rows: list[dict]) -> Optional[dict]:
-    """기본주당이익 행. '보통주'/'우선주' 로 갈리면 보통주, 우선주 행은 고르지 않는다."""
-    cand = _rows_by(rows, (_EPS_BASIC,), _FLOW)
-    cand = [r for r in cand if "우선주" not in str(r.get("account_nm") or "")]
-    if not cand:
-        return None
-    common = [r for r in cand if "보통주" in str(r.get("account_nm") or "")]
-    return (common or cand)[0]
+    """기본주당이익 행. '보통주'/'우선주' 로 갈리면 보통주, 우선주 행은 고르지 않는다.
+
+    표준계정 id 순서(`_EPS_IDS`, 기본 EPS 가 먼저)로 찾고, 없으면(표준계정 미사용) 계정명에 '기본' 과 '주당'
+    이 있는 행 — '희석' 만 있는 행은 쓰지 않는다. 계속영업 EPS 는 중단영업이 있으면 전체 EPS 와 다르므로
+    기본 EPS 가 없을 때만 쓴다."""
+    def _ok(r):
+        return "우선주" not in str(r.get("account_nm") or "")
+
+    def _best(cand):
+        cand = [r for r in cand if _ok(r)]
+        common = [r for r in cand if "보통주" in str(r.get("account_nm") or "")]
+        return (common or cand or [None])[0]
+
+    for aid in _EPS_IDS:
+        r = _best(_rows_by(rows, (aid,), _FLOW))
+        if r is not None:
+            return r
+    named = [r for r in rows if str(r.get("sj_div") or "") in _FLOW
+             and "기본" in _norm(r.get("account_nm")) and "주당" in _norm(r.get("account_nm"))
+             and "중단" not in _norm(r.get("account_nm"))]
+    named.sort(key=lambda r: "계속" in _norm(r.get("account_nm")))      # 전체 EPS 가 계속영업 EPS 보다 먼저
+    return _best(named)
 
 
 def _pick_ni(rows: list[dict]) -> "tuple[Optional[dict], str]":
@@ -306,6 +327,20 @@ def _annual(rows: list[dict], year: int) -> dict:
         if any(v is not None for v in d.values()):
             out[str(year - off)] = d
     return out
+
+
+_FIN_MARKERS_ID = ("InterestIncome", "RevenueFromInterest", "InsuranceRevenue", "InsuranceServiceResult",
+                   "FeeAndCommissionIncome")
+_FIN_MARKERS_NM = ("이자수익", "보험수익", "보험서비스결과", "수수료수익", "순이자이익")
+
+
+def _is_financial_statement(rows: list[dict]) -> bool:
+    """손익계산서가 금융업 모양인가 (이자수익·보험수익·수수료수익 행이 있고 매출액 행이 없다)."""
+    flow = [r for r in rows if str(r.get("sj_div") or "") in _FLOW]
+    if any(r.get("account_id") in _ACCT["revenue"][0] for r in flow):
+        return False
+    return any(any(m in str(r.get("account_id") or "") for m in _FIN_MARKERS_ID)
+               or any(m in _norm(r.get("account_nm")) for m in _FIN_MARKERS_NM) for r in flow)
 
 
 def _currency_ok(rows: list[dict]) -> bool:
@@ -425,8 +460,13 @@ def fetch_official_fundamentals(code: str, today: Optional[date] = None) -> Opti
 
     eq = _amt(_pick_equity(rows), "thstrm_amount")
     dps, dps_year = _dividend_per_share(corp, [today.year - 1, today.year - 2])
+    fin_co = _is_financial_statement(rows)
     missing = [k for k, v in (("매출", revenue_ttm), ("영업이익", oi_ttm), ("순이익", ni_ttm),
-                              ("자본", eq), ("EPS", eps_ttm)) if v is None]
+                              ("자본", eq), ("EPS", eps_ttm)) if v is None
+               and not (fin_co and k in ("매출", "영업이익"))]
+    if fin_co and (revenue_ttm is None or oi_ttm is None):
+        # 은행·보험·금융지주에는 '매출'·'영업이익(매출 − 원가 − 판관비)' 개념이 없다 — 정상. 매출 None.
+        logger.info("공시 재무: 금융업 손익 구조 — 매출·영업이익은 None (%s %d %s %s)", code, year, reprt, fs)
     if missing:
         logger.warning("공시 재무: %s 를 못 읽었다 (%s %d %s %s) — 그 값은 None. 계정 모양을 확인하라",
                        "·".join(missing), code, year, reprt, fs)

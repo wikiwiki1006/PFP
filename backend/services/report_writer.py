@@ -1201,9 +1201,10 @@ def gather_equity_yfinance(ticker: str, market: str = "US") -> tuple[str, str, d
             if raw_dict.get("ttmBasis") == "FY" and raw_dict.get("fyYear"):
                 ttm_lbl = f"FY{raw_dict['fyYear']} 사업보고서"
             fs_name = {"CFS": "연결재무제표", "OFS": "별도재무제표"}.get(raw_dict.get("fsDiv") or "", "재무제표")
-            mc_src = {"datagokr": f"공공데이터포털 금융위원회 주식시세 (기준일 {raw_dict.get('priceAsOf') or '?'}, "
+            # 출처 이름은 화면(lib/dataSources.ts)·처리방침과 같은 문구다 (공공누리 4유형 출처 표시, 운영자 결정 2026-12-09).
+            mc_src = {"datagokr": f"금융위원회(공공데이터포털), 전 영업일 기준 (기준일 {raw_dict.get('priceAsOf') or '?'}, "
                                   "실시간가가 있으면 보통주만 그 가격으로)",
-                      "yfinance": "yfinance (공공데이터포털 표를 받지 못함)"}.get(raw_dict.get("marketCapSource") or "", "확인 불가")
+                      "yfinance": "yfinance (금융위원회(공공데이터포털) 표를 받지 못함)"}.get(raw_dict.get("marketCapSource") or "", "확인 불가")
             lines.append(f"출처: 재무 = 금융감독원 전자공시(Open DART) {fs_name}, {raw_dict.get('financialsAsOf') or '?'} "
                          f"보고서까지 · 시가총액 = {mc_src} · 베타·52주·애널리스트 = yfinance")
         an = " (yfinance)" if src == "DART" else ""

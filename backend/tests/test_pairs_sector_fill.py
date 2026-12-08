@@ -104,7 +104,7 @@ def dart(monkeypatch):
               "00999999": "99999"}
     codes = {"005930": "00126380", "000660": "00164779", "105560": "00688996", "034730": "00181712",
              "123450": "00999999"}
-    state = {"asked": [], "induty": induty, "codes": codes, "limit_after": None}
+    state = {"asked": [], "induty": induty, "codes": codes, "limit_after": None, "names": {}}
 
     def company(corp):
         if state["limit_after"] is not None and len(state["asked"]) >= state["limit_after"]:
@@ -112,7 +112,9 @@ def dart(monkeypatch):
         state["asked"].append(corp)
         if corp not in state["induty"]:
             raise opendart.DartNoData("013", status="013")
-        return {"status": "000", "corp_code": corp, "induty_code": state["induty"][corp]}
+        ko, en = state["names"].get(corp, ("", ""))
+        return {"status": "000", "corp_code": corp, "induty_code": state["induty"][corp],
+                "corp_name": ko, "corp_name_eng": en}
     monkeypatch.setattr(opendart, "corp_codes", lambda: state["codes"])
     monkeypatch.setattr(opendart, "company", company)
     return state
@@ -418,3 +420,40 @@ def test_kr_table_key_moved_past_the_naver_mapping():
     """출처를 바꿨으니 한국 표의 판을 올린다 — 배포 직후 옛 네이버 접기(30일)를 읽지 않게. 미국 표는 그대로."""
     assert sl._cache_key("KR") == "ticker_sectors:v3:KR"
     assert sl._cache_key("US") == "ticker_sectors:US"
+
+
+# ── 2026-12-08 라이브 대조 뒤 (DART 업종 vs 네이버, GICS 기준) ──────────────────────
+
+def test_financial_holding_companies_are_financials_by_name(cache, dart, monkeypatch):
+    """금융지주회사법상 금융지주는 상호에 '금융지주' 를 쓴다 — 지주회사 코드(64992·649)라도 이름이 금융지주면 Financials.
+    사업지주(LG)는 정하지 않고 단건 조회(야후)로 간다."""
+    one: list = []
+    monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: one.append(t) or None)
+    dart["codes"].update({"086790": "C1", "003550": "C2", "999990": "C3", "175330": "C4"})
+    dart["induty"].update({"C1": "64992", "C2": "64992", "C3": "649", "C4": "649"})
+    dart["names"].update({"C1": ("하나금융지주", "Hana Financial Group Inc."), "C2": ("LG", "LG Corp."),
+                          "C3": ("가나지주", "GANA FINANCIAL GROUP CO., LTD"), "C4": ("JB금융지주", "")})
+    got = sl.sector_map(["086790.KS", "003550.KS", "999990.KS", "175330.KS"], "KR", max_fetch=10)
+    assert got == {"086790.KS": "Financials", "999990.KS": "Financials", "175330.KS": "Financials"}
+    assert one == ["003550.KS"], "사업지주는 야후 단건 조회로"
+    assert cache["store"][sl._DART_TABLE_KEY]["003550.KS"]["why"] == "deliberate_none"
+
+
+def test_three_digit_codes_that_straddle_sectors_go_to_the_single_lookup(cache, dart, monkeypatch):
+    """'292'(특수 목적용 기계)는 반도체 장비(2927)를 품는다 — 3자리만 오면 정하지 않고 야후가 채운다."""
+    monkeypatch.setattr(sl, "_fetch_one_uncached", lambda t: {"042700.KQ": "Technology"}.get(t))
+    dart["codes"].update({"042700": "D1", "240810": "D2", "012450": "D3"})
+    dart["induty"].update({"D1": "292", "D2": "29271", "D3": "29241"})
+    got = sl.sector_map(["042700.KQ", "240810.KQ", "012450.KS"], "KR", max_fetch=10)
+    assert got == {"042700.KQ": "Technology", "240810.KQ": "Technology", "012450.KS": "Industrials"}
+
+
+def test_table_rows_are_refolded_with_the_current_ksic_table(cache, monkeypatch):
+    """표를 고치면 30일 재조회를 기다리지 않는다 — 저장된 행의 sector 가 아니라 induty 로 다시 접는다."""
+    import time
+    cache["store"][sl._DART_TABLE_KEY] = {
+        "042700.KQ": {"induty": "292", "sector": "Industrials", "at": time.time(), "why": None},
+        "005930.KS": {"induty": "264", "sector": "Technology", "at": time.time(), "why": None},
+        "066570.KS": {"induty": "264", "sector": "Technology", "at": time.time(), "why": None}}
+    got = sl._bulk_sectors("KR", may_fetch=False)
+    assert got == {"005930.KS": "Technology", "066570.KS": "Consumer Discretionary"},         "옛 접기(292 → Industrials)가 남았거나 LG전자 개별 지정이 빠졌다"

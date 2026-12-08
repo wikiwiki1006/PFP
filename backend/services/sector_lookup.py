@@ -215,6 +215,11 @@ _KR_TICKER_OVERRIDE = {
     "052690": "Industrials",  # 한전기술 — 발전소 설계·엔지니어링 (GICS 건설·엔지니어링)
     "051600": "Industrials",  # 한전KPS — 발전설비 정비 (GICS 상업 서비스)
     "298020": "Materials",    # 효성티앤씨 — 스판덱스·나일론 원사 (GICS 화학)
+    # 2026-12-08 라이브 대조(DART 업종 vs 네이버, GICS 기준으로 판단):
+    "066570": "Consumer Discretionary",  # LG전자 — DART 264(통신장비)지만 매출 본체가 가전 (GICS 가정용 내구재)
+    "377300": "Financials",   # 카카오페이 — DART 631(포털·정보매개)지만 결제 (GICS 2023: 결제 처리 → Financials)
+    "055550": "Financials",   # 신한지주 — 신한은행 지주. 상호에 '금융' 이 없어 이름 규칙 밖일 수 있다
+    "105560": "Financials",   # KB금융 — 국민은행 지주 (이름 규칙과 같은 결론, 영문명이 비어도 잃지 않게)
 }
 
 
@@ -239,6 +244,22 @@ def _dart_due(row, now: float) -> bool:
     return now - at >= span
 
 
+def _row_sector(row: dict) -> "tuple[str | None, str | None]":
+    """DART 표 한 행 → (섹터, 정하지 못한 사유). 읽을 때마다 지금의 KSIC 표로 다시 접는다 — 표를 고치면
+    30일 재조회를 기다리지 않고 바로 반영된다. 지주회사 코드는 금융지주 이름 규칙(`holding_company_sector`)."""
+    from backend.services.ksic_sector import holding_company_sector, is_known, sector_for
+    induty = row.get("induty")
+    if not induty:
+        return None, row.get("why") or "no_induty"
+    s = sector_for(induty)
+    if s:
+        return s, None
+    s = holding_company_sector(induty, row.get("name") or "", row.get("name_eng") or "")
+    if s:
+        return s, None
+    return None, ("deliberate_none" if is_known(induty) else "unmapped_ksic")
+
+
 def _fill_from_dart(table: dict, tickers: list[str], limit: int) -> "tuple[int, list[str]]":
     """모르는(또는 30일 지난) 티커를 Open DART 기업개황으로 채운다 → (물은 수, KSIC 표에 없는 코드들).
 
@@ -246,7 +267,7 @@ def _fill_from_dart(table: dict, tickers: list[str], limit: int) -> "tuple[int, 
     import time
 
     from backend.services import opendart
-    from backend.services.ksic_sector import is_known, sector_for
+    from backend.services.ksic_sector import is_known
 
     now = time.time()
     todo = [t for t in dict.fromkeys(tickers)
@@ -291,11 +312,12 @@ def _fill_from_dart(table: dict, tickers: list[str], limit: int) -> "tuple[int, 
             continue
         errors = 0
         induty = str(d.get("induty_code") or "").strip() or None
-        sector = sector_for(induty) if induty else None
+        row = {"induty": induty, "name": str(d.get("corp_name") or "").strip() or None,
+               "name_eng": str(d.get("corp_name_eng") or "").strip() or None, "at": now}
+        sector, why = _row_sector(row)
         if induty and not is_known(induty):
             unmapped.append(f"{t}={induty}")
-        table[t] = {"induty": induty, "sector": sector, "at": now,
-                    "why": None if sector else ("no_induty" if not induty else "unmapped_ksic")}
+        table[t] = {**row, "sector": sector, "why": why}
     if unmapped:
         # 섹터를 정하지 않은 KSIC 코드 — 그 종목은 단건 조회로 간다. 표(ksic_sector.KSIC_SECTOR)를 늘린다.
         logger.warning("한국 섹터: KSIC 표에 없는 업종 코드 %d개 — %s", len(unmapped), ", ".join(unmapped[:20]))
@@ -327,7 +349,7 @@ def _bulk_sectors(market: str, *, may_fetch: bool, tickers: "list[str] | None" =
         if not isinstance(row, dict):
             continue
         code = str(t).upper().split(".")[0]
-        s = _KR_TICKER_OVERRIDE.get(code) or normalize_sector(row.get("sector") if isinstance(row.get("sector"), str) else None)
+        s = _KR_TICKER_OVERRIDE.get(code) or normalize_sector(_row_sector(row)[0])
         if s:
             out[str(t)] = s
     return out
