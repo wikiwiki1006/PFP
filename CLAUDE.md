@@ -9,7 +9,7 @@
 | 프론트 | React 18 + TypeScript + Vite → Firebase Hosting |
 | DB | PostgreSQL (Neon). 로컬은 도커 postgres 5433 |
 | 인증 | Firebase Auth (이메일/비밀번호 · 구글 · 네이버 — 카카오는 2026-12-04 삭제). 로그인 도메인 zoopzoop.ai.kr. 서버는 ID 토큰 서명만 믿는다 |
-| 외부 | FMP(미국 시세·재무, Starter) · yfinance(한국·FMP 가 막은 심볼) · FRED · 한국은행 ECOS · 네이버 금융 · Perplexity · Anthropic |
+| 외부 | FMP(미국 시세·재무, Starter) · yfinance(한국·FMP 가 막은 심볼) · FRED · 한국은행 ECOS · Open DART · 공공데이터포털(금융위) · NAVER API HUB(뉴스) · Perplexity · Anthropic |
 
 알려진 결함 목록은 [ISSUES.md](ISSUES.md) 에 있다. 고치면 거기서 지운다.
 
@@ -32,7 +32,9 @@ backend/
     price_series.py    일변동률 primitive ("마지막 두 실제 관측치")
     shared_cache.py    공용 데이터 한 번만 받기 (메모리 → DB common_cache → 출처, 인스턴스 간 lease) — §3
     ex_dividend.py     보유 행 '배당락' 표시 (수정주가와 같은 출처, 모르면 null)
-    kr_valuation.py    한국 P/E·PBR (네이버 우선, 실패 시 야후 시총÷순이익)
+    kr_valuation.py    한국 P/E·PBR·재무 (DART TTM 지배주주 순이익·자본 ÷ 금융위 시총, 실패 시 야후)
+    opendart.py        Open DART (재무·업종코드·배당)   datagokr.py  공공데이터포털 금융위 시세·상장·ETF/ETN (T+1)
+    ksic_sector.py     DART 업종코드(KSIC) → GICS 섹터 (모호한 코드는 None → 야후)
     market_data.py     지수·섹터·FRED·뉴스·실적 + 프로세스 TTL 캐시
     korea_macro.py     한국은행 ECOS      korea_universe.py  KOSPI200+KOSDAQ150 · 종목명
     ticker_universe.py NASDAQ/NYSE 상장 목록 (NASDAQ Trader SymDir)
@@ -199,12 +201,13 @@ DB 를 채우는 쪽은 `services/price_source.refresh_prices` 다 (수집기·`
 | 데이터 | 출처 | 비고 |
 |---|---|---|
 | 미국 시세·재무 | **FMP** stable API (Starter: 분당 300, 미국만) | `services/fmp.py` 가 속도 조절(인스턴스당 초당 5·분당 200 — 워커가 여럿이면 나눠 쓴다: 분당 내림·초당 올림)·429 재시도·402(플랜 밖)는 재시도 안 함. 티커별 출처는 `price_source.route()` 한 곳 — Starter 실측 매핑(^TNX 류는 treasury-rates, CL=F·NG=F·DXY 는 yfinance). 키는 Secret `FMP_API_KEY`, 없으면 전부 yfinance (pytest 는 conftest 가 키를 지운다). FMP ratios 는 분수 — 경계에서 Yahoo 단위로 바꾼다 |
-| 한국 시세·재무 | yfinance | IP 단위 레이트리밋 — 창 여럿이 같이 두드리면 전부 막힌다 |
+| 한국 시세 | yfinance | IP 단위 레이트리밋 — 창 여럿이 같이 두드리면 전부 막힌다 |
+| 한국 재무·P/E·PBR | **Open DART** (`DART_API_KEY`, 하루 약 2만 회, status 020 = 한도) | `kr_valuation` — 연결 우선·없으면 별도, 최근 4분기(TTM) 지배주주 순이익·자본. 시가총액(보통+우선)은 금융위. 금융업은 매출·영업이익이 None 이 정상(info 로그). 실패하면 야후 |
 | 미국 매크로 | FRED (키 불필요) | |
 | 한국 매크로 | 한국은행 ECOS | `KOREA_BANK_API_KEY`. 실업률도 ECOS(901Y027 계절조정, 2026-12-04 — FRED 는 두 달 늦어 대체로만) |
 | 한국 변동성지수 VKOSPI | CNBC quote `.KSVKOSPI` → 인베스팅 historical-data 페이지 | 야후·네이버에 없다. 인베스팅 API 는 Cloudflare 챌린지로 막혔다(2026-12-04). 둘 다 비공식 경로 |
-| 한국 종목 목록·시총·종목명 | 네이버 금융 시가총액 | 시총 내림차순이라 7요청 2초. 상장 전체 목록도 KIND 가 막히면(해외 IP 403) 네이버 전 페이지로 받는다 (`korea_universe.fetch_listed_from_naver`, 30일) |
-| 한국 섹터 | 네이버 업종 (`m.stock.naver.com/api/stocks/industry`) | 업종 79개를 GICS 섹터로 접는다 (`sector_lookup`). 업종 안 목록이 **등락률 순**이고 정렬 인자를 무시해 장중엔 쪽을 넘기는 사이 순위가 바뀐다 — `totalCount` 에 닿을 때까지 다시 훑는다. 수집기 경로만 출처를 부른다 |
+| 한국 종목 목록·시총·종목명·ETF/ETN | **공공데이터포털 금융위원회** V2 API (`DATA_GO_KR_API_KEY`, 64자 hex 키 — %인코딩 키는 미등록) | `services/datagokr.py`. **T+1** — 다음 영업일 13시 뒤 갱신이라 '전 영업일 기준'. 화면·리포트에 출처 줄(`lib/dataSources.ts`)을 단다. **공공누리 4유형**(출처표시·상업적 이용금지·변경금지) — 광고·유료화 전에 다시 본다(ISSUES). 상장 목록은 실패하면 KIND(해외 IP 403) |
+| 한국 섹터 | **Open DART** `company.json` 업종코드(KSIC) | `ksic_sector` 가 GICS 로 접는다. 두 섹터에 걸치는 코드·일반 지주회사는 None → 야후 단건이 채운다(금융지주는 상호로 금융). 종목 덮어쓰기는 GICS 근거가 있을 때만. 수집기 경로만 출처를 부른다. 네이버 금융 비공식 경로는 2026-12-09 에 전부 걷어냈다(네이버 검수 사유) — 다시 쓰지 않는다 |
 | 미국 상장 목록 | NASDAQ Trader SymDir | |
 | 뉴스 | 미국 FMP · 한국 **NAVER API HUB** 뉴스 검색 · 리포트 근거는 Perplexity | 네이버 검색 API 신규 신청은 2026-07-31 부터 개발자센터가 아니라 네이버 클라우드 API HUB (`NAVER_API_HUB_CLIENT_ID/SECRET`, 헤더 `X-NCP-APIGW-API-KEY-ID/KEY`, 응답 Content-Type 이 text/plain). 실패하면 Yahoo 로 내려간다 |
 | AI | Anthropic | 스트리밍, 잡 취소 지원 |
