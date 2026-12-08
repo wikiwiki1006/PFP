@@ -55,7 +55,7 @@ def test_search_helpers_accept_market(fn_name, call, monkeypatch):
     rw.gather_equity_perplexity,
     rw.gather_industry_perplexity,
     dr.generate_daily_report,
-    dr._build_prompt,
+    dr._build_why_prompt,
     ai.gather_perplexity_context,
 ])
 def test_news_entrypoints_take_market(fn):

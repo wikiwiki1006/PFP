@@ -184,7 +184,7 @@ def test_missing_values_are_not_placeholder_strings(prompt: Prompt):
 # ── C3/C4. 모델이 못 하는 일을, 빈 곳을 메우라고 시키지 않는다 ──────────────────
 
 # 이 빌더들의 출력은 전부 **도구 없는** 호출로 나간다 (확인:
-# daily_report._generate_with_claude 의 최종 messages.create 에 tools 인자가 없다).
+# daily_report._call_brief_model 은 공용 요약·이벤트 작성에 tools 인자를 주지 않는다).
 # 도구 없는 모델에게 검색을 시키면 못 한다고 말하지 않고 기억으로 채운다 —
 # 낡은 뉴스가 오늘 날짜 리포트에 실린 것이 그 결과다.
 _FILL_THE_GAP = [
@@ -287,7 +287,10 @@ def test_corpus_covers_every_known_builder():
     expected = {
         "ai_analysis._format_portfolio",
         "ai_analysis.build_macro_block",
-        "daily_report._build_prompt",
+        "daily_report._build_why_prompt",
+        "daily_report.snapshot_section",
+        "brief_digest._events_prompt",
+        "brief_digest._hot_prompt",
         "report_writer._equity_prompt",
         "report_writer._equity_prompt_part1",
         "report_writer._equity_prompt_part2",
@@ -306,14 +309,14 @@ def test_corpus_covers_every_known_builder():
 # 아니라 경로의 흔적(섹션 머리 · 지수 이름과 값이 한 줄에)만 본다 — 문장 다듬기는
 # 막지 않는다.
 _PATH_MARKS = {
-    "daily_report._build_prompt(변동성·뉴스)[KR]":
-        [r"\bVKOSPI\b[^\n]*43\.02", r"\[국내 매체 수집\]", r"\[급등락 종목 원인 수집\]"],
-    "daily_report._build_prompt(국내매체-빈수집)[KR]": [r"\[국내 매체 수집\][^\n]*없음"],
-    "daily_report._build_prompt(변동성·뉴스)[US]": [r"\[급등락 종목 원인 수집\]"],
-    "daily_report._build_prompt(결손·섹터없음)[KR]":
-        [r"000660\.KS: 데이터 없음 — \S", r"합산 불가", r"005930\.KS:[^\n]*섹터 정보 없음"],
-    "daily_report._build_prompt(결손·섹터없음)[US]":
-        [r"MSFT: 데이터 없음 — \S", r"합산 불가", r"AAPL:[^\n]*섹터 정보 없음"],
+    "daily_report.snapshot_section(변동성)[KR]": [r"\bVKOSPI\b[^\n]*43\.02"],
+    "daily_report._build_why_prompt(뉴스)[KR]": [r"\[국내 매체 수집\]"],
+    "daily_report._build_why_prompt(국내매체-빈수집)[KR]": [r"\[국내 매체 수집\][^\n]*없음"],
+    "daily_report._build_why_prompt(뉴스)[US]": [r"\[웹 뉴스 수집\]"],
+    "daily_report.snapshot_section(결손·섹터없음)[KR]":
+        [r"데이터 없음:\*\* 000660\.KS — \S", r"합산 불가", r"섹터 정보 없음"],
+    "daily_report.snapshot_section(결손·섹터없음)[US]":
+        [r"데이터 없음:\*\* MSFT — \S", r"합산 불가", r"섹터 정보 없음"],
 }
 
 

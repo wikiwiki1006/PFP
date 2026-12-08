@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from datetime import date
 from unittest import mock
 
 import pandas as pd
@@ -29,42 +30,45 @@ _NAMES = {"005930.KS": "삼성전자", "000660.KS": "SK하이닉스", "373220.KS
 
 
 def test_kr_brief_prompt_names_stocks_and_asks_for_names():
-    p = daily_report._build_prompt(_KR_HOLDINGS, _KR_PRICES, {}, "KR", names=_NAMES)
-    assert "삼성전자(005930.KS): 종가" in p and "SK하이닉스(000660.KS): 종가" in p
-    assert "LG에너지솔루션(373220.KS): 데이터 없음" in p
-    assert "절대 변동 3% 이상 종목: 삼성전자(005930.KS), SK하이닉스(000660.KS)" in p
-    assert "### 🚀 [종목명] ([+X.XX%])" in p and "[Ticker]" not in p
+    # 섹션 1 (코드) — 종목명으로 적고, 데이터 없는 종목도 이름으로
+    s1 = daily_report.snapshot_section(_KR_PRICES, "KR", names=_NAMES, stats={}, facts={})
+    assert "삼성전자 -7.01%" in s1 and "SK하이닉스 +3.20%" in s1
+    assert "* **데이터 없음:** LG에너지솔루션 — " in s1
+    assert "005930.KS" not in s1
+    # 섹션 2 공용 요약 프롬프트 — 종목명(코드)을 싣고 종목명으로 쓰게 한다
+    rows = {t: daily_report._public_row(r) for t, r in _KR_PRICES.items() if not t.startswith("__")}
+    p = daily_report._build_why_prompt(rows, {}, "KR", date(2026, 11, 21), names=_NAMES)
+    assert "  삼성전자(005930.KS)" in p and "  SK하이닉스(000660.KS)" in p
     assert "종목명(괄호 앞 이름)으로 쓴다" in p
 
 
 def test_us_brief_keeps_tickers():
     us = {"AAPL": {"close": 231.45, "chg_pct": 1.2, "day_pnl": 25.5, "pos_val": 2314.5,
                    "sector": "Technology"}, "__SPY": {"close": 560.0, "chg_pct": 0.3}}
-    p = daily_report._build_prompt({"AAPL": {"q": 10, "avg": 200}}, us, {}, "US")
-    assert "### 🚀 [Ticker] ([+X.XX%])" in p and "종목명(괄호 앞 이름)" not in p
-    assert "  AAPL: 종가 $231.45" in p
+    s1 = daily_report.snapshot_section(us, "US", stats={}, facts={})
+    assert "AAPL +1.20%" in s1
+    p = daily_report._build_why_prompt({"AAPL": daily_report._public_row(us["AAPL"])}, {}, "US",
+                                       date(2026, 11, 21))
+    assert "\n  AAPL\n" in p and "종목명(괄호 앞 이름)" not in p
 
 
 def test_generate_passes_korean_names_to_the_prompt(monkeypatch):
+    """공용 블록을 만드는 쪽이 한국 종목명을 찾아 요약 프롬프트에 넘긴다."""
     seen: dict = {}
 
-    def fake_build(holdings, price_data, news, market, **kw):
+    def fake_summarize(market, session, rows, news, **kw):
         seen.update(kw)
-        return "prompt"
+        return {t: "요약." for t in rows}
 
-    class _Resp:
-        content = [type("B", (), {"text": "본문"})()]
-
-    class _Client:
-        def __init__(self, **kw):
-            self.messages = type("M", (), {"create": lambda _s, **kw: _Resp()})()
-
-    monkeypatch.setattr(daily_report, "_build_prompt", fake_build)
-    monkeypatch.setattr(daily_report, "_perplexity_search", lambda *a, **k: "원인")
+    monkeypatch.setattr(daily_report, "_summarize_news", fake_summarize)
+    monkeypatch.setattr(daily_report, "_collect_news", lambda pd_, market="US": {})
+    monkeypatch.setattr(daily_report, "_collect_korean_news", lambda *a, **k: "")
+    monkeypatch.setattr(daily_report, "_ticker_stats", lambda days: {})
     monkeypatch.setattr("backend.services.markets.name_map_for", lambda t, m=None: _NAMES)
-    monkeypatch.setattr("anthropic.Anthropic", _Client)
-    daily_report._generate_with_claude(_KR_HOLDINGS, _KR_PRICES, {}, "key", lambda m: None, "KR")
+    rows = {t: daily_report._public_row(r) for t, r in _KR_PRICES.items() if not t.startswith("__")}
+    out = daily_report._generate_why_blocks("KR", date(2026, 11, 21), rows, "key", lambda m: None)
     assert seen["names"] == _NAMES
+    assert out["005930.KS"].startswith("### 📉 삼성전자 (-7.01%)")
 
 
 # ── 한국 매크로 블록 ────────────────────────────────────────────────────────────

@@ -130,16 +130,16 @@ def test_collect_news_on_an_early_close_day_drops_the_afternoon(monkeypatch):
 
 
 def _prompt(market, ticker, session, news):
-    holdings = {ticker: {"q": 1, "avg": 100.0}, "CASH": {"q": 0}}
-    prices = {ticker: {"close": 110.0, "chg_pct": -4.0, "pos_val": 110.0, "day_pnl": -4.4,
-                       "sector": "Tech", "as_of": session.isoformat()},
-              "__date": dr.session_label(session), "__session": session.isoformat()}
-    return dr._build_prompt(holdings, prices, news, market)
+    """섹션 2 공용 요약 프롬프트 (2026-12-08 — 개인 스냅샷 없이 종목·뉴스만)."""
+    rows = {ticker: {"close": 110.0, "prev": 114.6, "chg_pct": -4.0, "sector": "Tech",
+                     "as_of": session.isoformat()}}
+    return dr._build_why_prompt(rows, news, market, session)
 
 
 @pytest.mark.parametrize("market, ticker, zone", [("US", "NVDA", "ET"), ("KR", "005930.KS", "KST")])
 def test_after_close_items_are_not_offered_as_causes(market, ticker, zone):
-    """16:20 ET 실적 발표가 '관련 뉴스' 목록에 있으면 모델은 그걸 그 세션 하락의 원인으로 쓴다."""
+    """16:20 ET 실적 발표가 '관련 뉴스' 목록에 있으면 모델은 그걸 그 세션 하락의 원인으로 쓴다.
+    공용 요약(2026-12-08)에는 마감 전 기사만 싣는다 — 마감 뒤 기사는 프롬프트에 아예 없다."""
     session = date(2026, 11, 25)
     news = {ticker: [
         {"title": "Record Q3 revenue, guides above estimates", "publisher": "Reuters",
@@ -148,14 +148,10 @@ def test_after_close_items_are_not_offered_as_causes(market, ticker, zone):
          "time": f"11/25 11:00 {zone}", "_after_close": False},
     ]}
     p = _prompt(market, ticker, session, news)
-    cause_part, after_part = p.split(f"[{dr._AFTER_CLOSE_HEADER}]", 1)
-    assert "Shares slide on export curbs" in cause_part
-    assert "Record Q3 revenue" not in cause_part, "마감 뒤 실적이 원인 목록에 섞였다"
-    assert "Record Q3 revenue" in after_part.split("=== 지시사항 ===")[0]
-    # 그 블록의 뜻을 지시사항이 말한다
+    assert "Shares slide on export curbs" in p
+    assert "Record Q3 revenue" not in p, "마감 뒤 실적이 그 세션 요약 재료에 섞였다"
     rules = p.split("=== 지시사항 ===", 1)[1]
-    assert dr._AFTER_CLOSE_HEADER in rules
-    assert "원인이 될 수 없다" in rules and "섹션 3에서만" in rules
+    assert "마감보다 늦게 나온 사건" in rules
 
 
 def test_no_after_close_block_when_nothing_came_after_the_close():

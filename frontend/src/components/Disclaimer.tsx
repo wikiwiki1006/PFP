@@ -41,8 +41,11 @@ export const DISCLAIMER_MARKER = '[투자 유의사항]'
 export const AI_LABEL_MARKER = 'AI 생성물'
 export const AI_LABEL_REPORT = '※ 이 리포트는 생성형 AI가 작성한 AI 생성물입니다.'
 export const AI_LABEL_SCENARIO = '※ 이 시나리오 분석은 생성형 AI가 작성한 AI 생성물입니다.'
-// 전날 브리핑은 본문 전체를 모델이 쓴다 — backend/services/disclaimer.py 와 같은 문장.
-export const AI_LABEL_BRIEF = '※ 이 브리핑은 생성형 AI가 작성한 AI 생성물입니다.'
+// 브리핑(전날·장중) — 뉴스 요약·시장 이벤트만 모델이 쓰고 포트폴리오 수치는 계산값이다 (2026-12-08).
+// backend/services/disclaimer.py 와 같은 문장.
+export const AI_LABEL_BRIEF =
+  '※ 이 브리핑의 뉴스 요약과 시장 이벤트 정리는 생성형 AI가 작성한 AI 생성물입니다. ' +
+  '포트폴리오 수치는 시스템이 계산했습니다.'
 // (포트폴리오 AI 피드백의 표기는 기능과 함께 지웠다 — 운영자 결정 2026-12-08, 백엔드 사본도 같이.)
 export const AI_LABEL_OPTIMIZER_VIEW =
   '※ AI 뷰(종목별 기대수익률·신뢰도·근거)는 생성형 AI가 작성한 AI 생성물입니다.'

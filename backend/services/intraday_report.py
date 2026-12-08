@@ -1,7 +1,8 @@
 """
 backend/services/intraday_report.py
 ────────────────────────────────────
-장중 브리핑 — 정규장이 열려 있는 동안 **지금** 보유 종목의 등락·손익과 그 이유 (운영자 요청 2026-12-07).
+장중 브리핑 — 정규장이 열려 있는 동안 **지금** 보유 종목의 등락·손익 지표와 공용 뉴스 정리 (운영자 요청
+2026-12-07 · 객관화 2026-12-08: 섹션 1 은 코드가 지표로, 섹션 2·3 은 모든 이용자에게 같은 공용 콘텐츠).
 
 전날 브리핑(`daily_report`)과 같은 틀이다. 다른 것만 여기 있다:
   · 기준 시각   마지막 확정 세션이 아니라 **지금**(분 단위). 값은 장중 값이라 마감까지 바뀐다.
@@ -23,7 +24,7 @@ import logging
 import os
 import re
 import time as _time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
 from backend.services import daily_report as dr
@@ -256,7 +257,8 @@ def _header(market: str, at: datetime) -> str:
     close = regular_close_at(market, at.date()).strftime("%H:%M")
     return (f"# ⏱ ALPHA TERMINAL INTRADAY BRIEF ({label} 기준)\n\n"
             f"> **장중 값입니다.** 기준 시각 {label}{extra}. 정규장 마감({close} {_tz_label(market)})까지 "
-            "등락·손익이 바뀔 수 있습니다.\n\n")
+            "등락·손익이 바뀔 수 있습니다. 섹션 1 은 보유 종목의 수치를 시스템이 계산한 것이고, 섹션 2·3 은 "
+            "모든 이용자에게 같은 공용 뉴스 정리입니다. 매매를 권유하거나 종목을 평가하지 않습니다.\n\n")
 
 
 # ── 시세 ─────────────────────────────────────────────────────────────────────
@@ -377,6 +379,7 @@ def _fetch_intraday_price_data(holdings: dict, trade_log: list | None, market: s
         if got is not None:
             row["day_pnl"] = round(got["pnl"], 2)
             row["traded_in_session"] = abs(got["q_session"] - got["q_prev"]) > 1e-9
+            row["q_prev"] = float(got["q_prev"])  # 세션 시작 수량 — 기여(%p)의 분모
         if not is_held:
             row["sold_in_session"] = True
         result[t] = row
@@ -478,276 +481,119 @@ def _web_session_note(price_data: dict, market: str) -> str:
             "intraday with the time if known.\n")
 
 
-# ── 프롬프트 ─────────────────────────────────────────────────────────────────
+# ── 섹션 2 — 종목 뉴스 요약 (종목·시간 구간별 공용, 운영자 결정 2026-12-08) ─────────────────────
+#
+# 예전에는 사용자마다 모델이 보유 스냅샷(손익 포함)을 받아 '장중 등락 원인' 과 '남은 장 체크포인트'(검토해
+# 볼 만한 점)를 썼다 — 개인 사정을 반영한 조언으로 읽힐 수 있다. 이제 종목 부분은 **뉴스 요약만**이고,
+# 같은 종목·같은 시간 구간(`INTRA_NEWS_BUCKET_MIN`)이면 모든 이용자에게 같은 글이다. 프롬프트·키·저장값에
+# 개인 정보가 없다 (등락률도 넣지 않는다 — 장중 값은 그 사용자 화면의 지표 줄이 코드로 붙인다).
 
-def _build_intraday_prompt(holdings: dict, price_data: dict, news: dict, market: str = "US", *,
-                           kr_press: str | None = None, web_ctx: str = "",
-                           names: dict | None = None) -> str:
-    """장중 브리핑 프롬프트. `daily_report._build_prompt` 와 같은 규칙(통화·데이터 없음·인용 번호·출처·
-    어조)을 쓰고, 기준 시각·'장중 값'·뉴스 창·마감 뒤 보도 규칙만 다르다. 바깥을 보지 않는다."""
-    from backend.services.report_writer import _fmt_price
-
-    def _lbl(t: str) -> str:
-        n = (names or {}).get(t)
-        return f"{n}({t})" if n and n != t else t
-
-    is_kr = market == "KR"
-    cur_code = "KRW" if is_kr else "USD"
-
-    def _money(v) -> str:
-        return _fmt_price(v, cur_code)
-
-    def _signed(v) -> str:
-        return f"+{_money(v)}" if v > 0 else _money(v)
-
-    stock_keys = sorted([k for k in price_data if not k.startswith("__")],
-                        key=lambda t: price_data[t]["chg_pct"])
-    missing: dict = price_data.get("__missing") or {}
-    as_of = price_data.get("__date") or "지금"
-    total_val = sum(price_data[t]["pos_val"] for t in stock_keys)
-    total_pnl = sum(price_data[t]["day_pnl"] for t in stock_keys)
-    pnl = price_data.get("__pnl")
-
-    def _trade_note(row: dict) -> str:
-        if row.get("sold_in_session"):
-            return "  (오늘 전량 매도 — 오늘 P&L 은 체결가 기준)"
-        if row.get("traded_in_session"):
-            return "  (오늘 매매 있음 — 오늘 P&L 은 체결가 반영)"
-        return ""
-
-    snap_lines = [
-        f"  {_lbl(t)}: 현재가 {_money(price_data[t]['close'])}  전일 종가 {_money(price_data[t]['prev'])} "
-        f"대비 {price_data[t]['chg_pct']:+.2f}%  오늘 P&L {_signed(price_data[t]['day_pnl'])}  "
-        f"섹터 {price_data[t].get('sector') or '정보 없음'}" + _trade_note(price_data[t])
-        for t in stock_keys
-    ] + [f"  {_lbl(t)}: 데이터 없음 — {why}" for t, why in missing.items()]
-
-    if missing:
-        miss = ", ".join(_lbl(t) for t in missing)
-        total_lines = (f"보유 평가액(지금): {miss} 의 시세가 없어 합산 불가\n"
-                       f"오늘 총 P&L: {miss} 데이터 없음 — 합산 불가")
-    elif pnl and pnl.get("pct") is not None:
-        total_lines = (f"보유 평가액(지금): {_money(total_val)}\n"
-                       f"오늘 총 P&L: {_signed(pnl['val'])} ({pnl['pct']:+.2f}% — 화면 1DAY 카드와 같은 "
-                       "보유 종목 오늘 수익률(오늘 매매는 체결가 기준). 이 비율만 인용하고 다른 분모로 새 % 를 "
-                       "만들지 마라)")
-    else:
-        total_lines = (f"보유 평가액(지금): {_money(total_val)}\n"
-                       f"오늘 총 P&L: {_signed(total_pnl)}")
-
-    if is_kr:
-        bench_key, bench_name = "KOSPI", "KOSPI"
-        usd = price_data.get("__USDKRW") or {}
-        macro_parts = [
-            ("KOSDAQ", price_data.get("__KOSDAQ"), ""),
-            ("원/달러" + ("" if not usd.get("chg_pct")
-                         else "(하락 = 원화 강세 · 달러 약세)" if usd["chg_pct"] < 0
-                         else "(상승 = 원화 약세 · 달러 강세)"), price_data.get("__USDKRW"), ""),
-        ]
-    else:
-        bench_key, bench_name = "SPY", "S&P 500"
-        macro_parts = [("VIX", price_data.get("__VIX"), ""), ("10Y TNX", price_data.get("__TNX"), "%")]
-    vol_label = dr._vol_outside_benchmarks(market)
-    if vol_label:
-        macro_parts.append((vol_label, price_data.get("__VOL"), ""))
-    macro_line = dr._macro_line(macro_parts)
-
-    bench = price_data.get(f"__{bench_key}") or {}
-    # 장중 비교는 **실시간** 벤치마크만 — 실시간이 아니면 그건 전 세션 등락이라 오늘과 비교할 수 없다.
-    bench_chg = bench.get("chg_pct") if bench.get("live") else None
-    if bench_chg is not None:
-        spy_line = f"{bench_key} 장중 변동(지금): {bench_chg:+.2f}%"
-    elif bench:
-        spy_line = (f"{bench_key} 실시간 시세 없음 (마지막 확정 세션 {bench.get('as_of')} 등락 "
-                    f"{bench['chg_pct']:+.2f}% — 오늘 값이 아니다)")
-    else:
-        spy_line = f"{bench_key} 데이터 없음"
-    if bench_chg is None:
-        no_cmp = f"벤치마크({bench_name})의 장중 등락이 없어"
-    elif missing:
-        no_cmp = f"보유 종목 일부({', '.join(_lbl(t) for t in missing)})의 시세가 없어"
-    else:
-        no_cmp = None
-    bench_cmp = (
-        f"지금까지 포트폴리오는 벤치마크({bench_name}) 대비 [아웃퍼폼/언더퍼폼] 중입니다. [구체적 수치 포함 1~2문장]"
-        if no_cmp is None else
-        f"{no_cmp} 대비 성과는 판단하지 않았습니다. [포트폴리오 자체 수치로 1~2문장]"
-    )
-
-    nid_of = {id(n): nid for nid, _t, n in dr._news_catalog(news, price_data)}
-    news_text = ""
-    for t in stock_keys:
-        items = news.get(t, [])
-        if items:
-            news_text += f"\n[{_lbl(t)} 관련 뉴스]\n"
-            for n in items:
-                news_text += f"  - [{nid_of[id(n)]}] \"{n['title']}\" ({n['publisher']}, {n['time']})\n"
-
-    big_movers = [t for t in stock_keys if abs(price_data[t]["chg_pct"]) >= 3.0]
-    big_movers_str = (", ".join(_lbl(t) for t in big_movers) if big_movers
-                      else "없음 (전 종목 3% 미만 변동)" if not missing
-                      else "없음 (시세를 구한 종목 기준 — 데이터 없는 종목은 제외)")
-
-    news_zone = _tz_label(market)
-    session_rule = (
-        f"이 브리핑은 오늘 정규장이 **진행 중인** {as_of} 기준이다. 위 등락·손익은 장중 값이라 마감까지 "
-        "바뀐다 — '마감했다'·'종가' 처럼 확정된 것으로 쓰지 말고 '지금'·'장중' 으로 써라.\n"
-        "'관련 뉴스' 목록은 전일 정규장 마감 뒤부터 지금까지 나온 기사다. 웹 수집 블록에 그보다 오래된 "
-        "사건이 있으면 배경으로만 쓰고 오늘 등락의 직접 원인으로 단정하지 마라.\n"
-        f"뉴스 시각은 위 목록의 표기를 시간대({news_zone})까지 그대로 옮기고, 시각을 모르면 날짜만, 날짜도 "
-        "모르면 적지 마라.\n"
-        f"이 브리핑의 시장 등락(지수·종목의 %·현재가)은 위 스냅샷의 {as_of} 값만 쓴다. 웹 수집 블록의 다른 "
-        "날짜·다른 시각의 지수·종목 등락은 인용하지 마라. 위 자료에 없는 날짜·시각을 만들어 적지 마라.\n"
-        "주요 관련 뉴스의 출처는 위 목록에 적힌 매체명을 그대로 옮긴다. 웹 수집 블록에서 인용하면 그 "
-        "블록에 적힌 매체명만 쓰고, 매체명이 없으면 '웹 수집(매체 미상)' 이라고 적어라. "
-        f"{'·'.join(repr(x) for x in dr._VAGUE_SOURCES)} 처럼 뭉뚱그린 출처를 지어내지 마라.\n"
-        "위 목록의 기사를 인용할 때는 그 기사 앞의 번호 표식(예: [N3])을 따옴표 제목 바로 앞에 그대로 "
-        "붙이고, 제목은 목록의 원문 그대로(번역·요약 없이) 옮겨라. 웹 수집 블록에서 인용하면 그 내용에 "
-        "달린 출처 번호(예: [W2], 블록 끝 '출처 목록' 참고)를 같은 자리에 붙인다. 번호가 없는 기사에는 "
-        "번호를 지어 붙이지 마라. 번호 표식은 따옴표 제목 바로 앞에만 쓰고 본문 문장 안에는 쓰지 "
-        "마라. URL·마크다운 링크는 쓰지 마라 — 링크는 시스템이 번호로 붙인다. 그 종목의 [N] 기사가 "
-        "있으면 '주요 관련 뉴스' 에 그 기사를 먼저 싣고 웹 수집 블록 기사는 그 뒤에 둬라.\n"
-        + ("한국 종목의 '관련 뉴스' 목록([N])은 게시 시각이 확인된 국내 기사다. 섹션 2의 핵심 원인과 주요 "
-           "관련 뉴스는 이 목록을 첫 근거로 삼고, 그 종목에 [N] 기사가 있으면 주요 관련 뉴스에 반드시 1개 "
-           "이상 [N] 번호와 원문 제목으로 싣는다. 웹 수집 블록은 [N] 에 없는 맥락(수급·정책)을 보탤 때만 "
-           "쓴다.\n" if is_kr else "")
-        + dr.REVIEW_TONE_RULE
-    )
-    stock_slot = "종목명" if is_kr else "Ticker"
-    name_rule = ("종목은 위 스냅샷의 종목명(괄호 앞 이름)으로 쓴다. 소제목·요약·본문에 숫자 종목 코드만 "
-                 "적지 마라.\n" if is_kr else "")
-    style_line = (
-        "아래 제공된 데이터로만 작성하라. 검색하거나 기억에 의존하지 마라.\n"
-        "아래 형식을 엄격히 따른 장중 브리프를 한국어로 작성하라.\n"
-        "**한국 투자자 관점**으로 쓴다. 코스피·코스닥 수급, 원/달러 환율, 외국인·기관 매매,\n"
-        "국내 업황과 정책을 축으로 해석하고, 해외 이슈는 국내 시장에 전이되는 경로로만 다뤄라.\n"
-        "근거는 국내 경제지(한국경제·매일경제·연합인포맥스·이데일리·조선비즈 등)를 우선한다.\n"
-        "금액은 원화(조/억)로 쓰고 달러로 환산하지 마라."
-        if is_kr else
-        "아래 제공된 데이터로만 작성하라. 검색하거나 기억에 의존하지 마라.\n"
-        "아래 형식을 엄격히 따른 월가 인텔리전스 스타일 장중 브리프를 한국어로 작성하라."
-    )
-
-    return f"""아래는 {as_of} 기준(오늘 정규장 진행 중) 포트폴리오 데이터와 관련 뉴스입니다.
-
-=== 포트폴리오 스냅샷 (장중) ===
-{chr(10).join(snap_lines)}
-{total_lines}
-{spy_line}
-매크로 지표: {macro_line}
-절대 변동 3% 이상 종목: {big_movers_str}
-
-=== 관련 뉴스 ===
-{dr._news_section(news_text, kr_press, web_ctx, market, movers_window="오늘 장중")}
-
-=== 지시사항 ===
-{style_line}
-{name_rule}미사여구 없이 핵심만. 섹션 순서·제목·구분선(---)을 정확히 유지할 것.
-제목 줄(# …)과 기준 시각 안내는 쓰지 마라 — 시스템이 붙인다. '## 1.' 부터 시작하라.
-절대 변동 3% 이상 종목은 반드시 섹션 2에 포함하고, 원인 분석은 뉴스 + 금융공학적 시각으로 작성하라.
-{session_rule}
-=== 출력 형식 ===
-## 1. 포트폴리오 장중 현황 (Intraday Snapshot)
-* **현재 최고 상승 종목:** [{stock_slot}] ([+X.XX%])
-* **현재 최대 하락 종목:** [{stock_slot}] ([-X.XX%])
-* **특이 사항:** {bench_cmp}
-
----
-
-## 2. 주요 종목별 장중 등락 원인 (Why It's Moving)
-[변동성 종목 각각에 대해 아래 블록 반복. 상승은 🚀, 하락은 📉 이모지 사용.]
-
-### 🚀 [{stock_slot}] ([+X.XX%] 장중) — [핵심 이유 한 줄 요약]
-* **핵심 원인:** [구체적 원인 2문장]
-* **주요 관련 뉴스:**
-  - [N번호] "[헤드라인]" (출처 / MM/DD HH:MM {news_zone})
-
----
-
-## 3. 남은 장 체크포인트 (Watch for the Rest of the Session)
-* **[매크로 변수]:** [위 '매크로 지표' 가 보유 종목에 미칠 영향 1문장. 거기 없는 지표는 끌어오지 말 것]
-* **[모니터링 리스크]:** [오늘 장 마감 전후 실적 발표·경제지표가 있는 종목 경고 1문장]
-* **[검토해 볼 만한 점]:** [지금 모멘텀·수급에서 살펴볼 거리 1문장 — 매매 지시가 아니라 점검할 점으로]
-"""
+INTRA_NEWS_PREFIX = "brief_intra_news"   # shared_cache.SHARED_PREFIXES 에 등록 (만료 행 정리)
+INTRA_NEWS_FORMAT = "v1"
+INTRA_NEWS_BUCKET_MIN = 30
+INTRA_NEWS_TTL = 3 * 3600                # 키에 구간이 있다 — 수명은 정리용
+INTRA_NEWS_NEG_TTL = 120
+_SECTION2_TITLE = "## 2. 주요 종목 뉴스 요약 (Stock News)"
 
 
-_LEADING_H1_RE = re.compile(r"\A\s*(?:#[^#\n][^\n]*\n|>[^\n]*\n|\s*\n)*")
+def news_bucket(ticker: str, now: datetime | None = None) -> str:
+    """그 종목 **자기 시장** 거래소 시각의 구간 시작 — `2026-12-08T10:30`."""
+    n = local_now(dr._stock_market(ticker), now)
+    m = (n.hour * 60 + n.minute) // INTRA_NEWS_BUCKET_MIN * INTRA_NEWS_BUCKET_MIN
+    return f"{n.date().isoformat()}T{m // 60:02d}:{m % 60:02d}"
 
 
-def _strip_model_title(report: str) -> str:
-    """모델이 지시를 어기고 쓴 제목(#)·인용 안내 줄을 첫 '## ' 앞에서 걷어낸다 — 머리말은 시스템이 붙인다."""
-    i = (report or "").find("## ")
-    if i <= 0:
-        return report or ""
-    head = report[:i]
-    if _LEADING_H1_RE.fullmatch(head):
-        return report[i:]
-    return report
+def intra_news_key(ticker: str, bucket: str) -> str:
+    """`brief_intra_news:v1:{종목 시장}:{구간}:{티커}` — 사용자·보유는 들어가지 않는다 (§2.2)."""
+    t = str(ticker).upper().strip()
+    return f"{INTRA_NEWS_PREFIX}:{INTRA_NEWS_FORMAT}:{dr._stock_market(t)}:{bucket}:{t}"
+
+
+def _decode_intra(d):
+    if isinstance(d, dict) and isinstance(d.get("summary"), str) and d["summary"].strip():
+        return d
+    return None
+
+
+def _make_intra_blocks(mkt: str, bucket: str, rows: dict, api_key: str, log, now: datetime | None) -> dict:
+    """한 시장·한 구간 종목들의 공용 요약. {티커: {"summary", "news_md", …}}. 모델 예외는 올린다."""
+    tickers = sorted(rows)
+    names: dict = {}
+    if mkt == "KR":
+        try:
+            from backend.services.markets import name_map_for
+            names = name_map_for(tickers, "KR")
+        except Exception:
+            logger.warning("장중 종목 요약: 한국 종목명 조회 실패 — 코드로 쓴다", exc_info=True)
+    at = local_now(mkt, now)
+    label = as_of_label(mkt, at)
+    token = dr._WEB_SOURCES.set([])
+    try:
+        mini = {**rows, "__session": at.date().isoformat(), "__date": label}
+        news = _collect_intraday_news(mini, mkt, now)
+        note = _web_session_note(mini, mkt)
+        if mkt == "KR":
+            press = dr._collect_korean_news(tickers, names, None, session_note=note)
+        else:
+            press = dr._collect_us_news(tickers, None, session_note=note)
+        if not press:
+            logger.warning("장중 종목 요약(%s %s): 웹 뉴스 수집 결과 없음 — 프롬프트에 없다고 적는다", mkt, bucket)
+        summaries = dr._summarize_news(mkt, at.date(), rows, news, api_key=api_key, kr_press=press,
+                                       names=names, what=f"장중 종목 요약({mkt} {bucket})",
+                                       intraday_label=label)
+        created = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        return {t: {"summary": summaries[t], "news_md": dr._news_list_md(news.get(t) or []),
+                    "ticker": t, "market": mkt, "bucket": bucket, "as_of": label, "created_at": created}
+                for t in tickers if summaries.get(t)}
+    finally:
+        dr._WEB_SOURCES.reset(token)
+
+
+def _intra_blocks(price_data: dict, tickers: list[str], api_key: str, log, now: datetime | None) -> dict:
+    """{티커: 공용 요약 dict | None}. 메모리 → DB → 없는 것만 모아 모델 (`daily_report._shared_blocks`)."""
+    plan: dict = {}
+    for t in tickers:
+        b = news_bucket(t, now)
+        plan[intra_news_key(t, b)] = (dr._stock_market(t), b, t)
+    if not plan:
+        return {}
+    # 공용 프롬프트에 넘기는 칸 — 시세 일부(정렬·뉴스 창용)와 전일 세션. 수량·손익은 없다.
+    rows = {t: {"close": price_data[t].get("close"), "prev": price_data[t].get("prev"),
+                "chg_pct": price_data[t]["chg_pct"], "prev_as_of": price_data[t].get("prev_as_of")}
+            for _m, _b, t in plan.values()}
+
+    def _make(mkt: str, bucket, chunk: list[str]) -> dict:
+        return _make_intra_blocks(mkt, bucket, {t: rows[t] for t in chunk}, api_key, log, now)
+
+    got, made = dr._shared_blocks(plan, _make, log=log, ttl=INTRA_NEWS_TTL, neg_ttl=INTRA_NEWS_NEG_TTL,
+                                  decode=_decode_intra, label="장중 종목 요약",
+                                  order=lambda t: -abs(rows[t]["chg_pct"]))
+    out = {t: got.get(k) for k, (_m, _b, t) in plan.items()}
+    log(f"종목 뉴스 요약: 공용 {sum(1 for v in out.values() if v) - len(made)}개 재사용 · {len(made)}개 새로 작성")
+    return out
+
+
+def _intra_section(tickers: list[str], blocks: dict, price_data: dict, names: dict, at: datetime,
+                   market: str) -> str:
+    parts = [_SECTION2_TITLE,
+             f"> 뉴스 요약은 모든 이용자에게 같은 공용 정리입니다 ({INTRA_NEWS_BUCKET_MIN}분마다 새로). "
+             "주가 등락의 원인을 단정하지 않습니다."]
+    if not tickers:
+        parts.append("* 시세를 구한 보유 종목이 없습니다.")
+    for t in tickers:
+        r = price_data[t]
+        chg = float(r["chg_pct"])
+        head = (f"### {dr._move_emoji(chg)} {dr._stock_label(t, names)} ({chg:+.2f}% 장중)\n"
+                + dr._indicator_line(t, r, None, intraday=True))
+        b = blocks.get(t)
+        if b:
+            parts.append(f"{head}\n* **뉴스 요약:** {b['summary']}\n{b.get('news_md') or ''}".rstrip())
+        else:
+            parts.append(f"{head}\n* {dr._WHY_FAILED_NOTE}")
+    return "\n\n".join(parts) + "\n\n---\n"
 
 
 # ── 생성 ─────────────────────────────────────────────────────────────────────
-
-def _generate_with_claude(holdings: dict, price_data: dict, news: dict, api_key: str, log,
-                          market: str, kr_press: str | None) -> str:
-    """급등락 원인 웹 수집 → 장중 프롬프트 → 모델. `daily_report._generate_with_claude` 의 사본이다 —
-    전날 브리핑 생성 경로는 다른 작업(공용 캐시 재구성, agent/briefshare)이 고치고 있어 그 함수에
-    프롬프트 인자를 더하지 않고 여기 따로 둔다 (통합 지시 2026-12-07). 다른 점은 질의 문구(오늘 장중)와
-    프롬프트(`_build_intraday_prompt`)뿐이다. 모델·웹 출처 번호·대체 웹검색은 같다."""
-    from anthropic import Anthropic
-    client = Anthropic(api_key=api_key)
-    stocks = [t for t in price_data if not t.startswith("__")]
-    big_movers = [t for t in stocks if abs(price_data[t]["chg_pct"]) >= 3.0]
-    names: dict = {}
-    if market == "KR":
-        try:
-            from backend.services.markets import name_map_for
-            names = name_map_for(stocks + list(price_data.get("__missing") or {}), "KR")
-        except Exception:
-            logger.warning("장중 브리핑 종목명 조회 실패 — 소제목이 종목 코드로 나갈 수 있다", exc_info=True)
-    web_ctx = ""
-    when = f"{price_data.get('__date', '오늘')} 현재 장중"
-    if big_movers:
-        log(f"웹 수집: {', '.join(big_movers)} 장중 급등락 원인...")
-        if market == "KR":
-            subjects = ", ".join(names.get(t, t) for t in big_movers)
-            query = (f"{when} 한국 증시에서 다음 종목의 주가 급등락 원인: {subjects}. 한국 경제지 기사를 "
-                     "근거로 종목별 핵심 헤드라인과 원인을 2~3줄로 요약. 국내 수급·업황·공시 중심으로.")
-        else:
-            query = (f"다음 주식들의 {when} 주가 급등락 원인: {', '.join(big_movers)}. "
-                     "각 종목 핵심 뉴스 헤드라인과 원인 2~3줄 요약.")
-        web_ctx = dr._perplexity_search(query, market)
-        if not web_ctx:
-            log("Perplexity 결과 없음 — Claude 웹서치로 대체 중...")
-            try:
-                sr = client.messages.create(
-                    model=dr.BRIEF_MODEL, max_tokens=3000,
-                    tools=[{"type": "web_search_20250305", "name": "web_search"}],
-                    messages=[{"role": "user", "content": query}],
-                )
-                web_ctx = "\n".join(b.text for b in sr.content if hasattr(b, "text"))
-            except Exception as e:
-                logger.warning("장중 브리핑 대체 웹검색 실패 — 원인 수집 없이 진행: %s", e)
-                log("웹서치 오류 (계속 진행)")
-    prompt = _build_intraday_prompt(holdings, price_data, news, market,
-                                    kr_press=kr_press, web_ctx=web_ctx, names=names)
-    resp = client.messages.create(
-        model=dr.BRIEF_MODEL,
-        max_tokens=4000,
-        system=(
-            ("당신은 한국 증권사 리서치센터의 수석 포트폴리오 애널리스트입니다. "
-             "코스피·코스닥 수급, 원/달러 환율, 외국인·기관 매매, 국내 업황과 정책을 "
-             "축으로 해석합니다. 해외 이슈는 국내 시장에 전이되는 경로로만 다룹니다. "
-             "금액은 원화(조/억)로 씁니다. "
-             if market == "KR" else
-             "당신은 월가 헤지펀드의 수석 포트폴리오 애널리스트입니다. ")
-            + "지금은 정규장이 진행 중이고 수치는 장중 값입니다. "
-              "지정된 마크다운 형식을 정확히 따르고, 미사여구 없이 핵심 수치와 원인만 기술하세요. "
-              "최대 2페이지 분량(약 800~1200 토큰)으로 간결하게 작성하세요."
-        ),
-        messages=[{"role": "user", "content": prompt}],
-    )
-    return resp.content[0].text
-
 
 def generate_intraday_report(
     holdings: dict,
@@ -758,7 +604,14 @@ def generate_intraday_report(
     now: datetime | None = None,
 ) -> tuple[str, dict]:
     """장중 브리핑 (마크다운, price_data). `daily_report.generate_daily_report` 와 같은 계약 —
-    만들지 않기로 한 사유는 사용자용 문장의 RuntimeError (`routers/reports._BRIEF_USER_REASONS`)."""
+    만들지 않기로 한 사유는 사용자용 문장의 RuntimeError (`routers/reports._BRIEF_USER_REASONS`).
+
+    구성 (운영자 결정 2026-12-08):
+      1. 포트폴리오 장중 현황 — 코드가 지표 문장으로 (`daily_report.snapshot_section(intraday=True)`).
+      2. 주요 종목 뉴스 요약 — 종목·30분 구간별 공용 (`_intra_blocks`).
+      3. 지금 시장에서 화제인 사건 2~3개 — 시장·60분 구간별 공용 (`brief_digest.hot_topics`).
+    '남은 장 체크포인트' 같은 행동 지향 항목은 없다. 사용자별 모델·웹 수집 호출도 없다.
+    """
     token = dr._WEB_SOURCES.set([])
     try:
         return _generate(holdings, log, market, on_progress, trade_log, now)
@@ -789,38 +642,45 @@ def _generate(holdings, log, market, on_progress, trade_log, now) -> tuple[str, 
                            + "; ".join(f"{t}: {why}" for t, why in miss.items())
                            + ". 잠시 후 다시 시도해 주세요.")
 
-    _progress(30, "뉴스 수집 중")
-    _log("2/3 뉴스 헤드라인 수집 중...")
-    news = _collect_intraday_news(price_data, market, at)
     stocks = [k for k in price_data if not k.startswith("__")]
-    note = _web_session_note(price_data, market)
-    if market == "KR":
+    names: dict = {}
+    kr_held = [t for t in stocks + list(price_data.get("__missing") or {}) if dr._stock_market(t) == "KR"]
+    if kr_held:
         try:
             from backend.services.markets import name_map_for
-            names = name_map_for(stocks, "KR")
+            names = name_map_for(kr_held, "KR")
         except Exception:
-            logger.warning("장중 브리핑: 국내 매체 수집용 종목명 조회 실패 — 코드로 진행", exc_info=True)
-            names = {}
-        kr_press = dr._collect_korean_news(stocks, names, None, session_note=note)
-    else:
-        kr_press = dr._collect_us_news(stocks, None, session_note=note)
-    if not kr_press:
-        logger.warning("장중 브리핑(%s): 웹 뉴스 수집 결과 없음 — 프롬프트에 없다고 적는다", market)
+            logger.warning("장중 브리핑 종목명 조회 실패 — 종목 코드로 적는다", exc_info=True)
 
-    _progress(55, "AI 브리프 작성 중")
-    _log("3/3 AI 브리프 생성 중 (약 30~60초)...")
-    report = _generate_with_claude(holdings, price_data, news, anthropic_key, _log, market, kr_press)
-    report = dr.review_tone_pass(report, f"장중 브리핑({market})")
-    vague = dr._vague_sources(report)
-    if vague:
-        logger.warning("장중 브리핑(%s): 뭉뚱그린 출처가 남았다 — %s", market, vague)
+    _progress(20, "포트폴리오 지표 정리 중")
+    _log("1/3 포트폴리오 지표 정리 중...")
+    today = at.date()
+    facts = dr._ticker_facts({t: today for t in stocks if not price_data[t].get("sold_in_session")})
+    section1 = dr.snapshot_section(price_data, market, names=names, facts=facts, intraday=True)
+
+    why = dr.why_it_moved_tickers(price_data)
+    _progress(35, "종목 뉴스 요약 중")
+    _log("2/3 종목 뉴스 요약 (공용) ...")
+    blocks = _intra_blocks(price_data, why, anthropic_key, _log, at)
+    failed = [t for t in why if not blocks.get(t)]
+    if failed:
+        price_data["__why_failed"] = failed
+        logger.warning("장중 브리핑(%s): 종목 뉴스 요약을 만들지 못한 종목 %s", market, failed)
+
+    _progress(70, "지금 화제인 사건 정리 중")
+    _log("3/3 지금 시장에서 화제인 사건 (공용) ...")
+    from backend.services import brief_digest
     try:
-        report = dr.link_cited_news(report, dr._news_catalog(news, price_data)
-                                    + dr._web_catalog(dr._WEB_SOURCES.get()))
+        hot = brief_digest.hot_topics(market, now=at, api_key=anthropic_key, log=_log)
     except Exception:
-        logger.warning("장중 브리핑(%s): 뉴스 링크 연결 실패 — 링크 없이 낸다", market, exc_info=True)
-        report = dr._NEWS_MARKER_ANY_RE.sub("", report)
-    report = _header(market, at) + _strip_model_title(report).lstrip()
+        logger.warning("장중 브리핑(%s): 화제 사건 단계가 예외로 끝났다 — 만들지 못했다고 적는다",
+                       market, exc_info=True)
+        hot = {"status": "failed", "md": None}
+    if hot.get("status") != "ok":
+        price_data["__shared_failed"] = [f"hot:{hot.get('status')}"]
+
+    report = (_header(market, at) + section1 + "\n" + _intra_section(why, blocks, price_data, names, at, market)
+              + "\n" + brief_digest.hot_section(hot, market))
     _progress(100, "완료")
     from backend.services.disclaimer import AI_LABEL_BRIEF, append_disclaimer
     return append_disclaimer(report, ai_label=AI_LABEL_BRIEF), price_data

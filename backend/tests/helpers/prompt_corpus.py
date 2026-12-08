@@ -12,7 +12,8 @@ backend/tests/helpers/prompt_corpus.py
     ai_analysis.py          _format_portfolio · build_macro_block
                             _build_agents (에이전트 9개) · generate_daily_brief
                             (_analyst_feedback_prompt 는 기능과 함께 2026-12-08 에 지웠다)
-    daily_report.py         _build_prompt (+ 변동성·뉴스 섹션 변형)
+    daily_report.py         _build_why_prompt (+ 뉴스·장중 변형) · snapshot_section (코드 문장)
+    brief_digest.py         _events_prompt · _hot_prompt
     report_writer.py        _equity_prompt(+part1/part2) · _industry_prompt
     portfolio_optimizer.py  _build_ticker_section
 
@@ -77,39 +78,61 @@ def _macro_prompts() -> list[Prompt]:
 
 
 def _daily_prompts() -> list[Prompt]:
-    from backend.services import daily_report
+    """브리핑 (2026-12-08 객관화): 모델에 가는 것은 공용 종목 뉴스 요약(`_build_why_prompt`)과 시장 공용
+    섹션(`brief_digest._events_prompt`·`_hot_prompt`)뿐이다. 섹션 1(`snapshot_section`)은 모델에 가지 않고
+    사용자에게 바로 가는 **코드 문장**이지만, 같은 통화·자리표시자 규칙을 받아야 해서 함께 담는다."""
+    from datetime import date
+    from backend.services import brief_digest, daily_report
 
     kr_prices = {
-        "005930.KS": {"close": 71900, "chg_pct": 1.2, "day_pnl": 10239,
-                      "pos_val": 719_000, "sector": "Tech"},
+        "005930.KS": {"close": 71900, "prev": 71047, "chg_pct": 1.2, "day_pnl": 10239, "qty": 10,
+                      "pos_val": 719_000, "sector": "Tech", "as_of": "2026-09-17"},
         "__KOSPI":  {"close": 2600, "chg_pct": 0.4},
         "__KOSDAQ": {"close": 780, "chg_pct": -0.2},
         "__USDKRW": {"close": 1380, "chg_pct": 0.1},
+        "__date": "2026년 09월 17일 (목)", "__session": "2026-09-17",
     }
     us_prices = {
-        "AAPL":   {"close": 231.45, "chg_pct": 1.2, "day_pnl": 25.5,
-                   "pos_val": 2314.5, "sector": "Tech"},
+        "AAPL":   {"close": 231.45, "prev": 228.71, "chg_pct": 1.2, "day_pnl": 25.5, "qty": 10,
+                   "pos_val": 2314.5, "sector": "Tech", "as_of": "2026-09-16"},
         "__SPY":  {"close": 560.0, "chg_pct": 0.3},
         "__VIX":  {"close": 18.0, "chg_pct": -1.0},
         "__TNX":  {"close": 4.2, "chg_pct": 0.5},
+        "__date": "2026년 09월 16일 (수)", "__session": "2026-09-16",
     }
+    kr_rows = {"005930.KS": {k: kr_prices["005930.KS"][k] for k in ("close", "prev", "chg_pct", "sector", "as_of")}}
+    us_rows = {"AAPL": {k: us_prices["AAPL"][k] for k in ("close", "prev", "chg_pct", "sector", "as_of")}}
     news = {"005930.KS": [], "AAPL": []}
+    web = ("- 9/17 08:30 ET US CPI release scheduled [W1]\n출처 목록 (본문의 [W] 번호):\n"
+           "  - [W1] \"CPI preview\" (reuters.com, 2026-09-16)")
+    kr_web = ("- 9/18 한국은행 금융통화위원회 기준금리 결정 예정 [W1]\n출처 목록 (본문의 [W] 번호):\n"
+              "  - [W1] \"금통위 일정\" (hankyung.com, 2026-09-17)")
     return [
-        Prompt("daily_report._build_prompt", "KR",
-               daily_report._build_prompt(KR_HOLDINGS, kr_prices, news, "KR")),
-        Prompt("daily_report._build_prompt", "US",
-               daily_report._build_prompt(US_HOLDINGS, us_prices, news, "US")),
-    ] + _daily_prompts_with_news(daily_report, kr_prices, us_prices) \
+        Prompt("daily_report._build_why_prompt", "KR",
+               daily_report._build_why_prompt(kr_rows, news, "KR", date(2026, 9, 17))),
+        Prompt("daily_report._build_why_prompt", "US",
+               daily_report._build_why_prompt(us_rows, news, "US", date(2026, 9, 16))),
+        Prompt("daily_report._build_why_prompt(장중)", "KR",
+               daily_report._build_why_prompt(kr_rows, news, "KR", date(2026, 9, 17),
+                                              intraday_label="2026년 09월 17일 (목) 10:32 KST")),
+        Prompt("daily_report.snapshot_section", "KR", daily_report.snapshot_section(kr_prices, "KR")),
+        Prompt("daily_report.snapshot_section", "US", daily_report.snapshot_section(us_prices, "US")),
+        Prompt("brief_digest._events_prompt", "KR", brief_digest._events_prompt("KR", date(2026, 9, 18), kr_web)),
+        Prompt("brief_digest._events_prompt", "US", brief_digest._events_prompt("US", date(2026, 9, 17), web)),
+        Prompt("brief_digest._hot_prompt", "KR",
+               brief_digest._hot_prompt("KR", "2026년 09월 17일 (목) 10:32 KST", kr_web)),
+        Prompt("brief_digest._hot_prompt", "US",
+               brief_digest._hot_prompt("US", "2026년 09월 16일 (수) 10:32 ET", web)),
+    ] + _daily_prompts_with_news(daily_report, kr_prices, us_prices, kr_rows, us_rows) \
       + _daily_prompts_with_gaps(daily_report, kr_prices, us_prices)
 
 
 def _daily_prompts_with_gaps(daily_report, kr_prices: dict, us_prices: dict) -> list[Prompt]:
     """기준일 등락을 못 구한 종목(`__missing`)과 섹터가 없는 종목 — e0545d3, 리포트 품질 요청.
 
-    `_fetch_price_data` 가 기준일 종가가 없는 보유 종목을 `__missing` 에 사유와 함께
-    남기고, 프롬프트는 "{티커}: 데이터 없음 — {사유}" 와 합계 "합산 불가" 를 적는다.
-    섹터가 NULL 이면 "섹터 정보 없음". 이 줄들이 B2(자리표시자) 같은 규칙을 한 번도
-    안 받았다. 사유 문자열은 `_fetch_price_data` 가 만드는 모양 그대로다.
+    `_fetch_price_data` 가 기준일 종가가 없는 보유 종목을 `__missing` 에 사유와 함께 남기고, 섹션 1 은
+    "데이터 없음: {종목} — {사유}" 와 합계 "합산 불가" 를 적는다. 섹터가 NULL 이면 "섹터 정보 없음".
+    사유 문자열은 `_fetch_price_data` 가 만드는 모양 그대로다.
     """
     kr_gap = {**kr_prices,
               "005930.KS": {**kr_prices["005930.KS"], "sector": None},
@@ -117,50 +140,44 @@ def _daily_prompts_with_gaps(daily_report, kr_prices: dict, us_prices: dict) -> 
     us_gap = {**us_prices,
               "AAPL": {**us_prices["AAPL"], "sector": None},
               "__missing": {"MSFT": "2026-09-16 까지 쓸 수 있는 실제 종가 두 개가 없음"}}
-    kr_holdings = {**KR_HOLDINGS, "000660.KS": {"q": 5, "avg": 180000, "sector": None}}
-    us_holdings = {**US_HOLDINGS, "MSFT": {"q": 3, "avg": 410.0, "sector": "Tech"}}
     return [
-        Prompt("daily_report._build_prompt(결손·섹터없음)", "KR",
-               daily_report._build_prompt(kr_holdings, kr_gap, {}, "KR")),
-        Prompt("daily_report._build_prompt(결손·섹터없음)", "US",
-               daily_report._build_prompt(us_holdings, us_gap, {}, "US")),
+        Prompt("daily_report.snapshot_section(결손·섹터없음)", "KR",
+               daily_report.snapshot_section(kr_gap, "KR")),
+        Prompt("daily_report.snapshot_section(결손·섹터없음)", "US",
+               daily_report.snapshot_section(us_gap, "US")),
     ]
 
 
-def _daily_prompts_with_news(daily_report, kr_prices: dict, us_prices: dict) -> list[Prompt]:
+def _daily_prompts_with_news(daily_report, kr_prices: dict, us_prices: dict, kr_rows: dict,
+                             us_rows: dict) -> list[Prompt]:
     """위 기본 항목이 못 지나는 경로 — 리포트 품질 역할의 요청.
 
-    기본 항목은 뉴스가 비고(`"수집된 뉴스 없음"`) 한국 변동성이 없다
-    (`"VKOSPI: 데이터 없음"`). 그래서 **값이 있는 VKOSPI 줄**과 뉴스 섹션의 세
-    머리(`[국내 매체 수집]` · 그 수집이 비었다는 줄 · `[급등락 종목 원인 수집]`)는
-    한 번도 규칙 검사를 받지 않았다. 뉴스 본문은 규칙에 걸리지 않는 평범한
-    문장으로 둔다 — 재려는 것은 빌더가 만드는 틀이지 넣은 기사가 아니다.
+    기본 항목은 뉴스가 비고(`"수집된 뉴스 없음"`) 한국 변동성이 없다 (`"VKOSPI: 데이터 없음"`). 그래서
+    **값이 있는 VKOSPI 줄**(섹션 1)과 뉴스 섹션의 머리(`[국내 매체 수집]` · 그 수집이 비었다는 줄)를 따로 담는다.
+    뉴스 본문은 규칙에 걸리지 않는 평범한 문장으로 둔다 — 재려는 것은 빌더가 만드는 틀이다.
 
     `__VOL` 은 `daily_report._volatility_entry` 가 만드는 모양 그대로다.
     """
+    from datetime import date
     vol = {"close": 43.02, "prev": 44.40, "chg_pct": -3.11, "as_of": "2026-09-17"}
-    kr_movers = {**kr_prices, "005930.KS": {**kr_prices["005930.KS"], "chg_pct": 4.1},
-                 "__VOL": vol}
-    us_movers = {**us_prices, "AAPL": {**us_prices["AAPL"], "chg_pct": -3.4}}
+    kr_movers = {**kr_prices, "005930.KS": {**kr_prices["005930.KS"], "chg_pct": 4.1}, "__VOL": vol}
     kr_news = {"005930.KS": [{"title": "삼성전자, HBM 공급 확대", "publisher": "한국경제",
                               "time": "2026-09-17 08:10"}]}
     us_news = {"AAPL": [{"title": "Apple trims iPhone orders", "publisher": "Reuters",
                          "time": "2026-09-16 18:40"}]}
-    kr_press = ("- 삼성전자: 3분기 영업이익 10조원 안팎 전망 (매일경제, 09-17)\n"
+    kr_press = ("- 삼성전자: 3분기 영업이익 10조원 안팎 (매일경제, 09-17)\n"
                 "- 코스피: 외국인 순매도 5,000억원 (연합인포맥스, 09-17)")
     return [
-        Prompt("daily_report._build_prompt(변동성·뉴스)", "KR",
-               daily_report._build_prompt(KR_HOLDINGS, kr_movers, kr_news, "KR",
-                                          kr_press=kr_press,
-                                          web_ctx="005930.KS 급등: HBM 인증 통과 보도 (이데일리)")),
+        Prompt("daily_report.snapshot_section(변동성)", "KR", daily_report.snapshot_section(kr_movers, "KR")),
+        Prompt("daily_report._build_why_prompt(뉴스)", "KR",
+               daily_report._build_why_prompt(kr_rows, kr_news, "KR", date(2026, 9, 17), kr_press=kr_press)),
         # 다른 뉴스가 **있어야** "받은 것 없음" 줄이 나온다 — 아무 뉴스도 없으면
-        # `_news_section` 이 통째로 "수집된 뉴스 없음" 을 적는다. 처음에 헤드라인 없이
-        # 넣었다가 경로 흔적 검사가 이 변형이 그 줄을 안 지난다고 잡았다.
-        Prompt("daily_report._build_prompt(국내매체-빈수집)", "KR",
-               daily_report._build_prompt(KR_HOLDINGS, kr_prices, kr_news, "KR", kr_press="")),
-        Prompt("daily_report._build_prompt(변동성·뉴스)", "US",
-               daily_report._build_prompt(US_HOLDINGS, us_movers, us_news, "US",
-                                          web_ctx="AAPL drop: supplier cuts orders (Bloomberg)")),
+        # `_news_section` 이 통째로 "수집된 뉴스 없음" 을 적는다.
+        Prompt("daily_report._build_why_prompt(국내매체-빈수집)", "KR",
+               daily_report._build_why_prompt(kr_rows, kr_news, "KR", date(2026, 9, 17), kr_press="")),
+        Prompt("daily_report._build_why_prompt(뉴스)", "US",
+               daily_report._build_why_prompt(us_rows, us_news, "US", date(2026, 9, 16),
+                                              kr_press="- AAPL: supplier cuts orders (Bloomberg)")),
     ]
 
 
