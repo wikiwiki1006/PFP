@@ -1725,7 +1725,9 @@ def _overlay_with_optimizer(body: dict, sym: str, uid: "str | None", market: str
 # 한국 배당수익률 12개월 실지급 (D-1), Wilder RSI·공포 패널 원값 (Q-11).
 # v3: 한국 P/E·Forward P/E 네이버, 야후 pegRatio 버림 (services/kr_valuation).
 # v4: 하루 등락은 체결 종가, 52주 고저는 체결가 고가·저가 + s52w_basis (`_traded_bars`).
-_BODY_VERSION = 4
+# v5: 퀀트·공포 라벨을 구간 이름으로 (매매 판단 문구 삭제, 운영자 결정 2026-12-08 —
+#     quant_metrics.quant_label·panic_status). 옛 본문의 라벨이 24시간 남지 않게 올린다.
+_BODY_VERSION = 5
 
 
 @router.get("/{ticker}/detail")

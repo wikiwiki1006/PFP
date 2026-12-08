@@ -256,6 +256,10 @@ function headerSummaryHtml(sections: Section[], type: 'equity' | 'industry'): st
 }
 
 // ── PDF HTML 빌더 ─────────────────────────────────────────────────────────────
+/** PDF 표지 맨 위 이름. 예전 영문 가상 회사명(○○ CAPITAL RESEARCH)은 실재하는 리서치 회사처럼 읽혔다 —
+ *  AI 가 만든 참고자료라는 것이 이름에서 보이게 한다 (운영자 결정 2026-12-08). 세 빌더가 같이 쓴다. */
+const PDF_BRAND = 'ZOOPZOOP AI 리서치 노트 (참고자료)'
+
 /** `title` 은 표지 제목 — 한국은 종목명만, 미국은 '티커 — 회사명' (호출자가 정한다).
  *  `sections` 는 화면이 이미 파싱한 목록 (다시 파싱하지 않는다). */
 function buildEquityPdfHtml(sections: Section[], dateStr: string, title: string): string {
@@ -270,7 +274,7 @@ function buildEquityPdfHtml(sections: Section[], dateStr: string, title: string)
     *{box-sizing:border-box;margin:0;padding:0}
     body{font-family:-apple-system,'Segoe UI',sans-serif;font-size:13px;color:#1f2937;background:#fff;line-height:1.7}
     .hdr{background:linear-gradient(135deg,#1e3a5f,#2e75b6);padding:24px 40px 20px;color:#fff}
-    .hdr .brand{font-size:9px;letter-spacing:4px;color:#bfdbfe;font-weight:700;margin-bottom:6px}
+    .hdr .brand{font-size:10px;letter-spacing:1px;color:#bfdbfe;font-weight:700;margin-bottom:6px}
     .hdr .title{font-size:20px;font-weight:900}
     .hdr .sub{font-size:11px;color:#93c5fd;margin-top:6px}
     .body{padding:24px 40px}
@@ -294,7 +298,7 @@ function buildEquityPdfHtml(sections: Section[], dateStr: string, title: string)
     .footer{margin-top:20px;padding-top:10px;border-top:1px solid #e5e7eb;font-size:10px;color:#9ca3af;text-align:center}
   </style></head><body>
   <div class="hdr">
-    <div class="brand">LENS CAPITAL RESEARCH</div>
+    <div class="brand">${PDF_BRAND}</div>
     <div class="title">${escHtml(title)}</div>
     <div class="sub">종목 리서치 레포트 · ${dateStr}</div>
   </div>
@@ -314,7 +318,7 @@ function buildIndustryPdfHtml(sections: Section[], dateStr: string, industryName
     *{box-sizing:border-box;margin:0;padding:0}
     body{font-family:-apple-system,'Segoe UI',sans-serif;font-size:13px;color:#1f2937;background:#fff;line-height:1.7}
     .hdr{background:linear-gradient(135deg,#1e3a5f,#2e75b6);padding:24px 40px 20px;color:#fff}
-    .hdr .brand{font-size:9px;letter-spacing:4px;color:#bfdbfe;font-weight:700;margin-bottom:6px}
+    .hdr .brand{font-size:10px;letter-spacing:1px;color:#bfdbfe;font-weight:700;margin-bottom:6px}
     .hdr .title{font-size:20px;font-weight:900}
     .hdr .sub{font-size:11px;color:#93c5fd;margin-top:6px}
     .body{padding:24px 40px}
@@ -338,7 +342,7 @@ function buildIndustryPdfHtml(sections: Section[], dateStr: string, industryName
     .footer{margin-top:20px;padding-top:10px;border-top:1px solid #e5e7eb;font-size:10px;color:#9ca3af;text-align:center}
   </style></head><body>
   <div class="hdr">
-    <div class="brand">LENS CAPITAL RESEARCH</div>
+    <div class="brand">${PDF_BRAND}</div>
     <div class="title">${escHtml(industryName)}</div>
     <div class="sub">산업 리서치 레포트 · ${dateStr}</div>
   </div>
@@ -362,7 +366,7 @@ function buildGenericPdfHtml(
     *{box-sizing:border-box;margin:0;padding:0}
     body{font-family:-apple-system,'Segoe UI',sans-serif;font-size:13px;color:#1f2937;background:#fff;line-height:1.7}
     .hdr{background:linear-gradient(135deg,#1e3a5f,${accent});padding:24px 40px 20px;color:#fff}
-    .hdr .brand{font-size:9px;letter-spacing:4px;color:#bfdbfe;font-weight:700;margin-bottom:6px}
+    .hdr .brand{font-size:10px;letter-spacing:1px;color:#bfdbfe;font-weight:700;margin-bottom:6px}
     .hdr .title{font-size:20px;font-weight:900}
     .hdr .sub{font-size:11px;color:#93c5fd;margin-top:6px}
     .body{padding:24px 40px}
@@ -386,7 +390,7 @@ function buildGenericPdfHtml(
     .footer{margin-top:20px;padding-top:10px;border-top:1px solid #e5e7eb;font-size:10px;color:#9ca3af;text-align:center}
   </style></head><body>
   <div class="hdr">
-    <div class="brand">LENS CAPITAL RESEARCH</div>
+    <div class="brand">${PDF_BRAND}</div>
     <div class="title">${escHtml(title)}</div>
     <div class="sub">${subtitle}</div>
   </div>

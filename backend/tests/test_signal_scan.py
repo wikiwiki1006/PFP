@@ -168,14 +168,17 @@ def test_relaxation_fills_long_picks_when_every_ticker_misses_volume_surge():
     assert res["long_filter_note"] != "기준 그대로"
 
 
-def test_relaxation_falls_back_to_full_universe_when_no_side_matches_at_all():
+def test_no_padding_when_no_ticker_meets_the_side_conditions():
+    """운영자 결정 2026-12-08 — 예전에는 추세·가격 조건까지 지운 '전 종목 스코어링(최후 수단)'
+    으로 top_n 을 채웠다 (이 테스트의 옛 기대값: level 5 · 10종목). 조건을 하나도 충족하지
+    않은 종목이 '하락 모멘텀' 목록에 올랐다. 이제 거래량만 완화하고, 없으면 빈 목록이다."""
     close_df, vol_df = _make_all_uptrend_universe()
     res = sma_macd_rsi_scan(close_df, vol_df, top_n=10)
 
-    # 전부 상승 종목이라 매도(하락) 쪽엔 추세·가격 조건을 만족하는 종목이 아예 없다
-    # → 최후 단계(전 종목 스코어링)까지 완화돼야 top_n 이 채워진다.
-    assert res["short_filter_level"] == 5
-    assert len(res["short_picks"]) == 10
+    # 전부 상승 종목이라 하락 쪽엔 추세·가격 조건을 만족하는 종목이 아예 없다
+    # → 마지막 완화 단계(거래량 조건 제외)까지 가도 빈 목록이다.
+    assert res["short_filter_level"] == 3
+    assert res["short_picks"] == []
 
 
 def test_relaxation_never_exceeds_universe_size():
@@ -185,9 +188,9 @@ def test_relaxation_never_exceeds_universe_size():
     res = sma_macd_rsi_scan(close, vol, top_n=10)
     assert len(res["long_picks"]) <= 4
     assert len(res["short_picks"]) <= 4
-    # 4개로는 top_n(10)을 절대 못 채우므로 완화 사다리가 마지막 단계까지 내려간다
-    assert res["long_filter_level"] == 5
-    assert res["short_filter_level"] == 5
+    # 4개로는 top_n(10)을 절대 못 채우므로 완화 사다리가 마지막 단계(거래량 조건 제외)까지 내려간다
+    assert res["long_filter_level"] == 3
+    assert res["short_filter_level"] == 3
 
 
 # ══════════════════════════════════════════════════════════════════════════════

@@ -211,7 +211,7 @@ const FACTOR_KEYS = ['momentum', 'trend', 'quality', 'value'] as const
 /**
  * 퀀트 라벨을 **점수의 근거만큼만** 말하게 만든다.
  *
- * 서버 라벨은 `"BEARISH / 팩터 약세"` 처럼 두 부분이다. 뒷부분은 방향이
+ * 서버 라벨은 `"팩터 점수 중하위 / 팩터 약세"` 처럼 두 부분이다. 뒷부분은 구간이
  * 아니라 **팩터 집합에 대한 주장**이다 — '전 팩터 열위' · '다중 팩터 우위'.
  * 그런데 점수는 못 구한 팩터를 빼고 남은 것만으로 재정규화해서 나온다.
  * ETF 는 펀더멘털이 없어 quality·value 가 통째로 빠진다 (실측: SPY·JEPQ 가
@@ -219,7 +219,8 @@ const FACTOR_KEYS = ['momentum', 'trend', 'quality', 'value'] as const
  *
  * 그대로 두면 둘 중 하나도 재지 않고 "전 팩터 열위" 라고 단정한다. 그래서
  * 부분 측정일 때는 **뒷부분을 버리고 무엇으로 쟀는지로 바꾼다.** 방향
- * (BEARISH 등)은 남긴다 — 그건 실제로 잰 값에서 나온 판단이다.
+ * 앞부분(점수 구간)은 남긴다 — 그건 실제로 잰 값에서 나온 것이다. 라벨은 구간 이름일 뿐
+ * 매매 판단을 담지 않는다 (quant_metrics.quant_label, 운영자 결정 2026-12-08).
  *
  * 라벨 문자열을 다시 만들지는 않는다. 그 사전은 백엔드에 있고, 여기서
  * 베껴 두면 두 곳이 갈린다. ' / ' 가 없으면 통째로 방향으로 취급한다.
@@ -311,7 +312,7 @@ const QuantGauge = ({ score }: { score: number | null }) => {
 
 // ── Panic 점수 바 ─────────────────────────────────────────────────────────────
 // score 가 null 이면 채우지 않는다. 호출부가 `?? 0` 으로 채우면 이 척도에서
-// 0 은 'Extreme Fear' — 계산 불가가 가장 강한 신호로 그려졌다.
+// 0 은 '극단적 공포' 구간 — 계산 불가가 가장 극단적인 값으로 그려졌다.
 const PanicBar = ({ score, labelSize = 10 }: { score: number | null; labelSize?: number }) => {
   const C = usePalette()
   const color = score == null ? C.muted
@@ -1029,7 +1030,7 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
               </div>
             </div>
 
-            {/* ─── 하단 분석 바 — 퀀트 · 시장 국면 · 패닉 헌팅 · VaR ───────────────
+            {/* ─── 하단 분석 바 — 퀀트 · 시장 국면 · 공포·과열 지표 · VaR ───────────
                 좁은 화면에서는 세로로 쌓는다 — 네 칸을 390px 에 나란히 두면
                 칸마다 100px 남짓이라 글자가 접힌다. */}
             <div style={{
@@ -1053,8 +1054,8 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                 if (!q && !v) return null
                 const same = q && v && q.kind === v.kind && q.day === v.day
                 const parts = same
-                  ? [{ l: q!, s: '퀀트·국면·패닉·VaR 는' }]
-                  : [q && { l: q, s: '퀀트·국면·패닉 점수는' }, v && { l: v, s: 'VaR 는' }]
+                  ? [{ l: q!, s: '퀀트·국면·공포 지표·VaR 는' }]
+                  : [q && { l: q, s: '퀀트·국면·공포 지표는' }, v && { l: v, s: 'VaR 는' }]
                       .filter((p): p is { l: NonNullable<typeof q>; s: string } => !!p)
                 return (
                   <div style={{ flex: '0 0 100%', width: '100%', padding: '6px 14px 0', fontSize: T.note, color: C.warn }}
@@ -1073,12 +1074,14 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                   <QuantGauge score={data.quant.score ?? null} />
                   <div style={{ flex: 1 }}>
                     {/* 점수가 없으면 라벨도 '계산 불가' 다. 그걸 초록으로 칠하면
-                        긍정 판단처럼 읽힌다 — 값과 색이 같은 말을 해야 한다. */}
-                    <div style={{ fontSize: T.note, color: C.muted }}>퀀트 점수: <span style={{ color: data.quant.score == null ? C.muted : C.up, fontWeight: 700 }}>{data.quant.score ?? '—'}/100</span></div>
+                        긍정 판단처럼 읽힌다 — 값과 색이 같은 말을 해야 한다. 점수가 있어도
+                        초록으로 칠하지 않는다: '팩터 점수 하위' 가 초록이면 좋다는 뜻으로 읽히고,
+                        구간 색은 옆 게이지가 이미 보여 준다 (운영자 결정 2026-12-08). */}
+                    <div style={{ fontSize: T.note, color: C.muted }}>퀀트 점수: <span style={{ color: data.quant.score == null ? C.muted : C.text, fontWeight: 700 }}>{data.quant.score ?? '—'}/100</span></div>
                     {(() => {
                       const q = quantBasis(data.quant)
                       return (
-                        <div style={{ fontSize: T.row, color: data.quant.score == null ? C.muted : C.up, fontWeight: 700, marginTop: 2, wordBreak: 'keep-all' }}
+                        <div style={{ fontSize: T.row, color: data.quant.score == null ? C.muted : C.text, fontWeight: 700, marginTop: 2, wordBreak: 'keep-all' }}
                              title={q.title}>
                           {q.label}
                           {q.partial && (
@@ -1166,14 +1169,15 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                 </div>
               </div>
 
-              {/* 패닉 헌팅 점수 */}
+              {/* 공포·과열 지표 — 예전 이름(공포 구간을 '사냥' 하는 점수 · 신호 상태)은 매매 신호로 읽혔다.
+                  점수가 놓인 심리 구간만 적는다 (운영자 결정 2026-12-08). */}
               {/* 연한 빨강 바탕을 뺐다 — 점수 글자가 이미 빨강이라 칸 전체를 칠할 이유가 없다. */}
               <div style={{ flex: cellFlex, minWidth: 0, padding: '10px 14px', border: `1px solid ${C.border}`, margin: '8px', borderRadius: 6 }}>
                 <div style={sectionHead(6)}>
-                  패닉 헌팅 점수
+                  공포·과열 지표
                 </div>
                 <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, marginBottom: 8 }}>
-                  <span style={{ fontSize: T.note, color: C.muted }}>패닉 상태 점수:</span>
+                  <span style={{ fontSize: T.note, color: C.muted }}>공포·과열 점수:</span>
                   <span style={{ fontSize: 22, fontWeight: 700, color: C.down, fontFamily: 'monospace' }}>
                     {data.quant.panic_score ?? '—'}
                   </span>
@@ -1199,8 +1203,8 @@ export default function TickerDetailModal({ initialTicker, onClose }: Props) {
                     </>
                   )
                 })()}
-                <div style={{ fontSize: T.note, color: C.down, marginTop: 6, fontWeight: 600, wordBreak: 'keep-all' }}>
-                  시그널 상태: {data.quant.panic_status}
+                <div style={{ fontSize: T.note, color: C.text, marginTop: 6, fontWeight: 600, wordBreak: 'keep-all' }}>
+                  지표 구간: {data.quant.panic_status}
                 </div>
               </div>
 

@@ -205,11 +205,11 @@ export const getMarketRegime = async (ticker = '^GSPC', years = 1): Promise<Mark
   (await api.get('/api/signals/regime', { params: { ticker, years } })).data
 
 // ── Timing Engine ──────────────────────────────────────────────────────────────
-/** 매수·매도 점수 상위 `topN` 개 (섹터 무관). 보유 종목은 쓰지 않는다. */
+/** 상승·하락 지표 점수 상위 최대 `topN` 개 (섹터 무관, 조건 충족 종목만). 보유 종목은 쓰지 않는다. */
 export const getSignalScan = async (topN = 10): Promise<SignalScanResult> =>
   (await api.get('/api/signals/signal-scan', { params: { top_n: topN } })).data
 
-/** 검색된 임의 종목의 매수/매도 참고 점수 — 상위 N개 리스트 밖이어도 조회 가능. */
+/** 검색된 임의 종목의 상승·하락 지표 점수 — 상위 N개 리스트 밖이어도 조회 가능. */
 export const getSignalScore = async (ticker: string): Promise<SignalScoreResult> =>
   (await api.get('/api/signals/signal-score', { params: { ticker } })).data
 

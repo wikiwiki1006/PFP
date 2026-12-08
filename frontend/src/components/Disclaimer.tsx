@@ -46,7 +46,7 @@ export const AI_LABEL_BRIEF = '※ 이 브리핑은 생성형 AI가 작성한 AI
 // AI 피드백 — backend/services/disclaimer.py 의 AI_LABEL_FEEDBACK 과 같은 문장.
 export const AI_LABEL_FEEDBACK = '※ 이 피드백은 생성형 AI가 작성한 AI 생성물입니다.'
 export const AI_LABEL_OPTIMIZER_VIEW =
-  '※ AI 뷰(종목별 기대수익률·신뢰도·근거)는 생성형 AI가 작성한 AI 생성물입니다.'
+  '※ AI 모델 입력 가정(종목별 기대수익률·반영 비율·최근 이슈 요약)은 생성형 AI가 작성한 AI 생성물입니다.'
 
 /** 백엔드가 붙인 면책·AI 표기 블록을 본문에서 걷어낸다.
  *

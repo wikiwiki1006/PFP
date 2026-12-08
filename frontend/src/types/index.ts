@@ -413,7 +413,7 @@ export interface MarketRegime extends DataFreshness {
   period_short?: boolean | null
 }
 
-/** SMA 1차 필터 + MACD/RSI 스코어링 매매신호 스캔 결과 종목. */
+/** SMA 1차 필터 + MACD/RSI 스코어링 모멘텀 지표 스캔 결과 종목. */
 export interface SignalScanPick {
   ticker: string
   price: number
@@ -499,8 +499,6 @@ export interface TechnicalChartResult extends DataFreshness {
   series: TechnicalChartPoint[]
   key_points: TechnicalChartKeyPoint[]
   current_z: number
-  current_signal: string | null
-  bias: 'LONG' | 'SHORT' | 'NEUTRAL'
 }
 
 interface PairsAutoMatch {
@@ -565,8 +563,8 @@ export interface PairsAutoResult extends DataFreshness {
 // AI Portfolio Optimization Types
 interface AIView {
   expected_return: number
+  /** Black-Litterman(Idzorek) 의 뷰 반영 비율 0~1. 예측의 정확도가 아니다. */
   confidence: number
-  sentiment: 'Bullish' | 'Neutral' | 'Bearish'
   key_driver?: string
   /** 공용 캐시에서 꺼낸(재사용된) 뷰에만 온다 — 그 뷰를 저장한 UTC ISO 시각. */
   cached_at?: string

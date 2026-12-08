@@ -52,7 +52,7 @@ export const ROUTE_META: RouteMeta[] = [
   {
     path: '/timing',
     title: '트레이딩 신호(MACD·RSI) | ZOOPZOOP(줍줍)',
-    description: 'S&P 500과 한국 대표 350종목을 이동평균·MACD·RSI로 살피고, 효율성 비율로 시장 국면을 나눠 보여 줘요. 매매 권유가 아니에요.',
+    description: 'S&P 500과 한국 대표 350종목의 이동평균·MACD·RSI 지표와 효율성 비율로 나눈 시장 국면을 보여 줘요. 매매 권유가 아니에요.',
   },
   {
     path: '/lens',

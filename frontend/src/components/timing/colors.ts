@@ -1,4 +1,4 @@
-// Timing Engine 공용 색상 규칙: 상승/매수=초록, 하락/매도=빨강, 중립/횡보=노랑
+// Timing Engine 공용 색상 규칙: 상승=초록, 하락=빨강, 중립/횡보=노랑
 export type Direction = 'up' | 'down' | 'neutral'
 
 export const COLOR_UP      = '#10b981'
@@ -11,23 +11,11 @@ export function directionColor(dir: Direction): string {
   return COLOR_NEUTRAL
 }
 
-// z-score: 음수(과매도)=매수 신호=초록, 양수(과매수)=매도 신호=빨강
+// z-score: 음수(밴드 아래쪽)=초록, 양수(밴드 위쪽)=빨강
 export function zDirection(z: number, threshold = 1.0): Direction {
   if (z <= -threshold) return 'up'
   if (z >= threshold) return 'down'
   return 'neutral'
-}
-
-export function biasColor(bias: 'LONG' | 'SHORT' | 'NEUTRAL'): string {
-  if (bias === 'LONG') return COLOR_UP
-  if (bias === 'SHORT') return COLOR_DOWN
-  return COLOR_NEUTRAL
-}
-
-export function biasLabel(bias: 'LONG' | 'SHORT' | 'NEUTRAL'): string {
-  if (bias === 'LONG') return '롱 우세'
-  if (bias === 'SHORT') return '숏 우세'
-  return '중립'
 }
 
 export function pctDirection(pct: number, threshold = 0.05): Direction {

@@ -317,19 +317,17 @@ def test_a_partial_ai_answer_falls_back_only_for_the_broken_ticker(pipeline, bre
 
 # ── _generate_ai_views 는 빠진 것을 채우지 않는다 ─────────────────────────────
 
-_FULL = {"expected_return": 0.12, "confidence": 0.6, "sentiment": "Bullish", "key_driver": "근거"}
+_FULL = {"expected_return": 0.12, "confidence": 0.6, "key_driver": "근거"}
 
 _BROKEN_B = {
     "종목-없음": None,
     "null": "null",
     "expected_return-없음": {k: v for k, v in _FULL.items() if k != "expected_return"},
     "confidence-없음": {k: v for k, v in _FULL.items() if k != "confidence"},
-    "sentiment-없음": {k: v for k, v in _FULL.items() if k != "sentiment"},
     "key_driver-없음": {k: v for k, v in _FULL.items() if k != "key_driver"},
     "N/A": {**_FULL, "expected_return": "N/A"},
     "불리언": {**_FULL, "confidence": True},
     "NaN": "NaN-literal",
-    "sentiment-허용밖": {**_FULL, "sentiment": "Positive"},
     "key_driver-빈문자열": {**_FULL, "key_driver": "  "},
 }
 
@@ -359,8 +357,9 @@ def test_generate_ai_views_leaves_out_what_the_ai_did_not_answer(monkeypatch, ca
         "made up, and it would be shared with every user"
     )
     assert views["AAA"] == _FULL
-    assert views["CCC"] == {**_FULL, "expected_return": -0.5, "sentiment": "Bearish"}, (
-        "control: an out-of-range value is clipped and a lower-case sentiment accepted"
+    # CCC 의 응답에는 옛 모양의 `sentiment` 가 실려 온다 — 뷰에 남기지 않는다 (2026-12-08).
+    assert views["CCC"] == {**_FULL, "expected_return": -0.5}, (
+        "control: an out-of-range value is clipped and a stray sentiment is dropped"
     )
     assert any("BBB" in r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING), (
         f"{case}: BBB was dropped without saying so"

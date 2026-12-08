@@ -23,6 +23,19 @@ function scanErrorMessage(err: unknown): string | null {
   return typeof d === 'string' && d.trim() ? d : null
 }
 
+/** 방향별 화면 문구. 예전에는 사고팔기 신호 이름과 '사기 72/100' 꼴 점수였다 — 매매 권유로
+ *  읽혀(투자자문·유사투자자문 오해, 플랫폼 검수) 지표가 **무엇을 충족했는지** 로 바꿨다
+ *  (운영자 결정 2026-12-08). 계산은 그대로다: long = 이동평균 정배열·현재가 > 100일선 쪽,
+ *  short = 역배열·현재가 < 200일선 쪽 (backend trading_signals.sma_macd_rsi_scan). */
+const SIDE_TEXT = {
+  long:  { title: '상승 모멘텀 조건 충족', tab: '상승 모멘텀', score: '상승 지표 점수',
+           empty: '이 기준일에 상승 모멘텀 조건을 충족한 종목이 없습니다.' },
+  short: { title: '하락 모멘텀 조건 충족', tab: '하락 모멘텀', score: '하락 지표 점수',
+           empty: '이 기준일에 하락 모멘텀 조건을 충족한 종목이 없습니다.' },
+} as const
+
+const UNMET_TITLE = '오늘 이 방향의 이동평균 조건(1차 필터)을 충족하지 않았습니다 — 점수는 같은 공식으로 계산한 값입니다.'
+
 function ScoreBar({ label, value, max, color }: { label: string; value: number; max: number; color: string }) {
   const pct = Math.max(0, Math.min(100, (value / max) * 100))
   // 9px 그대로 둔다 — 휴대폰은 mobile.css 가 12px 로 올린다. `text-xs md:text-[9px]` 는 줄 높이(1rem)가
@@ -54,7 +67,7 @@ function PickRow({
             프레임에서 계산한다 (routers/signals.py signal_score, basis="scan").
             예전에는 상세가 다른 날짜의 데이터로 다시 계산해 숫자가 자주 달랐다. */}
         <span className="font-mono font-bold tabular-nums" style={{ color }}>
-          <span className="text-[9px] font-sans font-normal text-[#64748b] mr-1">{kind === 'long' ? '매수' : '매도'}</span>
+          <span className="text-[9px] font-sans font-normal text-[#64748b] mr-1">{SIDE_TEXT[kind].score}</span>
           <span className="text-[15px]"><CountUp text={String(p.score)} /></span><span className="text-[10px] text-[#64748b]">/100</span>
         </span>
       </div>
@@ -64,7 +77,7 @@ function PickRow({
         <span style={{ color: macdUp ? COLOR_UP : COLOR_DOWN }}>MACD {macdUp ? '▲' : '▼'}</span>
       </div>
       {/* 휴대폰은 두 줄(이름·점수 / RSI·Vol·MACD)만 — 막대 셋까지 넣으면 한 칸이 134px 이라
-          매수 10개를 지나야 매도 목록이 나왔다. 막대는 상세 서랍에 같은 값이 있다. */}
+          상승 목록 10개를 지나야 하락 목록이 나왔다. 막대는 상세 서랍에 같은 값이 있다. */}
       <div className="hidden md:block mt-1.5 space-y-1">
         <ScoreBar label="수급"   value={p.components.volume}   max={40} color={color} />
         <ScoreBar label="모멘텀" value={p.components.momentum} max={30} color={color} />
@@ -74,13 +87,13 @@ function PickRow({
   )
 }
 
-/** 매수 또는 매도 목록 한 칸. 렌더 안에서 컴포넌트를 정의하면 렌더마다 새 타입이
+/** 상승 또는 하락 목록 한 칸. 렌더 안에서 컴포넌트를 정의하면 렌더마다 새 타입이
     되어 React 가 목록 전체를 다시 마운트한다 — 모듈 수준에 둔다. */
 function SideList({ title, color, picks, level, note, kind, selected, onSelect, hideTitle = false }: {
   title: string; color: string; picks: SignalScanPick[]
   level?: number; note?: string; kind: 'long' | 'short'
   selected: string | null; onSelect: (t: string) => void
-  /** 휴대폰은 위 매수/매도 전환 버튼이 제목 역할을 한다 */
+  /** 휴대폰은 위 상승/하락 전환 버튼이 제목 역할을 한다 */
   hideTitle?: boolean
 }) {
   return (
@@ -89,7 +102,7 @@ function SideList({ title, color, picks, level, note, kind, selected, onSelect, 
         {!hideTitle && <>{title} <span className="text-[#374151]">{picks.length}</span></>}
         {!!level && (
           <span className="text-[9px] font-normal text-[#f59e0b] normal-case tracking-normal"
-            title="원래 기준으로 top 10이 안 채워져 조건을 완화했습니다.">
+            title="원래 기준(거래량 포함)을 충족한 종목이 10개에 못 미쳐 거래량 조건을 완화했습니다. 이동평균 조건은 완화하지 않습니다.">
             ⚠ 완화됨: {note}
           </span>
         )}
@@ -100,14 +113,16 @@ function SideList({ title, color, picks, level, note, kind, selected, onSelect, 
             selected={selected === p.ticker} onClick={() => onSelect(p.ticker)} />
         ))}
         {picks.length === 0 && (
-          <div className="text-[11px] text-[#64748b]">1차 필터를 통과한 {kind === 'long' ? '매수' : '매도'} 후보가 없습니다.</div>
+          // 조건을 충족한 종목이 없으면 빈 목록이 맞다 — 서버는 조건 밖 종목으로 채우지 않는다
+          // (trading_signals._RELAX_LEVELS, 운영자 결정 2026-12-08). 실패가 아니라 사실이다.
+          <div className="text-[11px] text-[#64748b]">{SIDE_TEXT[kind].empty}</div>
         )}
       </div>
     </div>
   )
 }
 
-/** 종목 하나의 매수/매도 참고 점수 — Signal Scan 상위 10개 리스트에 없어도(순위 밖,
+/** 종목 하나의 상승·하락 지표 점수 — Signal Scan 상위 10개 리스트에 없어도(순위 밖,
     검색한 임의 티커 등) 볼 수 있게 한다. 상세 차트(BollingerChart) 위에 표시.
 
     `listAsOf` 는 왼쪽 목록의 기준일(스캔 날짜)이다. 상세가 스캔 스냅샷(basis=scan)인데 그 점수가
@@ -135,21 +150,21 @@ function TickerScoreCard({ ticker, listAsOf, onStale, compact = false }: {
     else if (stale === 'score') void refetchScore()
   }, [stale, onStale, refetchScore])
 
-  if (q.isLoading) return <div className="text-xs text-[#64748b] mb-3">매매신호 점수 계산 중…</div>
+  if (q.isLoading) return <div className="text-xs text-[#64748b] mb-3">지표 점수 계산 중…</div>
   if (q.isError || !q.data) return null
 
   const { long, long_filter_pass, short, short_filter_pass, as_of, basis, behind, expected_as_of } = q.data
   if (!long && !short) {
     return (
       <div className="text-xs text-[#64748b] mb-3">
-        거래량 데이터가 부족해 매매신호 점수를 계산할 수 없습니다.
+        거래량 데이터가 부족해 지표 점수를 계산할 수 없습니다.
       </div>
     )
   }
 
   const sides: { key: string; side: SignalScanPick | null; pass: boolean; label: string; color: string }[] = [
-    { key: 'long',  side: long,  pass: long_filter_pass,  label: '매수', color: COLOR_UP },
-    { key: 'short', side: short, pass: short_filter_pass, label: '매도', color: COLOR_DOWN },
+    { key: 'long',  side: long,  pass: long_filter_pass,  label: SIDE_TEXT.long.score,  color: COLOR_UP },
+    { key: 'short', side: short, pass: short_filter_pass, label: SIDE_TEXT.short.score, color: COLOR_DOWN },
   ]
 
   return (
@@ -176,13 +191,14 @@ function TickerScoreCard({ ticker, listAsOf, onStale, compact = false }: {
             <span key={key} className="flex-1 min-w-0 h-10 px-1 flex flex-nowrap items-center justify-center gap-1 rounded-md border border-[#2d3f56] whitespace-nowrap overflow-hidden">
               <span className="text-[12px]" style={{ color: side ? color : '#64748b' }}>{label}</span>
               {side ? (
-                // 1차 필터(추세·가격)를 통과하지 못한 쪽 — 점수는 계산되지만 믿을 근거가 약하다 (운영자 문구 2026-12).
-                // '신뢰도 낮음' 은 점수 **아래 줄**에 — 옆에 두면 360px 에서 알약 폭(약 140px)을 넘어 앞 글자가 잘렸다.
+                // 1차 필터(추세·가격)를 통과하지 못한 쪽 — 점수는 계산되지만 그 방향의 이동평균 조건은 충족하지 않았다.
+                // 예전 문구(점수를 믿기 어렵다는 표시)는 판단으로 읽혀 사실(조건 미충족)로 바꿨다 (운영자 결정 2026-12-08).
+                // 점수 **아래 줄**에 — 옆에 두면 360px 에서 알약 폭(약 140px)을 넘어 앞 글자가 잘렸다.
                 <span className="flex flex-col items-center leading-none">
                   <span className="font-mono font-bold" style={{ color }}>
                     <span className="text-[17px]"><CountUp text={String(side.score)} /></span><span className="text-[11px] text-[#64748b]">/100</span>
                   </span>
-                  {!pass && <span className="mt-0.5 text-[10px] text-[#64748b]" title="신뢰도 낮음">신뢰도 낮음</span>}
+                  {!pass && <span className="mt-0.5 text-[10px] text-[#64748b]" title={UNMET_TITLE}>조건 미충족</span>}
                 </span>
               ) : (
                 <span className="text-[12px] text-[#64748b]">계산 불가</span>
@@ -210,7 +226,7 @@ function TickerScoreCard({ ticker, listAsOf, onStale, compact = false }: {
         if (!side) {
           return (
             <div key={key} className="border border-[#1e2d40] rounded p-2.5 flex items-center justify-center text-[11px] text-[#374151]">
-              {label} 점수 계산 불가
+              {label} 계산 불가
             </div>
           )
         }
@@ -218,8 +234,8 @@ function TickerScoreCard({ ticker, listAsOf, onStale, compact = false }: {
         return (
           <div key={key} data-reveal className="border border-[#1e2d40] rounded p-2.5">
             <div className="flex items-center justify-between mb-1">
-              <span className="text-[11px] font-bold" style={{ color }}>{label} 점수</span>
-              {!pass && <span className="text-[9px] text-[#64748b]">신뢰도 낮음</span>}
+              <span className="text-[11px] font-bold" style={{ color }}>{label}</span>
+              {!pass && <span className="text-[9px] text-[#64748b]" title={UNMET_TITLE}>조건 미충족</span>}
             </div>
             <div className="font-mono font-bold" style={{ color }}>
               <span className="text-[18px]"><CountUp text={String(side.score)} /></span><span className="text-[10px] text-[#64748b]">/100</span>
@@ -252,7 +268,7 @@ export default function TradeSignalsPanel() {
   // 위에 있으면 처음 열었을 때 캔들이 화면 아래로 밀렸다 (모바일 최종 점검).
   const landscape = useMediaQuery(LANDSCAPE_PHONE_QUERY)
   const [drawerOpen, setDrawerOpen] = useState(false)
-  // 휴대폰은 매수·매도 목록을 한 번에 하나만 (위 전환 버튼). 데스크탑은 둘 다 쌓아 보인다.
+  // 휴대폰은 상승·하락 목록을 한 번에 하나만 (위 전환 버튼). 데스크탑은 둘 다 쌓아 보인다.
   const [mobileSide, setMobileSide] = useState<'long' | 'short'>('long')
   const pick = useCallback((t: string) => { setSelected(t); setDrawerOpen(true) }, [])
   // 검색칸 — 상단 검색과 같은 자동완성·코드 해석 (Q-12). 한국은 이름으로 찾는다 — 코드를
@@ -342,10 +358,10 @@ export default function TradeSignalsPanel() {
             const showShort = !isMobile || mobileSide === 'short'
             return (
               <>
-                {/* 휴대폰: 매수/매도 전환. 둘을 쌓으면 매도 목록이 매수 10칸(~1,400px) 아래에 있었다. */}
+                {/* 휴대폰: 상승/하락 전환. 둘을 쌓으면 하락 목록이 상승 10칸(~1,400px) 아래에 있었다. */}
                 {isMobile && (
-                  <div className="flex flex-nowrap gap-1.5" role="tablist" aria-label="신호 방향">
-                    {([['long', '매수 신호', COLOR_UP, d.long_picks.length], ['short', '매도 신호', COLOR_DOWN, d.short_picks.length]] as const)
+                  <div className="flex flex-nowrap gap-1.5" role="tablist" aria-label="지표 방향">
+                    {([['long', SIDE_TEXT.long.tab, COLOR_UP, d.long_picks.length], ['short', SIDE_TEXT.short.tab, COLOR_DOWN, d.short_picks.length]] as const)
                       .map(([k, label, color, n]) => (
                         <button key={k} type="button" role="tab" aria-selected={mobileSide === k}
                           onClick={() => setMobileSide(k)}
@@ -356,12 +372,12 @@ export default function TradeSignalsPanel() {
                   </div>
                 )}
                 {showLong && (
-                <SideList title="매수 신호" color={COLOR_UP} kind="long" picks={d.long_picks}
+                <SideList title={SIDE_TEXT.long.title} color={COLOR_UP} kind="long" picks={d.long_picks}
                   level={d.long_filter_level} note={d.long_filter_note}
                   selected={selected} onSelect={pick} hideTitle={isMobile} />
                 )}
                 {showShort && (
-                <SideList title="매도 신호" color={COLOR_DOWN} kind="short" picks={d.short_picks}
+                <SideList title={SIDE_TEXT.short.title} color={COLOR_DOWN} kind="short" picks={d.short_picks}
                   level={d.short_filter_level} note={d.short_filter_note}
                   selected={selected} onSelect={pick} hideTitle={isMobile} />
                 )}

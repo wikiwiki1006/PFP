@@ -48,6 +48,22 @@ QUANT_WEIGHTS = {
 }
 
 
+def quant_label(score: float, full: bool) -> str:
+    """퀀트 점수 → 구간 라벨. **점수가 어느 구간인지만** 말한다 (운영자 결정 2026-12-08).
+
+    예전 라벨은 "STRONG BUY / 다중 팩터 우위" · "WEAK / 전 팩터 열위" 처럼 매수·매도
+    판단으로 읽혔다 — 투자자문·유사투자자문으로 오해될 문구라 구간 이름으로 바꿨다.
+    경계(75·60·45·30)와 '부분 측정이면 극단 구간·이유 문구 없음' 규칙은 그대로다
+    (아래 compute_quant_score 의 주석). ' / ' 뒤는 팩터 집합에 대한 설명이라 화면이
+    부분 측정일 때 버린다 (`TickerDetailModal.quantBasis`).
+    """
+    if   score >= 75: return "팩터 점수 상위 / 다중 팩터 우위" if full else "팩터 점수 중상위"
+    elif score >= 60: return "팩터 점수 중상위 / 모멘텀 우위" if full else "팩터 점수 중상위"
+    elif score >= 45: return "팩터 점수 중간 / 혼조" if full else "팩터 점수 중간"
+    elif score >= 30: return "팩터 점수 중하위 / 팩터 약세" if full else "팩터 점수 중하위"
+    else:             return "팩터 점수 하위 / 전 팩터 열위" if full else "팩터 점수 중하위"
+
+
 def compute_quant_score(close: pd.Series, info: dict, er: Optional[float] = None) -> dict:
     """4개 팩터 합성 퀀트 스코어 (0~100).
 
@@ -56,7 +72,7 @@ def compute_quant_score(close: pd.Series, info: dict, er: Optional[float] = None
 
     **없는 데이터는 0점이 아니다.** 예전에는 없는 값을 기본값으로 메워 점수에
     넣었고, 그래서 같은 가격 이력을 가진 종목의 점수가 **데이터 가용성만으로**
-    움직였다 (실측 63 → 51, 12점 차이 · BULLISH/NEUTRAL 경계를 넘는다):
+    움직였다 (실측 63 → 51, 12점 차이 · 중상위/중간 경계를 넘는다):
 
         펀더멘털이 없는 종목(ETF·신규상장)  quality 0  ← `_f(None)*100`
                                           value  38  ← `forwardPE` 기본값 25.0
@@ -137,16 +153,16 @@ def compute_quant_score(close: pd.Series, info: dict, er: Optional[float] = None
     weights_used = {k: round(w / wsum, 4) for k, w in present.items()}
     score = sum(factors[k] * (w / wsum) for k, w in present.items())
 
-    # 라벨. 팩터가 전부 있을 때만 극단 밴드(STRONG BUY·WEAK)와 **이유 문구**를
-    # 붙인다.
+    # 라벨. 팩터가 전부 있을 때만 극단 밴드(상위·하위)와 **이유 문구**를
+    # 붙인다. 문구는 점수가 놓인 구간을 말할 뿐 매매 판단을 담지 않는다 (`quant_label`).
     #
     # 극단 밴드를 뺀 근거는 실측이다. 2팩터 점수 S2 는 가중치 .60(모멘텀 .35 +
     # 추세 .25)으로 재정규화한 값이라, 같은 종목의 quality·value 가 평균(50)
     # 이었다면 4팩터 점수는 `S4 = .60*S2 + 20` 이 된다. 실데이터 250종목에서:
     #
-    #     2팩터 STRONG BUY  5종목 → 4팩터 척도에서 최상위인 것 **0종목** (전부 BULLISH)
-    #     2팩터 WEAK        9종목 → 4팩터 척도에서 최하위인 것 **0종목** (전부 BEARISH)
-    #     가운데 셋은 양방향으로 움직인다 (BEARISH→NEUTRAL 25 · BULLISH→NEUTRAL 13)
+    #     2팩터 상위(≥75)  5종목 → 4팩터 척도에서 최상위인 것 **0종목** (전부 중상위)
+    #     2팩터 하위(<30)  9종목 → 4팩터 척도에서 최하위인 것 **0종목** (전부 중하위)
+    #     가운데 셋은 양방향으로 움직인다 (중하위→중간 25 · 중상위→중간 13)
     #
     # 즉 극단 둘만 **한 방향으로** 과도하게 배정된다. 경계 숫자를 팩터 수마다
     # 새로 정하면 그 값이 또 임의값이 되므로, 경계는 그대로 두고 극단 밴드만
@@ -157,11 +173,7 @@ def compute_quant_score(close: pd.Series, info: dict, er: Optional[float] = None
     # (프론트도 부분 측정이면 `split(' / ')[0]` 로 뒷부분을 버린다 —
     # `TickerDetailModal.tsx:202`. 원천에서 거짓 문구를 만들지 않는다.)
     full = len(present) == len(QUANT_WEIGHTS)
-    if   score >= 75: label = "STRONG BUY / 다중 팩터 우위" if full else "BULLISH"
-    elif score >= 60: label = "BULLISH / 모멘텀 우위" if full else "BULLISH"
-    elif score >= 45: label = "NEUTRAL / 혼조" if full else "NEUTRAL"
-    elif score >= 30: label = "BEARISH / 팩터 약세" if full else "BEARISH"
-    else:             label = "WEAK / 전 팩터 열위" if full else "BEARISH"
+    label = quant_label(score, full)
 
     return {
         "score":   round(_clip100(score)),
@@ -191,12 +203,27 @@ PANIC_COMPONENT_LABELS = {
 }
 
 
+def panic_status(score: float) -> str:
+    """공포·과열 점수 → 상태 이름. **심리 구간 이름만** 쓴다 (운영자 결정 2026-12-08).
+
+    예전에는 "Extreme Fear — 역발상 매수 구간" · "Greed — 과열 주의" ·
+    "Extreme Greed — 조정 위험" 처럼 매매 판단을 붙였다 — 투자 권유로 읽힌다.
+    경계(20·40·60·80)는 그대로다.
+    """
+    if   score <= 20: return "극단적 공포 (Extreme Fear)"
+    elif score <= 40: return "공포 (Fear)"
+    elif score <= 60: return "중립 (Neutral)"
+    elif score <= 80: return "탐욕 (Greed)"
+    else:             return "극단적 탐욕 (Extreme Greed)"
+
+
 def compute_panic_score(close: pd.Series, volume: Optional[pd.Series] = None) -> dict:
     """패닉/탐욕 점수 (0=극단적 공포, 100=탐욕).
 
     CNN Fear & Greed 의 구성을 종목 단위로 옮긴 것. 가격·거래량만 쓰므로
     어떤 종목에서도 계산 가능하다.
-    낮을수록 과매도 → 역발상 매수 구간, 높을수록 과열.
+    낮을수록 가격·거래량 지표가 공포(급락·과매도) 쪽, 높을수록 과열(탐욕) 쪽이다.
+    상태 이름은 구간만 말하고 매매 판단을 붙이지 않는다 (`panic_status`).
 
     하위 항목(`components`)은 전부 0–100 점수이고 **높을수록 덜 공포**다
     (`component_scale`·`component_labels`). 원 지표는 `raw` 에 있다.
@@ -249,11 +276,7 @@ def compute_panic_score(close: pd.Series, volume: Optional[pd.Series] = None) ->
     score = (0.35 * comps["rsi"] + 0.25 * comps["drawdown"] + 0.20 * comps["vs_52w_high"]
              + 0.10 * comps["volume"] + 0.10 * comps["volatility"])
 
-    if   score <= 20: status = "Extreme Fear — 역발상 매수 구간"
-    elif score <= 40: status = "Fear — 과매도 구간"
-    elif score <= 60: status = "Neutral — 중립"
-    elif score <= 80: status = "Greed — 과열 주의"
-    else:             status = "Extreme Greed — 조정 위험"
+    status = panic_status(score)
 
     return {
         "score":      round(_clip100(score)),
