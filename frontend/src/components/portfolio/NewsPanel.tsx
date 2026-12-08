@@ -22,10 +22,14 @@ import { getMacroNews, getStockNews } from '@/api'
 import {
   NEWS_KINDS, NEWS_KIND_STORAGE_KEY, defaultNewsKind, isNewsKind, filterStockNews, validTickerFilter,
   stockEmptyMessage, stockFailNote, macroFailNote, newsTimeLabel, splitDemoNews, newsRowKey,
+  hasTranslatedTitles, originalTitleTip,
   type NewsKind,
 } from '@/lib/newsFeed'
+import { AI_LABEL_TITLE } from '@/components/Disclaimer'
 
 const PER_TICKER = 8
+// 미국 기사 제목은 서버가 한국어로 옮겨 준다 (services/headline_ko) — 옮긴 제목이 있으면 목록 위에 표지.
+const TRANSLATED_NOTE = `${AI_LABEL_TITLE} · 원문은 제목에 마우스를 올리면 보여요.`
 
 function readStoredKind(): NewsKind | null {
   try {
@@ -132,11 +136,12 @@ export default function NewsPanel({ holdTickers, holdingsLoading, names }: Props
         ) : kind === 'macro' ? (
           <>
             {macroFailNote(macroQ.data) && <Note text={macroFailNote(macroQ.data)!} />}
+            {hasTranslatedTitles(macroQ.data?.items) && <Note text={TRANSLATED_NOTE} />}
             {(macroQ.data?.items ?? []).length === 0
               ? <Empty text="최근 시장 뉴스가 없어요" />
               : <ul className="divide-y divide-[#0f172a]">
                   {macroQ.data!.items.map((n, i) => (
-                    <NewsRow key={newsRowKey(n, i)} url={n.url} headline={n.headline}
+                    <NewsRow key={newsRowKey(n, i)} url={n.url} headline={n.headline} tip={originalTitleTip(n)}
                       source={n.source} time={newsTimeLabel(n.datetime, now)}
                       tags={n.topic ? [{ text: n.topic, accent: true }] : []} />
                   ))}
@@ -146,11 +151,12 @@ export default function NewsPanel({ holdTickers, holdingsLoading, names }: Props
           <>
             {!sel && stockFailNote(stocksQ.data?.failed ?? [], stocksQ.data?.omitted ?? [], label)
               && <Note text={stockFailNote(stocksQ.data?.failed ?? [], stocksQ.data?.omitted ?? [], label)!} />}
+            {hasTranslatedTitles(stockItems) && <Note text={TRANSLATED_NOTE} />}
             {stockItems.length === 0
               ? <Empty text={sel ? stockEmptyMessage(selTicker) : '보유 종목의 최근 뉴스가 없어요.'} />
               : <ul className="divide-y divide-[#0f172a]">
                   {stockItems.map((n, i) => (
-                    <NewsRow key={newsRowKey(n, i)} url={n.url} headline={n.headline}
+                    <NewsRow key={newsRowKey(n, i)} url={n.url} headline={n.headline} tip={originalTitleTip(n)}
                       source={n.source} time={newsTimeLabel(n.datetime, now)}
                       // 한 종목만 볼 때는 그 종목 표지가 군더더기다 — 함께 걸린 다른 종목만 적는다.
                       tags={(n.tickers?.length ? n.tickers : [n.ticker])
@@ -164,8 +170,8 @@ export default function NewsPanel({ holdTickers, holdingsLoading, names }: Props
   )
 }
 
-function NewsRow({ url, headline, source, time, tags }: {
-  url: string; headline: string; source: string; time: string; tags: { text: string; accent: boolean }[]
+function NewsRow({ url, headline, tip, source, time, tags }: {
+  url: string; headline: string; tip?: string; source: string; time: string; tags: { text: string; accent: boolean }[]
 }) {
   return (
     <li>
@@ -181,7 +187,7 @@ function NewsRow({ url, headline, source, time, tags }: {
             {[source, time].filter(Boolean).join(' · ')}
           </span>
         </div>
-        <p className="text-sm text-[#cbd5e1] leading-relaxed line-clamp-2 break-keep [overflow-wrap:anywhere]">{headline}</p>
+        <p className="text-sm text-[#cbd5e1] leading-relaxed line-clamp-2 break-keep [overflow-wrap:anywhere]" title={tip}>{headline}</p>
       </a>
     </li>
   )

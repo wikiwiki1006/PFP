@@ -13,7 +13,8 @@ export type NewsKind = 'macro' | 'stocks'
 export interface MacroNewsItem {
   ticker: string               // 'MACRO'
   topic: string | null         // 한국: 코스피·코스닥·환율·금리·한국은행. 미국: null
-  headline: string
+  headline: string             // 미국은 한국어 번역일 수 있다 (title_original 이 있으면)
+  title_original?: string | null  // 번역했으면 영문 원문, 아니면 null (미국만 — 한국 응답에는 없다)
   url: string
   source: string               // 매체 이름(모르면 도메인, 그래도 모르면 '')
   datetime: number             // 유닉스 초
@@ -24,12 +25,14 @@ export interface MacroNewsResponse {
   items: MacroNewsItem[]
   failed_sources: string[]
   sources: number
+  translated?: number          // 제목을 한국어로 옮긴 건수 (미국)
 }
 
 export interface StockNewsItem {
   ticker: string               // 처음 이 기사를 가져온 종목
   tickers: string[]            // 이 기사가 걸린 보유 종목 전부 (두 종목을 함께 다룬 기사)
   headline: string
+  title_original?: string | null
   url: string
   source: string
   datetime: number
@@ -51,6 +54,20 @@ export interface StockNewsResponse {
   tickers: StockNewsTicker[]
   failed: string[]
   omitted: string[]
+  translated?: number
+}
+
+/** 보이는 목록에 AI 가 옮긴 제목이 하나라도 있는가 — 있으면 '제목 번역: AI' 표지를 단다
+ *  (서버 services/headline_ko, 2026-12-09). 원문과 같은 '번역' 은 번역으로 치지 않는다. */
+export function hasTranslatedTitles(
+  items: { headline?: string | null; title_original?: string | null }[] | undefined | null,
+): boolean {
+  return !!items && items.some(n => !!n.title_original && n.title_original !== n.headline)
+}
+
+/** 제목 위 툴팁 — 번역한 제목이면 영문 원문, 아니면 없음. */
+export function originalTitleTip(n: { headline?: string | null; title_original?: string | null }): string | undefined {
+  return n.title_original && n.title_original !== n.headline ? `원문: ${n.title_original}` : undefined
 }
 
 /** 선택을 기억하는 브라우저 저장 키 (시장과 무관 — 보는 방식의 취향이다). */

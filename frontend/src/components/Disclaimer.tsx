@@ -46,6 +46,9 @@ export const AI_LABEL_SCENARIO = '※ 이 시나리오 분석은 생성형 AI가
 export const AI_LABEL_BRIEF =
   '※ 이 브리핑의 뉴스 요약과 시장 이벤트 정리는 생성형 AI가 작성한 AI 생성물입니다. ' +
   '포트폴리오 수치는 시스템이 계산했습니다.'
+// 미국 기사 제목의 한국어 번역 표지 (2026-12-09) — 목록 머리에 짧게. 문장 표기가 아니라 '※'·
+// AI_LABEL_MARKER 가 없다 (endsWithAiLabel 에 걸리지 않게). backend/services/disclaimer.py 와 같은 문자열.
+export const AI_LABEL_TITLE = '제목 번역: AI'
 // (포트폴리오 AI 피드백의 표기는 기능과 함께 지웠다 — 운영자 결정 2026-12-08, 백엔드 사본도 같이.)
 export const AI_LABEL_OPTIMIZER_VIEW =
   '※ AI 모델 입력 가정(종목별 기대수익률·반영 비율·최근 이슈 요약)은 생성형 AI가 작성한 AI 생성물입니다.'

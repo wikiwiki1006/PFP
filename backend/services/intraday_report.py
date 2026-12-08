@@ -547,7 +547,8 @@ def _make_intra_blocks(mkt: str, bucket: str, rows: dict, api_key: str, log, now
                                        names=names, what=f"장중 종목 요약({mkt} {bucket})",
                                        intraday_label=label)
         created = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        return {t: {"summary": summaries[t], "news_md": dr._news_list_md(news.get(t) or []),
+        ko = dr._listed_titles_ko(news, [t for t in tickers if summaries.get(t)], mkt)
+        return {t: {"summary": summaries[t], "news_md": dr._news_list_md(news.get(t) or [], ko=ko),
                     "ticker": t, "market": mkt, "bucket": bucket, "as_of": label, "created_at": created}
                 for t in tickers if summaries.get(t)}
     finally:

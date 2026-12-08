@@ -2005,21 +2005,54 @@ def _finish_links(text: str, catalog: list[tuple[str, str, dict]], what: str) ->
         return _NEWS_MARKER_ANY_RE.sub("", text or "")
 
 
-def _news_list_md(items: list[dict], max_items: int = _NEWS_LIST_MAX) -> str:
-    """'관련 기사' 목록 — 수집한 기사 원문 제목 그대로, 주소가 있으면 링크 (`- "[제목](url)" (매체 / 시각)`)."""
+def _listed_titles_ko(news_by_ticker: dict, tickers: list[str], market: str,
+                      max_items: int = _NEWS_LIST_MAX) -> dict[str, str]:
+    """'관련 기사' 에 실릴 미국 기사 제목의 한국어 번역 {원문: 번역} — 블록 전체를 한 번에 (`headline_ko`).
+
+    한국 시장·한국 종목은 옮기지 않는다. 실패하면 빈 dict — 목록은 원문으로 나간다 (경고는 headline_ko 가)."""
+    if market != "US":
+        return {}
+    titles = [str(n.get("title") or "").strip()
+              for t in tickers if _stock_market(t) != "KR"
+              for n in (news_by_ticker.get(t) or [])[:max_items]]
+    titles = [x for x in titles if x]
+    if not titles:
+        return {}
+    try:
+        from backend.services import headline_ko
+        return headline_ko.translate_now(titles, market)
+    except Exception:
+        logger.warning("관련 기사 제목 번역 실패 — 원문 제목으로 둔다", exc_info=True)
+        return {}
+
+
+def _news_list_md(items: list[dict], max_items: int = _NEWS_LIST_MAX, *,
+                  ko: dict[str, str] | None = None) -> str:
+    """'관련 기사' 목록 — 수집한 기사 제목, 주소가 있으면 링크 (`- "[제목](url)" (매체 / 시각)`).
+
+    `ko`({원문: 한국어})에 있는 제목은 번역으로 쓰고 머리에 '제목 번역: AI' 를 단다 (미국 기사, 2026-12-09)."""
+    from backend.services.disclaimer import AI_LABEL_TITLE
     if not items:
         return "* **관련 기사:** 수집된 기사 없음"
     out = ["* **관련 기사:**"]
+    translated = False
     for n in items[:max_items]:
         title = str(n.get("title") or "").strip()
         if not title:
             continue
+        tr = (ko or {}).get(title)
+        if tr and tr != title:
+            title, translated = tr, True
         url = _safe_news_url(n.get("link"))
         head = f"\"[{_md_link_text(title)}]({url})\"" if url else f"\"{title}\""
         meta = " / ".join(x for x in (str(n.get("publisher") or "").strip(), str(n.get("time") or "").strip())
                           if x)
         out.append(f"  - {head}" + (f" ({meta})" if meta else ""))
-    return "\n".join(out) if len(out) > 1 else "* **관련 기사:** 수집된 기사 없음"
+    if len(out) == 1:
+        return "* **관련 기사:** 수집된 기사 없음"
+    if translated:
+        out[0] = f"* **관련 기사** ({AI_LABEL_TITLE}):"
+    return "\n".join(out)
 
 
 def _indicator_line(t: str, row: dict, st: dict | None, *, intraday: bool = False) -> str:
@@ -2297,6 +2330,7 @@ def _generate_why_blocks(market: str, session: date, rows: dict,
         summaries = _summarize_news(market, session, rows, news, api_key=api_key, kr_press=press,
                                     names=names, what=f"전날 브리핑 종목 블록({market} {session})")
         sub = _before_close(news, tickers)
+        ko = _listed_titles_ko(sub, [t for t in tickers if summaries.get(t)], market)
         out: dict[str, str] = {}
         for t in tickers:
             s = summaries.get(t)
@@ -2306,7 +2340,7 @@ def _generate_why_blocks(market: str, session: date, rows: dict,
             out[t] = (f"### {_move_emoji(r['chg_pct'])} {_stock_label(t, names)} ({float(r['chg_pct']):+.2f}%)\n"
                       + _indicator_line(t, r, (stats or {}).get(t)) + "\n"
                       + f"* **뉴스 요약:** {s}\n"
-                      + _news_list_md(sub.get(t) or []))
+                      + _news_list_md(sub.get(t) or [], ko=ko))
         return out
     finally:
         _WEB_SOURCES.reset(token)

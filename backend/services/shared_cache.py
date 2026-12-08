@@ -149,6 +149,59 @@ def peek(key: str, *, mem_ttl: float, decode: Optional[Callable] = None) -> tupl
     return _from_db(key, mem_ttl=mem_ttl, decode=decode)
 
 
+def peek_many(keys: list[str], *, mem_ttl: float,
+              decode: Optional[Callable] = None) -> dict[str, tuple[bool, Any]]:
+    """peek 의 여러 키 판 — 메모리에 없는 키만 DB 한 문장으로. {키: (찾았나, 값)}.
+
+    키마다 작은 값(번역 제목처럼)이 많을 때 쓴다. DB 를 못 읽으면 메모리에 없는 키는 (False, None)
+    — '없음' 으로 보고 호출자가 출처로 간다."""
+    out: dict[str, tuple[bool, Any]] = {}
+    misses: list[str] = []
+    for k in dict.fromkeys(keys):
+        found, val = _mem_lookup(k, mem_ttl)
+        if found:
+            out[k] = (True, val)
+        else:
+            misses.append(k)
+    if misses:
+        from backend.db.market_cache import get_common_entries
+        rows = get_common_entries(misses + [k + NEG_SUFFIX for k in misses])
+        for k in misses:
+            out[k] = _resolve(k, rows, mem_ttl=mem_ttl, decode=decode) if rows else (False, None)
+    return out
+
+
+def store_many(vals: dict[str, Any], *, ttl: float, mem_ttl: Optional[float] = None) -> bool:
+    """store 의 여러 키 판 — 메모리 + DB 한 문장. 값은 JSON 그대로 쓸 수 있는 것만. DB 에 썼으면 True.
+
+    DB 쓰기가 실패해도 메모리 사본은 남는다 (그 프로세스에서는 다시 받지 않는다) — 경고만 남긴다."""
+    from backend.db.market_cache import save_common_many
+    if not vals:
+        return True
+    mt = ttl if mem_ttl is None else min(mem_ttl, ttl)
+    rows = []
+    for k, v in vals.items():
+        _mem_put(k, v, mt)
+        rows.append((k, json_safe(v), max(1, int(ttl))))
+    ok = save_common_many(rows)
+    if not ok:
+        logger.warning("공용 캐시 %d키를 DB 에 쓰지 못했다 — 이 프로세스 메모리에만 둔다 (%s …)",
+                       len(rows), rows[0][0])
+    _maybe_purge()
+    return ok
+
+
+def store_failure_many(keys: list[str], *, neg_ttl: float) -> None:
+    """store_failure 의 여러 키 판 — 실패 표식 '<키>::neg' 를 한 문장으로 (짧게만)."""
+    from backend.db.market_cache import save_common_many
+    if neg_ttl <= 0 or not keys:
+        return
+    for k in keys:
+        _mem_put(k, _NEG, neg_ttl)
+    if not save_common_many([(k + NEG_SUFFIX, True, max(1, int(neg_ttl))) for k in keys]):
+        logger.warning("공용 캐시 실패 표식 %d개를 DB 에 쓰지 못했다 (%s …)", len(keys), keys[0])
+
+
 def _from_db(key: str, *, mem_ttl: float, decode: Optional[Callable]) -> tuple[bool, Any]:
     from backend.db.market_cache import get_common_entries
     rows = get_common_entries([key, key + NEG_SUFFIX])
@@ -226,6 +279,8 @@ SHARED_PREFIXES = ["ticker_recent_bars", "ticker_long_hist", "ticker_raw_year", 
                    # services/brief_digest 브리핑 시장 공용 섹션 — 빅 이벤트(시장·세션) · 장중 화제(시장·60분 구간)
                    # · services/intraday_report 장중 종목 뉴스 요약(종목·30분 구간) (2026-12-08)
                    "brief_events", "brief_hot", "brief_intra_news",
+                   # services/headline_ko 미국 기사 제목의 한국어 번역 (제목마다 한 행, 30일 — 2026-12-09)
+                   "news_title_ko",
                    # services/live_quotes 한국 실시간가 단일 수집의 실패 표식 'live_quote:KR:<티커>::neg'
                    # (get_common_entries 로만 읽어 만료를 지킨다 — 표식 자체는 'lease:' 로 위에서 정리)
                    "live_quote"]
